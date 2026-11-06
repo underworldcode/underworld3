@@ -51,6 +51,7 @@ from underworld3.cython.generic_solvers import (
     SNES_Vector,
     SNES_Stokes_SaddlePt,
     SNES_MultiComponent,
+    SNES_MixedField,
 )
 
 from .solvers import SNES_Poisson as Poisson

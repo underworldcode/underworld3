@@ -12580,3 +12580,442 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # Apply unit-aware scaling when model has units
         from underworld3.systems.solvers import _apply_unit_aware_scaling
         return _apply_unit_aware_scaling(dt_nd, self.u, self.mesh)
+
+
+class SNES_MixedField(SolverBaseClass):
+    r"""Monolithic SNES solver for multiple independently discretised fields.
+
+    Each ``fields[i]`` is the unknown for residual row
+    ``residuals[i] = (F0, F1)``. Every ``MeshVariable`` supplies its own
+    polynomial degree and continuity to a PetscFE in one DMPlex DM. The weak
+    residual convention is
+
+    .. math::
+
+       R_i(w_i) = \int_\Omega F_{0,i}\cdot w_i
+                    + F_{1,i}:\nabla w_i\,d\Omega.
+
+    The full ``G0``--``G3`` Jacobian is differentiated from the residuals by
+    default. Explicit ``jacobian_blocks`` may override selected row/column
+    pairs. Essential boundary conditions are registered against the selected
+    field ID. This first implementation supports volume fields and essential
+    BCs; natural/point BCs and specialised fieldsplit/nullspace policies are
+    intentionally left to model-specific solvers.
+
+    Parameters
+    ----------
+    mesh : underworld3.discretisation.Mesh
+        Shared volume mesh.
+    fields : sequence of MeshVariable
+        Ordered primary unknowns. Field order defines PETSc DM field IDs.
+    residuals : sequence of 2-tuples
+        Per-field pointwise ``(F0, F1)`` expressions. ``F0`` has shape
+        ``(n_components, 1)`` and ``F1`` has shape
+        ``(n_components, mesh.dim)``.
+    jacobian_blocks : mapping, optional
+        Optional ``(row, column) -> (G0, G1, G2, G3)`` expressions. Unspecified
+        blocks are obtained by symbolic differentiation.
+    field_names : sequence of str, optional
+        Names used in the PetscDS/field decomposition. Defaults to
+        ``field_0``, ``field_1``, ... .
+    """
+
+    def __init__(self, mesh, fields, residuals, jacobian_blocks=None,
+                 field_names=None, verbose=False):
+        super().__init__(mesh)
+        fields = tuple(fields)
+        if not fields:
+            raise ValueError("SNES_MixedField requires at least one MeshVariable")
+        if any(field.mesh is not mesh for field in fields):
+            raise ValueError("All SNES_MixedField variables must use the solver mesh")
+        if len(residuals) != len(fields):
+            raise ValueError("Provide exactly one (F0, F1) residual pair per field")
+
+        self.mixed_fields = fields
+        self.n_fields = len(fields)
+        self._field_components = tuple(int(field.num_components) for field in fields)
+        if field_names is None:
+            field_names = tuple(f"field_{index}" for index in range(self.n_fields))
+        self._field_names = tuple(str(name) for name in field_names)
+        if len(self._field_names) != self.n_fields:
+            raise ValueError("field_names must contain one name per MeshVariable")
+        if len(set(self._field_names)) != self.n_fields:
+            raise ValueError("field_names must be unique")
+
+        self.fields = dict(zip(self._field_names, self.mixed_fields))
+        self.Unknowns.u = self.mixed_fields[0]
+        self._row_residuals = tuple(
+            self._normalise_residual_pair(field_id, pair)
+            for field_id, pair in enumerate(residuals)
+        )
+        self._jacobian_overrides = dict(jacobian_blocks or {})
+        self._mixed_residual_indices = []
+        self._mixed_jacobian_indices = {}
+        self._mixed_bc_functions = []
+        self.essential_bcs = []
+        self.natural_bcs = []
+        self.bcs = self.essential_bcs
+        self.boundary_conditions = False
+        self.verbose = bool(verbose)
+        self._tolerance = 1.0e-8
+        self._subdict = {}
+        self.petsc_options["snes_type"] = "newtonls"
+        self.petsc_options["snes_max_it"] = 50
+        self.petsc_options["snes_rtol"] = self._tolerance
+        self.petsc_options["snes_atol"] = self._tolerance * 1.0e-6
+        self._rebuild_after_mesh_update = self._build
+        self.mesh._equation_systems_register.append(self)
+        self.is_setup = False
+
+    @property
+    def tolerance(self):
+        """SNES relative tolerance."""
+        return self._tolerance
+
+    @tolerance.setter
+    def tolerance(self, value):
+        self._tolerance = float(value)
+        self.petsc_options["snes_rtol"] = self._tolerance
+        self.petsc_options["snes_atol"] = self._tolerance * 1.0e-6
+
+    def add_dirichlet_bc(self, conds, boundary, field_id=0):
+        """Add an essential BC to a selected mixed field.
+
+        Parameters follow the common value-first convention. ``field_id`` is
+        the index in the ordered ``fields`` argument.
+        """
+        field_id = int(field_id)
+        if field_id < 0 or field_id >= self.n_fields:
+            raise ValueError(f"field_id {field_id} is outside 0..{self.n_fields - 1}")
+        self.add_condition(field_id, "dirichlet", conds, boundary)
+
+    def _normalise_residual_pair(self, field_id, pair):
+        if len(pair) != 2:
+            raise ValueError(f"residual row {field_id} must be an (F0, F1) pair")
+        ncomp = self._field_components[field_id]
+        dim = self.mesh.dim
+        f0, f1 = pair
+        if f0 is None:
+            f0_matrix = sympy.zeros(ncomp, 1)
+        elif ncomp == 1 and not isinstance(f0, (sympy.MatrixBase, list, tuple)):
+            f0_matrix = sympy.Matrix([sympy.sympify(f0)])
+        else:
+            f0_matrix = sympy.Matrix(f0)
+            if f0_matrix.shape == (1, ncomp):
+                f0_matrix = f0_matrix.T
+        if f0_matrix.shape != (ncomp, 1):
+            raise ValueError(
+                f"F0 row {field_id} has shape {f0_matrix.shape}; expected {(ncomp, 1)}"
+            )
+
+        if f1 is None:
+            f1_matrix = sympy.zeros(ncomp, dim)
+        else:
+            f1_matrix = sympy.Matrix(f1)
+            if ncomp == 1 and f1_matrix.shape == (dim, 1):
+                f1_matrix = f1_matrix.T
+        if f1_matrix.shape != (ncomp, dim):
+            raise ValueError(
+                f"F1 row {field_id} has shape {f1_matrix.shape}; expected {(ncomp, dim)}"
+            )
+        return (
+            sympy.ImmutableDenseMatrix(f0_matrix),
+            sympy.ImmutableDenseMatrix(f1_matrix),
+        )
+
+    def _jacobian_block(self, row, column):
+        key = (row, column)
+        row_components = self._field_components[row]
+        column_components = self._field_components[column]
+        dim = self.mesh.dim
+        shapes = (
+            (row_components, column_components),
+            (row_components * column_components, dim),
+            (row_components * column_components, dim),
+            (row_components * column_components, dim * dim),
+        )
+        if key in self._jacobian_overrides:
+            supplied = self._jacobian_overrides[key]
+            if len(supplied) != 4:
+                raise ValueError(f"Jacobian block {key} must contain G0, G1, G2, G3")
+            blocks = []
+            for value, shape in zip(supplied, shapes):
+                block = sympy.zeros(*shape) if value is None else sympy.Matrix(value)
+                if block.shape != shape:
+                    raise ValueError(
+                        f"Jacobian block {key} has a component with shape {block.shape}; "
+                        f"expected {shape}"
+                    )
+                blocks.append(sympy.ImmutableDenseMatrix(block))
+            return tuple(blocks)
+
+        f0, f1 = self._row_residuals[row]
+        f0_jac = sympy.Array(self._jacobian_source(sympy.Array(f0))).reshape(row_components)
+        f1_jac = sympy.Array(self._jacobian_source(sympy.Array(f1))).reshape(row_components, dim)
+        variable = self.mixed_fields[column]
+        if column_components == 1:
+            values = [variable.sym[0]]
+        else:
+            values = [variable.sym[0, component] for component in range(column_components)]
+        coordinates = list(self.mesh.CoordinateSystem.N)
+        gradients = [
+            [sympy.diff(values[component], coordinates[direction]) for direction in range(dim)]
+            for component in range(column_components)
+        ]
+
+        G0 = sympy.zeros(row_components, column_components)
+        G1 = sympy.zeros(row_components * column_components, dim)
+        G2 = sympy.zeros(row_components * column_components, dim)
+        G3 = sympy.zeros(row_components * column_components, dim * dim)
+        for gc in range(column_components):
+            dF0_dU = diff_wrt_field(
+                sympy.Array([f0_jac[fc] for fc in range(row_components)]), values[gc]
+            )
+            for fc in range(row_components):
+                G0[fc, gc] = dF0_dU[fc]
+                for dg in range(dim):
+                    dF0_dL = diff_wrt_field(
+                        sympy.Array([f0_jac[fc]]), gradients[gc][dg]
+                    )
+                    G1[fc * column_components + gc, dg] = dF0_dL[0]
+            for df in range(dim):
+                dF1_dU = diff_wrt_field(
+                    sympy.Array([f1_jac[fc, df] for fc in range(row_components)]),
+                    values[gc],
+                )
+                for fc in range(row_components):
+                    G2[fc * column_components + gc, df] = dF1_dU[fc]
+                for dg in range(dim):
+                    dF1_dL = diff_wrt_field(
+                        sympy.Array([f1_jac[fc, df] for fc in range(row_components)]),
+                        gradients[gc][dg],
+                    )
+                    for fc in range(row_components):
+                        G3[fc * column_components + gc, df * dim + dg] = dF1_dL[fc]
+        return tuple(sympy.ImmutableDenseMatrix(block) for block in (G0, G1, G2, G3))
+
+    def _check_expression_meshes(self):
+        """Reject residual or BC symbols that reference another mesh."""
+        from underworld3.function.expressions import extract_meshes
+
+        expressions = [expression for pair in self._row_residuals for expression in pair]
+        expressions.extend(bc.fn for bc in self.essential_bcs)
+        foreign = set()
+        for expression in expressions:
+            for expression_mesh in extract_meshes(expression):
+                if expression_mesh is not self.mesh:
+                    foreign.add(expression_mesh)
+        if foreign:
+            raise ValueError(
+                "SNES_MixedField expressions contain MeshVariable symbols from a "
+                "different mesh; all fields and residuals must share the solver mesh"
+            )
+
+    def _setup_pointwise_functions(self, verbose=False, debug=False, debug_name=None):
+        import sympy
+
+        if self.is_setup:
+            return
+        residual_functions = []
+        self._mixed_residual_indices = []
+        for f0, f1 in self._row_residuals:
+            residual_functions.extend((f0, f1))
+            self._mixed_residual_indices.append((f0, f1))
+
+        jacobian_functions = []
+        self._mixed_jacobian_indices = {}
+        for row in range(self.n_fields):
+            for column in range(self.n_fields):
+                blocks = self._jacobian_block(row, column)
+                self._mixed_jacobian_indices[(row, column)] = blocks
+                jacobian_functions.extend(blocks)
+
+        self._mixed_bc_functions = [
+            sympy.Matrix([[bc.fn]]).as_immutable() for bc in self.essential_bcs
+        ]
+        compiled = getext(
+            self.mesh,
+            JITCallbackSet(
+                residual=tuple(residual_functions),
+                bcs=tuple(self._mixed_bc_functions),
+                jacobian=tuple(jacobian_functions),
+            ),
+            list(self.mixed_fields),
+            verbose=verbose,
+            debug=debug,
+            debug_name=debug_name,
+            route=self._jit_route_in_use(),
+            cache=True,
+        )
+        self.compiled_extensions = compiled.ptrobj
+        self.ext_dict = compiled.fn_dicts
+        self.constants_manifest = compiled.constants_manifest
+        self._current_jit_cache_key = compiled.cache_key
+        self.is_setup = False
+
+    def _setup_discretisation(self, verbose=False):
+        import xxhash
+        import numpy as np
+
+        self.mesh_dm_coordinate_hash = xxhash.xxh64(
+            np.ascontiguousarray(self.mesh.X.coords)
+        ).intdigest()
+        self.dm_hierarchy = self.mesh.clone_dm_hierarchy()
+        self.dm = self.dm_hierarchy[-1]
+        if self.dm.getNumFields() != 0:
+            raise RuntimeError(
+                "SNES_MixedField expected an unconfigured cloned DM; found pre-existing fields"
+            )
+
+        options = PETSc.Options()
+        for field_id, (field, name) in enumerate(zip(self.mixed_fields, self._field_names)):
+            fe_prefix = f"private_{self.petsc_options_prefix}field_{field_id}_"
+            options.setValue(fe_prefix + "petscspace_degree", field.degree)
+            options.setValue(fe_prefix + "petscdualspace_lagrange_continuity", field.continuous)
+            options.setValue(fe_prefix + "petscdualspace_lagrange_node_endpoints", False)
+            fe = PETSc.FE().createDefault(
+                self.mesh.dim, self._field_components[field_id], self.mesh.isSimplex,
+                self.mesh.qdegree, fe_prefix, PETSc.COMM_SELF,
+            )
+            fe.setName(name)
+            self.dm.setField(field_id, fe)
+            field._solver_field_id = field_id
+            field._solver_field_name = name
+        self.dm.createDS()
+
+        if self.natural_bcs:
+            raise NotImplementedError("SNES_MixedField currently supports essential BCs only")
+        cdef PetscInt ind=1
+        cdef PetscInt [::1] components_view
+        cdef DM cdm = self.dm
+        cdef PtrContainer ext = self.compiled_extensions
+        for index, bc in enumerate(self.essential_bcs):
+            ind = self.mesh.boundaries[bc.boundary].value
+            components_view = bc.components
+            callback_index = self.ext_dict.ebc[self._mixed_bc_functions[index]]
+            boundary_id = PetscDSAddBoundary_UW(
+                cdm.dm,
+                5,
+                str(bc.boundary + f"{bc.components}").encode("utf8"),
+                str(bc.boundary).encode("utf8"),
+                bc.f_id,
+                bc.components.shape[0],
+                <const PetscInt *> &components_view[0],
+                <void (*)() noexcept>ext.fns_bcs[callback_index],
+                NULL,
+                1,
+                <const PetscInt *> &ind,
+                NULL,
+            )
+            self.essential_bcs[index] = bc._replace(
+                PETScID=boundary_id, boundary_label_val=ind
+            )
+        for coarse_dm in self.dm_hierarchy:
+            self.dm.copyFields(coarse_dm)
+            self.dm.copyDS(coarse_dm)
+
+    def _setup_solver(self, verbose=False, _rewire_only=False):
+        cdef DM cdm = self.dm
+        cdef DS ds = self.dm.getDS()
+        cdef PtrContainer ext = self.compiled_extensions
+        cdef PetscDSJacobianFn g0
+        cdef PetscDSJacobianFn g1
+        cdef PetscDSJacobianFn g2
+        cdef PetscDSJacobianFn g3
+        residual_indices = self.ext_dict.res
+        jacobian_indices = self.ext_dict.jac
+        for row, (f0, f1) in enumerate(self._mixed_residual_indices):
+            PetscDSSetResidual(
+                ds.ds, row, ext.fns_residual[residual_indices[f0]],
+                ext.fns_residual[residual_indices[f1]],
+            )
+            for column in range(self.n_fields):
+                block = self._mixed_jacobian_indices[(row, column)]
+                g0 = ext.fns_jacobian[jacobian_indices[block[0]]]
+                g1 = ext.fns_jacobian[jacobian_indices[block[1]]]
+                g2 = ext.fns_jacobian[jacobian_indices[block[2]]]
+                g3 = ext.fns_jacobian[jacobian_indices[block[3]]]
+                PetscDSSetJacobian(
+                    ds.ds, row, column, g0, g1, g2, g3
+                )
+                PetscDSSetJacobianPreconditioner(
+                    ds.ds, row, column, g0, g1, g2, g3
+                )
+
+        self._set_constants_on_ds(ds)
+        for coarse_dm in self.dm_hierarchy:
+            if not _rewire_only:
+                self.dm.copyFields(coarse_dm)
+            self.dm.copyDS(coarse_dm)
+        if _rewire_only:
+            self.is_setup = True
+            return
+
+        for coarse_dm in self.dm_hierarchy:
+            coarse_dm.createClosureIndex(None)
+        self.snes = PETSc.SNES().create(PETSc.COMM_WORLD)
+        self.snes.setDM(self.dm)
+        self.snes.setOptionsPrefix(self.petsc_options_prefix)
+        self.snes.setFromOptions()
+        UW_DMPlexSetSNESLocalFEM(cdm.dm, PETSC_FALSE, NULL)
+        names, index_sets, subdms = self.dm.createFieldDecomposition()
+        self._subdict = {
+            names[index]: (index_sets[index], subdms[index])
+            for index in range(len(names))
+        }
+        self.is_setup = True
+
+    def _gather_fields_to_global(self, global_vector):
+        for name, field in self.fields.items():
+            index_set, subdm = self._subdict[name]
+            subvector = global_vector.getSubVector(index_set)
+            subdm.localToGlobal(field.vec, subvector)
+            global_vector.restoreSubVector(index_set, subvector)
+
+    def _scatter_solution_to_fields(self, global_vector):
+        import numpy as np
+
+        cdef DM dm = self.dm
+        cdef Vec local_vector = dm.getLocalVec()
+        dm.globalToLocal(global_vector, local_vector)
+        DMPlexSNESComputeBoundaryFEM(dm.dm, <void *>local_vector.vec, NULL)
+        section = self.dm.getLocalSection()
+        chart_start, chart_end = section.getChart()
+        for field_id, field in enumerate(self.mixed_fields):
+            indices = []
+            for point in range(chart_start, chart_end):
+                dof = section.getFieldDof(point, field_id)
+                offset = section.getFieldOffset(point, field_id)
+                indices.extend(range(offset, offset + dof))
+            field_is = PETSc.IS().createGeneral(
+                np.asarray(indices, dtype=PETSc.IntType), comm=PETSc.COMM_SELF
+            )
+            local_field = local_vector.getSubVector(field_is)
+            field.vec.array[:] = local_field.array[:]
+            local_vector.restoreSubVector(field_is, local_field)
+            field_is.destroy()
+            target = getattr(field, "_base_var", field)
+            target._sync_lvec_to_gvec()
+            if hasattr(target, "_canonical_data"):
+                target._canonical_data = None
+        dm.restoreLocalVec(local_vector)
+        self.mesh._stale_lvec = True
+
+    def solve(self, zero_init_guess=None, verbose=False, debug=False, debug_name=None,
+              divergence_retries=0):
+        """Solve all mixed fields in one PETSc SNES system."""
+        zero_init_guess = self._resolve_zero_init_guess(zero_init_guess)
+        self._build(verbose=verbose, debug=debug, debug_name=debug_name)
+        self.mesh.update_lvec()
+        self.dm.setAuxiliaryVec(self.mesh.lvec, None)
+        self._update_constants(record=True)
+        global_vector = self.dm.getGlobalVec()
+        global_vector.set(0.0)
+        if not zero_init_guess:
+            self._gather_fields_to_global(global_vector)
+        self.snes.setFromOptions()
+        self._snes_solve_with_retries(global_vector, divergence_retries, verbose)
+        self._scatter_solution_to_fields(global_vector)
+        self.dm.restoreGlobalVec(global_vector)
+        self._warn_on_divergence()
+        self._record_convergence_status()
