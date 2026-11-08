@@ -24,6 +24,24 @@ Established empirically: with `F1 = grad(T)`, `T = 0` on the left and a natural
 value of `+1` on the right, the solution is exactly `T = -x`, so `grad(T).n = -1`
 on that boundary.
 
+**Natural BCs do work in parallel.** An earlier version of this note claimed
+otherwise; that was wrong. Errors of 12-90% at np = 2 were caused by the test
+harness overriding `ksp_type = preonly` / `pc_type = lu`, not by the solver.
+
+The lesson is in the harness, not the physics: UW3's solvers own their KSP/PC
+configuration and `petsc_options["ksp_rtol"]` is silently overridden. Set
+`solver.tolerance`, and do not force a factorisation from outside. With the
+solver's own defaults, both the reference problem from
+`tests/parallel/test_0768` and a Dirichlet/natural Laplace problem are exact at
+np = 2 (relative L2 ~1e-12).
+
+Verified on `SNES_MixedField` at np = 2: global max|T + x| = 3.0e-12, and
+every rank agrees. Encoded as `tests/parallel/ptest_1150_parallel_natural_bc.py`.
+
+Diagnostic scripts kept alongside: `models/simple_shear/check_against_existing_test.py`
+(replicates the reference problem from `test_0768`), `check_parallel_natural_bc.py`
+and `check_parallel_natural_bc_base.py`.
+
 Unconstrained boundaries are **flux-free** automatically, because the surface
 term simply drops out of the weak form. No explicit zero-flux BC is needed — but
 a manufactured solution used to verify such a problem must have zero normal
