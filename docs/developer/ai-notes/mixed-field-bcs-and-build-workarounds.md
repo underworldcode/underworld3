@@ -65,6 +65,25 @@ Dirichlet BC, and says why: if a BC pins the field, the constant mode is *not* i
 the operator's null space, and projecting it out corrupts the solution. Pinning
 and declaring a null space are therefore mutually exclusive by design.
 
+### Parallel behaviour
+
+`pin_field_at_point` is collective. Each rank reports its local nearest vertex,
+all ranks select the same global minimum, and ties are broken on the coordinates
+so that a ghosted vertex cannot make the choice partition-dependent. The vertex
+is then labelled on **every** rank that holds it, owned or ghost: residual and
+Jacobian assembly run per cell, so the rank owning an adjacent cell needs the
+label even when it does not own the vertex.
+
+Verified with `mpirun -np 2` on the `xi_inv = 0` case. The pin at `(0.5, 0.5)`
+lies on the partition seam and is therefore ghosted on both ranks: each reports
+one labelled point, the gathered coordinate union contains exactly one vertex,
+and both ranks converge with the pinned dof equal to 5.0.
+
+Collectives are `allgather` plus an integer `SUM`. Predefined numpy reductions
+must not be used here — mpi4py's operators compare the Python objects, so
+reducing a coordinate array with `MPI.MIN` raises "truth value of an array with
+more than one element is ambiguous".
+
 ### The structurally correct route (if it ever matters)
 
 Follow `SNES_Stokes`:

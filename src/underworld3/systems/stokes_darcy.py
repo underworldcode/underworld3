@@ -313,7 +313,8 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         self._update_residuals()
         return self._residual_forms
 
-    def pin_field_at_point(self, field_id=1, value=0.0, at=None, label_name=None):
+    def pin_field_at_point(self, field_id=1, value=0.0, at=None, label_name=None,
+                           tolerance=None):
         r"""Pin a single scalar dof at the mesh vertex nearest ``at``.
 
         A field that enters the equations only through its gradient is determined
@@ -334,6 +335,11 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         label_name : str, optional
             Boundary label to create. Defaults to ``f"pin_field_{field_id}"``; pass
             a distinct name to pin more than one vertex of the same field.
+        tolerance : float, optional
+            Maximum distance between ``at`` and a mesh vertex, defaulting to
+            ``1e-8`` times the mesh extent. The search is global: the nearest
+            vertex is identified collectively and labelled on every rank that
+            holds it, so the pin is identical in serial and parallel.
 
         Returns
         -------
@@ -361,9 +367,47 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
 
         section = self.mesh.dm.getCoordinateSection()
         coordinates = self.mesh.dm.getCoordinatesLocal()
-        target = numpy.asarray(at, dtype=float)
-        nearest_point = None
-        nearest_distance = None
+        target = numpy.asarray(at, dtype=float).reshape(-1)
+        if target.shape != (self.mesh.dim,):
+            raise ValueError(
+                f"at must have {self.mesh.dim} components; got {target.shape}"
+            )
+
+        # Vertex coordinates are distributed: each rank sees only its own points
+        # (owned and ghost). Find the nearest vertex globally, broadcast its
+        # coordinates, then label it on EVERY rank that holds it. Labelling on a
+        # single rank would miss the residual/Jacobian assembly performed by the
+        # rank that owns the adjacent cells.
+        from mpi4py import MPI
+
+        comm = uw.mpi.comm
+        flat = numpy.asarray(coordinates.array).reshape(-1)
+        n_local = flat.size // self.mesh.dim
+
+        # Mesh extent sets the tolerances. Gathered rather than reduced: mpi4py's
+        # predefined operators call the Python operator on the objects, and
+        # comparing numpy arrays that way raises "truth value is ambiguous".
+        if n_local > 0:
+            xyz_all = flat[: n_local * self.mesh.dim].reshape(n_local, self.mesh.dim)
+            local_low = tuple(float(v) for v in xyz_all.min(axis=0))
+            local_high = tuple(float(v) for v in xyz_all.max(axis=0))
+        else:
+            local_low = tuple(numpy.inf for _ in range(self.mesh.dim))
+            local_high = tuple(-numpy.inf for _ in range(self.mesh.dim))
+        boxes = comm.allgather((local_low, local_high))
+        lows = numpy.array([box[0] for box in boxes], dtype=float)
+        highs = numpy.array([box[1] for box in boxes], dtype=float)
+        extent = float(numpy.max(highs.max(axis=0) - lows.min(axis=0)))
+        if not numpy.isfinite(extent) or extent <= 0.0:
+            raise RuntimeError("mesh has zero or undefined extent")
+        snap_tolerance = 1.0e-8 * extent if tolerance is None else float(tolerance)
+
+        # Local nearest vertex, then a deterministic global choice. Gathered
+        # rather than reduced with MINLOC so that every rank agrees even when a
+        # vertex is ghosted on several ranks, where identical distances would
+        # make the owning rank ambiguous.
+        local_distance = numpy.inf
+        local_coordinate = tuple(0.0 for _ in range(self.mesh.dim))
         for point in range(*section.getChart()):
             dof = section.getDof(point)
             offset = section.getOffset(point)
@@ -371,12 +415,37 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
                 continue
             xyz = coordinates.array[offset : offset + dof]
             distance = float(numpy.sum((xyz - target) ** 2))
-            if nearest_distance is None or distance < nearest_distance:
-                nearest_point, nearest_distance = point, distance
-        if nearest_point is None:
-            raise RuntimeError("mesh has no vertex at the coordinate dimension")
+            if distance < local_distance:
+                local_distance = distance
+                local_coordinate = tuple(float(v) for v in xyz)
 
-        self.mesh.dm.setLabelValue(name, nearest_point, label_value)
+        candidates = comm.allgather((float(local_distance), local_coordinate))
+        global_distance, target_coordinate = min(
+            candidates, key=lambda candidate: (candidate[0], candidate[1])
+        )
+        if not numpy.isfinite(global_distance):
+            raise RuntimeError("no mesh vertex found on any rank")
+        if numpy.sqrt(global_distance) > snap_tolerance:
+            raise ValueError(
+                f"no mesh vertex within {snap_tolerance:g} of at={tuple(target)}; "
+                f"nearest vertex is {numpy.sqrt(global_distance):g} away"
+            )
+
+        # Label the vertex on every rank that holds it, owned or ghost: assembly
+        # runs on the rank owning the adjacent cells, which need not own the point.
+        match_tolerance = 1.0e-10 * extent
+        labelled = False
+        for point in range(*section.getChart()):
+            dof = section.getDof(point)
+            offset = section.getOffset(point)
+            if dof != self.mesh.dim:
+                continue
+            xyz = coordinates.array[offset : offset + dof]
+            if numpy.allclose(xyz, target_coordinate, rtol=0.0, atol=match_tolerance):
+                self.mesh.dm.setLabelValue(name, point, label_value)
+                labelled = True
+        if comm.allreduce(int(labelled), op=MPI.SUM) < 1:
+            raise RuntimeError("failed to label the target vertex on any rank")
         self.add_dirichlet_bc(sympy.Matrix([value]), name, field_id=field_id)
         self.is_setup = False
         return name
