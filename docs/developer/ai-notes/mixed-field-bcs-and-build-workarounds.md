@@ -38,6 +38,13 @@ np = 2 (relative L2 ~1e-12).
 Verified on `SNES_MixedField` at np = 2: global max|T + x| = 3.0e-12, and
 every rank agrees. Encoded as `tests/parallel/ptest_1150_parallel_natural_bc.py`.
 
+The one deliberate exception to "do not override the factorisation" is the point
+pin on a degenerate `xi_inv = 0` system: the operator keeps its constant null
+space, so `ptest_1149_parallel_pin.py` uses a `pc_factor_shift` to make it
+factorisable. That test only asserts the collective vertex selection and the
+pinned value, both of which are unaffected by the factorisation choice; it passes
+at np = 2, 4 and 6.
+
 Diagnostic scripts kept alongside: `models/simple_shear/check_against_existing_test.py`
 (replicates the reference problem from `test_0768`), `check_parallel_natural_bc.py`
 and `check_parallel_natural_bc_base.py`.
