@@ -1493,6 +1493,42 @@ class SolverBaseClass(uw_object):
                 )
             opts[gkey] = "both"
 
+    def _boundary_jacobian_block(self, boundary_residual, row, column):
+        """G0/G1 derivatives of a boundary residual row w.r.t. one column field.
+
+        Only the value (G0) and gradient (G1) derivatives are needed: a natural
+        condition contributes a surface term to the residual, and PETSc builds the
+        boundary weak form from those two blocks.
+        """
+        row_components = self._field_components[row]
+        column_components = self._field_components[column]
+        dim = self.mesh.dim
+        f0_jac = sympy.Array(
+            self._jacobian_source(sympy.Array(boundary_residual))
+        ).reshape(row_components)
+        variable = self.mixed_fields[column]
+        if column_components == 1:
+            values = [variable.sym[0]]
+        else:
+            values = [variable.sym[0, component] for component in range(column_components)]
+        coordinates = list(self.mesh.CoordinateSystem.N)
+        gradients = [
+            [sympy.diff(values[component], coordinates[direction]) for direction in range(dim)]
+            for component in range(column_components)
+        ]
+        G0 = sympy.zeros(row_components, column_components)
+        G1 = sympy.zeros(row_components * column_components, dim)
+        for gc in range(column_components):
+            dF0_dU = diff_wrt_field(
+                sympy.Array([f0_jac[fc] for fc in range(row_components)]), values[gc]
+            )
+            for fc in range(row_components):
+                G0[fc, gc] = dF0_dU[fc]
+                for dg in range(dim):
+                    dF0_dL = diff_wrt_field(sympy.Array([f0_jac[fc]]), gradients[gc][dg])
+                    G1[fc * column_components + gc, dg] = dF0_dL[0]
+        return (sympy.ImmutableDenseMatrix(G0), sympy.ImmutableDenseMatrix(G1))
+
     def _check_expression_meshes(self):
         """Check that all MeshVariable symbols in solver expressions
         belong to this solver's mesh.
@@ -12689,6 +12725,23 @@ class SNES_MixedField(SolverBaseClass):
             raise ValueError(f"field_id {field_id} is outside 0..{self.n_fields - 1}")
         self.add_condition(field_id, "dirichlet", conds, boundary)
 
+    def add_natural_bc(self, conds, boundary, field_id=0):
+        """Add a natural (Neumann) condition to a selected mixed field.
+
+        ``conds`` is the flux (scalar fields) or traction (vector fields) imposed
+        on ``boundary``; it is added as a surface term to the weak form of
+        ``field_id``, so unlike a Dirichlet condition it does not constrain the
+        solution value. Boundaries with no condition are flux-free by
+        construction.
+
+        Parameters follow ``add_dirichlet_bc``: value first, then the boundary
+        label, then the index of the row in the ordered ``fields`` argument.
+        """
+        field_id = int(field_id)
+        if field_id < 0 or field_id >= self.n_fields:
+            raise ValueError(f"field_id {field_id} is outside 0..{self.n_fields - 1}")
+        self.add_condition(field_id, "neumann", conds, boundary)
+
     def _normalise_residual_pair(self, field_id, pair):
         if len(pair) != 2:
             raise ValueError(f"residual row {field_id} must be an (F0, F1) pair")
@@ -12833,12 +12886,34 @@ class SNES_MixedField(SolverBaseClass):
         self._mixed_bc_functions = [
             sympy.Matrix([[bc.fn]]).as_immutable() for bc in self.essential_bcs
         ]
+
+        # Natural (Neumann) conditions contribute a surface residual on their own
+        # row, plus a Jacobian block against every column field.
+        self._mixed_bd_residual_functions = []
+        self._mixed_bd_jacobian_functions = []
+        self._mixed_bd_jacobian_indices = []
+        for bc in self.natural_bcs:
+            row = int(bc.f_id)
+            row_components = self._field_components[row]
+            boundary_residual = sympy.ImmutableDenseMatrix(
+                sympy.Array(bc.fn_f).reshape(row_components, 1)
+            )
+            self._mixed_bd_residual_functions.append(boundary_residual)
+            blocks = []
+            for column in range(self.n_fields):
+                block = self._boundary_jacobian_block(boundary_residual, row, column)
+                blocks.append(block)
+                self._mixed_bd_jacobian_functions.extend(block)
+            self._mixed_bd_jacobian_indices.append(blocks)
+
         compiled = getext(
             self.mesh,
             JITCallbackSet(
                 residual=tuple(residual_functions),
                 bcs=tuple(self._mixed_bc_functions),
                 jacobian=tuple(jacobian_functions),
+                bd_residual=tuple(self._mixed_bd_residual_functions),
+                bd_jacobian=tuple(self._mixed_bd_jacobian_functions),
             ),
             list(self.mixed_fields),
             verbose=verbose,
@@ -12883,12 +12958,68 @@ class SNES_MixedField(SolverBaseClass):
             field._solver_field_name = name
         self.dm.createDS()
 
-        if self.natural_bcs:
-            raise NotImplementedError("SNES_MixedField currently supports essential BCs only")
         cdef PetscInt ind=1
         cdef PetscInt [::1] components_view
         cdef DM cdm = self.dm
         cdef PtrContainer ext = self.compiled_extensions
+        cdef DS bd_ds = self.dm.getDS()
+        cdef DMLabel bd_label
+        cdef PetscInt bd_id
+
+        # Natural conditions: register the surface term, then attach the boundary
+        # residual and one Jacobian block per column field.
+        if self.natural_bcs:
+            i_bd_res = self.ext_dict.bd_res
+            i_bd_jac = self.ext_dict.bd_jac
+            for index, bc in enumerate(self.natural_bcs):
+                ind = self.mesh.boundaries[bc.boundary].value
+                components_view = bc.components
+                bd_id = PetscDSAddBoundary_UW(
+                    cdm.dm,
+                    6,
+                    str(bc.boundary + f"{bc.components}").encode("utf8"),
+                    str(bc.boundary).encode("utf8"),
+                    bc.f_id,
+                    bc.components.shape[0],
+                    <const PetscInt *> &components_view[0],
+                    <void (*)() noexcept>NULL,
+                    NULL,
+                    1,
+                    <const PetscInt *> &ind,
+                    NULL,
+                )
+                self.natural_bcs[index] = bc._replace(
+                    PETScID=bd_id, boundary_label_val=ind
+                )
+                bd_label = self.dm.getLabel(str(bc.boundary))
+                UW_PetscDSSetBdResidual(
+                    bd_ds.ds,
+                    bd_label.dmlabel,
+                    ind,
+                    bd_id,
+                    bc.f_id,
+                    0,
+                    ext.fns_bd_residual[
+                        i_bd_res[self._mixed_bd_residual_functions[index]]
+                    ],
+                    NULL,
+                )
+                for column, (g0, g1) in enumerate(
+                    self._mixed_bd_jacobian_indices[index]
+                ):
+                    UW_PetscDSSetBdJacobian(
+                        bd_ds.ds,
+                        bd_label.dmlabel,
+                        ind,
+                        bd_id,
+                        bc.f_id,
+                        column,
+                        0,
+                        ext.fns_bd_jacobian[i_bd_jac[g0]],
+                        ext.fns_bd_jacobian[i_bd_jac[g1]],
+                        NULL,
+                        NULL,
+                    )
         for index, bc in enumerate(self.essential_bcs):
             ind = self.mesh.boundaries[bc.boundary].value
             components_view = bc.components
