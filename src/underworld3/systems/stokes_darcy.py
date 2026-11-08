@@ -1,0 +1,393 @@
+"""Monolithic three-field Stokes--Darcy solver using stock rheologies."""
+
+from types import SimpleNamespace
+
+import sympy
+
+import underworld3 as uw
+from underworld3.cython.generic_solvers import SNES_MixedField
+
+
+def _symbolic_value(value):
+    """Convert a supported coefficient input to its symbolic representation."""
+    if hasattr(value, "_sympify_"):
+        value = value._sympify_()
+    return sympy.sympify(value)
+
+
+class TwoPhaseStokesDarcy(SNES_MixedField):
+    r"""Monolithic three-field Stokes--Darcy system on caller-supplied fields.
+
+    The weak rows use UW3's ``F0*w + F1:grad(w)`` convention. The solid
+    constitutive model supplies the viscous stress, and the solver adds the
+    divergence correction :math:`-c\eta\nabla\cdot\mathbf{u}_s\,\mathbf{I}`
+    to momentum.
+
+    ``p_t`` is the **total pressure** when ``pressure_mode="total"`` and the
+    **compaction pressure** :math:`p_c` when ``pressure_mode="compaction"``.
+    These modes use the same field slot but assign it different meanings.
+    Compaction mode is the Keller, May & Kaus (2013) / Lu, May & Huysmans
+    (2024) three-field form, with :math:`p_c=-\zeta\nabla\cdot\mathbf{u}_s`.
+    The modes are algebraically equivalent at
+    :math:`\lambda^{-1}=0`, :math:`e=0`, with :math:`p_t=p_c+p_f`.
+
+    In compaction mode the Darcy row has no algebraic :math:`p_f` term. It is
+    therefore a pure Poisson problem: a Dirichlet boundary condition on
+    :math:`p_f` (or an equivalent volume constraint) is required for
+    well-posedness. This differs from total mode, where the algebraic
+    :math:`\xi_e^{-1}p_f` term supplies a pressure level.
+
+    The coupling :math:`\xi^{-1}` is mandatory and chosen by the user.
+    ``DarcyFlowModel`` expects ``Unknowns.u`` to be the scalar pressure; this
+    solver gives it a scalar Unknowns view pointing to the supplied ``p_f``.
+
+    Parameters
+    ----------
+    mesh : underworld3.discretisation.Mesh
+        Shared mesh.
+    u_s, p_t, p_f : MeshVariable
+        Caller-supplied solid velocity, solid-pressure field, and fluid
+        pressure. ``p_t`` is total pressure or compaction pressure according
+        to ``pressure_mode``. Their degree and continuity flags define the
+        finite-element spaces.
+    xi_inv : scalar, SymPy expression, or MeshVariable
+        Inverse compaction-viscosity coupling coefficient. No default is
+        provided so the user must select the compaction law.
+    lambda_inv : scalar, SymPy expression, or None, optional
+        Mass-conservation penalty used only in total mode. It is required in
+        total mode and ignored in compaction mode.
+    v_Field : MeshVariable, optional
+        Target field for the projected physical Darcy velocity. If omitted,
+        a vector field is created at degree ``p_f.degree - 1``.
+    e : scalar, default=1e-10
+        Regularisation in :math:`\xi_e^{-1}=\sqrt{(\xi^{-1})^2+e^2}`.
+    c : scalar or SymPy expression, default=2/3
+        Divergence correction in the momentum stress.
+    pressure_mode : {"total", "compaction"}, default="total"
+        Meaning of the solid-pressure field and choice of pressure residuals.
+    verbose : bool, default=False
+        Enable solver setup and solve messages.
+    """
+
+    def __init__(
+        self,
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv,
+        lambda_inv=None,
+        v_Field=None,
+        e=sympy.Float("1e-10"),
+        c=sympy.Rational(2, 3),
+        verbose=False,
+        pressure_mode="total",
+    ):
+        if pressure_mode not in ("total", "compaction"):
+            raise ValueError("pressure_mode must be 'total' or 'compaction'")
+        for argument_name, field in (("u_s", u_s), ("p_t", p_t), ("p_f", p_f)):
+            if not isinstance(field, uw.discretisation.MeshVariable):
+                raise TypeError(
+                    f"{argument_name} must be a MeshVariable; "
+                    f"got {type(field).__name__}"
+                )
+        if xi_inv is None:
+            raise ValueError("xi_inv is required; choose and pass the compaction law")
+        if lambda_inv is None and pressure_mode == "total":
+            raise ValueError("lambda_inv is required when no intrinsic eta is supplied")
+        if any(field.mesh is not mesh for field in (u_s, p_t, p_f)):
+            raise ValueError("u_s, p_t, and p_f must be MeshVariables on the solver mesh")
+        if u_s.num_components != mesh.dim:
+            raise ValueError("u_s must have one component per mesh dimension")
+        if p_t.num_components != 1 or p_f.num_components != 1:
+            raise ValueError("p_t and p_f must be scalar MeshVariables")
+        if v_Field is not None and not isinstance(
+            v_Field, uw.discretisation.MeshVariable
+        ):
+            raise TypeError(f"v_Field must be a MeshVariable; got {type(v_Field).__name__}")
+        if v_Field is not None and (
+            v_Field.mesh is not mesh or v_Field.num_components != mesh.dim
+        ):
+            raise ValueError("v_Field must be a vector MeshVariable on the solver mesh")
+
+        self.u_s = u_s
+        self.p_t = p_t
+        self.p_f = p_f
+        self._pressure_mode = pressure_mode
+        self._xi_inv = _symbolic_value(xi_inv)
+        self._lambda_inv = (
+            None if lambda_inv is None else _symbolic_value(lambda_inv)
+        )
+        self._e = _symbolic_value(e)
+        self._divergence_coefficient = _symbolic_value(c)
+        self._fluid_unknowns = SimpleNamespace(u=p_f, DuDt=None, DFDt=None)
+        self._solid_model = None
+        self._fluid_model = None
+        self._bodyforce = sympy.zeros(mesh.dim, 1)
+        self._continuity_source = sympy.Integer(0)
+        self._darcy_source = sympy.Integer(0)
+        self._residual_forms = None
+
+        zero_momentum = sympy.zeros(mesh.dim, 1)
+        zero_stress = sympy.zeros(mesh.dim, mesh.dim)
+        zero_scalar = sympy.zeros(1, 1)
+        zero_flux = sympy.zeros(1, mesh.dim)
+        super().__init__(
+            mesh,
+            fields=(u_s, p_t, p_f),
+            residuals=(
+                (zero_momentum, zero_stress),
+                (zero_scalar, zero_flux),
+                (zero_scalar, zero_flux),
+            ),
+            field_names=("u_s", "p_t", "p_f"),
+            verbose=verbose,
+        )
+        self.solid_model = uw.constitutive_models.ViscousFlowModel
+        self.fluid_model = uw.constitutive_models.DarcyFlowModel
+        self._v_projector = uw.systems.solvers.SNES_Vector_Projection(
+            mesh,
+            v_Field,
+            degree=self.p_f.degree - 1,
+        )
+        self._v = self._v_projector.Unknowns.u
+        self._v_projector.smoothing = 1.0e-6
+
+    @property
+    def solid_model(self):
+        """The stock viscous constitutive model for the solid phase."""
+        return self._solid_model
+
+    @solid_model.setter
+    def solid_model(self, model_or_class):
+        constitutive_base = uw.constitutive_models.Constitutive_Model
+        if isinstance(model_or_class, type) and issubclass(
+            model_or_class, constitutive_base
+        ):
+            constitutive_model = model_or_class(self.Unknowns)
+        elif isinstance(model_or_class, constitutive_base):
+            constitutive_model = model_or_class
+            constitutive_model.Unknowns = self.Unknowns
+        else:
+            raise TypeError("solid_model must be a constitutive model instance or class")
+        constitutive_model.Parameters._solver = self
+        constitutive_model._solver_is_setup = False
+        self._solid_model = constitutive_model
+        self.is_setup = False
+
+    @property
+    def fluid_model(self):
+        """The stock Darcy constitutive model for the fluid phase."""
+        return self._fluid_model
+
+    @fluid_model.setter
+    def fluid_model(self, model_or_class):
+        constitutive_base = uw.constitutive_models.Constitutive_Model
+        if isinstance(model_or_class, type) and issubclass(
+            model_or_class, constitutive_base
+        ):
+            constitutive_model = model_or_class(self._fluid_unknowns)
+        elif isinstance(model_or_class, constitutive_base):
+            constitutive_model = model_or_class
+            constitutive_model.Unknowns = self._fluid_unknowns
+        else:
+            raise TypeError("fluid_model must be a constitutive model instance or class")
+        constitutive_model.Parameters._solver = self
+        constitutive_model._solver_is_setup = False
+        self._fluid_model = constitutive_model
+        self.is_setup = False
+
+    @property
+    def xi_inv(self):
+        """User-selected inverse compaction viscosity."""
+        return self._xi_inv
+
+    @xi_inv.setter
+    def xi_inv(self, value):
+        if value is None:
+            raise ValueError("xi_inv is required; choose and pass the compaction law")
+        self._xi_inv = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def pressure_mode(self):
+        """Pressure interpretation used by the mixed residual rows."""
+        return self._pressure_mode
+
+    @pressure_mode.setter
+    def pressure_mode(self, value):
+        if value not in ("total", "compaction"):
+            raise ValueError("pressure_mode must be 'total' or 'compaction'")
+        if value == "total" and self.lambda_inv is None:
+            raise ValueError("lambda_inv is required in total pressure mode")
+        self._pressure_mode = value
+        self.is_setup = False
+
+    @property
+    def lambda_inv(self):
+        """User-supplied mass-conservation penalty."""
+        return self._lambda_inv
+
+    @lambda_inv.setter
+    def lambda_inv(self, value):
+        if value is None and self.pressure_mode == "total":
+            raise ValueError("lambda_inv is required when no intrinsic eta is supplied")
+        self._lambda_inv = None if value is None else _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def e(self):
+        """Regularisation root used in the fluid-pressure diagonal."""
+        return self._e
+
+    @e.setter
+    def e(self, value):
+        self._e = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def c(self):
+        """Divergence coefficient applied to the momentum stress."""
+        return self._divergence_coefficient
+
+    @c.setter
+    def c(self, value):
+        self._divergence_coefficient = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def xi_e_inv(self):
+        r"""Regularised inverse compaction coefficient :math:`\xi_e^{-1}`."""
+        return sympy.sqrt(self.xi_inv**2 + self.e**2)
+
+    @property
+    def darcy_flux(self):
+        r"""Stock Darcy assembly flux :math:`F=\kappa(\nabla p_f-s)`."""
+        return self.fluid_model.flux.T
+
+    @property
+    def v(self):
+        """Projected physical Darcy velocity :math:`q=-F`."""
+        return self._v
+
+    @v.setter
+    def v(self, value):
+        self._v_projector.is_setup = False
+        self._v = sympy.sympify(value)
+
+    @property
+    def bodyforce(self):
+        """Additional momentum source, following the Stokes solver convention."""
+        return self._bodyforce
+
+    @bodyforce.setter
+    def bodyforce(self, value):
+        self._bodyforce = sympy.Matrix(value).reshape(self.mesh.dim, 1)
+        self.is_setup = False
+
+    @property
+    def continuity_source(self):
+        """Source added to the UW3-native total-pressure row."""
+        return self._continuity_source
+
+    @continuity_source.setter
+    def continuity_source(self, value):
+        self._continuity_source = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def darcy_source(self):
+        """Source in the fluid-pressure row."""
+        return self._darcy_source
+
+    @darcy_source.setter
+    def darcy_source(self, value):
+        self._darcy_source = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def residuals(self):
+        """Current pointwise residual pairs, refreshed from stock models."""
+        self._update_residuals()
+        return self._residual_forms
+
+    def _update_residuals(self):
+        if self.solid_model is None or self.fluid_model is None:
+            self._residual_forms = None
+            return
+
+        dim = self.mesh.dim
+        p_t = self.p_t.sym[0]
+        p_f = self.p_f.sym[0]
+        grad_u_s = sympy.Matrix(self.Unknowns.L)
+        div_u_s = sympy.trace(grad_u_s)
+
+        momentum_f0 = -sympy.Matrix(self.bodyforce).reshape(dim, 1)
+        # `Parameters.viscosity` / `Parameters.shear_viscosity_0` is the
+        # *undeformed* parameter. For a yielding (ViscoPlastic) solid the
+        # constructed value is the effective viscosity, which only the model
+        # property returns; the two coincide for ViscousFlowModel.
+        eta_eff = self.solid_model.viscosity
+        if self.pressure_mode == "total":
+            momentum_f1 = (
+                self.solid_model.flux.T
+                - p_t * sympy.eye(dim)
+                - self.c * eta_eff * div_u_s * sympy.eye(dim)
+            )
+            continuity_f0 = (
+                div_u_s
+                + (self.xi_inv + self.lambda_inv) * p_t
+                - self.xi_inv * p_f
+                + self.continuity_source
+            )
+            darcy_f0 = (
+                -self.xi_inv * p_t
+                + self.xi_e_inv * p_f
+                + self.darcy_source
+            )
+        else:
+            momentum_f1 = (
+                self.solid_model.flux.T
+                - self.c * eta_eff * div_u_s * sympy.eye(dim)
+                - (p_t + p_f) * sympy.eye(dim)
+            )
+            continuity_f0 = (
+                div_u_s + self.xi_inv * p_t + self.continuity_source
+            )
+            darcy_f0 = -self.xi_inv * p_t + self.darcy_source
+        darcy_f1 = self.fluid_model.flux.T
+        self._residual_forms = (
+            (momentum_f0, momentum_f1),
+            (sympy.Matrix([continuity_f0]), sympy.zeros(1, dim)),
+            (sympy.Matrix([darcy_f0]), sympy.Matrix(darcy_f1)),
+        )
+        self._row_residuals = tuple(
+            self._normalise_residual_pair(row, residual)
+            for row, residual in enumerate(self._residual_forms)
+        )
+
+    def _setup_pointwise_functions(self, verbose=False, debug=False, debug_name=None):
+        self._update_residuals()
+        self.is_setup = False
+        super()._setup_pointwise_functions(
+            verbose=verbose, debug=debug, debug_name=debug_name
+        )
+
+    def solve(
+        self,
+        zero_init_guess=None,
+        verbose=False,
+        debug=False,
+        debug_name=None,
+        divergence_retries=0,
+    ):
+        """Solve the coupled fields, then project the physical Darcy velocity."""
+        super().solve(
+            zero_init_guess=zero_init_guess,
+            verbose=verbose,
+            debug=debug,
+            debug_name=debug_name,
+            divergence_retries=divergence_retries,
+        )
+        self._v_projector.uw_function = -self.darcy_flux
+        self._v_projector.solve(zero_init_guess)
