@@ -1,0 +1,86 @@
+# Mixed-field boundary conditions — behaviour and solver caveats
+
+Technical note covering two things that cost time to establish and are easy to
+rediscover the hard way: the natural-BC sign convention, and why a point pin is
+enforced but does not remove the operator's null space.
+
+Applies to `SNES_MixedField` (`src/underworld3/cython/petsc_generic_snes_solvers.pyx`)
+and `TwoPhaseStokesDarcy` (`src/underworld3/systems/stokes_darcy.py`).
+
+---
+
+## 1. Natural (Neumann) BC sign convention
+
+`add_natural_bc(value, boundary, field_id=...)` contributes a surface term to the
+row's weak form. The supplied value is **`-F1 . n`**, where `F1` is that row's
+flux block and `n` the outward normal.
+
+| Row | `F1` | Supplied value means |
+|---|---|---|
+| momentum | stress `sigma` | `-sigma.n` (negative traction) |
+| Darcy / scalar | `kappa*grad(p)` | `-kappa*dp/dn`, i.e. the physical flux `q.n` |
+
+Established empirically: with `F1 = grad(T)`, `T = 0` on the left and a natural
+value of `+1` on the right, the solution is exactly `T = -x`, so `grad(T).n = -1`
+on that boundary.
+
+Unconstrained boundaries are **flux-free** automatically, because the surface
+term simply drops out of the weak form. No explicit zero-flux BC is needed — but
+a manufactured solution used to verify such a problem must have zero normal
+derivative on those sides.
+
+`SNES_MixedField` raises `NotImplementedError` if natural BCs are registered
+without the assembly path present; that guard was removed when the per-field
+boundary residual/Jacobian path was added.
+
+---
+
+## 2. Point pins: enforced, but not structurally complete
+
+`pin_field_at_point(field_id, value, at=(x, y))` finds the nearest vertex,
+creates a label, and registers a Dirichlet BC there.
+
+**What works:** the pinned value is reproduced exactly, because the residual row
+is constrained by the BC.
+
+**What does not:** the operator keeps its null space. With
+`xi_inv = 0` on `TwoPhaseStokesDarcy`, the solid pressure appears only in the
+momentum equation, so the `(p, p)` Jacobian block is identically zero and the
+constant mode is a genuine null space. A direct factorisation then fails with
+`DIVERGED_LINEAR_SOLVE` at 0 iterations — with a vertex pin, an interior-vertex
+pin, or even a full Dirichlet *edge* on the pressure. So it is not a
+point-label-versus-facet problem: the essential BC is not eliminating the row.
+
+Current workaround, used in `tests/test_1148_mixed_natural_and_pin_bcs.py`:
+
+```python
+solver.petsc_options["pc_factor_shift_type"] = "nonzero"
+solver.petsc_options["pc_factor_shift_amount"] = 1.0e-10
+```
+
+### Why you should not "just declare a null space" as well
+
+`SNES_Stokes` refuses to attach a pressure null space when the pressure has any
+Dirichlet BC, and says why: if a BC pins the field, the constant mode is *not* in
+the operator's null space, and projecting it out corrupts the solution. Pinning
+and declaring a null space are therefore mutually exclusive by design.
+
+### The structurally correct route (if it ever matters)
+
+Follow `SNES_Stokes`:
+
+1. obtain per-field dof ISs from a fieldsplit decomposition (`self._subdict`);
+2. build the null vector with `vec.set(0)` then `getSubVector(is).set(1)`;
+3. `NullSpace().create(constant=False, vectors=...)`, and attach with
+   `setNullSpace`, `setTransposeNullSpace` and `setNearNullSpace`;
+4. fix the *level* with a gauge (boundary-mean callback), not a pin.
+
+The blocker is step 1: `DMPlex` in this petsc4py build has no `getFieldIS`, and
+calling `createFieldDecomposition()` on the built mixed DM terminated the process
+without a Python exception. That work has to be done in Cython.
+
+**In practice none of this is needed.** Any `xi_inv > 0` makes the solid pressure
+algebraically determined, so there is no null space and no pin is required. The
+default models never reach the degenerate case.
+
+---
