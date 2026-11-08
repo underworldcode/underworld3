@@ -74,10 +74,11 @@ is then labelled on **every** rank that holds it, owned or ghost: residual and
 Jacobian assembly run per cell, so the rank owning an adjacent cell needs the
 label even when it does not own the vertex.
 
-Verified with `mpirun -np 2` on the `xi_inv = 0` case. The pin at `(0.5, 0.5)`
-lies on the partition seam and is therefore ghosted on both ranks: each reports
-one labelled point, the gathered coordinate union contains exactly one vertex,
-and both ranks converge with the pinned dof equal to 5.0.
+Verified with `mpirun -np 2` and `-np 4` on the `xi_inv = 0` case. The pin at
+`(0.5, 0.5)` is the cross-point where all four subdomains meet, so every rank
+holds it as a ghost: each reports one labelled point, the gathered coordinate
+union contains exactly one vertex, and every rank converges with the pinned dof
+equal to 5.0. `tests/parallel/ptest_1149_parallel_pin.py` encodes this.
 
 Collectives are `allgather` plus an integer `SUM`. Predefined numpy reductions
 must not be used here — mpi4py's operators compare the Python objects, so
