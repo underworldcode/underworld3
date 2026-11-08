@@ -1,7 +1,9 @@
 """Monolithic three-field Stokes--Darcy solver using stock rheologies."""
 
+from enum import Enum
 from types import SimpleNamespace
 
+import numpy
 import sympy
 
 import underworld3 as uw
@@ -310,6 +312,74 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         """Current pointwise residual pairs, refreshed from stock models."""
         self._update_residuals()
         return self._residual_forms
+
+    def pin_field_at_point(self, field_id=1, value=0.0, at=None, label_name=None):
+        r"""Pin a single scalar dof at the mesh vertex nearest ``at``.
+
+        A field that enters the equations only through its gradient is determined
+        only up to an additive constant. Pinning one vertex removes that null
+        space without over-constraining the field. In the total-pressure mode this
+        is the pressure gauge; in the compaction mode the solid pressure is fixed
+        by the divergence and no pin is required.
+
+        Parameters
+        ----------
+        field_id : int, default=1
+            Index into the solver's ordered ``fields``. Must be a scalar field.
+        value : float or SymPy expression, default=0.0
+            Value imposed at the pinned vertex.
+        at : sequence of float
+            Coordinates of the vertex to pin. The nearest vertex is used, so the
+            point does not have to coincide exactly with a node.
+        label_name : str, optional
+            Boundary label to create. Defaults to ``f"pin_field_{field_id}"``; pass
+            a distinct name to pin more than one vertex of the same field.
+
+        Returns
+        -------
+        str
+            The boundary label name, so the pin can be removed or inspected later.
+        """
+        if at is None:
+            raise ValueError("pin_field_at_point requires at=(x, y, ...) coordinates")
+
+        field_id = int(field_id)
+        if field_id < 0 or field_id >= self.n_fields:
+            raise ValueError(f"field_id {field_id} is outside 0..{self.n_fields - 1}")
+        field = self.mixed_fields[field_id]
+        if field.num_components != 1:
+            raise ValueError("pin_field_at_point applies to scalar fields only")
+
+        name = label_name or f"pin_field_{field_id}"
+        label_value = 1200 + field_id
+        labels = {boundary.name: boundary.value for boundary in self.mesh.boundaries}
+        if name in labels and labels[name] != label_value:
+            raise ValueError(f"boundary label {name!r} already exists")
+        labels[name] = label_value
+        self.mesh.boundaries = Enum("Boundaries", labels)
+        self.mesh.dm.createLabel(name)
+
+        section = self.mesh.dm.getCoordinateSection()
+        coordinates = self.mesh.dm.getCoordinatesLocal()
+        target = numpy.asarray(at, dtype=float)
+        nearest_point = None
+        nearest_distance = None
+        for point in range(*section.getChart()):
+            dof = section.getDof(point)
+            offset = section.getOffset(point)
+            if dof != self.mesh.dim:
+                continue
+            xyz = coordinates.array[offset : offset + dof]
+            distance = float(numpy.sum((xyz - target) ** 2))
+            if nearest_distance is None or distance < nearest_distance:
+                nearest_point, nearest_distance = point, distance
+        if nearest_point is None:
+            raise RuntimeError("mesh has no vertex at the coordinate dimension")
+
+        self.mesh.dm.setLabelValue(name, nearest_point, label_value)
+        self.add_dirichlet_bc(sympy.Matrix([value]), name, field_id=field_id)
+        self.is_setup = False
+        return name
 
     def _update_residuals(self):
         if self.solid_model is None or self.fluid_model is None:
