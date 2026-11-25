@@ -46,3 +46,11 @@ def test_comparisons_across_offset_units():
     assert uw.quantity(20, "degC") == uw.units.Quantity(20, "degC")
     assert uw.quantity(20, "degC") == uw.quantity(293.15, "K")
     assert uw.quantity(20, "degC") < uw.units.Quantity(30, "degC")
+
+
+@pytest.mark.parametrize("operation, verb", [("q * 2", "multiplied"), ("q / 2", "divided"),
+                                             ("q ** 2", "raised to a power")])
+def test_the_refusal_reads_as_english(operation, verb):
+    q = uw.quantity(20, "degC")
+    with pytest.raises(ValueError, match=f"cannot be {verb}"):
+        eval(operation)

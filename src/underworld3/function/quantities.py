@@ -458,7 +458,8 @@ class UWQuantity:
         if unit is not None:
             raise ValueError(
                 f"{operation} of {self._pint_qty.to(unit).magnitude:g} {unit}: a temperature "
-                f"in an offset unit is a point on that scale and cannot be {operation}d. "
+                f"in an offset unit is a point on that scale and cannot be "
+                f"{ {'multiplication': 'multiplied', 'division': 'divided', 'power': 'raised to a power'}.get(operation, 'scaled') }. "
                 f"Convert it to an absolute temperature first, q.to(\"K\"), or give a "
                 f"temperature difference, uw.quantity(..., \"delta_{unit}\").")
 
