@@ -108,6 +108,9 @@ class UWQuantity:
             # units (kelvin, delta_degC) and all non-temperature units are left
             # untouched.
             if _normalise_offset and self._is_offset_temperature(self._pint_qty):
+                # remembered: a point on an offset scale cannot be scaled
+                # (UNFILED 69), though it is stored in kelvin
+                self._offset_unit = str(self._pint_qty.units)
                 self._pint_qty = self._pint_qty.to(ureg.kelvin)
                 self._value = self._pint_qty.magnitude
                 self._pint_unit = self._pint_qty.units
@@ -447,8 +450,23 @@ class UWQuantity:
         else:
             return UWQuantity(other - self._value)
 
+    def _refuse_scaling_an_offset_temperature(self, operation):
+        """A temperature given in an offset unit (degC, degF) is a point on that
+        scale, stored in kelvin; scaling it (20 degC * 2) doubled the absolute
+        temperature silently, where pint refuses the operation (UNFILED 69)."""
+        unit = getattr(self, "_offset_unit", None)
+        if unit is not None:
+            raise ValueError(
+                f"{operation} of {self._pint_qty.to(unit).magnitude:g} {unit}: a temperature "
+                f"in an offset unit is a point on that scale and cannot be {operation}d. "
+                f"Convert it to an absolute temperature first, q.to(\"K\"), or give a "
+                f"temperature difference, uw.quantity(..., \"delta_{unit}\").")
+
     def __mul__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Multiplication via Pint."""
+        self._refuse_scaling_an_offset_temperature("multiplication")
+        if isinstance(other, UWQuantity):
+            other._refuse_scaling_an_offset_temperature("multiplication")
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
                 result = self._pint_qty * other._pint_qty
@@ -575,6 +593,12 @@ class UWQuantity:
         return self.__mul__(other)
 
     def __truediv__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
+        self._refuse_scaling_an_offset_temperature("division")
+        if isinstance(other, UWQuantity):
+            other._refuse_scaling_an_offset_temperature("division")
+        return self._truediv(other)
+
+    def _truediv(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Division via Pint."""
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
@@ -660,6 +684,7 @@ class UWQuantity:
         RED FLAG: Never embed bare numbers (self._value) in symbolic expressions!
         Bare numbers get re-dimensionalized during evaluation, causing unit bugs.
         """
+        self._refuse_scaling_an_offset_temperature("division")
         from .expressions import UWexpression
 
         # Handle SymPy types - use LAZY EVALUATION
@@ -689,6 +714,7 @@ class UWQuantity:
 
     def __pow__(self, exponent: Union[float, int]) -> 'UWQuantity':
         """Exponentiation via Pint."""
+        self._refuse_scaling_an_offset_temperature("power")
         if self._pint_qty is not None:
             result = self._pint_qty ** exponent
             return UWQuantity(result.magnitude, result.units)
@@ -707,40 +733,38 @@ class UWQuantity:
     # Comparisons - Via Pint
     # =========================================================================
 
-    def __lt__(self, other):
+    def _compare(self, other, op):
+        """Compare through pint when both sides carry units: a UWQuantity or a
+        pint quantity on the other side (UNFILED 69: 20 K == 20 K read False,
+        and 20 K < 30 K raised, with a pint quantity on either side)."""
+        import pint
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
-                return self._pint_qty < other._pint_qty
-            return self._value < other._value
-        return self._value < other
+                return op(self._pint_qty, other._pint_qty)
+            return op(self._value, other._value)
+        if isinstance(other, pint.Quantity) and self._pint_qty is not None:
+            return op(self._pint_qty, other)
+        return op(self._value, other)
+
+    def __lt__(self, other):
+        import operator
+        return self._compare(other, operator.lt)
 
     def __le__(self, other):
-        if isinstance(other, UWQuantity):
-            if self._pint_qty is not None and other._pint_qty is not None:
-                return self._pint_qty <= other._pint_qty
-            return self._value <= other._value
-        return self._value <= other
+        import operator
+        return self._compare(other, operator.le)
 
     def __gt__(self, other):
-        if isinstance(other, UWQuantity):
-            if self._pint_qty is not None and other._pint_qty is not None:
-                return self._pint_qty > other._pint_qty
-            return self._value > other._value
-        return self._value > other
+        import operator
+        return self._compare(other, operator.gt)
 
     def __ge__(self, other):
-        if isinstance(other, UWQuantity):
-            if self._pint_qty is not None and other._pint_qty is not None:
-                return self._pint_qty >= other._pint_qty
-            return self._value >= other._value
-        return self._value >= other
+        import operator
+        return self._compare(other, operator.ge)
 
     def __eq__(self, other):
-        if isinstance(other, UWQuantity):
-            if self._pint_qty is not None and other._pint_qty is not None:
-                return self._pint_qty == other._pint_qty
-            return self._value == other._value
-        return self._value == other
+        import operator
+        return self._compare(other, operator.eq)
 
     def __ne__(self, other):
         return not self.__eq__(other)
