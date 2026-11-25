@@ -7574,6 +7574,17 @@ def _wall_refusal_2d(ring, X, on_wall, d_skin, h_vertex, clearance, width):
     else:
         lever = (f"narrow the band: its width sets the carve down to a width of "
                  f"about {by_h / 0.6:.3g}, where clearance x h takes over")
+    # a wall elsewhere (the other side of the band) that the cavity would reach
+    # after the suggested move: moving away from one wall moves it onto the other
+    far = (on_wall & (d_skin < reach + (reach - wall))
+           & (np.linalg.norm(X - X[w], axis=1) > 4.0 * reach))
+    move = (f"move it at least about {reach - wall:.3g} further from the wall (a "
+            f"guide: the cavity is re-cut at the new position), or {lever}")
+    if far.any():
+        o = int(np.flatnonzero(far)[np.argmin(d_skin[far])])
+        move = (f"moving it about {reach - wall:.3g} away from this wall would bring "
+                f"the cavity onto the wall at ({X[o, 0]:.4g}, {X[o, 1]:.4g}): first "
+                f"{lever}, then move it if it is still refused")
     return RuntimeError(
         f"the ribbon's cavity reached the domain wall, touching it at "
         f"({X[w, 0]:.4g}, {X[w, 1]:.4g}). In mesh units: the cavity reaches "
@@ -7582,9 +7593,7 @@ def _wall_refusal_2d(ring, X, on_wall, d_skin, h_vertex, clearance, width):
         f"cells within max(clearance x h = {by_h:.3g}, 0.6 x width = "
         f"{by_w:.3g}) of the skin, and the cavity's boundary is the ring of "
         f"vertices around them. The volume must be interior, with clearance to "
-        f"spare: move it at least about {reach - wall:.3g} further from the "
-        f"wall (a guide: the cavity is re-cut at the new position), or "
-        f"{lever}")
+        f"spare: {move}")
 
 
 def _place_thin_volume_2d(dm, polylines, width, label, label_value,

@@ -43,4 +43,6 @@ def test_wall_refusal_gives_the_cavity_reach_and_the_wall_distance():
     assert 0.02 < wall < 0.05, msg
     assert reach >= max(terms) >= 0.6 * 0.1 - 1e-12, msg
     assert "narrow the band" in msg and "mesh units" in msg, msg
-    assert "at least about" in msg and "a guide" in msg, msg
+    # either a move (a guide), or, where the move would carry the cavity onto the
+    # wall across the band, "first narrow the band" (this fixture's case on macOS)
+    assert ("at least about" in msg and "a guide" in msg) or "first narrow the band" in msg, msg
