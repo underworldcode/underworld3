@@ -153,7 +153,8 @@ def test_a_rebuilt_mesh_whose_mesh_file_has_moved_is_refused(written):
     except RuntimeError as err:
         message = str(err)
     messages = uw.mpi.comm.allgather(message)
-    assert messages[0] is not None and "cannot be checked" in messages[0], messages
+    assert messages[0] is not None and "has gone" in messages[0], messages
+    assert messages[0].count("moved.mesh.00000.h5") == 1, messages[0]   # the path once
     assert len(set(messages)) == 1
 
 

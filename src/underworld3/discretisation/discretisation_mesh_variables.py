@@ -244,7 +244,8 @@ def _declared_layout(mesh, num_components, vtype):
 def _point_map_verdict(saved_order, source_file):
     """``"match"`` when a variable file's saved point order is the order of the
     topology file a mesh's SF maps from, ``"mismatch"`` when it is not,
-    ``"legacy"`` when the variable file saves no order (nothing to check), and
+    ``"no order"`` when the variable file saves no order (nothing to check it
+    by), ``"gone"`` when the source file no longer exists, and
     ``None`` when the source cannot be read (gone, moved, unreadable, or none).
     Rank 0 only: it reads ``source_file``."""
     if saved_order is None:
@@ -2261,6 +2262,15 @@ class _BaseMeshVariable(Stateful, uw_object):
                                  f"'{self.mesh.name}' was loaded from"),
                 }.get(point_map, "its point numbering cannot be checked against "
                       f"the file mesh '{self.mesh.name}' was loaded from")
+                if point_map == "gone":
+                    raise RuntimeError(
+                        f"read_checkpoint({filename!r}): restore {source}, or "
+                        f"rebuild the mesh from it at its new location "
+                        f"(uw.discretisation.Mesh('<new path>')) and read into a "
+                        f"variable on that. This mesh was loaded from that file, "
+                        f"which has gone (moved or deleted); without it "
+                        f"this file's point numbering cannot be checked, and the "
+                        f"read could give the wrong field.")
                 raise RuntimeError(
                     f"read_checkpoint({filename!r}): {why}, so the point map may "
                     f"not apply and the read could give the wrong field. Rebuild "
