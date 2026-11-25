@@ -1843,6 +1843,41 @@ def _gather_regions(dm, vertex_region_chart, verbose=False, layers=1):
     return work, n_region, n_moved, owner, canon
 
 
+def _sheet_wall_refusal(err, X, cells, sheet_pts, sheet_tris, on_wall, on_open,
+                        h_vertex, h_cell, clearance):
+    """The sheet's wall refusal from :func:`_closed_shell_3d` (``err``, which
+    carries the wall face it reached, the cavity's cells then and the growth
+    rounds), with the numbers that decide it: how far the cavity reaches from
+    the sheet, how far the nearest wall vertex is from it, the carve's two
+    reaches at the wall vertex the cavity touched, and how much of the reach
+    the shell's growth to a closed manifold added. The text of ``err`` leads,
+    unchanged, for callers that match on it."""
+    face = np.asarray(err.wall_face, dtype=np.int64)
+    cav = np.unique(cells[err.drop].ravel())
+    d_cav = _sheet_distance(X[cav], sheet_pts, sheet_tris)
+    reach = float(d_cav.max())
+    d_face = _sheet_distance(X[face], sheet_pts, sheet_tris)
+    w = int(face[np.argmin(d_face)])
+    walls = np.flatnonzero(on_wall & ~on_open)
+    wall = float(_sheet_distance_within(X[walls], sheet_pts, sheet_tris,
+                                        2.0 * reach).min())
+    by_h = float(clearance * h_vertex[w])
+    star = (cells == w).any(axis=1) & err.drop
+    by_c = float(0.6 * h_cell[star].max()) if star.any() else 0.0
+    lever = ("reduce clearance or the cell size near it" if by_h >= by_c
+             else "refine the mesh near it, whose cells set the carve here")
+    grown = (f" The shell grew {err.rounds} round(s) to close, taking the "
+             f"cavity past the carve." if err.rounds else "")
+    return RuntimeError(
+        f"{err}. It touched the wall at ({X[w, 0]:.4g}, {X[w, 1]:.4g}, "
+        f"{X[w, 2]:.4g}): the cavity reaches {reach:.3g} from the sheet and the "
+        f"nearest wall vertex is {wall:.3g} from it. The carve takes the "
+        f"vertices within clearance x h = {by_h:.3g} of the sheet, every cell "
+        f"the sheet crosses, and every cell whose centre is within 0.6 x its "
+        f"diameter = {by_c:.3g} of it.{grown} Move the sheet about "
+        f"{reach - wall:.3g} further from the wall, or {lever}")
+
+
 def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
                      held_cells, h_vertex, on_wall, shared_chart,
                      open_deletable=None, open_near=None, extra_victims=None):
@@ -1939,9 +1974,15 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
     if not drop.any():
         raise ValueError("the sheet meets no cell of this mesh")
 
-    shell, cap_faces, drop = _closed_shell_3d(
-        dm, X, cells, drop, victim, held_cells, shared_chart, "sheet",
-        open_vertex=open_near)
+    try:
+        shell, cap_faces, drop = _closed_shell_3d(
+            dm, X, cells, drop, victim, held_cells, shared_chart, "sheet",
+            open_vertex=open_near)
+    except RuntimeError as err:
+        if not hasattr(err, "wall_face"):
+            raise
+        raise _sheet_wall_refusal(err, X, cells, sheet_pts, sheet_tris, on_wall,
+                                  on_open, h_vertex, h_cell, clearance) from None
 
     # The straddle rule — or the shell growth — can drop the whole star of
     # a vertex that is NOT a victim; such a vertex is on no shell face and
@@ -2580,9 +2621,12 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                         open_vertex[v] for v in verts):
                     cap_faces.append((f, verts))
                     continue
-                raise RuntimeError(
+                err = RuntimeError(
                     f"the {noun}'s cavity reached the domain wall away from "
                     f"the outcrop; the {noun} must clear the other walls")
+                # for a caller that reports the numbers (_sheet_wall_refusal)
+                err.wall_face, err.drop, err.rounds = list(verts), drop.copy(), _round
+                raise err
             if n_in == 1:
                 shell.append((f, face_verts[f]))
         edge_count = Counter()
