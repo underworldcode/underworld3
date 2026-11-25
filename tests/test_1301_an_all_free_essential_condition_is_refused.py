@@ -76,3 +76,24 @@ def test_a_condition_fixing_one_component_still_solves():
     s.add_dirichlet_bc((0.0, 0.0), "Bottom")
     s.solve()
     assert s.snes.getConvergedReason() > 0
+
+
+def test_a_natural_condition_with_no_component_named_says_natural():
+    """(0.0, 0.0) with components=[] sets nothing: refused as a natural
+    condition, with the fix that applies (no None)."""
+    s = _stokes()
+    with pytest.warns(DeprecationWarning), pytest.raises(ValueError) as err:
+        s.add_natural_bc((0.0, 0.0), "Left", components=[])
+    message = str(err.value)
+    assert "natural condition on 'Left'" in message and "None" not in message
+
+
+def test_the_natural_example_fits_a_scalar_field():
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0, 0), maxCoords=(1, 1), cellSize=1 / 4,
+                                             regular=True, qdegree=2)
+    T = uw.discretisation.MeshVariable("T1301", mesh, 1, degree=1)
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    with pytest.raises(ValueError) as err:
+        poisson.add_natural_bc((None,), "Left")
+    message = str(err.value)
+    assert "e.g. 0.0;" in message and "(0.0, 1.0)" not in message

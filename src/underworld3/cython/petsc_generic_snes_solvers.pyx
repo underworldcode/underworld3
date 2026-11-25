@@ -5661,18 +5661,27 @@ class SolverBaseClass(uw_object):
                 or value == -sympy.oo
 
         n_given = len(conds) if hasattr(conds, "__len__") else 1
+        # an example for this field's component count: 0.0, (0.0, 1.0), ...
+        example = ("0.0" if n_given == 1 else
+                   "(" + ", ".join(["0.0"] * (n_given - 1) + ["1.0"]) + ")")
         if c_type == 'neumann' and any(_is_free(conds[i]) for i in range(n_given)):
             raise ValueError(
                 f"the natural condition on {label!r} has a free (None) component "
                 f"({written!r}). A natural condition sets a traction (a flux) on "
                 f"every component, so none is free: give 0.0 for no traction on "
-                f"a component, e.g. (0.0, 1.0); or drop the condition to leave "
+                f"a component, e.g. {example}; or drop the condition to leave "
                 f"{label!r} traction-free.")
 
         # An essential condition with every component free constrains nothing.
         # It failed later, inside the discretisation set-up, with an IndexError
         # (UNFILED 46): it is refused here, where the call is named.
         if components.size == 0:
+            if c_type == 'neumann':
+                raise ValueError(
+                    f"the natural condition on {label!r} sets no component "
+                    f"({written!r}, components=[]). A natural condition sets every "
+                    f"component: drop components= (deprecated), e.g. {example}; or "
+                    f"drop the condition to leave {label!r} traction-free.")
             raise ValueError(
                 f"the essential condition on {label!r} leaves every component "
                 f"free ({written!r}), so it constrains nothing. It must fix at "
@@ -5912,12 +5921,14 @@ class SolverBaseClass(uw_object):
         ----------
         conds : array-like, float, or sympy.Matrix
             Boundary condition values representing flux (scalar problems)
-            or traction (vector problems).
+            or traction (vector problems): one value per component, every
+            component set. A natural condition has no free component: give
+            ``0.0`` for no traction on a component; ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
         components : array-like or None, optional
-            Deprecated. Use ``None`` in ``conds`` for unconstrained components.
+            Deprecated. A natural condition sets every component; leave it out.
 
         Examples
         --------
