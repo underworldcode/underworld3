@@ -909,6 +909,28 @@ class _StressHistoryMixin:
         return super().tau
 
 
+def _source_term_in_model_units(value):
+    """A source term given as a quantity (uw.quantity or raw pint), as the
+    number the solver uses: non-dimensionalised by its own dimension in a model
+    with reference quantities and scaling on, and its SI magnitude otherwise
+    (fields then run in SI). Anything else is returned unchanged.
+
+    A source term's dimension is not its field's: Poisson.f in K/m**2 on a K
+    field was divided by the field's temperature scale only, which with a
+    1000 km length reference put 2 K/m**2 at 0.00133 where 1.33e9 is right
+    (UNFILED 53)."""
+    import pint
+    if isinstance(value, pint.Quantity) and not isinstance(value, uw.function.quantities.UWQuantity):
+        value = uw.quantity(value.magnitude, str(value.units))     # a raw pint quantity
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None):
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+    return value
+
+
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     r"""Poisson equation solver.
 
@@ -1050,31 +1072,10 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
         """Set the source term (handles units and scaling)."""
         self._needs_function_rewire = True
 
-        # Handle UWQuantity with units - enforce "units everywhere" principle.
-        # The `.value`/`.units` duck-test also matches a UWexpression, which is
-        # a SYMBOLIC atom, not a plain quantity — unwrapping one here baked a
-        # live-rampable constants[] atom to a C literal at assignment time
-        # (`poisson.f = mesh.t` became a constant zero). UWQuantity and pint
-        # Quantity are not sympy objects; UWexpression is, so that separates them.
-        if (hasattr(value, "value") and hasattr(value, "units")
-                and not isinstance(value, sympy.Basic)):
-            # Extract the plain value
-            plain_value = float(value.value)
-
-            # If ND scaling is active, scale the constant
-            if uw.is_nondimensional_scaling_active():
-                # The source term should have same dimensionality as the unknown field
-                # Access via self.Unknowns.u (Poisson) or self.Unknowns.DuDt.u (Stokes)
-                u = None
-                if hasattr(self, "Unknowns") and hasattr(self.Unknowns, "u"):
-                    u = self.Unknowns.u
-
-                if u is not None and hasattr(u, "scaling_coefficient"):
-                    scale = u.scaling_coefficient
-                    if scale != 1.0 and scale != 0.0:
-                        plain_value = plain_value / scale
-
-            self._f = sympy.Matrix((plain_value,))
+        # A quantity is converted by its own dimension (UNFILED 53)
+        converted = _source_term_in_model_units(value)
+        if converted is not value and not isinstance(value, (int, float)):
+            self._f = sympy.Matrix((converted,))
 
         # Also accept plain SymPy expressions (for variables, etc.)
         elif hasattr(value, "atoms"):  # It's a SymPy expression
@@ -1257,7 +1258,8 @@ class SNES_Darcy(SNES_Scalar):
     def f(self, value):
         """Set the source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value),))
 
     @property
     def darcy_flux(self):
@@ -4982,7 +4984,8 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value),))
 
     @property
     def V_fn(self):
@@ -5505,7 +5508,8 @@ class SNES_Diffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value),))
 
     @property
     def delta_t(self):
@@ -5902,7 +5906,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value),))
 
     @property
     def div_u(self):

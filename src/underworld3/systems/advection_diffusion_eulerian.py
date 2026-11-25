@@ -502,7 +502,9 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
     @f.setter
     def f(self, value):
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        from .solvers import _source_term_in_model_units
+        self._f = sympy.Matrix((_source_term_in_model_units(value),))
         self._needs_function_rewire = True
 
     # The stabilisation knobs live on the history manager; these pass through.
