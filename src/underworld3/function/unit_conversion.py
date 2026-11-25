@@ -472,8 +472,35 @@ def _common_units(terms, what):
         except (TypeError, ValueError):
             return str(term)
 
+    def holds_a_field_without_units(term):
+        # a field (or its derivative) without units anywhere inside, named
+        # expressions included: the term's units are then partly unknown
+        # (C/(2*edot_II) with a velocity without units reads as Pa, not Pa s)
+        seen, stack = set(), [term]
+        while stack:
+            e = stack.pop()
+            if isinstance(e, UWexpression):
+                if id(e) not in seen:
+                    seen.add(id(e))
+                    if isinstance(e.sym, sympy.Basic):
+                        stack.append(e.sym)
+                continue
+            owner = getattr(type(e), "meshvar", None)
+            if owner is None and isinstance(e, sympy.Derivative):
+                owner = getattr(type(e.expr), "meshvar", None)
+            if owner is not None:
+                var = owner() if callable(owner) else owner
+                if var is not None and getattr(var, "units", None) is None:
+                    return True
+                continue
+            if isinstance(e, sympy.Basic):
+                stack.extend(e.args)
+        return False
+
     known = []
     for term in terms:
+        if holds_a_field_without_units(term):
+            continue                # units partly unknown: not compared
         units = compute_expression_units(term)
         if units is None or (is_dimensionless_unit(units) and not term.is_Number
                              and not carries_units(term)):
@@ -493,8 +520,8 @@ def _common_units(terms, what):
             shown = units if not is_dimensionless_unit(units) else "no units (a pure number)"
             raise MismatchedSumError(
                 f"a {what} of terms with different dimensions: {named(first_term)} is in "
-                f"{first_units} and {named(term)} is in {shown}. Every term needs the "
-                f"same dimension: give {named(term)} units of {first_units}.")
+                f"{first_units} and {named(term)} is in {shown}. These terms need the "
+                "same dimension.")
     return first_units
 
 

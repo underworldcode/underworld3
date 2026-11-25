@@ -795,7 +795,7 @@ def test_the_mismatch_message_prints_a_negated_constant_as_its_number(units_mode
     with pytest.raises(ValueError) as refused:
         uw.function.evaluate(x - c, _PTS)
     assert "--" not in str(refused.value)
-    assert "3.5" in str(refused.value) and "units of" in str(refused.value)
+    assert "3.5" in str(refused.value) and "same dimension" in str(refused.value)
 
 
 # --- The parallel review of #1197 at 5bac99b5 -----------------------------
@@ -889,3 +889,34 @@ def test_a_sum_made_mismatched_by_a_reassignment_is_refused_at_the_solve(units_m
     k.sym = uw.quantity(300, "K")
     with pytest.raises(ValueError, match="different dimensions"):
         st.solve()
+
+
+
+# --- The parallel review of #1197 at 199955d2 ----------------------------
+
+
+@pytest.mark.level_1
+@pytest.mark.tier_b
+def test_a_plastic_branch_with_a_velocity_without_units_is_not_refused(units_model):
+    """The Spiegelman form: with a velocity field without units the strain-rate
+    invariant has none, so C/(2*edot_II) reads as Pa; its units are partly
+    unknown and it is not compared with the viscosity."""
+    mesh = _box()
+    v = uw.discretisation.MeshVariable("v_pl", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("p_pl", mesh, 1, degree=1)
+    st = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    st.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    _e1, e0, _E, _R, _T0 = _arrhenius_constants()
+    C = uw.expression("C_pl", uw.quantity(1e8, "Pa"), "cohesion")
+    edot_II = st.Unknowns.Einv2
+    st.constitutive_model.Parameters.shear_viscosity_0 = sympy.Min(e0, C / (2 * edot_II))
+
+
+@pytest.mark.level_1
+@pytest.mark.tier_b
+def test_max_with_the_field_above_the_reference_gives_its_value(units_model):
+    mesh = _box()
+    T = _temperature_field(mesh).sym[0]                     # 1400 K
+    T0 = uw.expression("T_{0,m}", uw.quantity(1000, "K"), "reference temperature")
+    r = uw.function.evaluate(sympy.exp(sympy.Max(T, T0) / T0 - 1), _PTS)
+    assert float(np.asarray(r).ravel()[0]) == pytest.approx(np.exp(0.4))
