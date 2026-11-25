@@ -477,8 +477,8 @@ def _common_units(terms, what):
     def units_unknown(e):
         # Whether a field without units makes e's units unknown. It does through
         # a product, the base of a power, a named expression, and a Min, Max or
-        # Piecewise branch; a sum is unknown only if all its terms that are not
-        # numbers are; a function's result (exp(U)) is a known pure number, so
+        # Piecewise branch; a sum is unknown only if all its terms that depend
+        # on the model (not constants) are; a function's result (exp(U)) is a known pure number, so
         # T*exp(U) is still compared. C/(2*edot_II), with a velocity without
         # units, is unknown.
         if isinstance(e, UWexpression):
@@ -494,7 +494,10 @@ def _common_units(terms, what):
         if isinstance(e, sympy.Pow):
             return units_unknown(e.base)
         if isinstance(e, sympy.Add):
-            rest = [a for a in e.args if not a.is_number]
+            # constants (numbers, named constants such as a regularising
+            # epsilon) do not make a sum known; its terms that depend on the
+            # model decide
+            rest = [a for a in e.args if not constant(a)]
             return bool(rest) and all(units_unknown(a) for a in rest)
         if type(e).__name__ in ("Min", "Max", "Abs", "re", "im", "conjugate", "floor", "ceiling"):
             return any(units_unknown(a) for a in e.args)

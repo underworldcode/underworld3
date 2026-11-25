@@ -953,3 +953,20 @@ def test_a_known_unit_product_with_a_unitless_field_in_a_function_is_compared(un
     _e1, e0, _E, _R, _T0 = _arrhenius_constants()
     with pytest.raises(ValueError, match="different dimensions"):
         uw.function.evaluate(T * sympy.exp(U.sym[0]) + e0, _PTS)
+
+
+@pytest.mark.level_1
+@pytest.mark.tier_b
+def test_a_regularised_plastic_branch_with_a_velocity_without_units_is_not_refused(units_model):
+    """Spiegelman's denominator: a named epsilon beside the strain-rate
+    invariant. A constant does not make the sum known."""
+    mesh = _box()
+    v = uw.discretisation.MeshVariable("v_rg", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("p_rg", mesh, 1, degree=1)
+    st = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    st.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    _e1, e0, _E, _R, _T0 = _arrhenius_constants()
+    C = uw.expression("C_rg", uw.quantity(1e8, "Pa"), "cohesion")
+    eps = uw.expression(r"\varepsilon_{rg}", 1e-12, "regularisation")
+    st.constitutive_model.Parameters.shear_viscosity_0 = sympy.Min(
+        e0, C / (2 * eps + 2 * st.Unknowns.Einv2))
