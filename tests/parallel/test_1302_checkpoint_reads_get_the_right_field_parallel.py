@@ -1,19 +1,24 @@
-"""A PETSc reload read gives the field that was written, or refuses (UNFILED 48).
+"""A PETSc reload read gives the field that was written, or refuses (UNFILED 48, 49).
 
 ``read_checkpoint`` maps the file's points through the mesh's topology SF,
 which maps from the file the mesh was loaded from. That holds when the mesh was
 rebuilt from the checkpoint. The mesh that wrote the file was loaded from the
 gmsh cache, whose points are numbered differently from np 2 on, and a read into
 a second variable on it gave the wrong field, silently (max deviation 1.6 at the
-nodes for a field of size about 2). ``load_from_h5_plex_vector`` had the mirror
-fault: it loads the vector as stored, right on the writing mesh, wrong on a
-rebuilt one.
+nodes for a field of size about 2). ``load_from_h5_plex_vector`` loaded the
+stored vector as it stood: wrong on a rebuilt mesh, and for a discontinuous
+field at every np.
 
-Now the file's saved point order is compared with the order of the mesh's
-source file. The writing mesh, in the layout it wrote with, reads the vector
-back directly; a rebuilt mesh reads through the point map; any other mesh is
-refused, on every rank. ``load_from_h5_plex_vector`` goes through
-``read_checkpoint`` unless this mesh wrote the file in this layout.
+Now the file's saved point order is compared with the order in the mesh's
+source file:
+- the writing mesh, in the layout it wrote with, reads the vector back directly;
+- a rebuilt mesh reads through the point map;
+- any other mesh is refused, on every rank;
+- when the source file cannot be read (gone or moved), only the writing mesh's
+  own layout is trusted, at any np; a file with no saved order is read as before.
+``load_from_h5_plex_vector`` is ``read_checkpoint``. A missing variable file is
+an error on every rank, and ``read_timestep`` of a payload-only file reads the
+payload (UNFILED 49).
 """
 import os
 import tempfile
@@ -123,3 +128,43 @@ def test_a_discontinuous_field_reads_back(route):
     R = uw.discretisation.MeshVariable("R_dg", mesh, 1, degree=1, continuous=False)
     getattr(R, route)(os.path.join(out, "dg.mesh.D.00000.h5"), data_name="D")
     assert _max_deviation(R) < 1e-12
+
+
+def test_a_rebuilt_mesh_whose_mesh_file_has_moved_is_refused(written):
+    """The source the point order is checked against is gone: unverifiable at
+    any np, np 1 included (a file written at np 3 and read at np 1 is numbered
+    for another layout), so refused."""
+    import shutil
+    _, var_file, mesh_file = written
+    out = uw.mpi.comm.bcast(tempfile.mkdtemp() if uw.mpi.rank == 0 else None)
+    moved = os.path.join(out, "moved.mesh.00000.h5")
+    if uw.mpi.rank == 0:
+        shutil.copy(mesh_file, moved)
+    uw.mpi.comm.barrier()
+    rebuilt = uw.discretisation.Mesh(moved, qdegree=3)
+    uw.mpi.comm.barrier()
+    if uw.mpi.rank == 0:
+        os.remove(moved)
+    uw.mpi.comm.barrier()
+    R = uw.discretisation.MeshVariable("R_moved", rebuilt, 1, degree=2)
+    message = None
+    try:
+        R.read_checkpoint(var_file, data_name="T")
+    except RuntimeError as err:
+        message = str(err)
+    messages = uw.mpi.comm.allgather(message)
+    assert messages[0] is not None and "cannot be checked" in messages[0], messages
+    assert len(set(messages)) == 1
+
+
+def test_a_missing_variable_file_is_an_error_on_every_rank():
+    mesh = _box()
+    R = uw.discretisation.MeshVariable("R_missing", mesh, 1, degree=2)
+    message = None
+    try:
+        R.read_checkpoint("/nonexistent/uw3_1302.T.00000.h5", data_name="T")
+    except RuntimeError as err:
+        message = str(err)
+    messages = uw.mpi.comm.allgather(message)
+    assert messages[0] is not None and "cannot open" in messages[0], messages
+    assert len(set(messages)) == 1

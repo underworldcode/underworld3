@@ -243,10 +243,13 @@ def _declared_layout(mesh, num_components, vtype):
 
 def _point_map_verdict(saved_order, source_file):
     """``"match"`` when a variable file's saved point order is the order of the
-    topology file a mesh's SF maps from, ``"mismatch"`` when it is not, and
-    ``None`` when either is unknown (a legacy file, a mesh built from a DMPlex).
+    topology file a mesh's SF maps from, ``"mismatch"`` when it is not,
+    ``"legacy"`` when the variable file saves no order (nothing to check), and
+    ``None`` when the source cannot be read (gone, moved, unreadable, or none).
     Rank 0 only: it reads ``source_file``."""
-    if saved_order is None or not source_file or not os.path.exists(source_file):
+    if saved_order is None:
+        return "legacy"
+    if not source_file or not os.path.exists(source_file):
         return None
     import h5py
     try:
@@ -2171,8 +2174,17 @@ class _BaseMeshVariable(Stateful, uw_object):
                 f"a variable on that.")
         import h5py
 
+        open_error = None
         if uw.mpi.rank == 0:
-            with h5py.File(filename, "r") as checkpoint_h5:
+            try:
+                checkpoint_h5 = h5py.File(filename, "r")
+            except OSError as err:     # rank 0 alone: agreed just below
+                open_error = f"{type(err).__name__}: {err}"
+        open_error = uw.mpi.comm.bcast(open_error, root=0)
+        if open_error is not None:
+            raise RuntimeError(f"read_checkpoint: cannot open {filename!r} ({open_error})")
+        if uw.mpi.rank == 0:
+            with checkpoint_h5:
                 if "restart/petsc/topologies" in checkpoint_h5:
                     checkpoint_group = "/restart/petsc"
                 elif "uw_checkpoint/topologies" in checkpoint_h5:
@@ -2209,11 +2221,12 @@ class _BaseMeshVariable(Stateful, uw_object):
         # point order is compared with the source's; on a mismatch the mesh that
         # wrote the file, unchanged since, reads it back in its own layout, and
         # any other mesh is refused.
-        # When the check cannot be made (no saved order, the source file gone
-        # or moved, another machine), the map is unverified: in parallel only
-        # the writing mesh's own layout is trusted, as on a mismatch. Serially
-        # every numbering is the file's own, so the map stands.
-        unverified = point_map is None and uw.mpi.size > 1
+        # When the source cannot be read (gone, moved, unreadable: a cache
+        # cleaned mid-run, a moved checkpoint mesh file) the map is unverified,
+        # at any np: a file written at np 3 and read at np 1 is numbered for
+        # another layout. Only the writing mesh's own layout is trusted then, as
+        # on a mismatch. A legacy file with no saved order is read as before.
+        unverified = point_map is None
         if not same_layout and (point_map == "mismatch" or unverified):
             written = getattr(self.mesh, "_petsc_reload_written", None) or {}
             token = written.get(os.path.realpath(filename))
