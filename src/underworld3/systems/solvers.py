@@ -909,6 +909,60 @@ class _StressHistoryMixin:
         return super().tau
 
 
+def _source_term_dimension(solver):
+    """The dimension a source term of ``solver`` must have: that of its flux's
+    divergence, the flux's units over a length. None when it cannot be known: no
+    constitutive model yet, a field without units, a flux whose units are unknown,
+    or a constitutive coefficient without units (the flux then has the dimension
+    of the field's gradient alone). Unknown units are not compared, as elsewhere
+    in the units checks (#1197)."""
+    model = getattr(solver, "constitutive_model", None)
+    unknowns = getattr(solver, "Unknowns", None)
+    field = getattr(unknowns, "u", None) if unknowns is not None else None
+    field_units = getattr(field, "units", None)
+    if model is None or field_units is None:
+        return None
+    flux_units = uw.get_units(model.flux)
+    if flux_units is None:
+        return None
+    length = uw.units("m").dimensionality
+    flux_dim = uw.units(str(flux_units)).dimensionality
+    if flux_dim == uw.units(str(field_units)).dimensionality / length:
+        return None             # a coefficient without units: not compared
+    return flux_dim / length
+
+
+def _source_term_in_model_units(value, solver=None):
+    """A source term given as a quantity (uw.quantity or raw pint), as the
+    number the solver uses: non-dimensionalised by its own dimension in a model
+    with reference quantities and scaling on, and its SI magnitude otherwise
+    (fields then run in SI). A dimensionless quantity is its number. Anything
+    else is returned unchanged.
+
+    A source term's dimension is not its field's: Poisson.f in K/s on a K field
+    was divided by the field's temperature scale only, so the time scale was
+    ignored (UNFILED 53, 76). A quantity whose dimension is not that of the
+    flux's divergence (:func:`_source_term_dimension`) is refused; where that
+    dimension is unknown, it is not compared."""
+    value = uw.function.quantities.from_raw_pint(value)
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None):
+        qty = value._pint_qty
+        if qty.dimensionless:
+            return float(qty.to("dimensionless").magnitude)
+        expected = _source_term_dimension(solver) if solver is not None else None
+        if expected is not None and qty.dimensionality != expected:
+            raise ValueError(
+                f"The source term {value} has the dimension {qty.dimensionality}; "
+                f"this solver's source term is the divergence of its flux, "
+                f"{expected}. Give it in units of that dimension.")
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+    return value
+
+
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     r"""Poisson equation solver.
 
@@ -1052,31 +1106,10 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
         value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
 
-        # Handle UWQuantity with units - enforce "units everywhere" principle.
-        # The `.value`/`.units` duck-test also matches a UWexpression, which is
-        # a SYMBOLIC atom, not a plain quantity — unwrapping one here baked a
-        # live-rampable constants[] atom to a C literal at assignment time
-        # (`poisson.f = mesh.t` became a constant zero). UWQuantity and pint
-        # Quantity are not sympy objects; UWexpression is, so that separates them.
-        if (hasattr(value, "value") and hasattr(value, "units")
-                and not isinstance(value, sympy.Basic)):
-            # Extract the plain value
-            plain_value = float(value.value)
-
-            # If ND scaling is active, scale the constant
-            if uw.is_nondimensional_scaling_active():
-                # The source term should have same dimensionality as the unknown field
-                # Access via self.Unknowns.u (Poisson) or self.Unknowns.DuDt.u (Stokes)
-                u = None
-                if hasattr(self, "Unknowns") and hasattr(self.Unknowns, "u"):
-                    u = self.Unknowns.u
-
-                if u is not None and hasattr(u, "scaling_coefficient"):
-                    scale = u.scaling_coefficient
-                    if scale != 1.0 and scale != 0.0:
-                        plain_value = plain_value / scale
-
-            self._f = sympy.Matrix((plain_value,))
+        # A quantity is converted by its own dimension (UNFILED 53, 76)
+        converted = _source_term_in_model_units(value, self)
+        if converted is not value and not isinstance(value, (int, float)):
+            self._f = sympy.Matrix((converted,))
 
         # Also accept plain SymPy expressions (for variables, etc.)
         elif hasattr(value, "atoms"):  # It's a SymPy expression
@@ -1261,7 +1294,8 @@ class SNES_Darcy(SNES_Scalar):
         # a raw pint quantity takes the uw.quantity path (UNFILED 35)
         value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def darcy_flux(self):
@@ -2936,6 +2970,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return
 
         import warnings
+        # A mesh can have a hierarchy and still end on GAMG: the custom-P build
+        # failed, which pc_fallbacks records; "no hierarchy" is then wrong (#821).
+        has_hierarchy = (len(getattr(self.mesh, "dm_hierarchy", []) or []) > 1
+                         or getattr(self.mesh, "_custom_mg_coarse_meshes", None) is not None)
+        why = ("the custom-P multigrid could not be built on the mesh hierarchy "
+               "(solver.pc_fallbacks says why)" if has_hierarchy else
+               "no mesh hierarchy was available")
+        remedy = ("" if has_hierarchy else
+                  " Build the base mesh with refinement>=1 to get a hierarchy.")
         penalty = _penalty_value(self._penalty)
         cost = (f" The default penalty {penalty:g} is also active, and grad-div "
                 f"augmentation is exactly what drives '{installed}' into its "
@@ -2946,23 +2989,20 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             requested="custom-P geometric MG (no explicit choice was made)",
             installed=installed,
             reason="unavailable",
-            detail=f"the velocity block is running '{installed}' because no "
-                   f"mesh hierarchy was available. Build the base mesh with "
-                   f"refinement>=1, or adapt onto a child, to get FMG."
-                   + cost)
+            detail=f"the velocity block is running '{installed}' because {why}."
+                   + (" Build the base mesh with refinement>=1, or adapt onto a "
+                      "child, to get FMG." if not has_hierarchy else "") + cost)
         # attributed to the user's line: a fixed stacklevel landed on memprobe's
         # wrapper, and the filter then showed it once per process; rank 0 only,
         # as the solve's other warnings
         with uw.selective_ranks(0) as selected:
             if selected:
                 _warn_from_caller(
-                    f"Stokes: the velocity block fell back to '{installed}' — no mesh "
-                    f"hierarchy was available, so the custom-P multigrid could not be "
-                    f"built. FMG is 4x faster on this class of problem and does ~45x "
+                    f"Stokes: the velocity block fell back to '{installed}': {why}. "
+                    f"FMG is 4x faster on this class of problem and does ~45x "
                     f"less velocity work (#625); '{installed}' degrades under "
                     f"refinement until it hits its iteration cap, which corrupts the "
-                    f"Schur operator and stalls the pressure solve. Build the base mesh "
-                    f"with refinement>=1 to get a hierarchy." + cost,
+                    f"Schur operator and stalls the pressure solve." + remedy + cost,
                     RuntimeWarning)
 
     # @property
@@ -4984,7 +5024,8 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
         # a raw pint quantity takes the uw.quantity path (UNFILED 35)
         value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def V_fn(self):
@@ -5509,7 +5550,8 @@ class SNES_Diffusion(SNES_Scalar):
         # a raw pint quantity takes the uw.quantity path (UNFILED 35)
         value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def delta_t(self):
@@ -5908,7 +5950,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         # a raw pint quantity takes the uw.quantity path (UNFILED 35)
         value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity is converted by its own dimension (UNFILED 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def div_u(self):
