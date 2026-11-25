@@ -80,3 +80,24 @@ def test_a_field_takes_a_raw_quantity_array(units_model):
     a.array[...] = np.full((n, 1, 1), 1300.0) * uw.units("K")
     b.array[...] = uw.quantity(1300.0, "K")
     assert np.allclose(np.asarray(a.data), np.asarray(b.data))
+
+
+@pytest.mark.parametrize("solver", ["Poisson", "AdvDiffusion"])
+def test_a_source_term_takes_a_raw_quantity(units_model, solver):
+    """Each solver's f setter: the raw form records what uw.quantity records."""
+    mesh = _box()
+    def make(name):
+        T = uw.discretisation.MeshVariable(name, mesh, 1, degree=1, units="K")
+        if solver == "Poisson":
+            return uw.systems.Poisson(mesh, u_Field=T)
+        v = uw.discretisation.MeshVariable(name + "v", mesh, 2, degree=2)
+        return uw.systems.AdvDiffusion(mesh, u_Field=T, V_fn=v.sym)
+    a, b = make("T_fa"), make("T_fb")
+    outcomes = []
+    for solver_, value in ((a, _raw(2.0, "K/s")), (b, uw.quantity(2.0, "K/s"))):
+        try:
+            solver_.f = value
+            outcomes.append([float(e) for e in sympy.Matrix(solver_.f)])
+        except Exception as error:      # AdvDiffusion.f takes no quantity in either form
+            outcomes.append(type(error).__name__)
+    assert outcomes[0] == outcomes[1]

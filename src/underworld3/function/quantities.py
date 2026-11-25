@@ -905,7 +905,7 @@ def from_raw_pint(value):
     same way (UNFILED 35); anything else is returned unchanged."""
     import pint
     if isinstance(value, pint.Quantity) and not isinstance(value, UWQuantity):
-        return UWQuantity(value.magnitude, str(value.units))
+        return quantity(value.magnitude, str(value.units))     # the factory uw.quantity is
     return value
 
 

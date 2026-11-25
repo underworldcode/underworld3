@@ -502,6 +502,8 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
     @f.setter
     def f(self, value):
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._f = sympy.Matrix((value,))
         self._needs_function_rewire = True
 

@@ -1048,6 +1048,8 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the source term (handles units and scaling)."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
 
         # Handle UWQuantity with units - enforce "units everywhere" principle.
@@ -1256,6 +1258,8 @@ class SNES_Darcy(SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the source term."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
         self._f = sympy.Matrix((value,))
 
@@ -4977,6 +4981,8 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the volumetric source term."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
         self._f = sympy.Matrix((value,))
 
@@ -5500,6 +5506,8 @@ class SNES_Diffusion(SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the volumetric source term."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
         self._f = sympy.Matrix((value,))
 
@@ -5897,6 +5905,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @f.setter
     def f(self, value):
         """Set the volumetric source term."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
         self._f = sympy.Matrix((value,))
 
