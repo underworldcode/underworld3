@@ -43,6 +43,6 @@ def test_comparisons_with_a_pint_quantity_agree_with_pint(pint_on_the_left):
 
 
 def test_comparisons_across_offset_units():
-    assert uw.quantity(20, "degC") == (20 * uw.units.degC)
+    assert uw.quantity(20, "degC") == uw.units.Quantity(20, "degC")
     assert uw.quantity(20, "degC") == uw.quantity(293.15, "K")
-    assert uw.quantity(20, "degC") < (30 * uw.units.degC)
+    assert uw.quantity(20, "degC") < uw.units.Quantity(30, "degC")

@@ -743,7 +743,9 @@ class UWQuantity:
                 return op(self._pint_qty, other._pint_qty)
             return op(self._value, other._value)
         if isinstance(other, pint.Quantity) and self._pint_qty is not None:
-            return op(self._pint_qty, other)
+            # in base units: a pint quantity in an offset unit (20 degC) is a
+            # point on its scale, compared with this one (stored in kelvin)
+            return op(self._pint_qty.to_base_units(), other.to_base_units())
         return op(self._value, other)
 
     def __lt__(self, other):
