@@ -163,8 +163,43 @@ def test_a_missing_variable_file_is_an_error_on_every_rank():
     message = None
     try:
         R.read_checkpoint("/nonexistent/uw3_1302.T.00000.h5", data_name="T")
-    except RuntimeError as err:
+    except FileNotFoundError as err:      # the type a user's except clause expects
         message = str(err)
     messages = uw.mpi.comm.allgather(message)
     assert messages[0] is not None and "cannot open" in messages[0], messages
+    assert len(set(messages)) == 1
+
+
+def _to_the_old_layout(var_file):
+    """Reload files written before 2026-09-18 keep their topologies at the file
+    root, not under /restart/petsc."""
+    import h5py
+    if uw.mpi.rank == 0:
+        with h5py.File(var_file, "a") as handle:
+            handle.move("restart/petsc/topologies", "topologies")
+    uw.mpi.comm.barrier()
+
+
+def test_an_old_layout_file_is_checked_too(written):
+    """Its saved order sits at the root: found there, the read is checked. It
+    was called legacy and read unchecked, wrong by 1.6 on a fresh mesh at np 2
+    and 3 with no error."""
+    _, var_file, mesh_file = written
+    _to_the_old_layout(var_file)
+    rebuilt = uw.discretisation.Mesh(mesh_file, qdegree=3)
+    R = uw.discretisation.MeshVariable("R_old_rebuilt", rebuilt, 1, degree=2)
+    R.read_checkpoint(var_file, data_name="T")
+    assert _max_deviation(R) < 1e-12
+    F = uw.discretisation.MeshVariable("R_old_fresh", _box(), 1, degree=2)
+    if uw.mpi.size == 1:
+        F.read_checkpoint(var_file, data_name="T")
+        assert _max_deviation(F) < 1e-12
+        return
+    message = None
+    try:
+        F.read_checkpoint(var_file, data_name="T")
+    except RuntimeError as err:
+        message = str(err)
+    messages = uw.mpi.comm.allgather(message)
+    assert messages[0] is not None and "point map may not apply" in messages[0], messages
     assert len(set(messages)) == 1
