@@ -52,10 +52,15 @@ def test_kelvin_displays_to_degC():
     assert uw.quantity(300.0, "K").to("degC").value == pytest.approx(26.85)
 
 
-def test_scalar_multiply_offset_input_does_not_raise():
-    """Scalar arithmetic works because the stored unit is kelvin, not degC."""
+def test_scalar_multiply_offset_input_is_refused():
+    """A temperature given in degC is a point on that scale. It is stored in
+    kelvin, so ``q * 2`` used to double the absolute temperature (586.3 K)
+    silently; it is refused, as pint refuses it (UNFILED 69). An absolute
+    temperature, ``q.to("K")``, scales."""
     q = uw.quantity(20.0, "degC")  # -> 293.15 K
-    doubled = q * 2
+    with pytest.raises(ValueError, match="offset unit"):
+        q * 2
+    doubled = q.to("K") * 2
     assert doubled.value == pytest.approx(586.3)
     assert str(doubled.units) == "kelvin"
 
