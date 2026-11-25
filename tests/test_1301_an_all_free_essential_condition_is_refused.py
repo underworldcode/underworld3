@@ -27,15 +27,45 @@ def _stokes():
 @pytest.mark.parametrize("conds", [(None, None), [None, None]])
 def test_an_all_free_condition_is_refused_where_it_is_added(conds):
     s = _stokes()
-    with pytest.raises(ValueError, match=r"constrains nothing") as err:
+    with pytest.raises(ValueError, match=r"essential condition on 'Left'.*constrains nothing") as err:
         s.add_dirichlet_bc(conds, "Left")
     assert "'Left'" in str(err.value)
 
 
-def test_an_all_free_natural_condition_is_refused_too():
+@pytest.mark.parametrize("conds", [(None, None), (None, 1.0)])
+def test_a_natural_condition_with_a_free_component_is_refused(conds):
+    """A natural condition is a traction on every component: (None, 1.0)
+    solved to NaN (SNES reason -4); what it means is (0.0, 1.0)."""
     s = _stokes()
-    with pytest.raises(ValueError, match=r"natural condition on 'Left'.*constrains nothing"):
-        s.add_natural_bc((None, None), "Left")
+    with pytest.raises(ValueError, match=r"natural condition on 'Left'.*give 0.0 for no traction"):
+        s.add_natural_bc(conds, "Left")
+
+
+def test_a_natural_condition_with_every_component_set_still_solves():
+    s = _stokes()
+    for wall in ("Top", "Bottom", "Right"):
+        s.add_dirichlet_bc((0.0, 0.0), wall)
+    s.add_natural_bc((0.0, 1.0), "Left")
+    s.solve()
+    assert s.snes.getConvergedReason() > 0
+
+
+@pytest.mark.parametrize("conds, components", [((None, None), [1]), ((None, 0.0), [0])])
+def test_a_named_component_with_no_value_is_refused(conds, components):
+    """It was accepted and solved to NaN (SNES reason -4), on development too."""
+    s = _stokes()
+    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match=r"names component"):
+        s.add_dirichlet_bc(conds, "Left", components=components)
+
+
+def test_the_message_shows_what_was_written_and_the_solver_is_untouched():
+    s = _stokes()
+    s.add_dirichlet_bc((0.0, 0.0), "Top")
+    s.is_setup = True                     # as after a solve
+    with pytest.raises(ValueError) as err:
+        s.add_dirichlet_bc((None, None), "Left")
+    assert "(None, None)" in str(err.value) and "oo" not in str(err.value)
+    assert s.is_setup, "a refused call must not mark the solver for a rebuild"
 
 
 def test_a_condition_fixing_one_component_still_solves():
