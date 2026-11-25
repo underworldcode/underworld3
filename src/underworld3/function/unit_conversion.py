@@ -407,9 +407,11 @@ def _common_units(terms, what):
     (T/T0 + k). A sum of only terms that carry no units has none. A
     dimensionless constant, in any form (a number, uw.quantity(0.5,
     "dimensionless"), a non-dimensionalised value), may sit beside a
-    dimensional term and is read in model units. Two terms that depend on the
-    model (fields, coordinates) and carry different dimensions are refused,
-    naming them: T/T0 + T, eta0 + T.
+    dimensional term and is read in model units. A term whose units a field
+    without units makes unknown (C/(2*edot_II) with a velocity without units)
+    is not compared in a sum, and makes a Min, Max or Piecewise unknown. Two
+    terms that depend on the model and carry different dimensions are refused,
+    naming both: T/T0 + T, eta0 + T.
     """
     import sympy
     import underworld3 as uw
@@ -472,34 +474,41 @@ def _common_units(terms, what):
         except (TypeError, ValueError):
             return str(term)
 
-    def holds_a_field_without_units(term):
-        # a field (or its derivative) without units anywhere inside, named
-        # expressions included: the term's units are then partly unknown
-        # (C/(2*edot_II) with a velocity without units reads as Pa, not Pa s)
-        seen, stack = set(), [term]
-        while stack:
-            e = stack.pop()
-            if isinstance(e, UWexpression):
-                if id(e) not in seen:
-                    seen.add(id(e))
-                    if isinstance(e.sym, sympy.Basic):
-                        stack.append(e.sym)
-                continue
-            owner = getattr(type(e), "meshvar", None)
-            if owner is None and isinstance(e, sympy.Derivative):
-                owner = getattr(type(e.expr), "meshvar", None)
-            if owner is not None:
-                var = owner() if callable(owner) else owner
-                if var is not None and getattr(var, "units", None) is None:
-                    return True
-                continue
-            if isinstance(e, sympy.Basic):
-                stack.extend(e.args)
-        return False
+    def units_unknown(e):
+        # Whether a field without units makes e's units unknown. It does through
+        # a product, the base of a power, a named expression, and a Min, Max or
+        # Piecewise branch; a sum is unknown only if all its terms that are not
+        # numbers are; a function's result (exp(U)) is a known pure number, so
+        # T*exp(U) is still compared. C/(2*edot_II), with a velocity without
+        # units, is unknown.
+        if isinstance(e, UWexpression):
+            return isinstance(e.sym, sympy.Basic) and units_unknown(e.sym)
+        owner = getattr(type(e), "meshvar", None)
+        if owner is None and isinstance(e, sympy.Derivative):
+            owner = getattr(type(e.expr), "meshvar", None)
+        if owner is not None:
+            var = owner() if callable(owner) else owner
+            return var is not None and getattr(var, "units", None) is None
+        if isinstance(e, (sympy.Mul, sympy.MatrixBase)):
+            return any(units_unknown(a) for a in (list(e) if isinstance(e, sympy.MatrixBase) else e.args))
+        if isinstance(e, sympy.Pow):
+            return units_unknown(e.base)
+        if isinstance(e, sympy.Add):
+            rest = [a for a in e.args if not a.is_number]
+            return bool(rest) and all(units_unknown(a) for a in rest)
+        if type(e).__name__ in ("Min", "Max", "Abs", "re", "im", "conjugate", "floor", "ceiling"):
+            return any(units_unknown(a) for a in e.args)
+        if isinstance(e, sympy.Piecewise):
+            return any(units_unknown(branch) for branch, _c in e.args)
+        return False                # numbers, constants, coordinates, functions
 
+    if what != "sum" and any(units_unknown(term) for term in terms):
+        # a Min, Max or Piecewise with a branch of unknown units is unknown: it
+        # does not take a known branch's units (Max(T, x*U) is not kelvin)
+        return None
     known = []
     for term in terms:
-        if holds_a_field_without_units(term):
+        if units_unknown(term):
             continue                # units partly unknown: not compared
         units = compute_expression_units(term)
         if units is None or (is_dimensionless_unit(units) and not term.is_Number

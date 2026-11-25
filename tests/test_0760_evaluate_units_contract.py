@@ -920,3 +920,36 @@ def test_max_with_the_field_above_the_reference_gives_its_value(units_model):
     T0 = uw.expression("T_{0,m}", uw.quantity(1000, "K"), "reference temperature")
     r = uw.function.evaluate(sympy.exp(sympy.Max(T, T0) / T0 - 1), _PTS)
     assert float(np.asarray(r).ravel()[0]) == pytest.approx(np.exp(0.4))
+
+
+# --- The parallel review of #1197 at cace7153 ----------------------------
+
+
+@pytest.mark.level_1
+@pytest.mark.tier_b
+def test_a_max_with_a_branch_of_unknown_units_is_unknown(units_model):
+    """Max(T, x*U), U a field without units: not kelvin (the x*U branch's model
+    value labelled with T's units), but unknown."""
+    mesh = _box()
+    x, _y = mesh.X
+    T = _temperature_field(mesh).sym[0]
+    U = uw.discretisation.MeshVariable("U_m", mesh, 1, degree=1)
+    U.data[:] = 2.0
+    expression = sympy.Max(T, x * U.sym[0])
+    assert uw.get_units(expression) is None
+    r = uw.function.evaluate(expression, _PTS)
+    assert not hasattr(r, "units") or uw.get_units(r) is None or not dict(
+        (1 * uw.units(str(uw.get_units(r)))).dimensionality)
+
+
+@pytest.mark.level_1
+@pytest.mark.tier_b
+def test_a_known_unit_product_with_a_unitless_field_in_a_function_is_compared(units_model):
+    """T*exp(U) is a temperature: U is inside a function, whose result is a pure
+    number, so the sum with a viscosity is refused."""
+    mesh = _box()
+    T = _temperature_field(mesh).sym[0]
+    U = uw.discretisation.MeshVariable("U_e", mesh, 1, degree=1)
+    _e1, e0, _E, _R, _T0 = _arrhenius_constants()
+    with pytest.raises(ValueError, match="different dimensions"):
+        uw.function.evaluate(T * sympy.exp(U.sym[0]) + e0, _PTS)

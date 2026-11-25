@@ -326,10 +326,11 @@ def _extract_units_info(obj):
                 backend = _get_pint_helper()
                 # compute_expression_units returns pint.Unit objects - keep as Pint object
                 return True, units_result, backend
-            if isinstance(obj, sympy.Add):
-                # A sum has the units its terms give it, worked out above; when
-                # none of them carries units it has none. It does not take the
-                # units of the first field in it (T/T0 + k read as kelvin).
+            if isinstance(obj, (sympy.Add, sympy.Piecewise)) or type(obj).__name__ in ("Min", "Max"):
+                # A sum (or Min, Max, Piecewise) has the units its terms give
+                # it, worked out above; when they give none it has none. It does
+                # not take the units of the first field in it (T/T0 + k, or
+                # Max(T, x*U) with U a field without units, read as kelvin).
                 return False, None, None
 
             # Third try: extract unit-aware variables from the expression
