@@ -87,3 +87,12 @@ def test_the_model_keeps_its_order_and_the_history_is_built_at_it():
     _v, s = _box("slcn", solver_order=1, model_order=2)
     assert s.constitutive_model.order == 2
     assert s.Unknowns.DFDt.order == 2
+    # built once, at the model's order: no history of the solver's order is left
+    # on the mesh beside it
+    held = {k for k in s.mesh.vars if k.startswith("psi_star")}
+    mine = {x.clean_name for x in s.Unknowns.DFDt.psi_star} | {
+        k for k in held if k.startswith("psi_star_flat")}
+    sl_levels = {k for k in held if k.startswith("psi_star_sl_") and k not in mine}
+    momentum = {x.clean_name for x in s.Unknowns.DuDt.psi_star}
+    assert sl_levels <= momentum, sl_levels - momentum
+    assert len([k for k in held if k.startswith("psi_star_flat")]) == 1, held

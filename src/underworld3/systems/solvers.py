@@ -5766,7 +5766,11 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         # little benefit from specific choices here other than
         # discontinuous flux variables amplifying instabilities.
 
-        self.Unknowns.DFDt = self._flux_history(self._order)
+        # The flux history is built on first use (_ensure_flux_history): at a
+        # viscoelastic model's order when one is assigned, else at the solver's.
+        # Built here at the solver's order, a model of another order would replace
+        # it and leave its variables on the mesh.
+        self.Unknowns.DFDt = None
 
         ## Add in the history terms provided ...
 
@@ -5787,6 +5791,13 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
             order=order,
         )
 
+    def _ensure_flux_history(self, order=None):
+        """The flux history, built at ``order`` (the solver's by default) if it
+        does not exist yet."""
+        if self.Unknowns.DFDt is None:
+            self.Unknowns.DFDt = self._flux_history(self._order if order is None else order)
+        return self.Unknowns.DFDt
+
     @property
     def constitutive_model(self):
         """The constitutive model (see :attr:`SNES_Stokes_SaddlePt.constitutive_model`)."""
@@ -5802,6 +5813,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         if (isinstance(model_or_class, uw.constitutive_models.Constitutive_Model)
                 and getattr(model_or_class, "requires_stress_history", False)):
             wants = int(model_or_class.order)
+            self._ensure_flux_history(wants)
             if self.Unknowns.DFDt.order != wants:
                 if self.Unknowns.DFDt._history_initialised:
                     raise ValueError(
@@ -5809,9 +5821,12 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
                         f"{self.Unknowns.DFDt.order} and has been used, so a model of "
                         f"order {wants} cannot be given to this solver now; build the "
                         f"solver with the model in place, or a new solver.")
+                # an unused history built earlier (the solver's DFDt was read
+                # before the model came): its variables stay on the mesh
                 self.Unknowns.DFDt = self._flux_history(wants)
                 if hasattr(self, "_characteristics"):
                     del self._characteristics
+        self._ensure_flux_history()
         saved = self._order
         if wants is not None:
             self._order = wants
@@ -5840,7 +5855,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         """Pointwise stress flux term (viscous + pressure)."""
         dim = self.mesh.dim
 
-        DFDt = self.Unknowns.DFDt
+        DFDt = self._ensure_flux_history()
 
         if DFDt is not None:
             # We can flag to only do this if the constitutive model has been updated
@@ -5999,7 +6014,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @property
     def DFDt(self):
         """Time derivative operator for stress flux."""
-        return self.Unknowns.DFDt
+        return self._ensure_flux_history()
 
     @property
     def constraints(self):
