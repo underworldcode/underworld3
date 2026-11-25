@@ -409,9 +409,13 @@ def _common_units(terms, what):
     "dimensionless"), a non-dimensionalised value), may sit beside a
     dimensional term and is read in model units. A term whose units a field
     without units makes unknown (C/(2*edot_II) with a velocity without units)
-    is not compared in a sum, and makes a Min, Max or Piecewise unknown. Two
-    terms that depend on the model and carry different dimensions are refused,
-    naming both: T/T0 + T, eta0 + T.
+    is not compared in a sum, and makes a Min, Max or Piecewise unknown. So a
+    viscosity weighted by a composition field without units (eta0*(1 - C) +
+    eta1*C, its harmonic mean, or the same on a swarm) has no units here;
+    adding a constant term (+ eta_max) gives it that constant's. The solve
+    reads the same expression either way. Two terms that depend on the model
+    and carry different dimensions are refused, naming both: T/T0 + T,
+    eta0 + T.
     """
     import sympy
     import underworld3 as uw
