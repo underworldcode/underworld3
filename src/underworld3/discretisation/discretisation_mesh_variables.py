@@ -258,7 +258,20 @@ def _point_map_verdict(saved_order, source_file):
                     source_order = source_h5[key][()]
                     break
             else:
-                return None
+                # storage version 3 keeps no topology/order: every DM saved on
+                # the topology carries the same point order (dms/<name>/order)
+                source_order = None
+                for prefix in ("", "restart/petsc/", "uw_checkpoint/"):
+                    group = f"{prefix}topologies/uw_mesh/dms"
+                    if group in source_h5:
+                        for name in source_h5[group]:
+                            if f"{group}/{name}/order" in source_h5:
+                                source_order = source_h5[f"{group}/{name}/order"][()]
+                                break
+                    if source_order is not None:
+                        break
+                if source_order is None:
+                    return None
     except OSError:        # unreadable: unknown, decided on every rank after the bcast
         return None
     return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
