@@ -382,7 +382,10 @@ class LevelSetSolver:
                 # a quantity passes as given (a length on a field with units);
                 # a plain number is the user's, and meets the plain-number rule
                 value = far_field if hasattr(far_field, "units") else float(far_field)
-                self._adv_solver.add_dirichlet_bc(value, boundary.name)
+                try:
+                    self._adv_solver.add_dirichlet_bc(value, boundary.name)
+                except ValueError as refused:
+                    raise ValueError(f"LevelSet(far_field={far_field!r}): {refused}") from refused
         self._adv_solver_bc = adv_solver_bc
         for key, value in (adv_solver_opts or {}).items():
             self._adv_solver.petsc_options[key] = value

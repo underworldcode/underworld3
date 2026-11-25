@@ -2029,10 +2029,28 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         import pint
         from underworld3.function import functions_unit_system as _fus
         entries = list(conds) if isinstance(conds, (list, tuple)) else [conds]
+        def is_quantity(c):
+            return isinstance(c, (uw.function.quantities.UWQuantity, pint.Quantity))
         def given_with_units(c):
-            return (c is None or isinstance(c, (uw.function.quantities.UWQuantity, pint.Quantity))
+            return (c is None or is_quantity(c)
                     or (isinstance(c, sympy.Basic) and not c.is_number)
                     or (not isinstance(c, sympy.Basic) and c == 0))
+        if uw.get_default_model().has_units():
+            stress = (1 * uw.units("Pa")).dimensionality
+            for index, c in enumerate(entries):
+                if is_quantity(c):
+                    q = uw.function.quantities.from_raw_pint(c) if hasattr(
+                        uw.function.quantities, "from_raw_pint") else c
+                    dim = (q._pint_qty if hasattr(q, "_pint_qty") else q).dimensionality
+                    if dim != stress:
+                        raise ValueError(
+                            f"add_basal_traction on '{boundary}' component {index}: {c} "
+                            f"is not a traction (a stress, Pa).")
+                elif not given_with_units(c):
+                    raise ValueError(
+                        f"add_basal_traction on '{boundary}' component {index}: the plain "
+                        f"number {c} in a model with reference quantities is ambiguous. "
+                        f"Give it units, e.g. uw.quantity({c}, \"MPa\").")
         if all(given_with_units(c) for c in entries):
             with _fus._internal_resampling():
                 self.add_natural_bc(-row, boundary)

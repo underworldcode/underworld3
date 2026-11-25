@@ -219,8 +219,10 @@ def test_zero_on_an_offset_unit_is_refused(units_model):
 
 def test_a_lone_value_on_a_vector_field_is_refused(units_model):
     st = _stokes()
-    with pytest.raises(ValueError, match="one value for the field"):
+    with pytest.raises(ValueError, match=r"1 value\(s\) for the field"):
         st.add_essential_bc(0.0, "Left")
+    with pytest.raises(ValueError, match=r"1 value\(s\) for the field"):
+        st.add_essential_bc((0.0,), "Left")      # a one-entry tuple sets x only, too
 
 
 def test_a_lone_expression_of_the_wrong_dimension_is_refused(units_model):
@@ -238,3 +240,61 @@ def test_a_basal_traction_given_with_units_is_taken(units_model):
     st.add_basal_traction([uw.quantity(1, "MPa"), 0], "Bottom")
     with pytest.raises(ValueError, match="plain number"):
         st.add_basal_traction([3.0, 0], "Bottom")
+
+
+
+# --- The parallel review of #1312 at bd3a4091 -----------------------------
+
+
+def _celsius(units_model, units="degC"):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    T = uw.discretisation.MeshVariable(f"T_{units}", mesh, 1, degree=1, units=units)
+    return mesh, T, uw.systems.Poisson(mesh, u_Field=T)
+
+
+@pytest.mark.parametrize("units", ["degC", "degF"])
+def test_a_zero_flux_on_an_offset_unit_is_accepted(units_model, units):
+    """The insulating wall: a zero flux is zero in any units."""
+    _mesh, _T, poisson = _celsius(units_model, units)
+    poisson.add_natural_bc(0.0, "Top")
+
+
+def test_a_lone_celsius_expression_on_a_celsius_field_is_accepted(units_model):
+    mesh, T, poisson = _celsius(units_model)
+    other = uw.discretisation.MeshVariable("T_other", mesh, 1, degree=1, units="degC")
+    poisson.add_dirichlet_bc(other.sym[0, 0], "Left")
+    poisson.add_dirichlet_bc(0.5 * other.sym[0, 0], "Right")
+
+
+def test_a_lone_value_and_its_one_tuple_are_checked_alike(units_model):
+    """Dimensionless: taken in both forms. A length on a K field: refused in both."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    _x, y = mesh.X
+    T = uw.discretisation.MeshVariable("T_t", mesh, 1, degree=1, units="K")
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    poisson.add_dirichlet_bc(sympy.sin(sympy.pi * y / uw.expression("W_t", uw.quantity(10, "km"), "w")), "Left")
+    poisson.add_dirichlet_bc((sympy.sin(sympy.pi * y / uw.expression("W_u", uw.quantity(10, "km"), "w")),), "Left")
+    for value in (y, (y,), 1 - y, (1 - y,)):
+        with pytest.raises(ValueError, match="field's units"):
+            poisson.add_dirichlet_bc(value, "Left")
+
+
+def test_a_basal_traction_checks_each_entry(units_model):
+    st = _stokes()
+    with pytest.raises(ValueError, match="not a traction"):
+        st.add_basal_traction([uw.quantity(5, "km"), 0], "Bottom")
+    with pytest.raises(ValueError, match="component 1: the plain number 3.0"):
+        st.add_basal_traction([uw.quantity(1, "MPa"), 3.0], "Bottom")
+
+
+def test_a_complex_value_is_refused_and_a_0d_array_is_a_plain_number(units_model):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    T = uw.discretisation.MeshVariable("T_c0", mesh, 1, degree=1, units="K")
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    with pytest.raises(ValueError, match="not a real number"):
+        poisson.add_dirichlet_bc((sympy.I,), "Left")
+    with pytest.raises(ValueError, match="plain number 0.5"):
+        poisson.add_dirichlet_bc((np.array(0.5),), "Left")
