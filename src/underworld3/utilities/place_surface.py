@@ -1847,35 +1847,45 @@ def _sheet_wall_refusal(err, X, cells, sheet_pts, sheet_tris, on_wall, on_open,
                         h_vertex, h_cell, clearance):
     """The sheet's wall refusal from :func:`_closed_shell_3d` (``err``, which
     carries the wall face it reached, the cavity's cells then and the growth
-    rounds), with the numbers that decide it: how far the cavity reaches from
-    the sheet, how far the nearest wall vertex is from it, the carve's two
-    reaches at the wall vertex the cavity touched, and how much of the reach
-    the shell's growth to a closed manifold added. The text of ``err`` leads,
-    unchanged, for callers that match on it."""
+    rounds), with the numbers that decide it, in mesh units: how far the cavity
+    reaches from the sheet, how far the nearest wall vertex off the outcrop is
+    from it, the carve's two reaches at the wall vertex the cavity touched, and
+    the growth rounds. The suggestions are guides: the cavity is re-cut wherever
+    the sheet is moved. The text of ``err`` leads, unchanged, for callers that
+    match on it."""
     face = np.asarray(err.wall_face, dtype=np.int64)
     cav = np.unique(cells[err.drop].ravel())
-    d_cav = _sheet_distance(X[cav], sheet_pts, sheet_tris)
-    reach = float(d_cav.max())
-    d_face = _sheet_distance(X[face], sheet_pts, sheet_tris)
-    w = int(face[np.argmin(d_face)])
+    reach = float(_sheet_distance(X[cav], sheet_pts, sheet_tris).max())
+    w = int(face[np.argmin(_sheet_distance(X[face], sheet_pts, sheet_tris))])
     walls = np.flatnonzero(on_wall & ~on_open)
-    wall = float(_sheet_distance_within(X[walls], sheet_pts, sheet_tris,
-                                        2.0 * reach).min())
+    if walls.size:
+        # exact below 2 x reach; a vertex beyond it reads as the sentinel
+        d_wall = float(_sheet_distance_within(X[walls], sheet_pts, sheet_tris,
+                                              2.0 * reach).min())
+        wall_text = (f"the nearest wall vertex off the outcrop is {d_wall:.3g} "
+                     f"from it" if d_wall < 2.0 * reach else
+                     f"no wall vertex off the outcrop is within {2.0 * reach:.3g} "
+                     f"of it")
+    else:
+        d_wall, wall_text = float("nan"), "the mesh has no wall vertex off the outcrop"
     by_h = float(clearance * h_vertex[w])
     star = (cells == w).any(axis=1) & err.drop
-    by_c = float(0.6 * h_cell[star].max()) if star.any() else 0.0
+    d_cell = float(h_cell[star].max()) if star.any() else float(h_vertex[w])
+    by_c = 0.6 * d_cell
+    move = (f"move the sheet at least about {reach - d_wall:.3g} further from "
+            f"the wall (a guide: the cavity is re-cut at the new position), or "
+            if np.isfinite(d_wall) and d_wall < reach else "")
     lever = ("reduce clearance or the cell size near it" if by_h >= by_c
              else "refine the mesh near it, whose cells set the carve here")
     grown = (f" The shell grew {err.rounds} round(s) to close, taking the "
              f"cavity past the carve." if err.rounds else "")
     return RuntimeError(
         f"{err}. It touched the wall at ({X[w, 0]:.4g}, {X[w, 1]:.4g}, "
-        f"{X[w, 2]:.4g}): the cavity reaches {reach:.3g} from the sheet and the "
-        f"nearest wall vertex is {wall:.3g} from it. The carve takes the "
+        f"{X[w, 2]:.4g}). In mesh units: the cavity reaches {reach:.3g} from the "
+        f"sheet, and {wall_text}. At the touched vertex the carve takes the "
         f"vertices within clearance x h = {by_h:.3g} of the sheet, every cell "
         f"the sheet crosses, and every cell whose centre is within 0.6 x its "
-        f"diameter = {by_c:.3g} of it.{grown} Move the sheet about "
-        f"{reach - wall:.3g} further from the wall, or {lever}")
+        f"diameter = {by_c:.3g} of it.{grown} To clear it, {move}{lever}")
 
 
 def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
@@ -7546,28 +7556,35 @@ def _gathered_vertices_2d(h_vertex, d_skin, reach_v):
 
 def _wall_refusal_2d(ring, X, on_wall, d_skin, h_vertex, clearance, width):
     """The refusal for a 2-D cavity whose boundary ``ring`` reached the domain
-    wall, with the numbers that decide it: how far the cavity reaches from the
-    band's skin, how far the nearest wall vertex is from it, and the two terms
-    of the carve's reach at the wall vertex the ring touches. The phrase
-    "reached the domain wall" is what callers match to retry with other
-    margins; it stays."""
+    wall, with the numbers that decide it, in mesh units: how far the cavity
+    reaches from the band's skin, how far the nearest wall vertex is from the
+    skin, and the two terms of the carve's reach at the wall vertex the ring
+    touched. The suggestions are guides: the cavity is re-cut wherever the band
+    is moved, so its reach changes too. The phrase "reached the domain wall"
+    leads, because callers match it to retry with other margins."""
     ring = np.asarray([v for v in ring if v < len(X)], dtype=np.int64)
     hit = ring[on_wall[ring]]
     w = int(hit[np.argmin(d_skin[hit])])
     reach = float(d_skin[ring].max())
-    wall = float(d_skin[on_wall].min())
+    walls = d_skin[on_wall]
+    wall = float(walls.min()) if walls.size else float("nan")
     by_h, by_w = float(clearance * h_vertex[w]), 0.6 * float(width)
-    lever = ("reduce clearance or the cell size near the wall" if by_h >= by_w
-             else "narrow the band, whose width sets the carve here")
+    if by_h >= by_w:
+        lever = "reduce clearance or the cell size near the wall"
+    else:
+        lever = (f"narrow the band: its width sets the carve down to a width of "
+                 f"about {by_h / 0.6:.3g}, where clearance x h takes over")
     return RuntimeError(
-        f"the ribbon's cavity reached the domain wall at "
-        f"({X[w, 0]:.4g}, {X[w, 1]:.4g}): the cavity reaches {reach:.3g} from "
-        f"the band's skin and the nearest wall vertex is {wall:.3g} from it. "
-        f"The carve takes the cells within max(clearance x h = {by_h:.3g}, "
-        f"0.6 x width = {by_w:.3g}) of the skin there, and the cavity's "
-        f"boundary is the ring of vertices around them. The volume must be "
-        f"interior, with clearance to spare: move it about {reach - wall:.3g} "
-        f"further from the wall, or {lever}")
+        f"the ribbon's cavity reached the domain wall, touching it at "
+        f"({X[w, 0]:.4g}, {X[w, 1]:.4g}). In mesh units: the cavity reaches "
+        f"{reach:.3g} from the band's skin, and the nearest wall vertex is "
+        f"{wall:.3g} from the skin. At the touched vertex the carve takes the "
+        f"cells within max(clearance x h = {by_h:.3g}, 0.6 x width = "
+        f"{by_w:.3g}) of the skin, and the cavity's boundary is the ring of "
+        f"vertices around them. The volume must be interior, with clearance to "
+        f"spare: move it at least about {reach - wall:.3g} further from the "
+        f"wall (a guide: the cavity is re-cut at the new position), or "
+        f"{lever}")
 
 
 def _place_thin_volume_2d(dm, polylines, width, label, label_value,

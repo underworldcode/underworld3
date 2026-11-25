@@ -3,7 +3,8 @@
 A flat sheet 0.13 below the top wall of a unit box with cells of 0.11 is refused: its
 cavity reaches the wall. The message used to say only "the sheet must clear the other
 walls", which gave no hint that the sheet was more than a cell from the wall, or that
-the cells' own size, not clearance, set the carve.
+the cells' own size, not clearance, set the carve. The assertions are relations, not
+one mesher's numbers.
 """
 
 import re
@@ -33,10 +34,15 @@ def test_sheet_wall_refusal_gives_the_cavity_reach_and_the_wall_distance():
         place_sheet(mesh.dm, pts, np.array(tris, dtype=np.int64), label="Fault")
 
     msg = str(err.value)
-    m = re.search(r"the cavity reaches ([0-9.e+-]+) from the sheet and the "
-                  r"nearest wall vertex is ([0-9.e+-]+) from it", msg)
+    m = re.search(r"the cavity reaches ([0-9.e+-]+) from the sheet, and the nearest "
+                  r"wall vertex off the outcrop is ([0-9.e+-]+) from it", msg)
     assert m, msg
     reach, wall = float(m.group(1)), float(m.group(2))
-    assert reach > wall
-    assert (reach, wall) == (0.227, 0.13)
-    assert "refine the mesh near it" in msg
+    terms = [float(x) for x in re.findall(r"= ([0-9.e+-]+)", msg)]
+    # the top wall's vertices are at z = 1 on any mesh, so the wall is 0.13 away;
+    # the cavity reaches past it and past the carve, and the cells set the carve
+    assert reach > wall, msg
+    assert abs(wall - 0.13) < 1e-3, msg
+    assert reach >= max(terms), msg
+    assert "refine the mesh near it" in msg and "mesh units" in msg, msg
+    assert "at least about" in msg and "a guide" in msg, msg

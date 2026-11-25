@@ -3,6 +3,8 @@
 The fixture is an interior ribbon 0.1 from the outer wall of an annulus with cells of
 0.05: the cavity around it reaches the wall, and the placement refuses it (the check
 dates from #549 and #670). The message used to say only "with clearance to spare".
+The assertions are relations, not one mesher's numbers: gmsh on Linux puts the wall
+vertices about 1.5 % differently, and the reach moves with them (0.107 against 0.112).
 """
 
 import re
@@ -28,9 +30,17 @@ def test_wall_refusal_gives_the_cavity_reach_and_the_wall_distance():
         place_fault_ribbon_2d(mesh, [("Fault", trace)], 0.1, margin_rings=1,
                               clearance=0.7, split=False, mesher="ladder")
 
-    m = re.search(r"the cavity reaches ([0-9.e+-]+) from the band's skin and "
-                  r"the nearest wall vertex is ([0-9.e+-]+) from it", str(err.value))
-    assert m, str(err.value)
+    msg = str(err.value)
+    m = re.search(r"the cavity reaches ([0-9.e+-]+) from the band's skin, and the "
+                  r"nearest wall vertex is ([0-9.e+-]+) from the skin", msg)
+    assert m, msg
     reach, wall = float(m.group(1)), float(m.group(2))
-    assert reach > wall
-    assert (reach, wall) == (0.112, 0.0335)
+    terms = [float(x) for x in re.findall(r"= ([0-9.e+-]+)", msg)]
+    # what the fixture means, not one mesher's numbers: the skin is about 0.03
+    # from the wall (0.0335 on macOS, the same on Linux), the cavity reaches past
+    # it and past the carve, and the band's width sets the carve here
+    assert reach > wall, msg
+    assert 0.02 < wall < 0.05, msg
+    assert reach >= max(terms) >= 0.6 * 0.1 - 1e-12, msg
+    assert "narrow the band" in msg and "mesh units" in msg, msg
+    assert "at least about" in msg and "a guide" in msg, msg
