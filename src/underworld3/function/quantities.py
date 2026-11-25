@@ -924,3 +924,22 @@ def quantity(
     >>> dT = uw.quantity(1000, "K") - uw.quantity(273, "K")
     """
     return UWQuantity(value, units)
+
+
+def _register_with_pint():
+    """Make pint hand arithmetic with a UWQuantity to the UWQuantity.
+
+    With a pint Quantity on the left, pint read a UWQuantity on the right as a
+    bare number: (6 m) / uw.quantity(2, "m") gave 3 1/m*m, (6 m) * (2 m) gave
+    12 m, and (6 m) + (2 m) raised. Registered as an upcast type, pint returns
+    NotImplemented and Python calls the UWQuantity's reflected operator, which
+    carries both operands' units.
+    """
+    import pint.compat as compat
+    name = f"{UWQuantity.__module__}.{UWQuantity.__qualname__}"
+    compat.upcast_type_map[name] = UWQuantity
+    if name not in compat.upcast_type_names:
+        compat.upcast_type_names = tuple(compat.upcast_type_names) + (name,)
+
+
+_register_with_pint()
