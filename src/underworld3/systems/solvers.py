@@ -2019,9 +2019,25 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         dim = self.mesh.dim
         if isinstance(conds, uw.discretisation.MeshVariable):
             row = sympy.Matrix(conds.sym).reshape(1, dim)
+            self.add_natural_bc(-row, boundary)
+            return
+        row = _nondimensional_row(conds, dim)
+        # A traction given with units (or zero, or symbolic) is already in model
+        # units here; it is not a plain number of the user's, so it passes the
+        # plain-number refusal. A plain nonzero number given by the user still
+        # meets it.
+        import pint
+        from underworld3.function import functions_unit_system as _fus
+        entries = list(conds) if isinstance(conds, (list, tuple)) else [conds]
+        def given_with_units(c):
+            return (c is None or isinstance(c, (uw.function.quantities.UWQuantity, pint.Quantity))
+                    or (isinstance(c, sympy.Basic) and not c.is_number)
+                    or (not isinstance(c, sympy.Basic) and c == 0))
+        if all(given_with_units(c) for c in entries):
+            with _fus._internal_resampling():
+                self.add_natural_bc(-row, boundary)
         else:
-            row = _nondimensional_row(conds, dim)
-        self.add_natural_bc(-row, boundary)
+            self.add_natural_bc(-row, boundary)
 
     # ----- DEVSS: stabilising a discontinuous elastic stress -----
 

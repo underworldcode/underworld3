@@ -288,7 +288,7 @@ class LevelSetSolver:
     reini_frequency : int, optional
         Advection steps between reinitialisations; by default from the
         domain size and :math:`\varepsilon`.
-    far_field : float, optional
+    far_field : float or quantity, optional
         Value of :math:`\psi` imposed on every mesh boundary (0 outside the
         interface, 1 inside). Set it whenever the flow crosses the domain
         boundary: a continuous-Galerkin scheme with no value on an inflow
@@ -379,7 +379,10 @@ class LevelSetSolver:
         self._adv_solver.constitutive_model.Parameters.diffusivity = 0.0
         if far_field is not None:
             for boundary in self.mesh._boundaries_covering_the_exterior_once():
-                self._adv_solver.add_dirichlet_bc(float(far_field), boundary.name)
+                # a quantity passes as given (a length on a field with units);
+                # a plain number is the user's, and meets the plain-number rule
+                value = far_field if hasattr(far_field, "units") else float(far_field)
+                self._adv_solver.add_dirichlet_bc(value, boundary.name)
         self._adv_solver_bc = adv_solver_bc
         for key, value in (adv_solver_opts or {}).items():
             self._adv_solver.petsc_options[key] = value

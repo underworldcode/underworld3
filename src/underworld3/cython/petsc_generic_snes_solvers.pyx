@@ -5553,6 +5553,8 @@ class SolverBaseClass(uw_object):
         # reference quantities, or in a dimension the model has no reference
         # for, the model works in SI, and the SI magnitude is the value.
         units_model = uw.get_default_model().has_units()
+        lone = False                # a single value, not one per component
+        components_given = components is not None   # the deprecated components= form
         from_quantity = set()       # entries given as quantities: not plain numbers
         n_values = len(conds) if isinstance(conds, (tuple, list)) else 1
 
@@ -5618,16 +5620,20 @@ class SolverBaseClass(uw_object):
             conds = processed_conds
         elif isinstance(conds, float):
             conds = (conds,)
+            lone = True
         elif isinstance(conds, int):
             conds = (conds,)
+            lone = True
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
+            lone = True
         elif isinstance(conds, uw.function.quantities.UWQuantity):
             conds = (conds.value,)
         elif isinstance(conds, sympy.Basic) and not isinstance(conds, sympy.MatrixBase):
             # a lone value given as an expression (a uw.expression, or sin(x)):
             # one entry, as a lone number is (UNFILED 33c)
             conds = (conds,)
+            lone = True
         elif hasattr(conds, 'magnitude') and hasattr(conds, 'units'):
             raise ValueError(f"Unknown quantity type: {type(conds)}")
         elif isinstance(conds, sympy.Matrix):
@@ -5709,6 +5715,32 @@ class SolverBaseClass(uw_object):
         field = (self.Unknowns.u if f_id == 0
                  else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
         field_units = getattr(field, "units", None)
+        if (lone and c_type == 'dirichlet' and units_model and field_units is not None
+                and isinstance(conds[0], sympy.Basic) and not conds[0].is_number
+                and not _fus._internal_resampling_depth):
+            # a lone expression is a value of the field: its dimension must be
+            # the field's, as a quantity's must
+            given = uw.get_units(conds[0])
+            if given is not None and (1 * uw.units(str(given))).dimensionality != \
+                    uw.units(str(field_units)).dimensionality:
+                raise ValueError(
+                    f"essential (Dirichlet) condition on '{label}': the value {conds[0]} "
+                    f"is in {given}, and the field '{getattr(field, 'name', field)}' is "
+                    f"in {field_units}. Give the value in the field's units.")
+        n_field = getattr(field, "num_components", 1) or 1
+        if lone and not components_given and n_field > 1 and not _fus._internal_resampling_depth:
+            # one value for a field of several components set only the first
+            raise ValueError(
+                f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                f"condition on '{label}': one value for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} components. "
+                f"Give one entry per component, None for a free one, e.g. "
+                f"({', '.join(['value'] + ['None'] * (n_field - 1))}).")
+        try:
+            1 * uw.units(str(field_units)) if field_units is not None else None
+            offset_unit = False
+        except Exception:
+            offset_unit = True      # degC, degF: zero is not the same in every unit
         if (units_model and field_units is not None
                 and not _fus._internal_resampling_depth
                 and bool(dict(uw.units(str(field_units)).dimensionality))):
@@ -5716,9 +5748,10 @@ class SolverBaseClass(uw_object):
             for index, val in enumerate(entries):
                 if index in from_quantity or val in (sympy.oo, -sympy.oo):
                     continue
+                # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
                 plain = isinstance(val, (int, float, np.integer, np.floating)) or (
-                    isinstance(val, sympy.Basic) and val.is_Number)
-                if plain and float(val) != 0.0:
+                    isinstance(val, sympy.Basic) and val.is_number)
+                if plain and (float(val) != 0.0 or offset_unit):
                     where = f" component {index}" if len(entries) > 1 else ""
                     kind = ("essential (Dirichlet)" if c_type == 'dirichlet'
                             else "natural (Neumann)")
@@ -5730,7 +5763,8 @@ class SolverBaseClass(uw_object):
                         f"{float(val):g} on the field '{getattr(field, 'name', field)}', "
                         f"which is in {field_units}, in a model with reference quantities, "
                         f"is ambiguous: {float(val):g} of what? Give it units, e.g. "
-                        f"{shown}. Zero needs none.")
+                        f"{shown}. Zero needs none, except on an offset unit such as "
+                        "degC, where 0 is not 0 K.")
 
         sympy_fn = sympy.Matrix(conds).as_immutable()
 

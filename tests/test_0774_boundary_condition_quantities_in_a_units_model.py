@@ -191,3 +191,50 @@ def test_a_lone_expression_is_one_entry(units_model):
     T_wall = uw.expression(r"T_w", uw.quantity(300, "K"), "wall temperature")
     poisson.add_dirichlet_bc(T_wall, "Left")
     assert uw.unwrap(poisson.essential_bcs[-1].fn[0], keep_constants=False) == pytest.approx(300.0)
+
+
+# --- The parallel review of #1312 at f9438460 -----------------------------
+
+
+@pytest.mark.parametrize("value", [sympy.pi, sympy.sqrt(2), 2 * sympy.E], ids=["pi", "sqrt2", "2E"])
+def test_a_constant_expression_is_a_plain_number(units_model, value):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    T = uw.discretisation.MeshVariable("T_k", mesh, 1, degree=1, units="K")
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    with pytest.raises(ValueError, match="plain number"):
+        poisson.add_dirichlet_bc((value,), "Left")
+
+
+def test_zero_on_an_offset_unit_is_refused(units_model):
+    """0 on a degC field records 0 K, -273.15 degC: not the same in every unit."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    T = uw.discretisation.MeshVariable("T_z", mesh, 1, degree=1, units="degC")
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    with pytest.raises(ValueError, match="offset unit"):
+        poisson.add_dirichlet_bc(0.0, "Left")
+    poisson.add_dirichlet_bc(uw.quantity(0, "degC"), "Left")
+
+
+def test_a_lone_value_on_a_vector_field_is_refused(units_model):
+    st = _stokes()
+    with pytest.raises(ValueError, match="one value for the field"):
+        st.add_essential_bc(0.0, "Left")
+
+
+def test_a_lone_expression_of_the_wrong_dimension_is_refused(units_model):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    T = uw.discretisation.MeshVariable("T_l", mesh, 1, degree=1, units="K")
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    L = uw.expression("L_w", uw.quantity(5, "km"), "a length")
+    with pytest.raises(ValueError, match="field's units"):
+        poisson.add_dirichlet_bc(L, "Left")
+
+
+def test_a_basal_traction_given_with_units_is_taken(units_model):
+    st = _stokes()
+    st.add_basal_traction([uw.quantity(1, "MPa"), 0], "Bottom")
+    with pytest.raises(ValueError, match="plain number"):
+        st.add_basal_traction([3.0, 0], "Bottom")
