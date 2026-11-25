@@ -80,7 +80,7 @@ def test_read_checkpoint_on_another_mesh_is_refused_in_parallel(written):
     except RuntimeError as err:
         message = str(err)
     messages = uw.mpi.comm.allgather(message)
-    assert messages[0] is not None and "point map does not apply" in messages[0], messages
+    assert messages[0] is not None and "point map may not apply" in messages[0], messages
     assert len(set(messages)) == 1
 
 
@@ -107,4 +107,19 @@ def test_read_timestep_of_a_payload_only_file(into):
                         create_xdmf=False, petsc_reload=True)
     R = T if into == "T" else uw.discretisation.MeshVariable(into, mesh, 1, degree=2)
     R.read_timestep("ck", "T", 0, outputPath=out)
+    assert _max_deviation(R) < 1e-12
+
+
+@pytest.mark.parametrize("route", ["read_checkpoint", "load_from_h5_plex_vector"])
+def test_a_discontinuous_field_reads_back(route):
+    """A DG P1 field, read back on the writing mesh. load_from_h5_plex_vector
+    read /fields/<name>, which is not in vector order: wrong by 0.06 at every
+    np, the writing mesh included."""
+    mesh = _box()
+    D = uw.discretisation.MeshVariable("D", mesh, 1, degree=1, continuous=False)
+    D.array[:, 0, 0] = _field(np.asarray(D.coords))
+    out = uw.mpi.comm.bcast(tempfile.mkdtemp() if uw.mpi.rank == 0 else None)
+    mesh.write_timestep("dg", index=0, outputPath=out, meshVars=[D], petsc_reload=True)
+    R = uw.discretisation.MeshVariable("R_dg", mesh, 1, degree=1, continuous=False)
+    getattr(R, route)(os.path.join(out, "dg.mesh.D.00000.h5"), data_name="D")
     assert _max_deviation(R) < 1e-12

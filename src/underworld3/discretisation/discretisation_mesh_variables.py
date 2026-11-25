@@ -249,15 +249,18 @@ def _point_map_verdict(saved_order, source_file):
     if saved_order is None or not source_file or not os.path.exists(source_file):
         return None
     import h5py
-    with h5py.File(source_file, "r") as source_h5:
-        for key in ("topology/order", "topologies/uw_mesh/topology/order",
-                    "restart/petsc/topologies/uw_mesh/topology/order",
-                    "uw_checkpoint/topologies/uw_mesh/topology/order"):
-            if key in source_h5:
-                source_order = source_h5[key][()]
-                break
-        else:
-            return None
+    try:
+        with h5py.File(source_file, "r") as source_h5:
+            for key in ("topology/order", "topologies/uw_mesh/topology/order",
+                        "restart/petsc/topologies/uw_mesh/topology/order",
+                        "uw_checkpoint/topologies/uw_mesh/topology/order"):
+                if key in source_h5:
+                    source_order = source_h5[key][()]
+                    break
+            else:
+                return None
+    except OSError:        # unreadable: unknown, decided on every rank after the bcast
+        return None
     return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
 
 class _BaseMeshVariable(Stateful, uw_object):
@@ -2096,43 +2099,16 @@ class _BaseMeshVariable(Stateful, uw_object):
         filename: str,
         data_name: Optional[str] = None,
     ):
-        if data_name is None:
-            data_name = self.clean_name
+        """Load this variable from a PETSc reload file: ``read_checkpoint``.
 
-        # The vector is loaded as stored, so it is this field only in the
-        # layout that wrote it. On another mesh, or another layout, it was the
-        # wrong field from np 2 on, silently (a mesh rebuilt from the
-        # checkpoint: UNFILED 48). Unless this mesh, in this layout, wrote the
-        # file, the read goes through read_checkpoint, which maps the points.
-        if uw.mpi.size > 1:
-            from mpi4py import MPI as _MPI
-            written = getattr(self.mesh, "_petsc_reload_written", None) or {}
-            token = written.get(os.path.realpath(filename))
-            mine = token is not None and token == self.mesh._petsc_layout_token()
-            if not uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN):
-                return self.read_checkpoint(filename, data_name=data_name)
-
-        # Ensure vectors are initialized
-        if self._lvec is None:
-            self._set_vec(available=True)
-
-        indexset, subdm = self.mesh.dm.createSubDM(self.field_id)
-
-        old_name = self._gvec.getName()
-        with _short_io_path(filename) as io_filename:
-            viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=PETSc.COMM_WORLD)
-
-            self._gvec.setName(data_name)
-            self._gvec.load(viewer)
-            self._gvec.setName(old_name)
-
-            subdm.globalToLocal(self._gvec, self._lvec, addv=False)
-
-            viewer.destroy()
-        indexset.destroy()
-        subdm.destroy()
-
-        return
+        It loaded the stored vector as it stood, which is this field only in
+        the layout that wrote it, and in vector order only for a continuous
+        field: on a rebuilt or fresh mesh, at any np for a file written in
+        parallel, and for a discontinuous field at every np, it was the wrong
+        field, silently (UNFILED 48). ``read_checkpoint`` maps the points, or
+        reads the writing mesh's own layout back, or refuses.
+        """
+        return self.read_checkpoint(filename, data_name=data_name)
 
     @timing.routine_timer_decorator
     @uw.collective_operation
@@ -2220,7 +2196,12 @@ class _BaseMeshVariable(Stateful, uw_object):
         # point order is compared with the source's; on a mismatch the mesh that
         # wrote the file, unchanged since, reads it back in its own layout, and
         # any other mesh is refused.
-        if not same_layout and point_map == "mismatch":
+        # When the check cannot be made (no saved order, the source file gone
+        # or moved, another machine), the map is unverified: in parallel only
+        # the writing mesh's own layout is trusted, as on a mismatch. Serially
+        # every numbering is the file's own, so the map stands.
+        unverified = point_map is None and uw.mpi.size > 1
+        if not same_layout and (point_map == "mismatch" or unverified):
             written = getattr(self.mesh, "_petsc_reload_written", None) or {}
             token = written.get(os.path.realpath(filename))
             mine = token is not None and token == self.mesh._petsc_layout_token()
@@ -2229,15 +2210,20 @@ class _BaseMeshVariable(Stateful, uw_object):
             if uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN):
                 same_layout = True
             else:
+                why = ("its points are numbered for another topology than the "
+                       f"one mesh '{self.mesh.name}' was loaded from "
+                       f"({getattr(self.mesh, '_sf_source_file', None)})"
+                       if point_map == "mismatch" else
+                       "its point numbering cannot be checked against the file "
+                       f"mesh '{self.mesh.name}' was loaded from")
                 raise RuntimeError(
-                    f"read_checkpoint({filename!r}): the file's points are numbered "
-                    f"for another topology than the one mesh '{self.mesh.name}' was "
-                    f"loaded from ({self.mesh._sf_source_file}), so its point map "
-                    f"does not apply and the read would give the wrong field. Read "
-                    f"it with read_timestep (the coordinate remap); or rebuild the "
-                    f"mesh from the checkpoint written with this file "
+                    f"read_checkpoint({filename!r}): {why}, so the point map may "
+                    f"not apply and the read could give the wrong field. Rebuild "
+                    f"the mesh from the checkpoint written with this file "
                     f"(uw.discretisation.Mesh('<name>.mesh.<index>.h5')) and read "
-                    f"into a variable on that; or pass same_layout=True if this "
+                    f"into a variable on that; or, if the file holds fields/ "
+                    f"(written with create_xdmf=True), read it with read_timestep "
+                    f"(the coordinate remap); or pass same_layout=True if this "
                     f"mesh, in this parallel layout, wrote the file.")
         grouped_checkpoint = checkpoint_group is not None
         legacy_direct_vector = direct_vector_group is not None

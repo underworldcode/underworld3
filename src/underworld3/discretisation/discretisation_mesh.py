@@ -252,6 +252,9 @@ def _from_plexh5(
     if comm == None:
         comm = PETSc.COMM_WORLD
 
+    # resolved before _short_io_path changes into the file's directory: a
+    # relative path resolved inside it names a file that does not exist
+    source_file = os.path.realpath(filename)
     with _short_io_path(filename) as io_filename:
         viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=comm)
         h5plex = PETSc.DMPlex().create(comm=comm)
@@ -261,7 +264,7 @@ def _from_plexh5(
             sf0 = h5plex.topologyLoad(viewer)
             # the file whose point numbering sf0 maps from: read_checkpoint
             # checks a variable file against it (UNFILED 48)
-            sf0.setAttr("_uw_source_file", os.path.realpath(filename))
+            sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
             # DMPlexCoordinatesLoad restores the coordinates with their stored
             # block size but leaves the embedding dimension at the topological
@@ -6722,6 +6725,8 @@ class Mesh(Stateful, uw_object):
 
         old_dm_name = self.dm.getName()
         self.dm.setName("uw_mesh")
+        # resolved before _short_io_path changes directory (see _from_plexh5)
+        written_key = os.path.realpath(checkpoint_file)
 
         with _short_io_path(checkpoint_file) as io_filename:
             viewer = PETSc.ViewerHDF5().create(
@@ -6746,7 +6751,7 @@ class Mesh(Stateful, uw_object):
                 written = getattr(self, "_petsc_reload_written", None)
                 if written is None:
                     written = self._petsc_reload_written = {}
-                written[os.path.realpath(checkpoint_file)] = self._petsc_layout_token()
+                written[written_key] = self._petsc_layout_token()
             finally:
                 viewer.popGroup()
                 viewer.popFormat()
