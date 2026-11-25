@@ -1551,8 +1551,9 @@ def _label_embedded_edges(dm, segments, values, exclude=None, verbose=False,
     """Label the mesh edges already lying on each polyline; return a CLONE.
 
     The label-only form of the cut (``add_fault(cut=False)``): an edge is
-    the fault's when both its ends and its midpoint lie on the line (the
-    chord rule of :func:`line_cut._label_cut_edges`). Edges with a support
+    the fault's when both its ends lie on the line, consecutive along it,
+    with its chord at least half the line's length between them (the rule of
+    :func:`line_cut._label_cut_edges`). Edges with a support
     cell in the ``exclude`` label are left out — the seam ligament's base
     cells, where the band was clipped and the fault is deliberately uncut.
     A chain end that is not an end of the trace is a CLIPPED end, at the
@@ -1611,7 +1612,8 @@ def _label_embedded_edges(dm, segments, values, exclude=None, verbose=False,
     return new
 
 
-def _refuse_an_empty_or_partial_cut(dm, name, value, poly):
+def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
+                                    domain=None):
     """Refuse a cut whose chain labels no facet, or misses part of the trace (UNFILED 68).
 
     The cut labels an edge only when both its ends and its midpoint lie on the
@@ -1621,6 +1623,8 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly):
     so. The chain must come within half a cell of every point of the trace
     (the trace is sampled at ten points per segment); the cell is the mean edge
     length within the trace's bounding box, grown by a tenth of its diagonal.
+    ``domain``, a Mesh, restricts the coverage test to the trace's points inside
+    it, for a surface that runs past the walls (add_conforming_surface).
     COLLECTIVE: the counts and distances are reduced, so every rank decides
     alike."""
     from underworld3.utilities.line_cut import _coords, _edge_vertices
@@ -1648,8 +1652,8 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly):
               f"of about {h:.3g} here; resample the trace to about one cell "
               f"({h:.3g}) apart and add the fault again.")
     if n_facets == 0:
-        raise ValueError(f"add_fault: the cut along {name!r} labelled no facet, so "
-                         f"there would be no fault. {advice}")
+        raise ValueError(f"{caller}: the cut along {name!r} labelled no facet, so "
+                         f"there would be no surface. {advice}")
 
     t = np.linspace(0.0, 1.0, 11)
     dense = np.vstack([poly[:-1] + x * (poly[1:] - poly[:-1]) for x in t])
@@ -1660,10 +1664,14 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly):
         u = np.clip(((dense - a) @ e) / L, 0.0, 1.0) if L > 0 else np.zeros(len(dense))
         d = np.minimum(d, np.linalg.norm(dense - (a + u[:, None] * e), axis=1))
     d = comm.allreduce(d, op=MPI.MIN)
+    if domain is not None:
+        inside = np.asarray(domain.points_in_domain(dense), dtype=np.int64).ravel()
+        inside = comm.allreduce(inside, op=MPI.MAX).astype(bool)
+        d = np.where(inside, d, 0.0)
     worst = int(np.argmax(d))
     if d[worst] > 0.5 * h:
         where = tuple(float(x) for x in dense[worst])
-        raise ValueError(f"add_fault: the cut along {name!r} misses part of the trace: "
+        raise ValueError(f"{caller}: the cut along {name!r} misses part of the trace: "
                          f"the labelled chain is {d[worst]:.3g} from the trace at {where}, "
                          f"more than half a cell ({0.5 * h:.3g}). {advice}")
 

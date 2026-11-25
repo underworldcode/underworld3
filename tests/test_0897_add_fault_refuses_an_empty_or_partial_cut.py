@@ -42,7 +42,10 @@ def box():
 
 
 def test_a_cut_with_no_facet_is_refused(box):
-    with pytest.raises(ValueError, match="labelled no facet") as err:
+    # empty under the midpoint labelling rule; since the cut labels its edges across
+    # in-cell kinks (UNFILED 70) the chain is partial instead. Either way it is refused;
+    # the empty-label refusal itself is checked on a hand-labelled chain below
+    with pytest.raises(ValueError, match="labelled no facet|misses part of the trace") as err:
         box.add_fault(("F", _trace(3, 0.3)))
     assert "resample the trace" in str(err.value)
 
