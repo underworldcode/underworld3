@@ -298,3 +298,53 @@ def test_a_complex_value_is_refused_and_a_0d_array_is_a_plain_number(units_model
         poisson.add_dirichlet_bc((sympy.I,), "Left")
     with pytest.raises(ValueError, match="plain number 0.5"):
         poisson.add_dirichlet_bc((np.array(0.5),), "Left")
+
+
+# --- The parallel review of #1312 at 9adc2c9a -----------------------------
+
+
+@pytest.mark.parametrize("make", [
+    lambda x, tau: sympy.Matrix([0, 0]),
+    lambda x, tau: sympy.Matrix([tau * sympy.sin(sympy.pi * x), 0]),
+    lambda x, tau: [sympy.Integer(0), 0],
+    lambda x, tau: [sympy.S.Zero, sympy.S.Zero],
+    lambda x, tau: (sympy.Float(0), 0.0),
+], ids=["zero-matrix", "symbolic-matrix", "Integer0", "S.Zero", "Float0"])
+def test_a_basal_traction_takes_a_matrix_and_sympy_zeros(units_model, make):
+    st = _stokes()
+    x, _y = st.mesh.X
+    tau = uw.expression(r"\tau_b", uw.quantity(1, "MPa"), "a traction")
+    st.add_basal_traction(make(x, tau), "Bottom")
+
+
+def test_a_basal_traction_checks_each_entry_of_a_matrix(units_model):
+    st = _stokes()
+    with pytest.raises(ValueError, match="component 0: the plain number 3"):
+        st.add_basal_traction(sympy.Matrix([3, 0]), "Bottom")
+
+
+def test_a_basal_quantity_without_units_is_refused_with_a_message(units_model):
+    st = _stokes()
+    with pytest.raises(ValueError, match="without units"):
+        st.add_basal_traction([uw.quantity(0.5), 0], "Bottom")
+
+
+def test_an_expression_in_kelvin_on_a_dimensionless_field_is_refused(units_model):
+    """As the bare quantity q(300 K) is; plain numbers stay accepted there."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    phi = uw.discretisation.MeshVariable("phi_d", mesh, 1, degree=1, units="dimensionless")
+    poisson = uw.systems.Poisson(mesh, u_Field=phi)
+    poisson.add_dirichlet_bc(0.5, "Left")
+    T0 = uw.expression("T_d", uw.quantity(300, "K"), "a temperature")
+    with pytest.raises(ValueError, match="field's units"):
+        poisson.add_dirichlet_bc(T0, "Left")
+    with pytest.raises(ValueError):
+        poisson.add_dirichlet_bc(uw.quantity(300, "K"), "Left")
+
+
+@pytest.mark.parametrize("units_on", [True, False], ids=["units", "no-units"])
+def test_more_values_than_components_are_refused(units_model, units_on):
+    st = _stokes(fields_without_units=not units_on)
+    with pytest.raises(ValueError, match="3 values .* 2 components"):
+        st.add_dirichlet_bc((0.0, 0.0, 0.0), "Left")

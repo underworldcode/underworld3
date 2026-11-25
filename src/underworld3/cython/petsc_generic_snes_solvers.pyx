@@ -5722,6 +5722,13 @@ class SolverBaseClass(uw_object):
                 f"'{getattr(field, 'name', field)}', which has {n_field} components. "
                 f"Give one entry per component, None for a free one, e.g. "
                 f"({', '.join(['value'] + ['None'] * (n_field - 1))}).")
+        if (not components_given and field is not None and len(conds) > n_field
+                and not _fus._internal_resampling_depth):
+            # More values than components: the extra ones were dropped, silently.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} values for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} "
+                f"component{'s' if n_field > 1 else ''}. Give one entry per component.")
         # A plain zero means the same in any units, except as a value of a field
         # in an offset unit (degC, degF), where 0 is not 0 K; a zero flux is zero
         # in any units.
@@ -5732,9 +5739,13 @@ class SolverBaseClass(uw_object):
             except Exception:
                 offset_unit = True      # degC, degF
         if (units_model and field_units is not None
-                and not _fus._internal_resampling_depth
-                and bool(dict(uw.units(str(field_units)).dimensionality))):
+                and not _fus._internal_resampling_depth):
+            # The symbolic check below holds on any field with units, a
+            # dimensionless one included (an expression in K is refused there, as
+            # a bare quantity in K is); the plain-number refusal only on a field
+            # whose units have a dimension.
             field_dim = uw.units(str(field_units)).dimensionality
+            field_dimensional = bool(dict(field_dim))
             entries = list(conds)
             for index, val in enumerate(entries):
                 if index in from_quantity or val in (sympy.oo, -sympy.oo):
@@ -5762,7 +5773,7 @@ class SolverBaseClass(uw_object):
                 # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
                 plain = isinstance(val, (int, float, np.integer, np.floating)) or (
                     isinstance(val, sympy.Basic) and val.is_number)
-                if plain and (float(val) != 0.0 or offset_unit):
+                if plain and field_dimensional and (float(val) != 0.0 or offset_unit):
                     shown = (f"uw.quantity({float(val):g}, \"{field_units}\")"
                              if c_type == 'dirichlet'
                              else f"uw.quantity({float(val):g}, <the flux's units>)")

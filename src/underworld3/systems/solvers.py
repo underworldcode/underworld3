@@ -2021,28 +2021,44 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             row = sympy.Matrix(conds.sym).reshape(1, dim)
             self.add_natural_bc(-row, boundary)
             return
-        row = _nondimensional_row(conds, dim)
         # A traction given with units (or zero, or symbolic) is already in model
         # units here; it is not a plain number of the user's, so it passes the
         # plain-number refusal. A plain nonzero number given by the user still
         # meets it.
         import pint
         from underworld3.function import functions_unit_system as _fus
-        entries = list(conds) if isinstance(conds, (list, tuple)) else [conds]
+        if isinstance(conds, sympy.MatrixBase):
+            entries = list(conds)
+        elif isinstance(conds, (list, tuple)):
+            entries = list(conds)
+        else:
+            entries = [conds]
         def is_quantity(c):
             return isinstance(c, (uw.function.quantities.UWQuantity, pint.Quantity))
+        def is_zero(c):
+            if isinstance(c, sympy.Basic):
+                return c.is_number and bool(c.is_zero)
+            try:
+                return c == 0
+            except Exception:
+                return False
         def given_with_units(c):
-            return (c is None or is_quantity(c)
-                    or (isinstance(c, sympy.Basic) and not c.is_number)
-                    or (not isinstance(c, sympy.Basic) and c == 0))
+            # Units, zero, or a symbolic expression (read in model units).
+            return (c is None or is_quantity(c) or is_zero(c)
+                    or (isinstance(c, sympy.Basic) and not c.is_number))
         if uw.get_default_model().has_units():
             stress = (1 * uw.units("Pa")).dimensionality
             for index, c in enumerate(entries):
                 if is_quantity(c):
                     q = uw.function.quantities.from_raw_pint(c) if hasattr(
                         uw.function.quantities, "from_raw_pint") else c
-                    dim = (q._pint_qty if hasattr(q, "_pint_qty") else q).dimensionality
-                    if dim != stress:
+                    pq = q._pint_qty if hasattr(q, "_pint_qty") else q
+                    if pq is None or not hasattr(pq, "dimensionality"):
+                        raise ValueError(
+                            f"add_basal_traction on '{boundary}' component {index}: {c} "
+                            f"is a quantity without units in a model with reference "
+                            f"quantities. Give it units, e.g. uw.quantity(0.5, \"MPa\").")
+                    if pq.dimensionality != stress:
                         raise ValueError(
                             f"add_basal_traction on '{boundary}' component {index}: {c} "
                             f"is not a traction (a stress, Pa).")
@@ -2051,6 +2067,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                         f"add_basal_traction on '{boundary}' component {index}: the plain "
                         f"number {c} in a model with reference quantities is ambiguous. "
                         f"Give it units, e.g. uw.quantity({c}, \"MPa\").")
+        row = _nondimensional_row(entries, dim)
         if all(given_with_units(c) for c in entries):
             with _fus._internal_resampling():
                 self.add_natural_bc(-row, boundary)
