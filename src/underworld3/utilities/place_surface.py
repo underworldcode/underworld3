@@ -7500,6 +7500,32 @@ def _gathered_vertices_2d(h_vertex, d_skin, reach_v):
     return d_skin < reach_v + 1.0 * h_vertex
 
 
+def _wall_refusal_2d(ring, X, on_wall, d_skin, h_vertex, clearance, width):
+    """The refusal for a 2-D cavity whose boundary ``ring`` reached the domain
+    wall, with the numbers that decide it: how far the cavity reaches from the
+    band's skin, how far the nearest wall vertex is from it, and the two terms
+    of the carve's reach at the wall vertex the ring touches. The phrase
+    "reached the domain wall" is what callers match to retry with other
+    margins; it stays."""
+    ring = np.asarray([v for v in ring if v < len(X)], dtype=np.int64)
+    hit = ring[on_wall[ring]]
+    w = int(hit[np.argmin(d_skin[hit])])
+    reach = float(d_skin[ring].max())
+    wall = float(d_skin[on_wall].min())
+    by_h, by_w = float(clearance * h_vertex[w]), 0.6 * float(width)
+    lever = ("reduce clearance or the cell size near the wall" if by_h >= by_w
+             else "narrow the band, whose width sets the carve here")
+    return RuntimeError(
+        f"the ribbon's cavity reached the domain wall at "
+        f"({X[w, 0]:.4g}, {X[w, 1]:.4g}): the cavity reaches {reach:.3g} from "
+        f"the band's skin and the nearest wall vertex is {wall:.3g} from it. "
+        f"The carve takes the cells within max(clearance x h = {by_h:.3g}, "
+        f"0.6 x width = {by_w:.3g}) of the skin there, and the cavity's "
+        f"boundary is the ring of vertices around them. The volume must be "
+        f"interior, with clearance to spare: move it about {reach - wall:.3g} "
+        f"further from the wall, or {lever}")
+
+
 def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                           clearance, size, assembly, verbose, mesher=None,
                           seams="gather", ligament=None, grading=0.35):
@@ -7805,10 +7831,8 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                         raise RuntimeError(
                             "a deleted vertex is on the cavity boundary")
                     if len(old_ring) and on_wall[old_ring].any():
-                        raise RuntimeError(
-                            "the ribbon's cavity reached the domain wall; "
-                            "the volume must be interior, with clearance "
-                            "to spare")
+                        raise _wall_refusal_2d(old_ring, X, on_wall, d_skin,
+                                               h_vertex, clearance, width)
                     carved.append((outer, kept_c, [], holes_k, None, []))
                 comps = []                  # handled
             for ring, comp in comps:
@@ -7867,10 +7891,8 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                 if chain_k is None:
                     if on_wall[np.asarray([v for v in ring
                                            if v < len(X)])].any():
-                        raise RuntimeError(
-                            "the ribbon's cavity reached the domain wall; "
-                            "the volume must be interior, with clearance "
-                            "to spare")
+                        raise _wall_refusal_2d(ring, X, on_wall, d_skin,
+                                               h_vertex, clearance, width)
                 else:
                     chain_ids = [len(X) + int(v) for v in chain_k]
                     chain_ends = (asm_pts[chain_k[0]], asm_pts[chain_k[-1]])
