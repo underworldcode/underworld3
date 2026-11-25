@@ -105,6 +105,8 @@ def test_adapt_then_fault_matches_the_default_partition(monkeypatch):
     _put_every_cell_on_rank_0(monkeypatch)
     mesh = faulted_2d(2)
     held = _cells(mesh.dm)
+    # the premise: the shell partition put every cell on rank 0
+    assert held[0] > 0 and not any(held[1:]), held
     _stokes, _info, slip = shear_fault_solve(mesh)
     assert reference > 0.1, reference
     assert abs(slip - reference) < 1e-6 * reference, (slip, reference, held)
