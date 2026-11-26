@@ -7,9 +7,13 @@ a fault with no facet at all, or with a chain that stopped short of the trace's 
 nothing. On an irregular 1/12 box, 8 of 40 smooth traces sampled 0.3 cells apart came back
 with no facet.
 
-The traces here are on the regular 1/12 box: six cells long, sampled 0.3 cells apart, from
-the measurement's generator. One comes back empty, one stops 0.6 cells short of its end, and
-one sampled a cell apart is whole and must still be added.
+Those shortfalls were at the START of the trace: the first tip and the next sample chose
+the same vertex, the later target kept it, and the tip went without. The tips are now pulled
+last, and the chain must end on the vertices they were put on (exact, by mesh point).
+
+The traces here are on the regular 1/12 box: six cells long, from the measurement's
+generator. Two sampled 0.3 cells apart came back empty and 0.6 cells short; both are now
+split whole. The refusals are checked on chains labelled by hand.
 """
 
 import numpy as np
@@ -41,25 +45,51 @@ def box():
                                              cellSize=H, regular=True)
 
 
-def test_a_cut_with_no_facet_is_refused(box):
-    # empty under the midpoint labelling rule; since the cut labels its edges across
-    # in-cell kinks (UNFILED 70) the chain is partial instead. Either way it is refused;
-    # the empty-label refusal itself is checked on a hand-labelled chain below
-    with pytest.raises(ValueError, match="labelled no facet|misses part of the trace") as err:
-        box.add_fault(("F", _trace(3, 0.3)))
-    assert "resample the trace" in str(err.value)
+def _plus_chain(m2):
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
+    dm = m2.dm
+    X = _coords(dm)
+    ends = _edge_vertices(dm)
+    eS, _ = dm.getDepthStratum(1)
+    b = [bb for bb in m2.boundaries if bb.name == "FPlus"][0]
+    mk = np.asarray(dm.getLabel("FPlus").getStratumIS(b.value).getIndices()) - eS
+    mk = mk[(mk >= 0) & (mk < len(ends))]
+    return X, ends[mk]
 
 
-def test_a_chain_that_stops_short_is_refused(box):
-    with pytest.raises(ValueError, match="misses part of the trace") as err:
-        box.add_fault(("F", _trace(4, 0.3)))
-    assert "resample the trace" in str(err.value)
+@pytest.mark.parametrize("k", [3, 4], ids=["was_empty", "was_short"])
+def test_a_trace_that_came_back_short_is_split_whole(box, k):
+    # measured: one piece each, 0.081 and 0 cells from the trace
+    Q = _trace(k, 0.3)
+    X, E = _plus_chain(box.add_fault(("F", Q)))
+    V = X[np.unique(E.ravel())]
+    for tip in (Q[0], Q[-1]):
+        assert np.linalg.norm(V - tip, axis=1).min() < 1e-12
+    dense = np.vstack([Q[:-1] + x * (Q[1:] - Q[:-1]) for x in np.linspace(0, 1, 11)])
+    d = np.full(len(dense), np.inf)
+    for a, c in zip(X[E[:, 0]], X[E[:, 1]]):
+        e = c - a
+        u = np.clip(((dense - a) @ e) / (e @ e), 0, 1)
+        d = np.minimum(d, np.linalg.norm(dense - (a + u[:, None] * e), axis=1))
+    assert d.max() < 0.25 * H
 
 
 def test_a_whole_cut_is_added(box):
     m2 = box.add_fault(("F", _trace(0, 1.0)))
     b = [bb for bb in m2.boundaries if bb.name == "F"][0]
     assert m2.dm.getLabel("F").getStratumSize(b.value) > 0
+
+
+def test_a_tip_keeps_its_vertex(box):
+    # sampled half a cell apart, the first tip and the next sample chose the same
+    # vertex, and the later target kept it: the fault was added half a cell short
+    # of its first tip (all 36 short faults of the 480-trace box grid were short
+    # at the start)
+    Q = _trace(4, 0.5)
+    X, E = _plus_chain(box.add_fault(("F", Q)))
+    V = X[np.unique(E.ravel())]
+    for tip in (Q[0], Q[-1]):
+        assert np.linalg.norm(V - tip, axis=1).min() < 1e-12
 
 
 def _label_edges_on_y(dm, name, y, x0, x1):
@@ -110,3 +140,17 @@ def test_the_check_on_chains_labelled_by_hand(box):
         lab.setValue(int(e), 7)
     with pytest.raises(ValueError, match="pieces"):
         _refuse_an_empty_or_partial_cut(dm, "Gap", 7, poly)
+
+    # a chain whose end is not a tip's vertex: the tips' label marks x = 0.25 and
+    # x = 2/3, the chain runs 0.25 to 0.75
+    from underworld3.utilities.fault_split import _TIP_LABEL
+    dm = box.dm.clone()
+    _label_edges_on_y(dm, "Ends", 0.5, 0.25, 0.75)
+    X = _coords(dm)
+    vS, _ = dm.getDepthStratum(0)
+    dm.createLabel(_TIP_LABEL)
+    for x in (0.25, 2 / 3):
+        v = int(np.argmin(np.linalg.norm(X - [x, 0.5], axis=1)))
+        dm.getLabel(_TIP_LABEL).setValue(v + vS, 1)
+    with pytest.raises(ValueError, match="does not end at the trace's tips"):
+        _refuse_an_empty_or_partial_cut(dm, "Ends", 7, poly)

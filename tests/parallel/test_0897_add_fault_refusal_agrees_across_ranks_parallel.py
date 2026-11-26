@@ -8,8 +8,8 @@ crosses a partition seam counts as one piece.
 
 What is asserted, at any rank count:
 
-* the two traces of tests/test_0897 that cut short are refused on every rank,
-  with one message, and the whole one is added on every rank;
+* the traces of tests/test_0897 are added on every rank, including the three
+  whose first tip once lost its vertex;
 * a chain labelled by hand along y = 0.5 across most of the distributed box is
   one piece and passes; the same chain with one edge left out is refused as two
   pieces on every rank.
@@ -62,14 +62,11 @@ def _same_everywhere(outcome):
     return every[0]
 
 
-@pytest.mark.parametrize("k", [3, 4], ids=["empty", "short"])
-def test_a_short_cut_is_refused_alike_on_every_rank(box, k):
-    out = _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(k, 0.3)))))
-    assert "misses part of the trace" in out or "labelled no facet" in out
-
-
-def test_a_whole_cut_is_added_on_every_rank(box):
-    assert _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(0, 1.0))))) == "passed"
+@pytest.mark.parametrize("k, ds", [(3, 0.3), (4, 0.3), (4, 0.5), (0, 1.0)],
+                         ids=["was_empty", "was_short", "tip_shared", "whole"])
+def test_a_cut_is_added_alike_on_every_rank(box, k, ds):
+    # the first three once lost a tip's vertex to the next sample (see test_0897)
+    assert _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(k, ds))))) == "passed"
 
 
 def _label_on_y(dm, name, y, spans):

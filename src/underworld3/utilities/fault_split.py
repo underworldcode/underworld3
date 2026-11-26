@@ -1614,9 +1614,10 @@ def _label_embedded_edges(dm, segments, values, exclude=None, verbose=False,
 
 # the largest distance from the trace to its chain, as a fraction of the local
 # cell size, that a cut may leave. No measured distribution has a gap to put it
-# in (on the 480-trace box grid sound faults reach 0.94 cells and wrong ones
-# start at 0, the pull's distortion mixing the two), so it stays at half a cell;
-# the piece count refuses the split chains a distance cannot see
+# in (on the 480-trace box grid, sound faults reach 0.52 cells and wrong ones
+# start at 0, the pull's distortion of the cells mixing the two), so it stays
+# at half a cell. The piece count and the tips' vertices are the exact checks;
+# this one is left with the corners
 _COVERAGE_FRACTION = 0.5
 
 # the cell size at a trace point: the median length of this many base-mesh edges
@@ -1679,8 +1680,7 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
     (``_COVERAGE_FRACTION``) of the base mesh's local edge length
     (:func:`_base_cell_size` on ``base_dm``, the mesh before the pull and the
     cut; ``dm`` when not given) of every point of the trace, ten points per
-    segment. Half a cell is not a gap in any measured distribution: a single
-    chain stopping up to half a cell short of a tip passes (see add_fault).
+    segment. For add_fault the chain must also end on the tips' vertices.
     ``domain``, a Mesh, restricts the test to the trace's points inside
     it, for a surface that runs past the walls (add_conforming_surface).
     COLLECTIVE: every count and distance is reduced, so every rank decides
@@ -1761,6 +1761,28 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
             raise ValueError(f"{caller}: the cut along {name!r} is in {pieces} pieces, "
                              f"not one chain: it misses part of the trace. "
                              f"{advice(float(np.nanmedian(h)))}")
+        # the chain must END on the vertices the tips were pulled onto: exact,
+        # by mesh point, with no tolerance (a tip that went without its vertex
+        # left the fault a sample spacing short)
+        if not on_slit and dm.hasLabel(_TIP_LABEL):
+            tip_label = dm.getLabel(_TIP_LABEL)
+            mine = {int(vnum[v]): tip_label.getValue(int(v) + vS) == 1
+                    for v in {int(x) for x in ends[marked].ravel()}}
+            degree = {}
+            for edges in comm.allgather(local):
+                for a, b in edges:
+                    degree[a] = degree.get(a, 0) + 1
+                    degree[b] = degree.get(b, 0) + 1
+            is_tip = {}
+            for flags in comm.allgather(mine):
+                for g, f in flags.items():
+                    is_tip[g] = is_tip.get(g, False) or f
+            stray = sorted(g for g, k in degree.items() if k == 1 and not is_tip.get(g, False))
+            if stray:
+                raise ValueError(f"{caller}: the cut along {name!r} does not end at the "
+                                 f"trace's tips: {len(stray)} end(s) of the chain are not "
+                                 f"the vertices the tips were put on. "
+                                 f"{advice(float(np.nanmedian(h)))}")
 
     d = np.full(len(dense), np.inf)
     for a, b in zip(X[ends[marked, 0]], X[ends[marked, 1]]):
@@ -1866,13 +1888,11 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
     Raises
     ------
     ValueError
-        When a cut labels no facet, is in more than one piece, or leaves a point
-        of the trace farther from its chain than half the local cell side (the
-        base mesh's, before the cut). A chain in one piece may still stop up to
-        half a cell short of a tip and be added: on a 1/12 box grid of 480
-        traces, 36 of the 252 faults added stopped short, by at most 0.50 cells,
-        and their slip was 5-10 % (median) off the same trace sampled a cell
-        apart. Sampling a trace about a cell apart leaves no shortfall.
+        When a cut labels no facet, is in more than one piece, does not end on
+        the vertices the tips were put on, or leaves a point of the trace
+        farther from its chain than half the local cell side (the base mesh's,
+        before the cut). A chain that cuts across a corner by less than half a
+        cell is added.
     """
     from enum import Enum
 
@@ -1965,8 +1985,13 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
             # interior kink is the same problem as a tip — a distinguished
             # point of the geometry that must coincide with a mesh vertex,
             # or the cut leaves the chain fragmented at the turn.
-            dm = pull_vertex_onto(dm, np.asarray(poly, dtype=float),
-                                  on_shared=on_shared)
+            # the tips are pulled LAST: two targets choosing one vertex leave
+            # it to the later, and a tip that lost it to the next sample left
+            # the fault short of its tip by one sample spacing
+            P = np.asarray(poly, dtype=float)
+            targets = P if len(P) <= 2 else np.vstack([P[1:-1], P[[0, -1]]])
+            dm = pull_vertex_onto(dm, targets, on_shared=on_shared)
+            _mark_tip_vertices(dm, P[[0, -1]])
             n_shared += line_cut_module.last_shared_targets["count"]
             dm, info = cut_along_lines(dm, [poly], label=name,
                                        label_value=values[name], **snap)
@@ -2072,6 +2097,26 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
 
 
 _HOST_CELL_LABEL = "UW_HostCell"
+
+
+_TIP_LABEL = "UW_FaultTip"
+
+
+def _mark_tip_vertices(dm, tips):
+    """Label the vertices the trace's tips were just pulled onto. The pull writes
+    a tip's coordinates into its vertex, so they are the stored value itself,
+    matched exactly; the cut carries the label to the same vertex."""
+    from underworld3.utilities.line_cut import _coords
+
+    if dm.hasLabel(_TIP_LABEL):
+        dm.removeLabel(_TIP_LABEL)
+    dm.createLabel(_TIP_LABEL)
+    label = dm.getLabel(_TIP_LABEL)
+    X = _coords(dm)
+    vS, _vE = dm.getDepthStratum(0)
+    for tip in np.asarray(tips, dtype=float):
+        for v in np.flatnonzero(np.all(X == tip, axis=1)):
+            label.setValue(int(v) + vS, 1)
 
 
 def _mark_host_cells(dm):
