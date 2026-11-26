@@ -49,11 +49,12 @@ def box():
 
 
 def _outcome(fn):
+    # any exception, so every rank still reaches the gather below
     try:
         fn()
         return "passed"
-    except ValueError as e:
-        return str(e)
+    except Exception as e:      # noqa: BLE001 - compared across the ranks
+        return f"{type(e).__name__}: {e}"
 
 
 def _same_everywhere(outcome):
@@ -62,11 +63,30 @@ def _same_everywhere(outcome):
     return every[0]
 
 
+# the add-on partition gathers a fault's neighbourhood onto one rank; without it,
+# and cut across the seams, the chain is distributed
+LAYOUTS = {"addon": {}, "distributed": {"partition": False, "across_seams": True}}
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
 @pytest.mark.parametrize("k, ds", [(3, 0.3), (4, 0.3), (4, 0.5), (0, 1.0)],
                          ids=["was_empty", "was_short", "tip_shared", "whole"])
-def test_a_cut_is_added_alike_on_every_rank(box, k, ds):
+def test_a_cut_is_added_alike_on_every_rank(box, k, ds, layout):
     # the first three once lost a tip's vertex to the next sample (see test_0897)
-    assert _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(k, ds))))) == "passed"
+    out = _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(k, ds)), **LAYOUTS[layout])))
+    assert out == "passed"
+
+
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_a_kink_is_added_alike_on_every_rank(box, layout):
+    # its turn once lost its vertex to the next sample (see test_0897)
+    import importlib.util
+    import pathlib
+    path = pathlib.Path(__file__).parents[1] / "test_0897_add_fault_refuses_an_empty_or_partial_cut.py"
+    spec = importlib.util.spec_from_file_location("t0897", path)
+    t0897 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(t0897)
+    assert _same_everywhere(_outcome(lambda: box.add_fault(("F", t0897.KINK120), **LAYOUTS[layout]))) == "passed"
 
 
 def _label_on_y(dm, name, y, spans):
@@ -96,3 +116,24 @@ def test_a_chain_across_the_seams_is_one_piece(box):
     _label_on_y(dm, "Gap", 0.5, [(1 / 12, 6 / 12), (7 / 12, 11 / 12)])
     out = _same_everywhere(_outcome(lambda: _refuse_an_empty_or_partial_cut(dm, "Gap", 7, poly)))
     assert "is in 2 pieces" in out
+
+
+def test_a_stray_end_on_a_seam_is_refused(box):
+    # a chain across the distributed box whose far end is not a tip's vertex: an
+    # edge on a seam is held by two ranks, and counted twice its ends looked
+    # interior, so the stray end was accepted on most layouts (Linux workstation
+    # review). The edges are counted once now.
+    from underworld3.utilities.fault_split import _TIP_LABEL, _refuse_an_empty_or_partial_cut
+    from underworld3.utilities.line_cut import _coords
+    poly = np.array([[1 / 12, 0.5], [11 / 12, 0.5]])
+    dm = box.dm.clone()
+    _label_on_y(dm, "Stray", 0.5, [(1 / 12, 11 / 12)])
+    X = _coords(dm)
+    vS, _ = dm.getDepthStratum(0)
+    dm.createLabel(_TIP_LABEL)
+    for x in (1 / 12, 6 / 12):          # the far tip is NOT at the chain's end
+        hit = np.flatnonzero(np.all(np.abs(X - [x, 0.5]) < 1e-9, axis=1))
+        for v in hit:
+            dm.getLabel(_TIP_LABEL).setValue(int(v) + vS, 1)
+    out = _same_everywhere(_outcome(lambda: _refuse_an_empty_or_partial_cut(dm, "Stray", 7, poly)))
+    assert "does not end at the trace's tips" in out
