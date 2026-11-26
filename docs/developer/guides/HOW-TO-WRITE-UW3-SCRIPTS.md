@@ -1055,7 +1055,7 @@ poisson.f = 2.0  # ERROR: Units required when reference quantities set
 
 # ✅ CORRECT - Consistent approach
 model.set_reference_quantities(domain_depth=uw.quantity(1000, "km"))
-poisson.f = uw.quantity(2.0, "kelvin")
+poisson.f = uw.quantity(2.0, "K/s")  # a heating rate, for a diffusivity in m**2/s
 ```
 
 ### ❌ Missing Reference Quantities for [M] Dimension

@@ -88,14 +88,34 @@ def test_a_source_quantity_is_recorded_by_its_own_dimension(units_model, kind):
     assert float(sympy.Matrix(s.f)[0]) == pytest.approx(2.0 * scale, rel=1e-9)
 
 
-@pytest.mark.parametrize("kind", _KINDS)
+@pytest.mark.parametrize("kind", [k for k in _KINDS if k != "Poisson"])
 def test_a_dimensionless_source_is_its_number(units_model, kind):
     """A ratio of two raw quantities is a dimensionless pint quantity; it was
-    refused (SympifyError), or scaled by the field's scale (Poisson, 0.00133)."""
+    refused (SympifyError)."""
     s, _units, _scale = _make(kind, _box(), f"T_d{kind}")
     s.f = 2.0 * uw.units.dimensionless
     assert float(sympy.Matrix(s.f)[0]) == 2.0
     s.f = (4.0 * uw.units.m) / (2.0 * uw.units.m)
+    assert float(sympy.Matrix(s.f)[0]) == 2.0
+
+
+def test_poisson_takes_a_dimensionless_source_as_a_plain_number(units_model):
+    """Poisson refuses a nonzero plain number in a model with reference quantities;
+    a dimensionless quantity is that number, and is refused alike (it was scaled
+    by the field's scale, 0.00133). Zero is taken; without references it is taken."""
+    s, _units, _scale = _make("Poisson", _box(), "T_dP")
+    for value in (2.0 * uw.units.dimensionless, uw.quantity(2000.0, "dimensionless")):
+        with pytest.raises(ValueError, match="requires units"):
+            s.f = value
+    s.f = 0.0 * uw.units.dimensionless
+    assert float(sympy.Matrix(s.f)[0]) == 0.0
+
+
+def test_poisson_takes_a_dimensionless_source_without_references():
+    mesh = _box()
+    T = uw.discretisation.MeshVariable("T_dn", mesh, 1, degree=1)
+    s = uw.systems.Poisson(mesh, u_Field=T)
+    s.f = 2.0 * uw.units.dimensionless
     assert float(sympy.Matrix(s.f)[0]) == 2.0
 
 
@@ -150,3 +170,27 @@ def test_a_heating_rate_gives_the_same_field_in_any_time_unit(units_model):
     per_myr = _solve_poisson(uw.quantity(2.0e-12 * 1.0e6 * _YEAR, "K/Myr"))
     assert np.abs(per_second).max() > 0
     assert np.allclose(per_myr, per_second, rtol=1e-10, atol=0)
+
+
+def test_a_heating_rate_on_a_celsius_field_is_taken(units_model):
+    """The units read from a degC field's gradient carry no length, so the expected
+    dimension is not known there and is not compared: a correct K/s or
+    delta_degC/s source was refused (and m/s taken)."""
+    mesh = _box()
+    T = uw.discretisation.MeshVariable("T_c", mesh, 1, degree=1, units="degC")
+    s = _diffusive(uw.systems.Poisson(mesh, u_Field=T))
+    for rate in (uw.quantity(2.0, "K/s"), uw.quantity(2.0, "delta_degC/s")):
+        s.f = rate
+        assert float(sympy.Matrix(s.f)[0]) == pytest.approx(2.0 * _T0 / _THETA0, rel=1e-9)
+
+
+def test_darcys_source_is_taken_with_a_model_set(units_model):
+    """Darcy's flux units, read from a permeability in m**2, do not agree with its
+    declared ones, so its source is not compared: the 1/s head source was refused."""
+    mesh = _box()
+    h = uw.discretisation.MeshVariable("h_dm", mesh, 1, degree=1, units="m")
+    s = uw.systems.SteadyStateDarcy(mesh, h_Field=h)
+    s.constitutive_model = uw.constitutive_models.DarcyFlowModel
+    s.constitutive_model.Parameters.permeability = uw.quantity(1e-12, "m**2")
+    s.f = uw.quantity(2.0, "1/s")
+    assert float(sympy.Matrix(s.f)[0]) == pytest.approx(2.0 * _T0, rel=1e-9)
