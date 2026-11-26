@@ -19,6 +19,7 @@ What is asserted, at any rank count:
 """
 import numpy as np
 import pytest
+from mpi4py import MPI
 
 import underworld3 as uw
 
@@ -68,25 +69,59 @@ def _same_everywhere(outcome):
 LAYOUTS = {"addon": {}, "distributed": {"partition": False, "across_seams": True}}
 
 
+# distributed, a chain that runs ALONG a seam is refused by the split across the
+# seams (it needs the seam transversal to the fault); the ranks must still agree
+SEAM_ALONG = "a fault facet lies ON the partition seam"
+
+
+def _added_or_along_a_seam(out, layout):
+    assert out == "passed" or (layout == "distributed" and SEAM_ALONG in out), out
+
+
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
 @pytest.mark.parametrize("k, ds", [(3, 0.3), (4, 0.3), (4, 0.5), (0, 1.0)],
                          ids=["was_empty", "was_short", "tip_shared", "whole"])
 def test_a_cut_is_added_alike_on_every_rank(box, k, ds, layout):
     # the first three once lost a tip's vertex to the next sample (see test_0897)
     out = _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(k, ds)), **LAYOUTS[layout])))
-    assert out == "passed"
+    _added_or_along_a_seam(out, layout)
 
 
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
-def test_a_kink_is_added_alike_on_every_rank(box, layout):
-    # its turn once lost its vertex to the next sample (see test_0897)
+def test_a_kink_keeps_its_turn_on_every_rank(box, layout):
+    # its turn once lost its vertex to the next sample (see test_0897): the turn
+    # must be a vertex of the chain, wherever the chain's vertices are held
     import importlib.util
     import pathlib
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
     path = pathlib.Path(__file__).parents[1] / "test_0897_add_fault_refuses_an_empty_or_partial_cut.py"
     spec = importlib.util.spec_from_file_location("t0897", path)
     t0897 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(t0897)
-    assert _same_everywhere(_outcome(lambda: box.add_fault(("F", t0897.KINK120), **LAYOUTS[layout]))) == "passed"
+    Q = t0897.KINK120
+    held = {}
+
+    def add():
+        held["mesh"] = box.add_fault(("F", Q), **LAYOUTS[layout])
+
+    out = _same_everywhere(_outcome(add))
+    _added_or_along_a_seam(out, layout)
+    if out != "passed":
+        return
+    m2 = held["mesh"]
+    dm = m2.dm
+    X = _coords(dm)
+    ends = _edge_vertices(dm)
+    eS, _ = dm.getDepthStratum(1)
+    b = [bb for bb in m2.boundaries if bb.name == "FPlus"][0]
+    lab = dm.getLabel("FPlus")
+    mine = 0
+    if lab is not None and lab.getStratumSize(b.value):
+        mk = np.asarray(lab.getStratumIS(b.value).getIndices()) - eS
+        mk = mk[(mk >= 0) & (mk < len(ends))]
+        V = X[np.unique(ends[mk].ravel())]
+        mine = int(len(V) and np.linalg.norm(V - Q[5], axis=1).min() < 1e-12)
+    assert uw.mpi.comm.allreduce(mine, op=MPI.MAX) == 1
 
 
 def _label_on_y(dm, name, y, spans):
@@ -118,22 +153,46 @@ def test_a_chain_across_the_seams_is_one_piece(box):
     assert "is in 2 pieces" in out
 
 
+def _a_seam_edge_on_a_row(dm):
+    """A row y = k/12 and an edge of it held by two ranks (a ghost on one of
+    them), from the actual partition; the same answer on every rank."""
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
+    if uw.mpi.size == 1:
+        return None
+    X = _coords(dm)
+    ends = _edge_vertices(dm)
+    eS, eE = dm.getDepthStratum(1)
+    _nroots, leaves, _remote = dm.getPointSF().getGraph()
+    ghost = {int(p) - eS for p in (leaves if leaves is not None else []) if eS <= int(p) < eE}
+    mine = []
+    for e in sorted(ghost):
+        a, c = X[ends[e, 0]], X[ends[e, 1]]
+        if abs(a[1] - c[1]) < 1e-9 and 2 / 12 - 1e-9 < a[1] < 10 / 12 + 1e-9:
+            lo, hi = sorted((float(a[0]), float(c[0])))
+            if lo > 3 / 12 - 1e-9 and hi < 11 / 12 + 1e-9:
+                mine.append((float(a[1]), lo, hi))
+    every = sorted({t for found in uw.mpi.comm.allgather(mine) for t in found})
+    return every[0] if every else None
+
+
 def test_a_stray_end_on_a_seam_is_refused(box):
-    # a chain across the distributed box whose far end is not a tip's vertex: an
-    # edge on a seam is held by two ranks, and counted twice its ends looked
-    # interior, so the stray end was accepted on most layouts (Linux workstation
-    # review). The edges are counted once now.
+    # a chain whose far end is not a tip's vertex, ending on an edge the
+    # partition gives to two ranks: counted twice, that edge's ends looked
+    # interior and the stray end was accepted (0006, Linux workstation review)
     from underworld3.utilities.fault_split import _TIP_LABEL, _refuse_an_empty_or_partial_cut
     from underworld3.utilities.line_cut import _coords
-    poly = np.array([[1 / 12, 0.5], [11 / 12, 0.5]])
+    found = _a_seam_edge_on_a_row(box.dm)
+    if found is None:
+        pytest.skip("no row edge lies on a seam in this partition")
+    y, _lo, hi = found
+    poly = np.array([[1 / 12, y], [hi, y]])
     dm = box.dm.clone()
-    _label_on_y(dm, "Stray", 0.5, [(1 / 12, 11 / 12)])
+    _label_on_y(dm, "Stray", y, [(1 / 12, hi)])
     X = _coords(dm)
     vS, _ = dm.getDepthStratum(0)
     dm.createLabel(_TIP_LABEL)
-    for x in (1 / 12, 6 / 12):          # the far tip is NOT at the chain's end
-        hit = np.flatnonzero(np.all(np.abs(X - [x, 0.5]) < 1e-9, axis=1))
-        for v in hit:
+    for x in (1 / 12, 2 / 12):          # the far end (on the seam edge) is NOT a tip
+        for v in np.flatnonzero(np.all(np.abs(X - [x, y]) < 1e-9, axis=1)):
             dm.getLabel(_TIP_LABEL).setValue(int(v) + vS, 1)
     out = _same_everywhere(_outcome(lambda: _refuse_an_empty_or_partial_cut(dm, "Stray", 7, poly)))
     assert "does not end at the trace's tips" in out

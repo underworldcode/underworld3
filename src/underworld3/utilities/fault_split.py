@@ -1756,11 +1756,15 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
         pieces = len({root(v) for v in parent})
 
         def marked_vertices(label_name):
-            if not dm.hasLabel(label_name):
+            # whether the label exists is decided over the ranks first: a rank
+            # without it must still join the gather
+            if not comm.allreduce(int(dm.hasLabel(label_name)), op=MPI.MAX):
                 return None
-            lab = dm.getLabel(label_name)
-            mine = ([int(vnum[int(v) - vS]) for v in lab.getStratumIS(1).getIndices()]
-                    if lab.getStratumSize(1) else [])
+            mine = []
+            if dm.hasLabel(label_name):
+                lab = dm.getLabel(label_name)
+                if lab.getStratumSize(1):
+                    mine = [int(vnum[int(v) - vS]) for v in lab.getStratumIS(1).getIndices()]
             return {g for ids in comm.allgather(mine) for g in ids}
 
         problems = []
@@ -1796,6 +1800,25 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
                 for lname in slit_labels)
             on_slit = bool(comm.allreduce(int(on_slit), op=MPI.MAX))
             if not on_slit:
+                # the sides of a fault this mesh does not record as split (a
+                # mesh read back from a file): both side labels present and
+                # touching the chain, so the advice is about the crossing
+                stems = sorted({lname[:-4] for lname in
+                                (dm.getLabelName(i) for i in range(dm.getNumLabels()))
+                                if lname.endswith("Plus")
+                                and dm.hasLabel(lname[:-4] + "Minus")} - set(split_faults or ()))
+                touched = [stem for stem in stems if any(
+                    dm.getLabelValue(stem + side, int(p)) >= 0
+                    for side in ("Plus", "Minus")
+                    for v in chain_vertices
+                    for p in dm.getTransitiveClosure(int(v) + vS, useCone=False)[0])]
+                touched = sorted({t for names in comm.allgather(touched) for t in names})
+                if touched:
+                    raise ValueError(f"{caller}: the cut along {name!r} {problems[0]}: it "
+                                     f"crosses or touches the sides of an existing fault "
+                                     f"({', '.join(map(repr, touched))}). A fault cannot cross "
+                                     f"or end on another; use the offset form "
+                                     f"(uw.meshing.prepare_fault_network).")
                 raise ValueError(f"{caller}: the cut along {name!r} {problems[0]}. "
                                  f"{advice(float(np.nanmedian(h)))}")
             pending = (f"{caller}: the cut along {name!r} meets an already-split "
