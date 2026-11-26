@@ -191,7 +191,7 @@ mesh = uw.meshing.StructuredQuadBox(...)
 T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="kelvin")
 
 poisson = uw.systems.Poisson(mesh, u_Field=T)
-poisson.f = uw.quantity(2.0, "K")  # ✓ Units required
+poisson.f = uw.quantity(2.0, "K/s")  # ✓ Units required: a heating rate
 poisson.f = 2.0  # ✗ ERROR - plain number not allowed
 
 # Mode 2: Plain Numbers Everywhere
