@@ -2067,6 +2067,13 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                         f"add_basal_traction on '{boundary}' component {index}: the plain "
                         f"number {c} in a model with reference quantities is ambiguous. "
                         f"Give it units, e.g. uw.quantity({c}, \"MPa\").")
+        if len(entries) != dim:
+            # sympy's reshape would refuse it with an error that names neither
+            # the call nor the count
+            raise ValueError(
+                f"add_basal_traction on '{boundary}': {len(entries)} entr"
+                f"{'y' if len(entries) == 1 else 'ies'} for a traction on a {dim}-D "
+                f"mesh. Give one entry per component, {dim} in all.")
         row = _nondimensional_row(entries, dim)
         if all(given_with_units(c) for c in entries):
             with _fus._internal_resampling():

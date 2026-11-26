@@ -5577,11 +5577,15 @@ class SolverBaseClass(uw_object):
                     field_dim = uw.units(str(field_units)).dimensionality
                     if si.dimensionality != field_dim:
                         where = (f" component {index}" if n_values > 1 else "")
+                        # the field's dimension after its units, unless they read
+                        # alike ("dimensionless, dimensionless")
+                        field_is = (f"{field_units}" if str(field_dim) == str(field_units)
+                                    else f"{field_units}, {field_dim}")
                         raise ValueError(
                             f"essential (Dirichlet) condition on '{label}'{where}: the "
                             f"value {q} has the dimension {si.dimensionality}, and the "
-                            f"field '{getattr(field, 'name', field)}' is in {field_units}, "
-                            f"{field_dim}. Give the value in the field's units.")
+                            f"field '{getattr(field, 'name', field)}' is in {field_is}. "
+                            f"Give the value in the field's units.")
             if not units_model or not uw.is_nondimensional_scaling_active():
                 # without reference quantities, or with the model's scaling
                 # switched off (uw.use_nondimensional_scaling(False)), fields run
@@ -5753,7 +5757,9 @@ class SolverBaseClass(uw_object):
                 where = f" component {index}" if len(entries) > 1 else ""
                 if isinstance(val, np.ndarray) and val.ndim == 0:
                     val = val.item()        # a 0-d array is its number
-                if isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real:
+                if ((isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real)
+                        or (isinstance(val, (float, np.floating)) and val != val)):
+                    # a complex value, zoo, or nan (sympy's or a float's)
                     raise ValueError(f"{kind} condition on '{label}'{where}: the value "
                                      f"{val} is not a real number.")
                 # A symbolic value (a field, a coordinate, an expression) is checked

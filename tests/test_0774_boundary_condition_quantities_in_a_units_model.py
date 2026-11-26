@@ -314,7 +314,20 @@ def test_a_basal_traction_takes_a_matrix_and_sympy_zeros(units_model, make):
     st = _stokes()
     x, _y = st.mesh.X
     tau = uw.expression(r"\tau_b", uw.quantity(1, "MPa"), "a traction")
-    st.add_basal_traction(make(x, tau), "Bottom")
+    given = make(x, tau)
+    st.add_basal_traction(given, "Bottom")
+    recorded = list(st.natural_bcs[-1].fn_f)
+    assert len(recorded) == 2
+    for value, entry in zip(recorded, list(given)):
+        # the natural condition records minus the traction
+        assert sympy.simplify(value + sympy.sympify(entry)) == 0
+
+
+def test_a_basal_traction_of_the_wrong_length_is_refused_with_a_message(units_model):
+    st = _stokes()
+    for wrong in ([uw.quantity(1, "MPa")], sympy.Matrix([0, 0, 0])):
+        with pytest.raises(ValueError, match="one entry per component"):
+            st.add_basal_traction(wrong, "Bottom")
 
 
 def test_a_basal_traction_checks_each_entry_of_a_matrix(units_model):
@@ -348,3 +361,26 @@ def test_more_values_than_components_are_refused(units_model, units_on):
     st = _stokes(fields_without_units=not units_on)
     with pytest.raises(ValueError, match="3 values .* 2 components"):
         st.add_dirichlet_bc((0.0, 0.0, 0.0), "Left")
+
+
+@pytest.mark.parametrize("value", [sympy.I, sympy.zoo, sympy.nan, float("nan")],
+                         ids=["I", "zoo", "sympy-nan", "float-nan"])
+def test_a_value_that_is_not_real_is_refused_on_a_dimensionless_field(units_model, value):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    phi = uw.discretisation.MeshVariable("phi_nr", mesh, 1, degree=1, units="dimensionless")
+    poisson = uw.systems.Poisson(mesh, u_Field=phi)
+    poisson.add_dirichlet_bc(0.5, "Left")
+    with pytest.raises(ValueError, match="not a real number"):
+        poisson.add_dirichlet_bc(value, "Left")
+
+
+def test_a_coordinate_profile_is_refused_on_a_dimensionless_field(units_model):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    x, y = mesh.X
+    phi = uw.discretisation.MeshVariable("phi_cp", mesh, 1, degree=1, units="dimensionless")
+    poisson = uw.systems.Poisson(mesh, u_Field=phi)
+    for value in (x, 1 - y):
+        with pytest.raises(ValueError, match="field's units"):
+            poisson.add_dirichlet_bc(value, "Left")
