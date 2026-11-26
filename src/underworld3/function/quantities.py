@@ -335,6 +335,9 @@ class UWQuantity:
 
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
+                offset = self._offset_sum(other, +1)
+                if offset is not None:
+                    return offset
                 result = self._pint_qty + other._pint_qty
                 return UWQuantity(result.magnitude, result.units)
             else:
@@ -383,6 +386,9 @@ class UWQuantity:
 
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
+                offset = self._offset_sum(other, -1)
+                if offset is not None:
+                    return offset
                 result = self._pint_qty - other._pint_qty
                 return UWQuantity(result.magnitude, result.units)
             else:
@@ -449,6 +455,47 @@ class UWQuantity:
             return UWQuantity(result.magnitude, result.units)
         else:
             return UWQuantity(other - self._value)
+
+    def _marked_point(self, unit):
+        """``self`` marked as a point on the offset scale ``unit`` (degC, degF)."""
+        self._offset_unit = unit
+        return self
+
+    @staticmethod
+    def _is_temperature_difference_unit(q):
+        return q is not None and str(q.units).startswith("delta_")
+
+    def _offset_sum(self, other, sign):
+        """``self + sign*other`` for two quantities with units, when either is a
+        point on an offset scale (UNFILED 74). As pint: two points do not add; a
+        point and a difference give a point, still marked; a point less a point
+        is a difference; a difference less a point is refused."""
+        mine = getattr(self, "_offset_unit", None)
+        theirs = getattr(other, "_offset_unit", None)
+        if mine is None and theirs is None:
+            return None
+        if mine is not None and theirs is not None:
+            if sign > 0:
+                raise ValueError(
+                    f"addition of two temperatures in an offset unit "
+                    f"({self._pint_qty.to(mine).magnitude:g} {mine} + "
+                    f"{other._pint_qty.to(theirs).magnitude:g} {theirs}): a point on an "
+                    f"offset scale does not add to another. Add a temperature difference, "
+                    f"uw.quantity(..., \"delta_{mine}\"), or convert both to kelvin, q.to(\"K\").")
+            result = self._pint_qty - other._pint_qty
+            return UWQuantity(result.magnitude, result.units)        # a difference
+        if mine is not None:
+            result = self._pint_qty + sign * other._pint_qty
+            return UWQuantity(result.magnitude, result.units)._marked_point(mine)
+        # other is the point
+        if sign < 0 and self._is_temperature_difference_unit(self._pint_qty):
+            raise ValueError(
+                f"a temperature difference less a temperature in an offset unit "
+                f"({self._pint_qty:g} - {other._pint_qty.to(theirs).magnitude:g} {theirs}) "
+                f"has no meaning on that scale.")
+        result = self._pint_qty + sign * other._pint_qty
+        out = UWQuantity(result.magnitude, result.units)
+        return out._marked_point(theirs) if sign > 0 else out
 
     def _refuse_scaling_an_offset_temperature(self, operation):
         """A temperature given in an offset unit (degC, degF) is a point on that
@@ -724,6 +771,11 @@ class UWQuantity:
 
     def __neg__(self) -> 'UWQuantity':
         """Negation."""
+        unit = getattr(self, "_offset_unit", None)
+        if unit is not None:
+            # As pint: -(20 degC) is the point -20 degC on the same scale, not
+            # -293.15 K (UNFILED 74)
+            return UWQuantity(-self._pint_qty.to(unit).magnitude, unit)
         if self._pint_qty is not None:
             result = -self._pint_qty
             return UWQuantity(result.magnitude, result.units)
