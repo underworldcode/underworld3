@@ -1917,6 +1917,15 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
         farther from its chain than half the local cell side (the base mesh's,
         before the cut). A chain that cuts across a corner by less than half a
         cell is added.
+
+    Notes
+    -----
+    A turn of the trace is a vertex of the fault, and the fault's constraint
+    holds the two sides together along ONE normal there. At a sharp turn that
+    normal cannot match both arms, and the apex can open against them: at a
+    150-degree hairpin the slip reported at the apex vertex was 1.6 times the
+    refined fault's largest slip, while a cell away the two agreed. Read a
+    fault's slip more than about a cell from its sharp turns.
     """
     from enum import Enum
 
