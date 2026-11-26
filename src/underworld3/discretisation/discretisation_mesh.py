@@ -10330,7 +10330,7 @@ class Mesh(Stateful, uw_object):
         for line in lines:
             _refuse_an_empty_or_partial_cut(cut_dm, name, value, line,
                                             caller="add_conforming_surface",
-                                            domain=self)
+                                            domain=self, base_dm=dm)
         earlier = (None if tracked is None
                    else _carried_fault_records(cut_dm, tracked, [name]))
         if verbose:
