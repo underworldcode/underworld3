@@ -754,9 +754,11 @@ def _set_coordinates(dm, indices, values):
 
 # An edge between two points of a line is the line's when its chord is at least
 # this fraction of the line's length between them. A chord across one kink of
-# turn theta keeps cos(theta / 2) of the arc at worst, so 0.5 admits a kink of
-# up to 120 degrees inside a cell; a hairpin, or two stretches of the line that
-# pass close to each other, give a short chord over a long arc and are refused.
+# turn theta keeps cos(theta / 2) of the arc when the kink is midway between its
+# ends, so 0.5 admits a kink of up to 120 degrees there and less when it sits
+# nearer one end (a 110-degree kink off-centre is refused); a hairpin, or two
+# stretches of the line that pass close to each other, give a short chord over a
+# long arc and are refused.
 _CHORD_TO_ARC = 0.5
 
 
@@ -874,22 +876,25 @@ _DEGENERATE_AREA_FRACTION = 1.0e-9
 
 
 def _refuse_degenerate_cells(dm, areas, lines):
-    """Raise on every rank when the cut leaves a degenerate cell, naming the worst
+    """Raise on every rank when the cut leaves a flat cell, naming the worst
     cell and the turn of the trace nearest it. COLLECTIVE."""
+    from underworld3.utilities._plex_topology import closure_points
+
     X = _coords(dm)
-    vS, vE = dm.getDepthStratum(0)
+    vS, _vE = dm.getDepthStratum(0)
     cS, cE = dm.getHeightStratum(0)
     worst = (np.inf, np.inf, *([np.inf] * X.shape[1]))
     n_bad = 0
-    for c in range(cS, cE):
-        v = [int(p) - vS for p in dm.getTransitiveClosure(c)[0] if vS <= p < vE]
-        P = X[v]
-        longest = max(np.linalg.norm(P[i] - P[j]) for i, j in ((0, 1), (1, 2), (2, 0)))
-        ratio = abs(float(areas[c - cS])) / (longest * longest) if longest > 0 else 0.0
-        if ratio < _DEGENERATE_AREA_FRACTION:
-            n_bad += 1
-            if ratio < worst[0]:
-                worst = (ratio, float(longest), *P.mean(axis=0))
+    if cE > cS:
+        cv = (np.asarray(closure_points(dm, np.arange(cS, cE), 0)) - vS).reshape(cE - cS, -1)
+        P = X[cv]                                            # (n, 3, cdim)
+        longest = np.max(np.linalg.norm(P - np.roll(P, 1, axis=1), axis=2), axis=1)
+        ratio = np.abs(np.asarray(areas, dtype=float)) / np.maximum(longest * longest, 1e-300)
+        bad = np.flatnonzero(ratio < _DEGENERATE_AREA_FRACTION)
+        n_bad = int(bad.size)
+        if n_bad:
+            k = int(bad[np.argmin(ratio[bad])])
+            worst = (float(ratio[k]), float(longest[k]), *P[k].mean(axis=0))
     n_bad = uw.mpi.comm.allreduce(n_bad, op=MPI.SUM)
     if not n_bad:
         return
@@ -918,8 +923,9 @@ def _refuse_degenerate_cells(dm, areas, lines):
         f"the cut leaves {n_bad} flat cell(s) (area below "
         f"{_DEGENERATE_AREA_FRACTION:g} of the cell's longest edge squared), the "
         f"worst at {fmt(where)}, beside the trace's sample at {fmt(near_p)}"
-        f"{turn_text}. Give a sharp turn a vertex of its own (sample the trace at "
-        f"it), reduce its angle, or resample the trace near it about a cell apart.")
+        f"{turn_text}. A sharp turn needs a mesh vertex of its own, and so do the "
+        f"samples just beside it (add_fault puts one on each sample it pulls); "
+        f"reduce the turn's angle, or resample the trace near it about a cell apart.")
 
 
 def min_angles(dm):

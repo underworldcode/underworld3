@@ -95,3 +95,18 @@ def test_the_check_on_chains_labelled_by_hand(box):
     dm = box.dm.clone()
     assert _label_edges_on_y(dm, "Whole", 0.5, 0.25, 0.75) > 0
     _refuse_an_empty_or_partial_cut(dm, "Whole", 7, poly)
+    # two pieces with a one-edge gap: every point of the trace is within half an
+    # edge of the chain, so only the count of pieces sees the gap
+    dm = box.dm.clone()
+    _label_edges_on_y(dm, "Gap", 0.5, 0.25, 0.5)
+    lab = dm.getLabel("Gap")
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
+    X = _coords(dm)
+    eS, _ = dm.getDepthStratum(1)
+    ends = _edge_vertices(dm)
+    for e in np.flatnonzero((np.abs(X[ends[:, 0], 1] - 0.5) < 1e-9) & (np.abs(X[ends[:, 1], 1] - 0.5) < 1e-9)
+                            & (np.minimum(X[ends[:, 0], 0], X[ends[:, 1], 0]) >= 7 / 12 - 1e-9)
+                            & (np.maximum(X[ends[:, 0], 0], X[ends[:, 1], 0]) <= 0.75 + 1e-9)) + eS:
+        lab.setValue(int(e), 7)
+    with pytest.raises(ValueError, match="pieces"):
+        _refuse_an_empty_or_partial_cut(dm, "Gap", 7, poly)
