@@ -21,6 +21,11 @@ def test_a_view_as_ndarray_is_plain():
     assert type(a.view(type=np.ndarray)) is np.ndarray
     assert isinstance(a.view(), UnitAwareArray) and str(a.view().units) == "kelvin"
     assert a.view(np.float64).dtype == np.float64        # a dtype is still a dtype
+    ints = UnitAwareArray(np.array([1, 2, 3]), units="meter")
+    plain = ints.view(np.ndarray)
+    assert type(plain) is np.ndarray and plain.dtype == ints.dtype
+    assert np.array_equal(plain, [1, 2, 3])               # not reinterpreted
+    assert np.allclose(np.asarray(ints.to("mm")), [1000, 2000, 3000])
 
 
 def test_kelvin_converts_to_celsius():

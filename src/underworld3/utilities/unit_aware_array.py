@@ -1299,17 +1299,15 @@ class UnitAwareArray(NDArray_With_Callback):
         array and was refused: ``T.array`` on a degC field raised with scaling
         on (UNFILED 97)."""
         import builtins
+        view_array = super().view(dtype, type)
         if (type is None and builtins.isinstance(dtype, builtins.type)
-                and issubclass(dtype, np.ndarray)):
-            dtype, type = None, dtype            # a.view(np.ndarray): a type, as numpy reads it
-        if dtype is None and type is None:
-            view_array = super().view()
-        elif dtype is None:
-            view_array = super().view(type=type)
-        elif type is None:
-            view_array = super().view(dtype)
-        else:
-            view_array = super().view(dtype, type)
+                and issubclass(dtype, np.ndarray) and dtype is not UnitAwareArray):
+            # a.view(np.ndarray): numpy reads a type in the dtype place as the
+            # type of the view; it is plain, and is not wrapped back. (Passing
+            # it on as type= with dtype=None reinterprets the data as float64.)
+            # The parent class wraps it again (its callback array), so the plain
+            # view is taken here, without a copy.
+            return np.asarray(view_array) if dtype is np.ndarray else view_array
 
         if type is None or type is UnitAwareArray:
             if isinstance(view_array, UnitAwareArray):
