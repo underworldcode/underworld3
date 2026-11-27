@@ -971,7 +971,9 @@ def _source_term_in_model_units(value, solver=None):
                 f"model's parameters). Give the source in units of that dimension, "
                 f"or check the parameters' units if the flux's are not what you meant.")
         if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
-            return float(qty.to_base_units().magnitude)
+            # SI: the units system's one reduction for a model whose numbers are SI
+            from underworld3.units import _si_base_magnitude
+            return float(_si_base_magnitude(value))
         nd = uw.non_dimensionalise(value)
         return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
     return value

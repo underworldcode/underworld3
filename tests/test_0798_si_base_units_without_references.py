@@ -66,7 +66,7 @@ def _stokes(eta=1.0, bodyforce=(0.0, -1.0), lid=0.0):
     return np.array(s.Unknowns.u.data)
 
 
-def _darcy(k=1e-5):
+def _darcy(k=1e-5, f=1e-6):
     mesh = _box()
     h = uw.discretisation.MeshVariable("h", mesh, 1, degree=1)
     v = uw.discretisation.MeshVariable("v", mesh, 2, degree=1)
@@ -74,7 +74,7 @@ def _darcy(k=1e-5):
     s.constitutive_model = uw.constitutive_models.DarcyFlowModel
     s.constitutive_model.Parameters.permeability = k
     s.constitutive_model.Parameters.s = sympy.Matrix([0, 0]).T
-    s.f = 1e-6
+    s.f = f
     s.add_dirichlet_bc(0.0, "Left")
     s.add_dirichlet_bc(0.0, "Right")
     s.solve()
@@ -113,6 +113,10 @@ _CASES = [
      lambda: q(1.0, "m**2/s"), lambda: q(1e6, "mm**2/s")),
     ("poisson-diffusivity-expression", lambda v: _poisson(kappa=v),
      lambda: _expr("k_si", q(1.0, "m**2/s")), lambda: _expr("k_mm", q(1e6, "mm**2/s"))),
+    ("poisson-source-quantity", lambda v: _poisson(f=v),
+     lambda: q(1e-3, "K/s"), lambda: q(3.6, "K/hour")),
+    ("darcy-source-quantity", lambda v: _darcy(f=v),
+     lambda: q(1e-6, "1/s"), lambda: q(3.6e-3, "1/hour")),
     ("poisson-source-expression", lambda v: _poisson(f=v),
      lambda: _expr("f_si", q(1e-3, "K/s")), lambda: _expr("f_h", q(3.6, "K/hour"))),
     ("poisson-dirichlet-quantity", lambda v: _poisson(left=v),
@@ -174,3 +178,34 @@ def test_non_dimensionalise_without_references_is_the_si_value():
     assert float(uw.non_dimensionalise(q(1000.0, "mm"))) == pytest.approx(1.0)
     assert float(uw.non_dimensionalise(q(1.0, "MPa*s"))) == pytest.approx(1e6)
     assert float(uw.non_dimensionalise(3.0 * uw.units("km"))) == pytest.approx(3000.0)
+
+
+def test_a_source_quantity_with_references_is_the_expression_source():
+    """With reference quantities and scaling on, a bare-quantity Poisson source is
+    converted by its own dimension, as the same source in an expression is (it was
+    5000 times too small on development)."""
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(1000, "m"), time=uw.quantity(1, "day"),
+        mass=uw.quantity(1000, "kg"), temperature=uw.quantity(10, "K"))
+    try:
+        def solve(source):
+            mesh = uw.meshing.StructuredQuadBox(
+                elementRes=(4, 4), minCoords=(uw.quantity(0, "m"), uw.quantity(0, "m")),
+                maxCoords=(uw.quantity(1000, "m"), uw.quantity(1000, "m")))
+            T = uw.discretisation.MeshVariable("T_r", mesh, 1, degree=1, units="K")
+            s = uw.systems.Poisson(mesh, u_Field=T)
+            s.constitutive_model = uw.constitutive_models.DiffusionModel
+            s.constitutive_model.Parameters.diffusivity = q(1.0, "m**2/s")
+            s.f = source
+            s.add_dirichlet_bc(q(0.0, "K"), "Left")
+            s.add_dirichlet_bc(q(0.0, "K"), "Right")
+            s.solve()
+            return np.array(T.data)
+        as_quantity = solve(q(3.6, "K/hour"))
+        as_expression = solve(_expr("f_ref", q(3.6, "K/hour")))
+        assert np.abs(as_expression).max() > 0
+        assert np.allclose(as_quantity, as_expression, rtol=1e-9,
+                           atol=1e-9 * np.abs(as_expression).max())
+    finally:
+        uw.reset_default_model()

@@ -16,18 +16,33 @@ Examples, each now right:
 
 - a viscosity of `uw.quantity(1e21, "MPa*s")` was used as 1e21 Pa s (a million times too small);
 - a diffusivity in mm²/s as m²/s, a permeability in mm/s as m/s;
-- a velocity or rate in cm/yr, km/Myr or K/hour as m/s or K/s;
+- a velocity in cm/yr or km/Myr as m/s where it enters an expression (an
+  advection velocity `V_fn`, a velocity inside a constitutive parameter); a rate
+  such as a source in K/hour as K/s;
 - a body force in kPa/m as Pa/m; a length in km or mm as m;
 - `uw.function.evaluate` of an expression holding `uw.quantity(1000, "mm")` gave 1000.
 
 Now such a quantity reduces to its SI base value (`to_base_units()`) in both
 reducers, `unwrap` (every parameter, expression, JIT constant and `evaluate`) and
-`uw.non_dimensionalise`. Boundary values given as quantities were converted
+`uw.non_dimensionalise`, and in the solvers' source terms. The forms converted
+are a `uw.quantity`, a raw pint quantity (`3 * uw.units.km`), a unit-aware array,
+a quantity converted with `.to(...)`, and a named expression holding any of
+these. A `delta_` unit converts as a difference: `uw.quantity(9, "delta_degF")`
+is 5. Boundary values given as quantities were converted
 already, and plain numbers and quantities in SI units give the same answers as
 before, bit for bit. A temperature in degC or degF is its absolute temperature in
 kelvin, and a `delta_` unit a difference, following the offset-temperature rules.
 Scripts that gave non-SI quantities without reference quantities change their
-answers: the new ones are right. With reference quantities nothing changes.
+answers: the new ones are right. With reference quantities and scaling on nothing
+changes. With reference quantities and scaling off, a quantity still reaches the
+solver by its magnitude in its own units; that mode is under review (UNFILED 98)
+and best avoided.
+
+A temperature in degC or degF is a point on its scale, so inside a product it is
+its absolute temperature: `alpha * uw.quantity(20, "degC")` uses 293.15 K. A
+temperature meant as a difference must be given as one,
+`uw.quantity(20, "delta_degC")`. (This was already so for a `uw.quantity` with
+reference quantities; it now holds for every form and without references too.)
 
 
 ### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
