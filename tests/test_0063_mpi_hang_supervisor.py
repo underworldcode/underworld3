@@ -148,6 +148,49 @@ def test_a_healthy_job_is_left_alone(tmp_path):
         "the job's own output was not forwarded")
 
 
+# The temporary directories, serially: a shell running one python process stands
+# in for mpirun and its rank (the supervisor dumps the job's descendants).
+# Every supervised job made a handler directory (uw-supervisor-*) and, without
+# --artifacts, a stacks directory (uw-stacks-*) holding an empty placeholder per
+# process, and kept both; a Linux server's /tmp filled with them (UNFILED 93).
+N_SUPERVISED = 3
+
+
+def _supervise_without_artifacts(job, tmp, silence=SILENCE):
+    env = dict(os.environ, TMPDIR=str(tmp))
+    return subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", str(silence), "--",
+         "/bin/sh", "-c", f'"{sys.executable}" "{job}"; exit $?'],
+        capture_output=True, text=True, timeout=BUDGET, env=env)
+
+
+def test_supervised_jobs_leave_the_temporary_directory_as_they_found_it(tmp_path):
+    job = tmp_path / "quick_job.py"
+    job.write_text("print('done', flush=True)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    for _ in range(N_SUPERVISED):
+        completed = _supervise_without_artifacts(job, tmp)
+        assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
+        assert "done" in completed.stdout
+    assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
+
+
+def test_a_supervised_hang_keeps_its_stacks(tmp_path):
+    """The cleanup's counter-test: a job that was dumped keeps what it dumped."""
+    job = tmp_path / "silent_job.py"
+    job.write_text("import time\nprint('started', flush=True)\ntime.sleep(600)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    completed = _supervise_without_artifacts(job, tmp, silence=5.0)
+    assert completed.returncode == 124, f"{completed.stdout}\n{completed.stderr}"
+    kept = [d for d in tmp.iterdir() if d.name.startswith("uw-stacks-")]
+    assert len(kept) == 1, sorted(os.listdir(tmp))
+    stacks = list(kept[0].glob("rank_*_pid_*.stack"))
+    assert stacks and all(p.stat().st_size > 0 for p in stacks), stacks
+    assert not [d for d in tmp.iterdir() if d.name.startswith("uw-supervisor-")]
+
+
 # The native path, serially: a script stands in for gdb.
 TRANSCRIPT = """Thread 2 (Thread 0x7f (LWP 2) "async"):
 #0  __GI___poll (fds=0x1) at poll.c:29

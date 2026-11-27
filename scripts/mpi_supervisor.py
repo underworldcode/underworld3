@@ -459,8 +459,37 @@ def main():
     dump_dir.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
-    _install_dump_handler(dump_dir, env)
+    handler_dir = _install_dump_handler(dump_dir, env)
+    try:
+        return _supervise(args, command, env, dump_dir)
+    finally:
+        _tidy(handler_dir, dump_dir, ours=args.artifacts is None)
 
+
+def _tidy(handler_dir, dump_dir, ours):
+    """Leave nothing behind but stacks that were actually dumped.
+
+    Every Python process of the job opens its stack file at start-up (the
+    handler needs the descriptor before any signal arrives), so a healthy job
+    leaves one empty placeholder per process, and every job leaves its handler
+    directory. Kept, they filled a server's /tmp (UNFILED 93). A directory of
+    our own making goes too once it is empty; one named by --artifacts stays.
+    """
+    shutil.rmtree(handler_dir, ignore_errors=True)
+    for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
+        try:
+            if path.stat().st_size == 0:
+                path.unlink()
+        except OSError:
+            pass
+    if ours:
+        try:
+            Path(dump_dir).rmdir()   # only if empty
+        except OSError:
+            pass
+
+
+def _supervise(args, command, env, dump_dir):
     job = subprocess.Popen(
         command, env=env, start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
