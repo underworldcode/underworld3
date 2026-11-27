@@ -1,0 +1,44 @@
+r"""``a.view(np.ndarray)`` of a unit-aware array is a plain array (UNFILED 97).
+
+The override of ``view`` wrapped every view back into a UnitAwareArray, also the
+plain one asked for with ``a.view(np.ndarray)``. ``UnitAwareArray.to`` hands that
+view to pint, whose offset conversion (kelvin to degC) subtracts 273.15 from it,
+and a unit-checked array refused a dimensionless scalar: ``T.array`` on a degC
+field raised with scaling on.
+"""
+import numpy as np
+import pytest
+import underworld3 as uw
+from underworld3.utilities.unit_aware_array import UnitAwareArray
+
+pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
+
+
+def test_a_view_as_ndarray_is_plain():
+    a = UnitAwareArray(np.array([300.0, 310.0]), units="kelvin")
+    v = a.view(np.ndarray)
+    assert type(v) is np.ndarray
+    assert type(a.view(type=np.ndarray)) is np.ndarray
+    assert isinstance(a.view(), UnitAwareArray) and str(a.view().units) == "kelvin"
+    assert a.view(np.float64).dtype == np.float64        # a dtype is still a dtype
+
+
+def test_kelvin_converts_to_celsius():
+    a = UnitAwareArray(np.array([300.0, 310.0]), units="kelvin")
+    assert np.allclose(np.asarray(a.to("degC")), [26.85, 36.85])
+
+
+def test_a_celsius_field_reads_its_array_with_scaling_on():
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(1000, "m"), time=uw.quantity(1, "day"),
+        mass=uw.quantity(1000, "kg"), temperature=uw.quantity(1000, "K"))
+    try:
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                            maxCoords=(1.0, 1.0))
+        T = uw.discretisation.MeshVariable("T_c97", mesh, 1, degree=1, units="degC")
+        T.array[...] = uw.quantity(20, "degC")
+        values = np.asarray(T.array, dtype=float).reshape(-1)
+        assert np.allclose(values, 20.0)
+    finally:
+        uw.reset_default_model()

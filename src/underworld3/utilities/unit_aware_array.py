@@ -1290,8 +1290,26 @@ class UnitAwareArray(NDArray_With_Callback):
         return converted_array
 
     def view(self, dtype=None, type=None):
-        """Return a view of the array with preserved units."""
-        view_array = super().view(dtype, type)
+        """Return a view of the array with preserved units.
+
+        As numpy's: ``a.view(np.ndarray)`` (a type given in the dtype place) is a
+        view of that type, a plain array without units, as callers that hand the
+        values to pint expect. Wrapping it back kept the units, and pint's offset
+        conversion (kelvin to degC) then subtracted 273.15 from a unit-checked
+        array and was refused: ``T.array`` on a degC field raised with scaling
+        on (UNFILED 97)."""
+        import builtins
+        if (type is None and builtins.isinstance(dtype, builtins.type)
+                and issubclass(dtype, np.ndarray)):
+            dtype, type = None, dtype            # a.view(np.ndarray): a type, as numpy reads it
+        if dtype is None and type is None:
+            view_array = super().view()
+        elif dtype is None:
+            view_array = super().view(type=type)
+        elif type is None:
+            view_array = super().view(dtype)
+        else:
+            view_array = super().view(dtype, type)
 
         if type is None or type is UnitAwareArray:
             if isinstance(view_array, UnitAwareArray):
