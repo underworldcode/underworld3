@@ -5,13 +5,15 @@ the eliminated wall-normal rows by ``zeroRowsColumns``) was ``NORM_1`` of a
 sub-vector, which is BLAS dasum. On AVX-512 OpenBLAS dasum of the same data gives
 one of two results an ulp apart depending on where the array sits in memory, and
 getSubVector's array lands somewhere new on each call. The ulp moved Krylov
-round-off: on H7's warm re-solve fixture (an annulus, viscosity 1 + T, T from 0 to
-1) the pressure sub-solve took 12, 13 or its 200 cap from run to run at np 2, with
-the same answer.
+round-off: on a rotated free-slip annulus with viscosity 1 + T, re-solved warm after
+T changes from 0 to 1, the pressure sub-solve took 12, 13 or its 200 cap from run
+to run at np 2, with the same answer.
 
 - the per-rank sum gives the same bits for the same data at every memory offset
   (dasum, measured on the review machine, does not);
-- the scale is the same on repeated calls and on freshly assembled operators.
+- the scale is the same on repeated calls and on freshly assembled operators, and
+  it is computed through that helper (so a scale rewired to NORM_1 fails here in
+  serial too).
 """
 import numpy as np
 import pytest
@@ -44,7 +46,7 @@ def test_the_per_rank_sum_does_not_depend_on_where_the_array_sits(n):
     assert len(sums) == 1, sorted(sums)
 
 
-def test_the_diagonal_scale_is_the_same_on_every_call_and_every_assembly():
+def test_the_diagonal_scale_is_the_same_on_every_call_and_every_assembly(monkeypatch):
     mesh = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.2, qdegree=3)
     T = uw.discretisation.MeshVariable("T1089", mesh, 1, degree=1)
     v = uw.discretisation.MeshVariable("V1089", mesh, 2, degree=2)
@@ -64,6 +66,14 @@ def test_the_diagonal_scale_is_the_same_on_every_call_and_every_assembly():
     stokes.solve()
 
     J, Qt = stokes.snes.getJacobian()[0], stokes._rotated_freeslip_info["Qt"]
+    calls = []
+    original = rotated_bc._sum_abs_deterministic
+
+    def counted(values):
+        calls.append(len(values))
+        return original(values)
+
+    monkeypatch.setattr(rotated_bc, "_sum_abs_deterministic", counted)
     scales = set()
     for _ in range(CALLS):
         # a freshly assembled operator each time: new arrays, new placements
@@ -73,3 +83,5 @@ def test_the_diagonal_scale_is_the_same_on_every_call_and_every_assembly():
         Ahat.destroy()
     # development: two values an ulp apart (dasum's alignment)
     assert len(scales) == 1, sorted(scales)
+    # every call went through the deterministic sum, once per call
+    assert len(calls) == 3 * CALLS, len(calls)

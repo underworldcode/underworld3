@@ -2740,7 +2740,12 @@ def _sum_abs_deterministic(values):
     ``math.fsum`` rounds once, from the exact sum, so neither the summation order
     nor the array's alignment can move it. BLAS dasum (PETSc's ``NORM_1``) can:
     on AVX-512 OpenBLAS the same data at different offsets from a 64-byte boundary
-    gives one of two results an ulp apart."""
+    gives one of two results an ulp apart.
+
+    It must read ``values`` where they sit and never copy them into a fresh
+    buffer: test_1089 checks it at 8 offsets, and a sum that copied first (a
+    NORM_1 on a new Vec, say) would put every offset at the same alignment and
+    pass while still depending on it."""
     import math
 
     return math.fsum(np.abs(np.asarray(values)).tolist())
