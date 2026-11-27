@@ -41,8 +41,9 @@ and best avoided.
 A temperature in degC or degF is a point on its scale, so inside a product it is
 its absolute temperature: `alpha * uw.quantity(20, "degC")` uses 293.15 K. A
 temperature meant as a difference must be given as one,
-`uw.quantity(20, "delta_degC")`. (This was already so for a `uw.quantity` with
-reference quantities; it now holds for every form and without references too.)
+`uw.quantity(20, "delta_degC")`. (This was already so with reference quantities,
+and for a `uw.quantity` without them; it now holds for a raw pint quantity, a
+unit-aware array and a `.to(...)` quantity without references too.)
 
 
 ### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
