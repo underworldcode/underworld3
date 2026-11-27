@@ -1013,6 +1013,11 @@ def _per_length_coefficient(solver, value, name, symbol):
     field = getattr(getattr(solver, "Unknowns", None), "u", None)
     plain = (isinstance(inner, numbers.Number) and not isinstance(inner, bool)) or (
         isinstance(inner, sympy.Basic) and inner.is_number)
+    if plain and not (isinstance(inner, numbers.Real) or (
+            isinstance(inner, sympy.Basic) and inner.is_extended_real)):
+        raise ValueError(
+            f"{name} {inner} is not a real number. A {name} is a real value per unit "
+            f"length, e.g. uw.quantity(1e-4, '1/m').")
     if (plain and float(inner) != 0.0 and uw.get_default_model().has_units()
             and getattr(field, "units", None) is not None):
         raise ValueError(

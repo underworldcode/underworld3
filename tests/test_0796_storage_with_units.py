@@ -152,3 +152,15 @@ def test_richards_capacity_takes_units_alike():
             r.capacity = 0.1
     finally:
         uw.reset_default_model()
+
+
+@pytest.mark.parametrize("make", [lambda: 2j, lambda: sympy.I, lambda: uw.expression("S_c", sympy.I, "s")],
+                         ids=["python-complex", "sympy-I", "expression-of-I"])
+def test_a_complex_storage_is_refused_with_a_message(make):
+    _model(True)
+    try:
+        s, _h = _darcy(True)
+        with pytest.raises(ValueError, match="not a real number"):
+            s.storage = make()
+    finally:
+        uw.reset_default_model()
