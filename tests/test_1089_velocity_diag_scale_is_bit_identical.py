@@ -1,19 +1,18 @@
-"""The rotated route's constraint-row diagonal scale is bit-identical (UNFILED 89).
+"""The rotated route's constraint-row diagonal scale is deterministic (UNFILED 89).
 
 ``_velocity_diag_scale`` (the mean |diag| of the rotated velocity block, written on
 the eliminated wall-normal rows by ``zeroRowsColumns``) was ``NORM_1`` of a
 sub-vector, which is BLAS dasum. On AVX-512 OpenBLAS dasum of the same data gives
 one of two results an ulp apart depending on where the array sits in memory, and
-getSubVector's array lands somewhere new each call. The ulp moved Krylov round-off:
-on H7's warm re-solve fixture (an annulus, viscosity 1 + T, T from 0 to 1) the
-pressure sub-solve took 12, 13 or its 200 cap from run to run at np 2, with the
-same answer.
+getSubVector's array lands somewhere new on each call. The ulp moved Krylov
+round-off: on H7's warm re-solve fixture (an annulus, viscosity 1 + T, T from 0 to
+1) the pressure sub-solve took 12, 13 or its 200 cap from run to run at np 2, with
+the same answer.
 
-The scale is now an exactly rounded sum on each rank, and the ranks' sums are
-summed the same way, so every call returns the same bits (in serial, the exact mean).
+- the per-rank sum gives the same bits for the same data at every memory offset
+  (dasum, measured on the review machine, does not);
+- the scale is the same on repeated calls and on freshly assembled operators.
 """
-import math
-
 import numpy as np
 import pytest
 import sympy
@@ -23,10 +22,29 @@ from underworld3.utilities import rotated_bc
 
 pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 
-CALLS = 50
+OFFSETS = 8
+CALLS = 10
 
 
-def test_the_diagonal_scale_is_the_same_on_every_call():
+def _at_offset(values, offset):
+    """``values`` copied into a buffer ``offset`` doubles past a 64-byte boundary."""
+    buf = np.empty(values.size + 16)
+    base = (-(buf.ctypes.data // 8)) % 8
+    view = buf[base + offset: base + offset + values.size]
+    view[:] = values
+    return view
+
+
+@pytest.mark.parametrize("n", [384, 1536, 20011])
+def test_the_per_rank_sum_does_not_depend_on_where_the_array_sits(n):
+    # random data: dasum of these differs by offset for 89 of 90 vectors on AVX-512
+    values = np.random.default_rng(n).standard_normal(n)
+    sums = {rotated_bc._sum_abs_deterministic(_at_offset(values, k)).hex()
+            for k in range(OFFSETS)}
+    assert len(sums) == 1, sorted(sums)
+
+
+def test_the_diagonal_scale_is_the_same_on_every_call_and_every_assembly():
     mesh = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.2, qdegree=3)
     T = uw.discretisation.MeshVariable("T1089", mesh, 1, degree=1)
     v = uw.discretisation.MeshVariable("V1089", mesh, 2, degree=2)
@@ -45,20 +63,13 @@ def test_the_diagonal_scale_is_the_same_on_every_call():
     stokes.tolerance = 1.0e-8
     stokes.solve()
 
-    info = stokes._rotated_freeslip_info
-    Ahat = stokes.snes.getJacobian()[0].ptap(info["Qt"])
-    scales = {rotated_bc._velocity_diag_scale(Ahat, stokes).hex() for _ in range(CALLS)}
-
-    # the reference, independently: each rank's exactly rounded sum of |diag| over
-    # its velocity rows, then the ranks' sums summed the same way (exact in serial)
-    d = Ahat.getDiagonal()
-    sub = d.getSubVector(stokes._subdict["velocity"][0])
-    n = sub.getSize()
-    local = math.fsum(np.abs(np.asarray(sub.getArray(readonly=True))).tolist())
-    d.restoreSubVector(stokes._subdict["velocity"][0], sub)
-    d.destroy()
-    Ahat.destroy()
-    exact = math.fsum(uw.mpi.comm.allgather(local)) / n
-
-    # development: two values an ulp apart within one process (dasum's alignment)
-    assert scales == {exact.hex()}, (sorted(scales), exact.hex())
+    J, Qt = stokes.snes.getJacobian()[0], stokes._rotated_freeslip_info["Qt"]
+    scales = set()
+    for _ in range(CALLS):
+        # a freshly assembled operator each time: new arrays, new placements
+        Ahat = J.ptap(Qt)
+        for _ in range(3):
+            scales.add(rotated_bc._velocity_diag_scale(Ahat, stokes).hex())
+        Ahat.destroy()
+    # development: two values an ulp apart (dasum's alignment)
+    assert len(scales) == 1, sorted(scales)
