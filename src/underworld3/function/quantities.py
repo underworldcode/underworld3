@@ -332,11 +332,7 @@ class UWQuantity:
     def __add__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Addition via Pint."""
         from .expressions import UWexpression
-        import pint
-        if isinstance(other, pint.Quantity) and not isinstance(other, UWQuantity):
-            # a raw pint operand takes the uw.quantity path, so a point keeps its
-            # mark and a pint delta is a difference (UNFILED 74)
-            other = UWQuantity(other.magnitude, str(other.units))
+        other = UWQuantity._temperature_from_raw_pint(other)
 
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
@@ -382,17 +378,17 @@ class UWQuantity:
             return UWQuantity(self._value + other)
 
     def __radd__(self, other):
-        """Right addition."""
+        """Right addition: ``other + self``, with the operands in that order (a
+        refusal names them as written)."""
+        other = UWQuantity._temperature_from_raw_pint(other)
+        if isinstance(other, UWQuantity):
+            return other.__add__(self)
         return self.__add__(other)
 
     def __sub__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Subtraction via Pint."""
         from .expressions import UWexpression
-        import pint
-        if isinstance(other, pint.Quantity) and not isinstance(other, UWQuantity):
-            # a raw pint operand takes the uw.quantity path, so a point keeps its
-            # mark and a pint delta is a difference (UNFILED 74)
-            other = UWQuantity(other.magnitude, str(other.units))
+        other = UWQuantity._temperature_from_raw_pint(other)
 
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
@@ -437,11 +433,7 @@ class UWQuantity:
     def __rsub__(self, other):
         """Right subtraction: other - self."""
         from .expressions import UWexpression
-        import pint
-        if isinstance(other, pint.Quantity) and not isinstance(other, UWQuantity):
-            # a raw pint operand takes the uw.quantity path, so a point keeps its
-            # mark and a pint delta is a difference (UNFILED 74)
-            other = UWQuantity(other.magnitude, str(other.units))
+        other = UWQuantity._temperature_from_raw_pint(other)
 
         if isinstance(other, UWQuantity):
             return other.__sub__(self)
@@ -473,6 +465,17 @@ class UWQuantity:
             return UWQuantity(result.magnitude, result.units)
         else:
             return UWQuantity(other - self._value)
+
+    @staticmethod
+    def _temperature_from_raw_pint(other):
+        """A raw pint TEMPERATURE operand as a UWQuantity, so a point keeps its mark
+        and a pint delta is a difference (UNFILED 74). Other raw pint operands
+        are left to pint, which refuses ``2 + 3 m`` as it should."""
+        import pint
+        if (isinstance(other, pint.Quantity) and not isinstance(other, UWQuantity)
+                and other.dimensionality == other._REGISTRY.kelvin.dimensionality):
+            return UWQuantity(other.magnitude, str(other.units))
+        return other
 
     def _marked_point(self, unit):
         """``self`` marked as a point on the offset scale ``unit`` (degC, degF)."""
@@ -512,7 +515,8 @@ class UWQuantity:
         are the same temperature, so any result must be the same for both.
         - point - point is a difference (pint's ``delta_`` unit);
         - point +/- difference (a ``delta_`` unit) is a point, still marked;
-        - an absolute temperature (300 K) - point is a difference in kelvin;
+        - an absolute temperature (300 K) - point is a difference, in ``delta_`` of
+          the point's scale;
         - point + point, point +/- an absolute temperature, and difference - point
           are refused: each would depend on the scale, or has no temperature
           meaning (a difference less a point is not a temperature on any scale)."""
@@ -534,12 +538,17 @@ class UWQuantity:
             return UWQuantity(result.magnitude, str(result.units))
         if mine is not None:
             if self._absolute_temperature(other):
+                if sign > 0:
+                    why = ("pint refuses it: an absolute temperature is not a step on "
+                           "an offset scale")
+                else:
+                    why = ("it would read an absolute temperature as a step down, and "
+                           "the result can lie below absolute zero (20 degC - 300 K)")
                 raise ValueError(
                     f"{self._point_shown()} {'+' if sign > 0 else '-'} {other._pint_qty:~}: "
                     f"a point on an offset scale and an absolute temperature do not "
-                    f"{'add' if sign > 0 else 'subtract'}; the answer would depend on the "
-                    f"scale the point was written on. Give the step as a temperature "
-                    f"difference, uw.quantity(..., \"delta_{mine}\").")
+                    f"{'add' if sign > 0 else 'subtract'}: {why}. Give the step as a "
+                    f"temperature difference, uw.quantity(..., \"delta_{mine}\").")
             result = self._pint_qty + sign * other._pint_qty
             return UWQuantity(result.magnitude, result.units)._marked_point(mine)
         # other is the point
@@ -550,13 +559,18 @@ class UWQuantity:
                     f"less a temperature on an offset scale is not a temperature on any "
                     f"scale, and its value would depend on the scale written. Subtract "
                     f"the point from a temperature instead, or both points from each other.")
-            result = self._pint_qty - other._pint_qty             # absolute - point
-            return UWQuantity(result.magnitude, result.units)
+            # absolute - point: a difference, in delta_ of the point's scale
+            kelvin = (self._pint_qty - other._pint_qty).to("kelvin").magnitude
+            registry = self._pint_qty._REGISTRY
+            result = registry.Quantity(kelvin, "kelvin").to(f"delta_{theirs}")
+            return UWQuantity(result.magnitude, str(result.units))
         if self._absolute_temperature(self):
             raise ValueError(
                 f"{self._pint_qty:~} + {other._point_shown()}: an absolute temperature and a "
-                f"point on an offset scale do not add; the answer would depend on the "
-                f"scale the point was written on.")
+                f"point on an offset scale do not add (pint refuses it: an absolute "
+                f"temperature is not a step on an offset scale). Give the step as a "
+                f"temperature difference, uw.quantity(..., \"delta_{theirs}\"), or add "
+                f"absolute temperatures, q.to(\"K\").")
         result = self._pint_qty + other._pint_qty
         return UWQuantity(result.magnitude, result.units)._marked_point(theirs)
 

@@ -56,10 +56,26 @@ def test_a_point_and_a_difference_give_a_point(make):
 
 def test_a_point_and_an_absolute_temperature_are_refused():
     q = uw.quantity(20, "degC")
-    for expr in (lambda: q + uw.quantity(5, "K"), lambda: q - uw.quantity(5, "K"),
-                 lambda: uw.quantity(5, "K") + q):
-        with pytest.raises(ValueError, match="would depend on the scale"):
-            expr()
+    with pytest.raises(ValueError, match="do not add: pint refuses it.*delta_deg"):
+        q + uw.quantity(5, "K")
+    with pytest.raises(ValueError, match="do not subtract: .*below absolute zero"):
+        q - uw.quantity(5, "K")
+    with pytest.raises(ValueError, match=r"^5 K \+ 20 deg.*delta_deg"):
+        uw.quantity(5, "K") + q
+    with pytest.raises(ValueError, match=r"^5 K \+ 20 deg"):    # pint on the left:
+        5 * uw.units.K + q                                       # operands as written
+
+
+@pytest.mark.parametrize("expr", [lambda: uw.quantity(2) + 3 * uw.units.m,
+                                  lambda: 3 * uw.units.m + uw.quantity(2),
+                                  lambda: uw.quantity(2) - 3 * uw.units.m,
+                                  lambda: 3 * uw.units.m - uw.quantity(2)],
+                         ids=["uw+pint", "pint+uw", "uw-pint", "pint-uw"])
+def test_a_number_and_a_raw_pint_length_do_not_add(expr):
+    """Only raw pint temperatures take the uw.quantity path: 2 + 3 m gave 5 m."""
+    import pint
+    with pytest.raises((pint.DimensionalityError, TypeError, ValueError)):
+        expr()
 
 
 def test_a_point_less_a_point_is_a_difference():
@@ -79,9 +95,13 @@ def test_a_difference_less_a_point_is_refused(make):
         make() - uw.quantity(20, "degC")
 
 
-def test_an_absolute_temperature_less_a_point_is_in_kelvin():
+def test_an_absolute_temperature_less_a_point_is_a_difference_on_its_scale():
     d = uw.quantity(300, "K") - uw.quantity(20, "degC")
+    assert "delta" in str(d.units)
     assert float(d.to("K").magnitude) == pytest.approx(6.85)
+    f = uw.quantity(300, "K") - uw.quantity(68, "degF")
+    assert "delta" in str(f.units)
+    assert float(f.to("K").magnitude) == pytest.approx(6.85)
 
 
 def test_a_refusal_of_an_array_is_a_message():
