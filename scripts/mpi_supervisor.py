@@ -460,22 +460,39 @@ def main():
 
     env = os.environ.copy()
     handler_dir = _install_dump_handler(dump_dir, env)
+
+    # A supervisor ended by a signal (a walltime, a `timeout`, a cancelled CI
+    # job) still tidies: the exit runs the `finally` below.
+    def ended_by(signum, _frame):
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, ended_by)
+
+    status = None
     try:
-        return _supervise(args, command, env, dump_dir)
+        status = _supervise(args, command, env, dump_dir)
+        return status
     finally:
-        _tidy(handler_dir, dump_dir, ours=args.artifacts is None)
+        _tidy(handler_dir, dump_dir, ours=args.artifacts is None,
+              killed=status == EXIT_KILLED)
 
 
-def _tidy(handler_dir, dump_dir, ours):
+def _tidy(handler_dir, dump_dir, ours, killed=False):
     """Leave nothing behind but stacks that were actually dumped.
 
     Every Python process of the job opens its stack file at start-up (the
     handler needs the descriptor before any signal arrives), so a healthy job
     leaves one empty placeholder per process, and every job leaves its handler
-    directory. Kept, they filled a server's /tmp (UNFILED 93). A directory of
-    our own making goes too once it is empty; one named by --artifacts stays.
+    directory. Kept, they filled a server's /tmp. A directory of our own making
+    goes too once it is empty; one named by --artifacts stays.
+
+    After a kill the placeholders stay: an empty one is the record of a rank
+    (and its pid) that did not answer the dump request.
     """
     shutil.rmtree(handler_dir, ignore_errors=True)
+    if killed:
+        return
     for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
         try:
             if path.stat().st_size == 0:
