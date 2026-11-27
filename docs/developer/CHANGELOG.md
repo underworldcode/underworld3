@@ -19,7 +19,8 @@ Examples, each now right:
 - a velocity in cm/yr or km/Myr as m/s where it enters an expression (an
   advection velocity `V_fn`, a velocity inside a constitutive parameter); a rate
   such as a source in K/hour as K/s;
-- a body force in kPa/m as Pa/m; a length in km or mm as m;
+- a body force in kPa/m as Pa/m; a length in km or mm as m; a time in kyr or Myr
+  handed to a time-derivative manager as seconds;
 - `uw.function.evaluate` of an expression holding `uw.quantity(1000, "mm")` gave 1000.
 
 Now such a quantity reduces to its SI base value (`to_base_units()`) in both
