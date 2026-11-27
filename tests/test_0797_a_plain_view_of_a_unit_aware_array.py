@@ -57,7 +57,27 @@ def test_view_copy_and_to_keep_the_values_of_any_dtype(dtype):
     plain = a.view(np.ndarray)
     assert type(plain) is np.ndarray and plain.dtype == dtype
     assert np.array_equal(plain, [1, 2, 3])
+    by_type = a.view(type=np.ndarray)                    # the keyword form, too
+    assert by_type.dtype == dtype and np.array_equal(np.asarray(by_type), [1, 2, 3])
     c = a.copy()
     assert c.dtype == dtype and np.array_equal(np.asarray(c), [1, 2, 3])
     assert str(c.units) == "meter"
     assert np.allclose(np.asarray(a.to("mm")), [1000, 2000, 3000])
+
+
+@pytest.mark.parametrize("units, value", [("degC", 20.0), ("degF", 68.0)])
+@pytest.mark.parametrize("scaling", [True, False], ids=["scaling on", "scaling off"])
+def test_an_offset_field_reads_its_array(units, value, scaling):
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(1000, "m"), time=uw.quantity(1, "day"),
+        mass=uw.quantity(1000, "kg"), temperature=uw.quantity(1000, "K"),
+        nondimensional_scaling=scaling)
+    try:
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                            maxCoords=(1.0, 1.0))
+        T = uw.discretisation.MeshVariable(f"T_{units}97", mesh, 1, degree=1, units=units)
+        T.array[...] = uw.quantity(value, units)
+        assert np.allclose(np.asarray(T.array, dtype=float).reshape(-1), value)
+    finally:
+        uw.reset_default_model()

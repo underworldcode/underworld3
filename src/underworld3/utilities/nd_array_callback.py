@@ -966,8 +966,11 @@ class NDArray_With_Callback(np.ndarray):
             temp_view = np.ndarray.view(self, dtype)
             result = np.ndarray.view(temp_view, NDArray_With_Callback)
         else:
-            # Use specified type (may not be our type)
-            result = np.ndarray.view(self, dtype, type)
+            # Use specified type (may not be our type). An explicit dtype=None
+            # would be read by numpy as float64 and reinterpret the data, so a
+            # type alone is passed alone.
+            result = (np.ndarray.view(self, type=type) if dtype is None
+                      else np.ndarray.view(self, dtype, type))
 
         # Copy our attributes to the result if it's our type
         if isinstance(result, NDArray_With_Callback):

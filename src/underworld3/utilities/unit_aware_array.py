@@ -1303,8 +1303,11 @@ class UnitAwareArray(NDArray_With_Callback):
         if (type is None and _builtins.isinstance(dtype, _builtins.type)
                 and issubclass(dtype, np.ndarray) and dtype is not UnitAwareArray):
             # a.view(np.ndarray): numpy reads a type in the dtype place as the
-            # type of the view; it is plain, and is not wrapped back. (Passing
-            # it on as type= with dtype=None reinterprets the data as float64.)
+            # type of the view; it is plain, and is not wrapped back. numpy's
+            # own call is kept: an explicit dtype=None reads as float64 and
+            # would reinterpret the data (the parent's view passes a type alone
+            # for that reason). A view as np.matrix comes back a plain array:
+            # no caller asks for one.
             # The parent class wraps it again (its callback array), so the plain
             # view is taken here, without a copy.
             return np.asarray(view_array) if dtype is np.ndarray else view_array
