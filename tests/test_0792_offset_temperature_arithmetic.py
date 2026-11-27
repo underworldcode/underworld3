@@ -58,8 +58,11 @@ def test_a_point_and_an_absolute_temperature_are_refused():
     q = uw.quantity(20, "degC")
     with pytest.raises(ValueError, match="do not add: pint refuses it.*delta_deg"):
         q + uw.quantity(5, "K")
-    with pytest.raises(ValueError, match="do not subtract: .*below absolute zero"):
+    with pytest.raises(ValueError, match="do not subtract: pint reads 5 K as an absolute "
+                                         "temperature.*288.15"):
         q - uw.quantity(5, "K")
+    with pytest.raises(ValueError, match="518.67"):       # the same, on the degF scale
+        uw.quantity(68, "degF") - uw.quantity(5, "K")
     with pytest.raises(ValueError, match=r"^5 K \+ 20 deg.*delta_deg"):
         uw.quantity(5, "K") + q
     with pytest.raises(ValueError, match=r"^5 K \+ 20 deg"):    # pint on the left:
@@ -69,10 +72,17 @@ def test_a_point_and_an_absolute_temperature_are_refused():
 @pytest.mark.parametrize("expr", [lambda: uw.quantity(2) + 3 * uw.units.m,
                                   lambda: 3 * uw.units.m + uw.quantity(2),
                                   lambda: uw.quantity(2) - 3 * uw.units.m,
-                                  lambda: 3 * uw.units.m - uw.quantity(2)],
-                         ids=["uw+pint", "pint+uw", "uw-pint", "pint-uw"])
-def test_a_number_and_a_raw_pint_length_do_not_add(expr):
-    """Only raw pint temperatures take the uw.quantity path: 2 + 3 m gave 5 m."""
+                                  lambda: 3 * uw.units.m - uw.quantity(2),
+                                  lambda: uw.quantity(2) + 3 * uw.units.K,
+                                  lambda: 3 * uw.units.K + uw.quantity(2),
+                                  lambda: uw.quantity(2) + uw.units.Quantity(3, "degC"),
+                                  lambda: uw.quantity(2) - uw.units.Quantity(3, "degC")],
+                         ids=["uw+pint-m", "pint-m+uw", "uw-pint-m", "pint-m-uw",
+                              "uw+pint-K", "pint-K+uw", "uw+pint-degC", "uw-pint-degC"])
+def test_a_number_and_a_raw_pint_quantity_do_not_add(expr):
+    """A raw pint quantity takes the uw.quantity path only when the other side
+    has units and it is a temperature: 2 + 3 m gave 5 m, 2 + 3 K gave 5 K, and
+    2 + 3 degC 278.15 K, unmarked."""
     import pint
     with pytest.raises((pint.DimensionalityError, TypeError, ValueError)):
         expr()

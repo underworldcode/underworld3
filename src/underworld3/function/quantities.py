@@ -332,7 +332,7 @@ class UWQuantity:
     def __add__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Addition via Pint."""
         from .expressions import UWexpression
-        other = UWQuantity._temperature_from_raw_pint(other)
+        other = self._temperature_from_raw_pint(other)
 
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
@@ -380,7 +380,7 @@ class UWQuantity:
     def __radd__(self, other):
         """Right addition: ``other + self``, with the operands in that order (a
         refusal names them as written)."""
-        other = UWQuantity._temperature_from_raw_pint(other)
+        other = self._temperature_from_raw_pint(other)
         if isinstance(other, UWQuantity):
             return other.__add__(self)
         return self.__add__(other)
@@ -388,7 +388,7 @@ class UWQuantity:
     def __sub__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Subtraction via Pint."""
         from .expressions import UWexpression
-        other = UWQuantity._temperature_from_raw_pint(other)
+        other = self._temperature_from_raw_pint(other)
 
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
@@ -433,7 +433,7 @@ class UWQuantity:
     def __rsub__(self, other):
         """Right subtraction: other - self."""
         from .expressions import UWexpression
-        other = UWQuantity._temperature_from_raw_pint(other)
+        other = self._temperature_from_raw_pint(other)
 
         if isinstance(other, UWQuantity):
             return other.__sub__(self)
@@ -466,13 +466,14 @@ class UWQuantity:
         else:
             return UWQuantity(other - self._value)
 
-    @staticmethod
-    def _temperature_from_raw_pint(other):
-        """A raw pint TEMPERATURE operand as a UWQuantity, so a point keeps its mark
-        and a pint delta is a difference (UNFILED 74). Other raw pint operands
-        are left to pint, which refuses ``2 + 3 m`` as it should."""
+    def _temperature_from_raw_pint(self, other):
+        """A raw pint TEMPERATURE operand as a UWQuantity, when ``self`` has units,
+        so a point keeps its mark and a pint delta is a difference (UNFILED 74).
+        Anything else is left to pint, which refuses ``2 + 3 m`` and ``2 + 3 K``
+        as it should."""
         import pint
-        if (isinstance(other, pint.Quantity) and not isinstance(other, UWQuantity)
+        if (self._pint_qty is not None
+                and isinstance(other, pint.Quantity) and not isinstance(other, UWQuantity)
                 and other.dimensionality == other._REGISTRY.kelvin.dimensionality):
             return UWQuantity(other.magnitude, str(other.units))
         return other
@@ -542,8 +543,13 @@ class UWQuantity:
                     why = ("pint refuses it: an absolute temperature is not a step on "
                            "an offset scale")
                 else:
-                    why = ("it would read an absolute temperature as a step down, and "
-                           "the result can lie below absolute zero (20 degC - 300 K)")
+                    registry = self._pint_qty._REGISTRY
+                    pint_reads = (registry.Quantity(self._pint_qty.to(mine).magnitude, mine)
+                                  - other._pint_qty)
+                    why = (f"pint reads {other._pint_qty:~} as an absolute temperature "
+                           f"and gives the point's distance from it, "
+                           f"{self._shown(pint_reads.magnitude)} {pint_reads.units:~}, "
+                           f"not a step down")
                 raise ValueError(
                     f"{self._point_shown()} {'+' if sign > 0 else '-'} {other._pint_qty:~}: "
                     f"a point on an offset scale and an absolute temperature do not "
