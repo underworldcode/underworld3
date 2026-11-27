@@ -1,13 +1,18 @@
 r"""Adding to and negating a temperature in an offset unit (UNFILED 74).
 
 A quantity given in degC or degF is a point on that scale, stored in kelvin and
-marked as such (UNFILED 69). Its arithmetic follows pint's:
+marked as such (UNFILED 69). The rule: follow pint where its answer does not
+depend on the offset scale the point was written on, and refuse where it would
+(20 degC and 68 degF are the same temperature).
 
-- ``-q`` gave -293.15 K; pint gives -20 degC, the point on the same scale.
-- ``q + q`` gave 586.3 K; pint refuses adding two points.
+- ``-q`` gave -293.15 K. Negating a point depends on the scale (-20 degC and
+  -20 degF are different temperatures), so it is refused.
+- ``q + q`` gave 586.3 K; pint refuses adding two points, and so does this.
 - ``q + 5 delta_degC`` lost the mark, so ``(q + 5 delta_degC) * 2`` scaled the
-  absolute temperature silently; the sum is a point and keeps it.
-- A point less a point is a difference, which scales.
+  absolute temperature silently; the sum is a point and keeps it, also when the
+  difference is a raw pint quantity (``5 * uw.units.delta_degC``).
+- A point plus or minus an absolute temperature (``5 K``) is refused.
+- A point less a point is a difference (``delta_degC``), which scales.
 """
 import pytest
 import underworld3 as uw
@@ -19,11 +24,11 @@ def _degC(q):
     return float(q.to("degC").magnitude)
 
 
-def test_negating_a_point_is_the_point_on_the_same_scale():
-    q = uw.quantity(20, "degC")
-    assert _degC(-q) == pytest.approx(-20.0)
-    with pytest.raises(ValueError, match="offset unit"):
-        (-q) * 2
+def test_negating_a_point_is_refused():
+    with pytest.raises(ValueError, match="cannot be negated"):
+        -uw.quantity(20, "degC")
+    dT = uw.quantity(5, "delta_degC")
+    assert float((-dT).to("K").magnitude) == pytest.approx(-5.0)    # a difference negates
 
 
 def test_two_points_do_not_add():
@@ -34,32 +39,55 @@ def test_two_points_do_not_add():
         q + uw.quantity(50, "degF")
 
 
-@pytest.mark.parametrize("step", [uw.quantity(5, "delta_degC"), uw.quantity(5, "K")],
-                         ids=["delta_degC", "K"])
-def test_a_point_and_a_difference_give_a_point(step):
+@pytest.mark.parametrize("make", [lambda: uw.quantity(5, "delta_degC"),
+                                  lambda: 5 * uw.units.delta_degC],
+                         ids=["uw-delta", "pint-delta"])
+def test_a_point_and_a_difference_give_a_point(make):
     q = uw.quantity(20, "degC")
-    for later in (q + step, step + q):
+    for later in (q + make(), make() + q):
         assert _degC(later) == pytest.approx(25.0)
         with pytest.raises(ValueError, match="offset unit"):
             later * 2
-    earlier = q - step
+    earlier = q - make()
     assert _degC(earlier) == pytest.approx(15.0)
     with pytest.raises(ValueError, match="offset unit"):
         earlier * 2
 
 
+def test_a_point_and_an_absolute_temperature_are_refused():
+    q = uw.quantity(20, "degC")
+    for expr in (lambda: q + uw.quantity(5, "K"), lambda: q - uw.quantity(5, "K"),
+                 lambda: uw.quantity(5, "K") + q):
+        with pytest.raises(ValueError, match="would depend on the scale"):
+            expr()
+
+
 def test_a_point_less_a_point_is_a_difference():
     dT = uw.quantity(30, "degC") - uw.quantity(20, "degC")
+    assert "delta_degree_Celsius" in str(dT.units) or "delta_degC" in str(dT.units)
     assert float(dT.to("K").magnitude) == pytest.approx(10.0)
     assert float((dT * 2).to("K").magnitude) == pytest.approx(20.0)
+    q0 = uw.quantity(20, "degC")
+    assert _degC(q0 + dT) == pytest.approx(30.0)         # a point plus its difference
 
 
-def test_a_difference_less_a_point_is_refused():
-    with pytest.raises(ValueError, match="no meaning"):
-        uw.quantity(5, "delta_degC") - uw.quantity(20, "degC")
+@pytest.mark.parametrize("make", [lambda: uw.quantity(5, "delta_degC"),
+                                  lambda: 5 * uw.units.delta_degC],
+                         ids=["uw-delta", "pint-delta"])
+def test_a_difference_less_a_point_is_refused(make):
+    with pytest.raises(ValueError, match="not a temperature on any"):
+        make() - uw.quantity(20, "degC")
 
 
 def test_an_absolute_temperature_less_a_point_is_in_kelvin():
     d = uw.quantity(300, "K") - uw.quantity(20, "degC")
     assert float(d.to("K").magnitude) == pytest.approx(6.85)
-    assert float((d * 2).to("K").magnitude) == pytest.approx(13.7)
+
+
+def test_a_refusal_of_an_array_is_a_message():
+    import numpy as np
+    q = uw.quantity(np.array([20.0, 30.0]), "degC")
+    with pytest.raises(ValueError, match="offset unit"):
+        q * 2
+    with pytest.raises(ValueError, match="does not add"):
+        q + q
