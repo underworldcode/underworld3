@@ -1,5 +1,16 @@
 # CHANGES: Underworld3
 
+## 2026-11-27
+
+  - **Rotated free slip is repeatable from run to run (PR #NNNN, UNFILED 89)**:
+    the diagonal written on the eliminated wall-normal rows (the mean |diag| of
+    the rotated velocity block) came from PETSc's ``NORM_1``, which is BLAS dasum.
+    On AVX-512 OpenBLAS, dasum of the same data can differ by an ulp depending on
+    where the array sits in memory. The ulp moved Krylov round-off: a warm
+    re-solve's pressure sub-solve took 12, 13 or its 200-iteration cap from run
+    to run at np 2, with the same answer. The scale is now an exactly rounded
+    sum, so the operator is bit-identical every run.
+
 ## 2026-05-20
 
   - **Snapshot toolkit (PRs #195, #196, #198)**: unified
