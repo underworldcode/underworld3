@@ -979,6 +979,49 @@ def _source_term_in_model_units(value, solver=None):
     return value
 
 
+def _per_length_coefficient(solver, value, name, symbol):
+    """A storage-like coefficient (TransientDarcy's specific storage, Richards'
+    moisture capacity), which has the dimension 1/length (UNFILED 96).
+
+    - A quantity (``uw.quantity`` or raw pint) of 1/length is held in a named
+      expression, so ``unwrap`` converts it as it converts a constitutive
+      parameter, in every units mode. Another dimension is refused.
+    - In a model with reference quantities, on a field with units, a bare
+      nonzero number is refused: 1 of what? (the 2026-11-14 ruling). Zero means
+      the same in any units.
+    - Anything else (a number without references, an expression, a field) is
+      taken as it is."""
+    import pint
+    if isinstance(value, pint.Quantity) and not isinstance(value, uw.function.quantities.UWQuantity):
+        value = uw.quantity(value.magnitude, str(value.units))     # raw pint
+    if isinstance(value, uw.function.quantities.UWQuantity) and value._pint_qty is not None:
+        per_length = (1 / uw.units("m")).dimensionality
+        if value._pint_qty.dimensionality != per_length:
+            raise ValueError(
+                f"{name} {value} has the dimension {value._pint_qty.dimensionality}; "
+                f"a {name} is per unit length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
+        return expression(symbol, value, name)
+    field = getattr(getattr(solver, "Unknowns", None), "u", None)
+    plain = isinstance(value, (int, float)) or (
+        isinstance(value, sympy.Basic) and value.is_number)
+    if (plain and float(value) != 0.0 and uw.get_default_model().has_units()
+            and getattr(field, "units", None) is not None):
+        raise ValueError(
+            f"{name} {value}: a plain number in a model with reference quantities is "
+            f"ambiguous (1 of what?). Give it units, e.g. uw.quantity({float(value):g}, '1/m').")
+    return sympy.sympify(value)
+
+
+def _default_per_length_coefficient(solver, name, symbol):
+    """1/m, held with its units in a model with reference quantities on a field
+    with units, so it means the same storage in every units mode; a plain 1
+    otherwise, as before (UNFILED 96)."""
+    field = getattr(getattr(solver, "Unknowns", None), "u", None)
+    if uw.get_default_model().has_units() and getattr(field, "units", None) is not None:
+        return expression(symbol, uw.quantity(1, "1/m"), f"{name} (default, 1/m)")
+    return sympy.sympify(1)
+
+
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     r"""Poisson equation solver.
 
@@ -1463,7 +1506,7 @@ class SNES_TransientDarcy(SNES_Darcy):
 
         self.theta = theta
         self._delta_t = expression(R"\Delta t", 0, "Physically motivated timestep")
-        self._storage = sympy.sympify(1)
+        self._storage = _default_per_length_coefficient(self, "specific storage", r"S_s")
         self._needs_function_rewire = True
 
         if DuDt is None:
@@ -1505,7 +1548,7 @@ class SNES_TransientDarcy(SNES_Darcy):
     @storage.setter
     def storage(self, value):
         self._needs_function_rewire = True
-        self._storage = sympy.sympify(value)
+        self._storage = _per_length_coefficient(self, value, "specific storage", r"S_s")
 
     @property
     def delta_t(self):
@@ -1760,7 +1803,7 @@ class SNES_Richards(SNES_TransientDarcy):
         super().__init__(
             mesh, psi_Field, v_Field, order, theta, degree, verbose, DuDt, DFDt
         )
-        self._capacity = sympy.sympify(1)
+        self._capacity = _default_per_length_coefficient(self, "moisture capacity", r"C_\psi")
         self._water_content = None  # None → head-based form; set → mixed form
 
     @property
@@ -1796,7 +1839,7 @@ class SNES_Richards(SNES_TransientDarcy):
     @capacity.setter
     def capacity(self, value):
         self._needs_function_rewire = True
-        self._capacity = sympy.sympify(value)
+        self._capacity = _per_length_coefficient(self, value, "moisture capacity", r"C_\psi")
 
     @property
     def psi(self):
