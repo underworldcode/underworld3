@@ -95,14 +95,47 @@ def test_a_point_less_a_point_is_a_difference():
     assert float((dT * 2).to("K").magnitude) == pytest.approx(20.0)
     q0 = uw.quantity(20, "degC")
     assert _degC(q0 + dT) == pytest.approx(30.0)         # a point plus its difference
+    # a point shown on another scale is the same point
+    for shown in (q0.to("degC"), q0.to("degF")):
+        for d in (q0 - shown, shown - q0):
+            assert float(d.to("K").magnitude) == pytest.approx(0.0, abs=1e-12)
+    with pytest.raises(ValueError, match="offset unit"):
+        q0.to("degF") * 2
+    assert float((q0.to("K") * 2).to("K").magnitude) == pytest.approx(586.3)  # absolute
 
 
 @pytest.mark.parametrize("make", [lambda: uw.quantity(5, "delta_degC"),
                                   lambda: 5 * uw.units.delta_degC],
                          ids=["uw-delta", "pint-delta"])
 def test_a_difference_less_a_point_is_refused(make):
-    with pytest.raises(ValueError, match="not a temperature on any"):
+    with pytest.raises(ValueError, match=r"not a temperature on any.*\(q - dT\).*\(q2 - q1\)"):
         make() - uw.quantity(20, "degC")
+
+
+@pytest.mark.parametrize("expr, outcome", [
+    (lambda q, P: 5 * P.delta_degC + q, 25.0),               # __radd__, a point
+    (lambda q, P: q + 5 * P.delta_degC, 25.0),
+    (lambda q, P: q - 5 * P.delta_degC, 15.0),
+    (lambda q, P: 5 * P.delta_degC - q, "refused"),          # __rsub__
+    (lambda q, P: P.Quantity(30, "degC") - q, "10 delta"),   # __rsub__, a point
+    (lambda q, P: q - P.Quantity(30, "degC"), "-10 delta"),
+    (lambda q, P: P.Quantity(30, "degC") + q, "refused"),    # __radd__, two points
+    (lambda q, P: q + P.Quantity(30, "degC"), "refused"),
+], ids=["pint-delta+q", "q+pint-delta", "q-pint-delta", "pint-delta-q",
+        "pint-point-q", "q-pint-point", "pint-point+q", "q+pint-point"])
+def test_raw_pint_temperatures_on_either_side(expr, outcome):
+    q, P = uw.quantity(20, "degC"), uw.units
+    if outcome == "refused":
+        with pytest.raises(ValueError):
+            expr(q, P)
+        return
+    result = expr(q, P)
+    if isinstance(outcome, str):                              # a difference
+        assert float(result.to("K").magnitude) == pytest.approx(float(outcome.split()[0]))
+    else:                                                     # a marked point
+        assert _degC(result) == pytest.approx(outcome)
+        with pytest.raises(ValueError, match="offset unit"):
+            result * 2
 
 
 def test_an_absolute_temperature_less_a_point_is_a_difference_on_its_scale():

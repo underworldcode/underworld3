@@ -10,17 +10,22 @@ This log tracks significant development work at a conceptual level, suitable for
 
 A temperature given in degC or degF is a point on that scale (stored in kelvin).
 Arithmetic on it follows pint where pint's answer does not depend on the scale the
-temperature was written on, and is refused where it would: 20 degC and 68 degF are
-the same temperature, so any result must be the same for both. Each refusal names a
-fix: convert to an absolute temperature first, `q.to("K")`, or give a temperature
-difference, `uw.quantity(..., "delta_degC")`. Newly refused:
+temperature was written on and is what the expression means, and is refused
+otherwise: 20 degC and 68 degF are the same temperature, so any result must be the
+same for both, and `q - 5 K` means a step down, where pint reads 5 K as an absolute
+temperature. Each refusal names a fix: convert to an absolute temperature first,
+`q.to("K")`, or give a temperature difference, `uw.quantity(..., "delta_degC")`.
+A temperature shown with `q.to("degC")` or `q.to("degF")` is the same point;
+`q.to("K")` is its absolute temperature. Newly refused:
 
 - scaling or multiplying a point: `q * 2`, `2 * q`, `q / 2`, `q ** 2`, a product
   with another quantity such as `alpha * q`, and a ratio of two points `q / q2` (it
   doubled the absolute temperature);
 - negating a point: `-q` (pint gives -20 degC, but -20 degC and -20 degF differ);
 - adding two points: `q + q` (it gave 586.3 K);
-- a point plus or minus an absolute temperature: `q + 5 K`, `q - 5 K`, `5 K + q`;
+- a point plus an absolute temperature, `q + 5 K` and `5 K + q` (pint refuses these
+  too), and a point less one, `q - 5 K` (pint gives the point's distance from 5 K,
+  not the step down that is meant);
 - a difference less a point: `5 delta_degC - q` (pint gives -15 degC).
 
 A point less a point is now a `delta_` difference (it was a kelvin quantity), which

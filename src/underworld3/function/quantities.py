@@ -297,9 +297,15 @@ class UWQuantity:
         # to keep its offset unit — do NOT re-normalise it back to kelvin
         # (normalisation is an input-only concern). For all other targets this
         # is a no-op (the unit is already multiplicative).
-        return UWQuantity(
+        result = UWQuantity(
             converted.magnitude, converted.units, _normalise_offset=False
         )
+        if self._is_offset_temperature(converted):
+            # A temperature shown on an offset scale is a point on it, marked as a
+            # quantity given in degC is, so q - q.to("degC") is a difference
+            # (UNFILED 74). q.to("K") stays unmarked: an absolute temperature.
+            result._offset_unit = str(converted.units)
+        return result
 
     def to_base_units(self) -> 'UWQuantity':
         """Convert to SI base units."""
@@ -512,15 +518,19 @@ class UWQuantity:
         point on an offset scale (degC, degF) (UNFILED 74).
 
         The rule: follow pint where its answer does not depend on the offset scale
-        the point was written on, and refuse where it would. 20 degC and 68 degF
-        are the same temperature, so any result must be the same for both.
+        the point was written on and is what the expression means, and refuse
+        otherwise. 20 degC and 68 degF are the same temperature, so any result must
+        be the same for both; and ``q - 5 K`` means a step down, where pint reads
+        5 K as an absolute temperature.
         - point - point is a difference (pint's ``delta_`` unit);
         - point +/- difference (a ``delta_`` unit) is a point, still marked;
         - an absolute temperature (300 K) - point is a difference, in ``delta_`` of
           the point's scale;
-        - point + point, point +/- an absolute temperature, and difference - point
-          are refused: each would depend on the scale, or has no temperature
-          meaning (a difference less a point is not a temperature on any scale)."""
+        - refused: point + point and difference - point (each would depend on the
+          scale; a difference less a point is not a temperature on any scale);
+          point + absolute temperature (pint refuses it); point - absolute
+          temperature (pint reads the absolute temperature as such, not as the
+          step down that is meant)."""
         mine = getattr(self, "_offset_unit", None)
         theirs = getattr(other, "_offset_unit", None)
         if mine is None and theirs is None:
@@ -563,8 +573,10 @@ class UWQuantity:
                 raise ValueError(
                     f"{self._pint_qty:~} - {other._point_shown()}: a temperature difference "
                     f"less a temperature on an offset scale is not a temperature on any "
-                    f"scale, and its value would depend on the scale written. Subtract "
-                    f"the point from a temperature instead, or both points from each other.")
+                    f"scale, and its value would depend on the scale written. For a "
+                    f"temperature below the point, subtract the difference from the point "
+                    f"(q - dT); for the difference of two temperatures, subtract the points "
+                    f"(q2 - q1).")
             # absolute - point: a difference, in delta_ of the point's scale
             kelvin = (self._pint_qty - other._pint_qty).to("kelvin").magnitude
             registry = self._pint_qty._REGISTRY
