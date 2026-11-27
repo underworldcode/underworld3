@@ -28,6 +28,7 @@ This clean separation ensures:
 import warnings
 
 import numpy as np
+import sympy
 import underworld3 as uw
 
 
@@ -1172,7 +1173,7 @@ def _refuse_non_finite_points(expr, coords_nd):
     from .expressions import mesh_vars_in_expression, unwrap
 
     # Unwrapped, so a field inside a named expression is seen too.
-    if mesh_vars_in_expression(unwrap(_as_symbolic(expr)))[0] is None:
+    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
         return
     n_bad, n_all = 0, 0
     if coords_nd is not None:
@@ -1220,7 +1221,7 @@ def _refuse_points_far_outside(expr, coords_nd, collective):
         return
     from .expressions import unwrap
     # Unwrapped, so a field inside a named expression is seen too.
-    mesh = mesh_vars_in_expression(unwrap(_as_symbolic(expr)))[0]
+    mesh = mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0]
     if mesh is None:
         return
     nodes = np.asarray(mesh._coords, dtype=np.float64).reshape(-1, mesh.cdim)

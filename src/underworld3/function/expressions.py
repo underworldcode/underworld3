@@ -106,6 +106,15 @@ def _unwrap_atom(atom, mode='nondimensional'):
             # User display: show dimensional value
             return atom.value if atom.value is not None else atom.sym
         elif mode == 'nondimensional':
+            # Without reference quantities a quantity stands for its SI base value
+            # (UNFILED 103); it was its magnitude in its own units
+            from underworld3.units import _has_reference_scales, _si_base_magnitude
+            held = atom.sym
+            if (atom.has_units and isinstance(held, UWQuantity)
+                    and not isinstance(held, UWexpression)
+                    and getattr(held, "_pint_qty", None) is not None
+                    and not _has_reference_scales(underworld3.get_default_model())):
+                return sympy.sympify(_si_base_magnitude(held))
             # JIT/evaluate: non-dimensionalize if scaling active
             if atom.has_units and underworld3._is_scaling_active():
                 try:
@@ -140,6 +149,10 @@ def _unwrap_atom(atom, mode='nondimensional'):
             # UWexpression atoms), so for keep-constants we resolve it to a
             # value just like nondimensional rather than leaving it unresolved.
             import underworld3
+            from underworld3.units import _has_reference_scales, _si_base_magnitude
+            if (atom.has_units and getattr(atom, "_pint_qty", None) is not None
+                    and not _has_reference_scales(underworld3.get_default_model())):
+                return sympy.sympify(_si_base_magnitude(atom))    # SI (UNFILED 103)
             if underworld3._is_scaling_active() and atom.has_units:
                 try:
                     return float(atom.data)
@@ -606,6 +619,17 @@ def unwrap_for_evaluate(expr, scaling_active=None):
 
     model = uw.get_default_model()
     should_scale = scaling_active and model.has_units()
+    # Without reference quantities a quantity stands for its SI base value, not
+    # its magnitude in its own units (UNFILED 103)
+    from underworld3.units import _has_reference_scales, _si_base_magnitude
+    no_references = not _has_reference_scales(model)
+
+    def unscaled(quantity_or_expression):
+        held = getattr(quantity_or_expression, "sym", quantity_or_expression) \
+            if isinstance(quantity_or_expression, UWexpression) else quantity_or_expression
+        if no_references and getattr(held, "_pint_qty", None) is not None:
+            return _si_base_magnitude(held)
+        return quantity_or_expression.value
 
     # Step 2: Handle UWCoordinate directly (placeholder - no scaling)
     if isinstance(expr, UWCoordinate):
@@ -623,14 +647,14 @@ def unwrap_for_evaluate(expr, scaling_active=None):
             if should_scale:
                 return sympy.sympify(float(expr.data)), result_dimensionality
             else:
-                return sympy.sympify(float(expr.value)), result_dimensionality
+                return sympy.sympify(float(unscaled(expr))), result_dimensionality
         else:
             return sympy.sympify(expr.value), result_dimensionality
 
     elif isinstance(expr, UWQuantity):
         if should_scale:
             return sympy.sympify(expr.data), result_dimensionality
-        return sympy.sympify(expr.value), result_dimensionality
+        return sympy.sympify(unscaled(expr)), result_dimensionality
 
     elif hasattr(expr, 'sym'):
         sym_expr = expr.sym
@@ -655,7 +679,7 @@ def unwrap_for_evaluate(expr, scaling_active=None):
                     if should_scale:
                         substitutions[sym] = float(sym.data)
                     else:
-                        substitutions[sym] = float(sym.value)
+                        substitutions[sym] = float(unscaled(sym))
                 else:
                     # RECURSIVE UNWRAP: When a UWexpression has no units but wraps
                     # a composite expression, recursively unwrap to nondimensionalize
@@ -668,7 +692,7 @@ def unwrap_for_evaluate(expr, scaling_active=None):
                 if should_scale:
                     substitutions[sym] = float(sym.data)
                 else:
-                    substitutions[sym] = float(sym.value)
+                    substitutions[sym] = float(unscaled(sym))
 
             # BaseScalar, MeshVariable.sym, etc.: pass through unchanged
 

@@ -6,6 +6,30 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Without reference quantities, a quantity in any units means its SI value (November 2026, UNFILED 103)
+
+A behaviour change that fixes wrong answers. In a model with no reference
+quantities (the default) a quantity given in units other than SI base units was
+used by its bare magnitude whenever it reached the solver through a parameter, an
+expression, a body force or `evaluate`: the number was read as if it were in SI.
+Examples, each now right:
+
+- a viscosity of `uw.quantity(1e21, "MPa*s")` was used as 1e21 Pa s (a million times too small);
+- a diffusivity in mm²/s as m²/s, a permeability in mm/s as m/s;
+- a velocity or rate in cm/yr, km/Myr or K/hour as m/s or K/s;
+- a body force in kPa/m as Pa/m; a length in km or mm as m;
+- `uw.function.evaluate` of an expression holding `uw.quantity(1000, "mm")` gave 1000.
+
+Now such a quantity reduces to its SI base value (`to_base_units()`) in both
+reducers, `unwrap` (every parameter, expression, JIT constant and `evaluate`) and
+`uw.non_dimensionalise`. Boundary values given as quantities were converted
+already, and plain numbers and quantities in SI units give the same answers as
+before, bit for bit. A temperature in degC or degF is its absolute temperature in
+kelvin, and a `delta_` unit a difference, following the offset-temperature rules.
+Scripts that gave non-SI quantities without reference quantities change their
+answers: the new ones are right. With reference quantities nothing changes.
+
+
 ### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
 
 Two API breaks, both following the units ruling of 2026-11-13: in a model with
