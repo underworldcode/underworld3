@@ -257,7 +257,8 @@ def test_two_samples_tell_a_rank_still_working_from_one_that_is_not(supervisor, 
                                                                     monkeypatch):
     counter = tmp_path / "count"
     _fake_gdb(tmp_path, monkeypatch,
-              f'echo x >> {counter}; echo "#0  frame_$(wc -l < {counter}) ()"')
+              # tr: BSD wc pads the count with spaces, which the frame parser stops at
+              f'echo x >> {counter}; echo "#0  frame_$(wc -l < {counter} | tr -d \' \') ()"')
     moved = supervisor._collect_native_stacks({"0": (101, [])}, tmp_path)
     assert any("moved between samples on rank(s) 0" in line for line in moved), moved
 
