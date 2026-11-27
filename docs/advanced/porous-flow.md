@@ -26,8 +26,10 @@ permeability $K$ and a gravity-like source vector $\mathbf{s}$.
 - **Steady-state, constant permeability** — use `SteadyStateDarcy` (alias for `SNES_Darcy`).
   No time stepping needed; just call `solve()`.
 - **Transient, constant storage** — use `TransientDarcy`.
-  Set `solver.storage` to the specific storage coefficient $S_s$ and advance with
-  `solve(timestep=dt)`.
+  Set `solver.storage` to the specific storage coefficient $S_s$, which is per
+  unit length (e.g. `uw.quantity(1e-4, "1/m")`), and advance with
+  `solve(timestep=dt)`. In a model with reference quantities a plain number is
+  refused; the default is 1/m. Richards' `capacity` is per unit length too.
 - **Variably-saturated** — use `Richards`.
   Permeability and storage depend nonlinearly on pressure head $\psi$.
   This solver handles the stiff nonlinearities arising from soil-water retention curves.

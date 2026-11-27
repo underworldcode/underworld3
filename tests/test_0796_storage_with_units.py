@@ -86,6 +86,35 @@ def test_a_storage_of_another_dimension_is_refused():
         s, _h = _darcy(True)
         with pytest.raises(ValueError, match="per unit length"):
             s.storage = uw.quantity(2, "Pa")
+        with pytest.raises(ValueError, match="per unit length"):      # inside an
+            s.storage = uw.expression("S_pa", uw.quantity(2, "Pa"), "s")  # expression
+    finally:
+        uw.reset_default_model()
+
+
+@pytest.mark.parametrize("make", [lambda: np.int64(2), lambda: np.float32(2.0),
+                                  lambda: uw.expression("S_two", 2, "storage")],
+                         ids=["int64", "float32", "expression-of-2"])
+def test_a_plain_storage_in_any_form_is_refused_with_references(make):
+    _model(True)
+    try:
+        s, _h = _darcy(True)
+        with pytest.raises(ValueError, match="ambiguous"):
+            s.storage = make()
+    finally:
+        uw.reset_default_model()
+
+
+def test_a_non_si_storage_without_references_is_its_si_value():
+    """2e-3 1/mm is 2 1/m; without reference quantities it was its bare magnitude
+    (with UNFILED 103 a quantity there is its SI value)."""
+    si = _step(False, storage=2.0)
+    _model(False)
+    try:
+        s, h = _darcy(False)
+        s.storage = uw.quantity(2e-3, "1/mm")
+        s.solve(timestep=_DAY)
+        assert np.allclose(np.asarray(h.data).reshape(-1), si, rtol=1e-9, atol=1e-12)
     finally:
         uw.reset_default_model()
 
@@ -114,7 +143,8 @@ def test_richards_capacity_takes_units_alike():
             maxCoords=(uw.quantity(1, "m"), uw.quantity(1, "m")), cellSize=uw.quantity(0.5, "m"))
         psi = uw.discretisation.MeshVariable("psi", mesh, 1, degree=1, units="m")
         r = uw.systems.Richards(mesh, psi_Field=psi)
-        assert uw.get_units(r.capacity) is not None        # the default, 1/m
+        per_length = (1 / uw.units("m")).dimensionality      # the default, 1/m
+        assert uw.units(str(uw.get_units(r.capacity))).dimensionality == per_length
         r.capacity = uw.quantity(0.1, "1/m")
         with pytest.raises(ValueError, match="per unit length"):
             r.capacity = uw.quantity(0.1, "m")

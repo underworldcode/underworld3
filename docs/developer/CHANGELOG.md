@@ -6,6 +6,18 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### TransientDarcy's storage and Richards' capacity have units (November 2026, UNFILED 96)
+
+Specific storage and moisture capacity are per unit length (1/m). Their default
+was a bare 1, read as 1/m without reference quantities and as 1/L0 with them, so
+the same script gave a different head in each units mode; their setters refused a
+quantity. Now a quantity of 1/length is taken (directly, as raw pint, or in a
+named expression), another dimension is refused, and in a model with reference
+quantities a bare nonzero number (numpy numbers and a named expression holding
+one included) is refused. The default there is 1/m, held with its units; without
+reference quantities it stays 1 (read as 1/m).
+
+
 ### Without reference quantities, a quantity in any units means its SI value (November 2026, UNFILED 103)
 
 A behaviour change that fixes wrong answers. In a model with no reference
