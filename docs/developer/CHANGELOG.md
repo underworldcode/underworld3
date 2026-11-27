@@ -15,7 +15,8 @@ otherwise: 20 degC and 68 degF are the same temperature, so any result must be t
 same for both, and `q - 5 K` means a step down, where pint reads 5 K as an absolute
 temperature. Each refusal names a fix: convert to an absolute temperature first,
 `q.to("K")`, or give a temperature difference, `uw.quantity(..., "delta_degC")`.
-A temperature shown with `q.to("degC")` or `q.to("degF")` is the same point;
+A temperature shown with `q.to("degC")` or `q.to("degF")` is the same point, so
+the refusals below apply to it too (`q.to("degF") * 2` is refused, as `q * 2` is);
 `q.to("K")` is its absolute temperature. Newly refused:
 
 - scaling or multiplying a point: `q * 2`, `2 * q`, `q / 2`, `q ** 2`, a product
