@@ -968,7 +968,9 @@ class NDArray_With_Callback(np.ndarray):
         else:
             # Use specified type (may not be our type). An explicit dtype=None
             # would be read by numpy as float64 and reinterpret the data, so a
-            # type alone is passed alone.
+            # type alone is passed alone. view(None, np.ndarray) therefore keeps
+            # the dtype where numpy itself would reinterpret: the safer reading,
+            # and the one every caller here means.
             result = (np.ndarray.view(self, type=type) if dtype is None
                       else np.ndarray.view(self, dtype, type))
 

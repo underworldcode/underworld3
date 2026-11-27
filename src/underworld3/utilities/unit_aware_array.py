@@ -1306,8 +1306,8 @@ class UnitAwareArray(NDArray_With_Callback):
             # type of the view; it is plain, and is not wrapped back. numpy's
             # own call is kept: an explicit dtype=None reads as float64 and
             # would reinterpret the data (the parent's view passes a type alone
-            # for that reason). A view as np.matrix comes back a plain array:
-            # no caller asks for one.
+            # for that reason). A view as np.matrix comes back as the parent's
+            # callback array, without units: no caller asks for one.
             # The parent class wraps it again (its callback array), so the plain
             # view is taken here, without a copy.
             return np.asarray(view_array) if dtype is np.ndarray else view_array
