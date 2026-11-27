@@ -16,6 +16,7 @@ Key Features:
    global_norm, global_size, global_rms)
 """
 
+import builtins as _builtins
 import numpy as np
 from typing import Optional, Union, Any, Dict, List
 from .nd_array_callback import NDArray_With_Callback
@@ -1290,7 +1291,7 @@ class UnitAwareArray(NDArray_With_Callback):
         return converted_array
 
     def view(self, dtype=None, type=None):
-        """Return a view of the array with preserved units.
+        """A view of the array: with its units, except a plain view.
 
         As numpy's: ``a.view(np.ndarray)`` (a type given in the dtype place) is a
         view of that type, a plain array without units, as callers that hand the
@@ -1298,9 +1299,8 @@ class UnitAwareArray(NDArray_With_Callback):
         conversion (kelvin to degC) then subtracted 273.15 from a unit-checked
         array and was refused: ``T.array`` on a degC field raised with scaling
         on (UNFILED 97)."""
-        import builtins
         view_array = super().view(dtype, type)
-        if (type is None and builtins.isinstance(dtype, builtins.type)
+        if (type is None and _builtins.isinstance(dtype, _builtins.type)
                 and issubclass(dtype, np.ndarray) and dtype is not UnitAwareArray):
             # a.view(np.ndarray): numpy reads a type in the dtype place as the
             # type of the view; it is plain, and is not wrapped back. (Passing

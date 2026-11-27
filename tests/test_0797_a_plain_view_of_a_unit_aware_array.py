@@ -47,3 +47,17 @@ def test_a_celsius_field_reads_its_array_with_scaling_on():
         assert np.allclose(values, 20.0)
     finally:
         uw.reset_default_model()
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.float32, np.float64])
+def test_view_copy_and_to_keep_the_values_of_any_dtype(dtype):
+    """A plain view, a copy and a conversion keep the values for every dtype: an
+    int64 array's view was reinterpreted as float64 ([4.9e-324, ...])."""
+    a = UnitAwareArray(np.array([1, 2, 3], dtype=dtype), units="meter")
+    plain = a.view(np.ndarray)
+    assert type(plain) is np.ndarray and plain.dtype == dtype
+    assert np.array_equal(plain, [1, 2, 3])
+    c = a.copy()
+    assert c.dtype == dtype and np.array_equal(np.asarray(c), [1, 2, 3])
+    assert str(c.units) == "meter"
+    assert np.allclose(np.asarray(a.to("mm")), [1000, 2000, 3000])
