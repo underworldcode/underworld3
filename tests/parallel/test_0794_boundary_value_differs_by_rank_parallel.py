@@ -69,3 +69,16 @@ def test_an_ambiguous_plain_number_on_the_last_rank_is_refused_on_every_rank(mod
     messages = _messages(lambda: poisson.add_dirichlet_bc(value, "Left"))
     _refused_everywhere(messages, "is ambiguous")
     assert not poisson.essential_bcs
+
+
+def test_an_error_that_is_not_a_refusal_on_the_last_rank_is_raised_on_every_rank(model):
+    """10**400 on the last rank: float() raises OverflowError there. Any error in
+    the checks is agreed, in a ValueError that names the original type."""
+    model.set_reference_quantities(
+        length=uw.quantity(10, "km"), viscosity=uw.quantity(1e21, "Pa*s"),
+        velocity=uw.quantity(10, "mm/yr"), temperature=uw.quantity(1000, "K"))
+    poisson = _poisson(units="K")
+    value = 10 ** 400 if uw.mpi.rank == uw.mpi.size - 1 else 0
+    messages = _messages(lambda: poisson.add_dirichlet_bc(value, "Left"))
+    _refused_everywhere(messages, "OverflowError")
+    assert not poisson.essential_bcs

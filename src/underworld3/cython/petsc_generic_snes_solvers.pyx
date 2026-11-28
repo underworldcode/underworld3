@@ -612,20 +612,49 @@ def _refuse_on_every_rank(error):
     ``error`` is this rank's refusal: an exception, a message (a ValueError), or
     None. A boundary value can differ by rank (computed from rank-local data); a
     refusal on one rank alone left the others in the solve's collectives, and
-    the run hung. Every rank raises the first refusing rank's error, of its
-    type. Collective: every rank calls it, refused or not."""
+    the run hung. Every rank raises the first refusing rank's error, with the
+    refusing ranks named on its first line. It keeps its type if that is a
+    ValueError or TypeError (or a subclass), or one of underworld3's own;
+    anything else (an OverflowError from float()) is a ValueError that names
+    the original type. Collective: every rank calls it, refused or not."""
     if isinstance(error, str):
         error = ValueError(error)
-    mine = None if error is None else (type(error).__name__, str(error))
+    mine = None
+    if error is not None:
+        cls = type(error)
+        mine = (cls.__module__, cls.__qualname__, str(error))
     comm = uw.mpi.comm
     refusals = comm.allgather(mine) if comm.size > 1 else [mine]
     ranks = [r for r, m in enumerate(refusals) if m is not None]
-    if ranks:
-        kind, text = refusals[ranks[0]]
-        if len(ranks) < len(refusals):
-            text += f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
-        cls = TypeError if kind == "TypeError" else ValueError
-        raise cls(text) from error
+    if not ranks:
+        return
+    module, qualname, text = refusals[ranks[0]]
+    if len(ranks) < len(refusals):
+        first, _, rest = text.partition("\n")
+        suffix = f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
+        text = first + suffix + ("\n" + rest if rest else "")
+    raise _rebuilt_refusal(module, qualname, text) from error
+
+
+def _rebuilt_refusal(module, qualname, text):
+    """The exception to raise for a refusal of type ``module.qualname``: that type
+    if it is a ValueError or TypeError (or a subclass) or underworld3's own and
+    can be made from the message alone, else a ValueError that names it."""
+    import importlib
+    cls = None
+    try:
+        cls = importlib.import_module(module)
+        for part in qualname.split("."):
+            cls = getattr(cls, part)
+    except (ImportError, AttributeError):
+        cls = None
+    if isinstance(cls, type) and issubclass(cls, Exception) and (
+            issubclass(cls, (ValueError, TypeError)) or module.split(".")[0] == "underworld3"):
+        try:
+            return cls(text)
+        except TypeError:                   # its constructor wants more than a message
+            return (TypeError if issubclass(cls, TypeError) else ValueError)(text)
+    return ValueError(f"{qualname}: {text}")
 
 
 
@@ -5590,7 +5619,7 @@ class SolverBaseClass(uw_object):
         try:
             record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
                                                          components), None
-        except (ValueError, TypeError) as refused:
+        except Exception as refused:        # agreed below and raised on every rank
             record, error = None, refused
         _refuse_on_every_rank(error)
         bcs, bc = record
