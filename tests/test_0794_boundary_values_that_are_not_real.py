@@ -6,15 +6,9 @@ quantities. ``np.float32`` and a 0-d array as a lone value met an
 "Unsupported BC conds" message that did not say what was given;
 ``uw.quantity(nan, "K")`` was taken; and a basal traction ``[nan, 0]`` was called
 an ambiguous plain number. A Python or numpy complex inside a tuple was solved
-as 0, a lone infinity freed every component, and a value that differed by rank
-was refused on that rank alone, which hung the others.
+as 0, and a lone infinity freed every component. A value that differs by rank is in
+tests/parallel/test_0794_boundary_value_differs_by_rank_parallel.py.
 """
-import os
-import signal
-import subprocess
-import sys
-import textwrap
-
 import numpy as np
 import pytest
 import sympy
@@ -147,46 +141,3 @@ def test_a_lone_infinity_is_refused(value):
     _mesh, poisson = _poisson()
     with pytest.raises(ValueError, match="frees every component"):
         poisson.add_dirichlet_bc(value, "Left")
-
-
-_RANK_LOCAL = textwrap.dedent("""
-    import underworld3 as uw
-    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
-                                             cellSize=0.25)
-    T = uw.discretisation.MeshVariable("T_r", mesh, 1, degree=1)
-    poisson = uw.systems.Poisson(mesh, u_Field=T)
-    poisson.constitutive_model = uw.constitutive_models.DiffusionModel
-    value = float("nan") if uw.mpi.rank == uw.mpi.size - 1 else 0.5
-    try:
-        poisson.add_dirichlet_bc(value, "Left")
-        poisson.add_dirichlet_bc(0.0, "Right")
-        poisson.solve()
-        print("RANK", uw.mpi.rank, "solved", flush=True)
-    except ValueError as error:
-        print("RANK", uw.mpi.rank, "refused:", error, flush=True)
-""")
-
-
-def test_a_value_that_is_nan_on_one_rank_is_refused_on_every_rank(tmp_path):
-    """A boundary value computed from rank-local data, nan on the last rank only:
-    every rank raises the same message (refused on one rank alone, the others
-    went on into the solve and the job hung)."""
-    if uw.mpi.size > 1:
-        pytest.skip("launches its own two-rank job")
-    script = tmp_path / "rank_local.py"
-    script.write_text(_RANK_LOCAL)
-    job = subprocess.Popen(["mpiexec", "-n", "2", sys.executable, str(script)],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                           env={**os.environ, "OMP_NUM_THREADS": "1"},
-                           start_new_session=True)
-    try:
-        out, err = job.communicate(timeout=300)
-    except subprocess.TimeoutExpired:
-        os.killpg(job.pid, signal.SIGKILL)
-        job.communicate()
-        pytest.fail("the two-rank job hung")
-    lines = sorted(line for line in out.splitlines() if line.startswith("RANK"))
-    assert len(lines) == 2, out + err
-    messages = {line.split(" ", 2)[2] for line in lines}
-    assert len(messages) == 1, lines
-    assert "the value nan is not a real number" in lines[0] and "(on rank 1)" in lines[0], lines

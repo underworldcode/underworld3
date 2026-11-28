@@ -606,20 +606,26 @@ def _not_real(val):
     return None
 
 
-def _refuse_on_every_rank(message):
-    """Raise ``message`` on every rank if any rank has one (UNFILED 90).
+def _refuse_on_every_rank(error):
+    """Raise on every rank if any rank has a refusal (UNFILED 90).
 
-    A boundary value can differ by rank (computed from rank-local data); a
+    ``error`` is this rank's refusal: an exception, a message (a ValueError), or
+    None. A boundary value can differ by rank (computed from rank-local data); a
     refusal on one rank alone left the others in the solve's collectives, and
-    the run hung. Collective: every rank calls it, with or without a message."""
+    the run hung. Every rank raises the first refusing rank's error, of its
+    type. Collective: every rank calls it, refused or not."""
+    if isinstance(error, str):
+        error = ValueError(error)
+    mine = None if error is None else (type(error).__name__, str(error))
     comm = uw.mpi.comm
-    messages = comm.allgather(message) if comm.size > 1 else [message]
-    ranks = [r for r, m in enumerate(messages) if m is not None]
+    refusals = comm.allgather(mine) if comm.size > 1 else [mine]
+    ranks = [r for r, m in enumerate(refusals) if m is not None]
     if ranks:
-        text = messages[ranks[0]]
-        if len(ranks) < len(messages):
+        kind, text = refusals[ranks[0]]
+        if len(ranks) < len(refusals):
             text += f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
-        raise ValueError(text)
+        cls = TypeError if kind == "TypeError" else ValueError
+        raise cls(text) from error
 
 
 
@@ -5575,7 +5581,24 @@ class SolverBaseClass(uw_object):
             (optional) tuple, or int of active conds components to use. Use 'None' for all conds to be used.
             If 'None' and components in 'cond' equal sympy.oo or -sympy.oo those components won't be used.
             eg. For the 3D example cond = (2, 5, 1.2), components = (1,2) the x components is ignored and uncontrainted.
+
+        A value that is refused on any rank is refused on every rank, with the
+        same message, before anything is recorded: a value computed from
+        rank-local data can differ by rank, and a refusal on one rank alone left
+        the others in the solve's collectives (UNFILED 90).
         """
+        try:
+            record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
+                                                         components), None
+        except (ValueError, TypeError) as refused:
+            record, error = None, refused
+        _refuse_on_every_rank(error)
+        bcs, bc = record
+        bcs.append(bc)
+
+    def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
+        """``add_condition`` on this rank: the list to record in, and the condition,
+        or the refusal. Not collective."""
         if not isinstance(f_id, int):
             raise TypeError("Error: f_id argument must be of type 'int' representing the solver's fields")
 
@@ -5754,8 +5777,8 @@ class SolverBaseClass(uw_object):
 
         # A value that is not a real number (nan, zoo, a complex constant) is
         # refused in every model, with or without units, and a lone infinity (it
-        # frees every component, so nothing is prescribed). Decided on every rank
-        # together: a value can differ by rank (UNFILED 90).
+        # frees every component, so nothing is prescribed). add_condition agrees
+        # the refusal on every rank (UNFILED 90).
         kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
         refusal = None
         if lone is not None and lone in (float("inf"), -float("inf")):
@@ -5773,7 +5796,8 @@ class SolverBaseClass(uw_object):
             if why is not None:
                 where = f" component {index}" if len(conds) > 1 else ""
                 refusal = f"{kind_nr} condition on '{label}'{where}: the value {val} {why}."
-        _refuse_on_every_rank(refusal)
+        if refusal is not None:
+            raise ValueError(refusal)
 
         # A nonzero plain number on a field with units, in a model with
         # reference quantities, is ambiguous (metres or model lengths?) and is
@@ -5876,10 +5900,10 @@ class SolverBaseClass(uw_object):
                 self.mesh._resolve_boundary_normals(sympy_fn, label)
             ).as_immutable()
             BC = namedtuple('NaturalBC', ['f_id', 'components', 'fn_f', 'fn_F', 'fn_p', 'boundary', 'boundary_label_val', 'type', 'PETScID', 'fns'])
-            self.natural_bcs.append(BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {}))
+            return self.natural_bcs, BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {})
         elif c_type == 'dirichlet':
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
-            self.essential_bcs.append(BC(f_id, components,sympy_fn, label, -1,  'essential', -1))
+            return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
 
     def _value_first_bc_args(self, method, conds, boundary, alias=None,
