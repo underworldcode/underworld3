@@ -6569,7 +6569,8 @@ def _loop_self_crossings(P):
     strictly on opposite sides of the other's line.
 
     An orientation within 1e-12 of the product of the two edges' lengths counts
-    as zero, on neither side. A ladder ribbon's rail is straight and a fill ring
+    as zero, on neither side, so an end lying on (or within that of) the other
+    edge is a touching, and not counted. A ladder ribbon's rail is straight and a fill ring
     runs along it through several points; two of its edges had orientations of
     exactly 0 and 5e-20 against each other, which a bare sign test read as
     opposite sides of a crossing, and refused the fill."""
