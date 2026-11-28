@@ -2424,6 +2424,19 @@ def _fault_labels_touch_seam(dm, labels):
     shared = _shared_points(dm)
     pStart, _pEnd = dm.getChart()
     fS, fE = dm.getHeightStratum(1)
+    if dm.getDimension() == 3:
+        # the 3-D split reads every cell as a tetrahedron (its vertex array is
+        # four wide and its rebuilt cones are four), so another cell type raised
+        # there on the ranks holding cells while the rest went on. Refused here
+        # instead, on every rank: a rank holding no cells has no say, and every
+        # rank reaches this reduction before the per-label loop, where a rank
+        # without a label skips ahead
+        cS, cE = dm.getHeightStratum(0)
+        simplex = cE == cS or bool(dm.isSimplex())
+        if not uw.mpi.comm.allreduce(simplex, op=MPI.LAND):
+            raise ValueError(
+                "fault_split: a 3-D fault split needs a tetrahedral mesh; "
+                "this mesh's cells are not simplices")
     touch = False
     for name, value in labels:
         if touch:
@@ -2461,6 +2474,7 @@ def _patch_star_touches_seam(dm, patch_verts, shared, cell_verts=None):
     pStart, _pEnd = dm.getChart()
     cS, cE = dm.getHeightStratum(0)
     if cell_verts is None:
+        # tetrahedra only, as the split: the gate refuses other cells first
         vS, vE = dm.getDepthStratum(0)
         cell_verts = np.empty((cE - cS, 4), dtype=np.int64)
         for c in range(cS, cE):
