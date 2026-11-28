@@ -798,8 +798,7 @@ def _label_cut_edges(dm, lines, tol, name, value):
     of two stretches that pass close to each other, are near in space and far
     along the line. A first rule asked for the edge's MIDPOINT on the line, which
     also dropped the cut's edge across a kink inside a cell (a sample of the
-    trace with no vertex on it), so a curved surface came back partial or empty
-    (UNFILED 70; UNFILED 22).
+    trace with no vertex on it), so a curved surface came back partial or empty.
 
     The points are returned rather than counted here because a shared edge is held
     by every rank on the seam: counting locally and summing would report it once
@@ -866,7 +865,7 @@ def cell_areas(dm, global_vote=False):
 # edge squared (0.433 for an equilateral cell). It is a flatness guard, not a
 # quality guard: a flat cell gives the finite-element map a zero Jacobian, and
 # the inverted-cell check above misses it. Measured over every mesh add_fault
-# returned in UNFILED 72's hunt (about 1060 meshes, three pull rules), the flat
+# returned in a search (about 1060 meshes, three pull rules), the flat
 # ones sit below 1e-14 (round-off) and the sound ones at 5.7e-5 and above
 # (development's worst; nearly all at 1e-2 and above), with nothing between. The
 # threshold is the log-middle of that gap. Being relative to the cell's own

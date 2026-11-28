@@ -1,4 +1,4 @@
-"""The cut labels its edge across a kink of the trace inside a cell (UNFILED 70, UNFILED 22).
+"""The cut labels its edge across a kink of the trace inside a cell.
 
 The cut labels an edge as the surface's when both its ends lie on the trace. It used to
 ask for the edge's midpoint on the trace as well, to keep out an edge joining two points of
@@ -68,8 +68,8 @@ def test_a_curved_surface_is_labelled_along_its_whole_length(box):
     child = box.add_conforming_surface(uw.meshing.Surface("Arc", box, trace))
     value, X, ends = _chain(child, "Arc")
     inside = np.all((trace >= 0) & (trace <= 1), axis=1)
-    # within half a cell of every point of the trace inside the box (the check UNFILED 68
-    # added to add_fault); the midpoint rule left the last 8 cells unlabelled
+    # within half a cell of every point of the trace inside the box (the check
+    # add_fault makes); the midpoint rule left the last 8 cells unlabelled
     _refuse_an_empty_or_partial_cut(child.dm, "Arc", value, trace[inside])
     assert (_spans(X, ends, trace) <= 2.0).all()
 

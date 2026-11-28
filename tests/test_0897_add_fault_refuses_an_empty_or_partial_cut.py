@@ -1,4 +1,4 @@
-"""add_fault refuses a cut that labels no facet, or a chain that misses part of the trace (UNFILED 68).
+"""add_fault refuses a cut that labels no facet, or a chain that misses part of the trace.
 
 The cut labels an edge only when both its ends and its midpoint lie on the trace. A trace
 sampled finer than the mesh can leave a sample without a vertex, and the edge joining its

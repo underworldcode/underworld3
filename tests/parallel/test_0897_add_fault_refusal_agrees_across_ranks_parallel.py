@@ -1,4 +1,4 @@
-"""add_fault's empty-or-partial refusal in parallel (UNFILED 68).
+"""add_fault's empty-or-partial refusal in parallel.
 
 The refusal is collective: every count and distance is reduced, the cell size is
 taken from the k nearest owned base-mesh edges gathered over the ranks, and the

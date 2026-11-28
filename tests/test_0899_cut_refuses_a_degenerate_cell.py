@@ -1,4 +1,4 @@
-"""The cut refuses to leave a degenerate (flat) cell (UNFILED 72).
+"""The cut refuses to leave a degenerate (flat) cell.
 
 The cut refused an INVERTED cell, but not a flat one: with few samples of a trace pulled
 onto vertices, a 90-degree turn on the regular 1/12 box left two cells of area 1e-16 of

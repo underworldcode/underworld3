@@ -10325,7 +10325,7 @@ class Mesh(Stateful, uw_object):
             cut_dm, info = self._repair_cut(cut_dm, lines, info, repair_reach,
                                             verbose)
         # a cut that labelled nothing, or only part of the surface, is refused
-        # rather than handed on (UNFILED 68 / 70)
+        # rather than handed on
         from underworld3.utilities.fault_split import _refuse_an_empty_or_partial_cut
         for line in lines:
             _refuse_an_empty_or_partial_cut(cut_dm, name, value, line,

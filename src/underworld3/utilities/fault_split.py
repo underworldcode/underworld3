@@ -1672,7 +1672,7 @@ def _base_cell_size(base_dm, points, k=_CELL_SIZE_EDGES):
 
 def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
                                     domain=None, base_dm=None, split_faults=()):
-    """Refuse a cut whose chain labels no facet, or misses part of the trace (UNFILED 68).
+    """Refuse a cut whose chain labels no facet, or misses part of the trace.
 
     A sample left without a vertex (a trace sampled finer than the mesh) could
     leave the fault with no facet, or stopping short of the trace's end, and
