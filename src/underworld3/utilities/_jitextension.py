@@ -1094,6 +1094,7 @@ def getext(
                                               build_error)
                 elif build_error is not None:
                     raise build_error
+                store_error = None
                 if compiled:
                     if verbose and underworld3.mpi.rank == 0:
                         # Tests in test_0004_pointwise_fns parse this exact
@@ -1104,8 +1105,19 @@ def getext(
                             _jc.store_module(
                                 source_hash, real_modname, tmpdir, constants_manifest
                             )
+                    except Exception as error:
+                        store_error = error
                     finally:
                         _discard_build(tmpdir, keep=_keep_build(debug))
+                # store_module writes on rank 0 only, so it can fail there alone
+                # (this branch runs when some rank has no cache directory but
+                # rank 0 has one); every rank enters this branch, so the outcome
+                # is agreed here, before the next collective
+                if multi_rank:
+                    _raise_if_any_rank_failed(underworld3.mpi.comm, real_modname,
+                                              store_error, what="cache write")
+                elif store_error is not None:
+                    raise store_error
 
         if cache:
             _ext_dict[source_hash] = module
@@ -2145,16 +2157,20 @@ def _describe(error):
     return None if error is None else f"{type(error).__name__}: {error}"
 
 
-def _raise_if_any_rank_failed(comm, modname, error):
-    """Raise on every rank if the local build failed on any. Collective (#842).
+def _raise_if_any_rank_failed(comm, modname, error, what="build"):
+    """Raise on every rank if the local build (or, ``what="cache write"``, the
+    store into the disk cache) failed on any. Collective (#842).
 
     The failing rank's own exception is chained, so its traceback is kept there;
     the others carry its message."""
     failed = comm.allgather(_describe(error))
     ranks = [r for r, e in enumerate(failed) if e is not None]
     if ranks:
+        what_failed = (f"JIT build of {modname} failed" if what == "build" else
+                       f"JIT build of {modname} succeeded but storing it in the JIT "
+                       f"cache failed")
         raise RuntimeError(
-            f"JIT build of {modname} failed on rank(s) {ranks}, so it fails on every "
+            f"{what_failed} on rank(s) {ranks}, so it fails on every "
             f"rank:\n{_describe(error) or failed[ranks[0]]}") from error
 
 
