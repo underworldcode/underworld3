@@ -18,7 +18,10 @@ import pytest
 import underworld3 as uw
 from underworld3.utilities.place_surface import _check_assembly_area, place_fault_ribbon_2d
 
-pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
+pytestmark = [pytest.mark.level_2, pytest.mark.tier_b,
+              # the assembly is meshed on one rank and the check's unit cases are
+              # rank-local, so nothing here differs at np > 1
+              pytest.mark.skipif(uw.mpi.size > 1, reason="serial: assembly check")]
 
 
 @pytest.fixture(scope="module")
