@@ -99,18 +99,32 @@ import os
 import signal
 
 # Rank as the launchers advertise it, so a dump can be attributed without
-# asking mpi4py (importing it here would run before the job's own import).
+# asking mpi4py (importing it here would run before the job's own import):
+# Open MPI, PMIx (Open MPI 5, srun --mpi=pmix), MPICH/Hydra, MVAPICH, Slurm.
 _rank = (os.environ.get("OMPI_COMM_WORLD_RANK")
+         or os.environ.get("PMIX_RANK")
          or os.environ.get("PMI_RANK")
          or os.environ.get("MV2_COMM_WORLD_RANK")
+         or os.environ.get("SLURM_PROCID")
          or "unknown")
 
-# Held open for the life of the process on purpose: faulthandler keeps the
-# descriptor, not this object, so letting it close would point the handler at
-# whatever reuses the fd.
-_path = os.path.join({str(dump_dir)!r}, "rank_%s_pid_%d.stack" % (_rank, os.getpid()))
-_stream = open(_path, "w")
-faulthandler.register(signal.SIGUSR1, file=_stream, all_threads=True, chain=False)
+# A rank's own Python subprocesses (a setup.py build, its compiler driver)
+# inherit this module and the rank variable alike. One whose direct parent is a
+# process of the same rank that this module has already seen is such a helper,
+# and is not armed (it passes that on to its own children), so the stack files
+# are the ranks', and a silent rank's empty one is not buried among them. A rank
+# is a child of its launcher, not of an armed process, so it is armed under any
+# launcher, a rank variable or none.
+_seen = os.environ.get("UW_SUPERVISOR_SEEN", "")
+_helper = _seen == "%s:%d" % (_rank, os.getppid())
+os.environ["UW_SUPERVISOR_SEEN"] = "%s:%d" % (_rank, os.getpid())
+if not _helper:
+    # Held open for the life of the process on purpose: faulthandler keeps the
+    # descriptor, not this object, so letting it close would point the handler
+    # at whatever reuses the fd.
+    _path = os.path.join({str(dump_dir)!r}, "rank_%s_pid_%d.stack" % (_rank, os.getpid()))
+    _stream = open(_path, "w")
+    faulthandler.register(signal.SIGUSR1, file=_stream, all_threads=True, chain=False)
 
 # Let the supervisor's gdb attach: where the kernel restricts ptrace to a process's
 # own descendants (Yama, the Ubuntu default), it would otherwise need root.
@@ -462,16 +476,30 @@ def main():
     handler_dir = _install_dump_handler(dump_dir, env)
 
     # A supervisor ended by a signal (a walltime, a `timeout`, a cancelled CI
-    # job) still tidies: the exit runs the `finally` below.
+    # job) ends the job first, and waits for it (bounded by the kill ladder):
+    # the ranks hold their stack files open, and mpirun and the ranks would
+    # otherwise run on. Then it tidies (no dump was asked for), and dies of the
+    # same signal, so its parent sees what ended it.
+    state = {}
+
     def ended_by(signum, _frame):
-        sys.exit(128 + signum)
+        job = state.get("job")
+        if job is not None and job.poll() is None:
+            _kill_the_job(job.pid)
+            try:
+                job.wait(timeout=SECONDS_TO_TERMINATE)
+            except subprocess.TimeoutExpired:
+                pass
+        _tidy(handler_dir, dump_dir, ours=args.artifacts is None)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, ended_by)
 
     status = None
     try:
-        status = _supervise(args, command, env, dump_dir)
+        status = _supervise(args, command, env, dump_dir, state)
         return status
     finally:
         _tidy(handler_dir, dump_dir, ours=args.artifacts is None,
@@ -481,10 +509,9 @@ def main():
 def _tidy(handler_dir, dump_dir, ours, killed=False):
     """Leave nothing behind but stacks that were actually dumped.
 
-    Every Python process of the job opens its stack file at start-up (the
-    handler needs the descriptor before any signal arrives), so a healthy job
-    leaves one empty placeholder per process, and every job leaves its handler
-    directory. Kept, they filled a server's /tmp. A directory of our own making
+    Every rank of the job opens its stack file at start-up (the handler needs
+    the descriptor before any signal arrives), so a healthy job leaves one empty
+    placeholder per rank, and every job leaves its handler directory. Kept, they filled a server's /tmp. A directory of our own making
     goes too once it is empty; one named by --artifacts stays.
 
     After a kill the placeholders stay: an empty one is the record of a rank
@@ -506,8 +533,8 @@ def _tidy(handler_dir, dump_dir, ours, killed=False):
             pass
 
 
-def _supervise(args, command, env, dump_dir):
-    job = subprocess.Popen(
+def _supervise(args, command, env, dump_dir, state):
+    job = state["job"] = subprocess.Popen(
         command, env=env, start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 

@@ -152,7 +152,7 @@ def test_a_healthy_job_is_left_alone(tmp_path):
 # in for mpirun and its rank (the supervisor dumps the job's descendants).
 # Every supervised job made a handler directory (uw-supervisor-*) and, without
 # --artifacts, a stacks directory (uw-stacks-*) holding an empty placeholder per
-# process, and kept both; a Linux server's /tmp filled with them.
+# Python process, and kept both; a Linux server's /tmp filled with them.
 N_SUPERVISED = 3
 
 
@@ -176,37 +176,84 @@ def test_supervised_jobs_leave_the_temporary_directory_as_they_found_it(tmp_path
     assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
 
 
-def test_a_supervised_hang_keeps_its_stacks(tmp_path):
-    """The cleanup's counter-test: a job that was dumped keeps what it dumped."""
-    job = tmp_path / "silent_job.py"
-    job.write_text("import time\nprint('started', flush=True)\ntime.sleep(600)\n")
+def _two_ranks(tmp_path, rank0, rank1):
+    """A shell standing in for a launcher: two python processes, each with a rank
+    variable, as Open MPI's would carry."""
+    for name, body in (("rank0.py", rank0), ("rank1.py", rank1)):
+        (tmp_path / name).write_text(body)
+    py = sys.executable
+    return ["/bin/sh", "-c",
+            f'OMPI_COMM_WORLD_RANK=0 "{py}" "{tmp_path / "rank0.py"}" & '
+            f'OMPI_COMM_WORLD_RANK=1 "{py}" "{tmp_path / "rank1.py"}" & wait']
+
+
+def test_a_supervised_hang_keeps_its_stacks_and_a_silent_ranks_record(tmp_path):
+    """The cleanup's counter-test: a job that was dumped keeps what it dumped, and
+    a rank that did not answer keeps its empty stack file, the record that it was
+    there and silent. A rank's own python subprocess (as a build would run) gets
+    no stack file, so it cannot bury that record."""
+    helper = tmp_path / "helper_pid"
+    rank0 = ("import subprocess, sys, time\n"
+             f"p = subprocess.run([sys.executable, '-c', 'import os; print(os.getpid())'],\n"
+             "                   capture_output=True, text=True)\n"
+             f"open({str(helper)!r}, 'w').write(p.stdout.strip())\n"
+             "print('rank 0 started', flush=True)\ntime.sleep(600)\n")
+    rank1 = ("import signal, time\nsignal.signal(signal.SIGUSR1, signal.SIG_IGN)\n"
+             "print('rank 1 started', flush=True)\ntime.sleep(600)\n")
     tmp = tmp_path / "tmp"
     tmp.mkdir()
-    completed = _supervise_without_artifacts(job, tmp, silence=5.0)
+    completed = subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", "5", "--", *_two_ranks(tmp_path, rank0, rank1)],
+        capture_output=True, text=True, timeout=BUDGET, env=dict(os.environ, TMPDIR=str(tmp)))
     assert completed.returncode == 124, f"{completed.stdout}\n{completed.stderr}"
     kept = [d for d in tmp.iterdir() if d.name.startswith("uw-stacks-")]
     assert len(kept) == 1, sorted(os.listdir(tmp))
-    stacks = list(kept[0].glob("rank_*_pid_*.stack"))
-    assert stacks and all(p.stat().st_size > 0 for p in stacks), stacks
+    stacks = {p.name.split("_pid_")[0]: p for p in kept[0].glob("rank_*_pid_*.stack")}
+    assert sorted(stacks) == ["rank_0", "rank_1"], sorted(p.name for p in kept[0].iterdir())
+    assert stacks["rank_0"].stat().st_size > 0
+    assert stacks["rank_1"].stat().st_size == 0, "the silent rank's record was not kept empty"
+    assert not list(kept[0].glob(f"*_pid_{helper.read_text()}.stack"))
     assert not [d for d in tmp.iterdir() if d.name.startswith("uw-supervisor-")]
 
 
-def test_a_supervisor_ended_by_sigterm_still_tidies(tmp_path):
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def test_a_supervisor_ended_by_sigterm_ends_the_job_then_tidies(tmp_path):
     """A walltime, a `timeout` or a cancelled CI job ends the supervisor with
-    SIGTERM; its directories go all the same."""
+    SIGTERM. The job goes first (it ran on for a minute or more), its stack file
+    still in place while it ran, then the directories, and the supervisor dies
+    of the signal it was sent."""
     import signal
+    report = tmp_path / "report"
     job = tmp_path / "slow_job.py"
-    job.write_text("import time\nprint('started', flush=True)\ntime.sleep(20)\n")
+    job.write_text(
+        "import glob, os, signal, sys, time\n"
+        "def ended(*_):\n"
+        "    mine = glob.glob(os.path.join(os.environ['TMPDIR'], 'uw-stacks-*',\n"
+        "                                  '*_pid_%d.stack' % os.getpid()))\n"
+        f"    open({str(report)!r}, 'w').write('present' if mine else 'gone')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, ended)\n"
+        "print(os.getpid(), os.getppid(), flush=True)\n"
+        "time.sleep(60)\n")
     tmp = tmp_path / "tmp"
     tmp.mkdir()
-    env = dict(os.environ, TMPDIR=str(tmp))
     supervisor = subprocess.Popen(
         [sys.executable, str(SUPERVISOR), "--silence", str(SILENCE), "--",
          "/bin/sh", "-c", f'"{sys.executable}" "{job}"; exit $?'],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    assert "started" in supervisor.stdout.readline()
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env=dict(os.environ, TMPDIR=str(tmp)))
+    pid, shell = (int(x) for x in supervisor.stdout.readline().split())
     supervisor.send_signal(signal.SIGTERM)
-    assert supervisor.wait(timeout=30) == 128 + signal.SIGTERM
+    assert supervisor.wait(timeout=60) == -signal.SIGTERM
+    assert _gone(pid) and _gone(shell), "the job outlived its supervisor"
+    assert report.read_text() == "present", "the stack file went before the job did"
     assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
 
 
