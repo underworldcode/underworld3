@@ -6564,14 +6564,24 @@ def _ring_growing_multi(cells, drop, held_mask, allow_multiple=False,
 
 
 def _loop_self_crossings(P):
-    """The number of PROPER crossings between non-adjacent edges of the
-    closed polygon ``P`` (an ``(n, 2)`` array in loop order)."""
+    """The number of PROPER crossings between non-adjacent edges of the closed
+    polygon ``P`` (an ``(n, 2)`` array in loop order): each edge's ends lie
+    strictly on opposite sides of the other's line.
+
+    An orientation within 1e-12 of the product of the two edges' lengths counts
+    as zero, on neither side. A ladder ribbon's rail is straight and a fill ring
+    runs along it through several points; two of its edges had orientations of
+    exactly 0 and 5e-20 against each other, which a bare sign test read as
+    opposite sides of a crossing, and refused the fill."""
     n = len(P)
     if n < 4:
         return 0
 
     def orient(a, b, c):
         return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def side(o, tol):
+        return 0 if abs(o) <= tol else (1 if o > 0 else -1)
 
     count = 0
     for i in range(n):
@@ -6580,9 +6590,9 @@ def _loop_self_crossings(P):
             if i == 0 and j == n - 1:
                 continue
             C, D = P[j], P[(j + 1) % n]
-            d1, d2 = orient(A, B, C), orient(A, B, D)
-            d3, d4 = orient(C, D, A), orient(C, D, B)
-            if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
+            tol = 1e-12 * float(np.linalg.norm(B - A)) * float(np.linalg.norm(D - C))
+            if (side(orient(A, B, C), tol) * side(orient(A, B, D), tol) < 0
+                    and side(orient(C, D, A), tol) * side(orient(C, D, B), tol) < 0):
                 count += 1
     return count
 
