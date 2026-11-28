@@ -2046,6 +2046,13 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # Units, zero, or a symbolic expression (read in model units).
             return (c is None or is_quantity(c) or is_zero(c)
                     or (isinstance(c, sympy.Basic) and not c.is_number))
+        for index, c in enumerate(entries):
+            # a value that is not a real number is refused in every model (UNFILED 90)
+            if ((isinstance(c, sympy.Basic) and c.is_number and not c.is_extended_real)
+                    or (isinstance(c, (float, np.floating)) and c != c)):
+                raise ValueError(
+                    f"add_basal_traction on '{boundary}' component {index}: the value "
+                    f"{c} is not a real number.")
         if uw.get_default_model().has_units():
             stress = (1 * uw.units("Pa")).dimensionality
             for index, c in enumerate(entries):

@@ -5562,6 +5562,11 @@ class SolverBaseClass(uw_object):
             if isinstance(q, pint.Quantity):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
+                # uw.quantity(nan, "K") is not a real number (UNFILED 90)
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}': the value {q} is not a real number.")
             from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
@@ -5621,10 +5626,10 @@ class SolverBaseClass(uw_object):
                 else:
                     processed_conds.append(x)
             conds = processed_conds
-        elif isinstance(conds, float):
+        elif isinstance(conds, (float, int, np.floating, np.integer)):
             conds = (conds,)
-        elif isinstance(conds, int):
-            conds = (conds,)
+        elif isinstance(conds, np.ndarray) and conds.ndim == 0:
+            conds = (conds.item(),)         # a 0-d array is its number
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
@@ -5638,7 +5643,7 @@ class SolverBaseClass(uw_object):
         elif isinstance(conds, sympy.Matrix):
             conds = conds.T
         else:
-            raise ValueError("Unsupported BC conds: \n" +
+            raise ValueError(f"Unsupported BC conds {conds!r} (a {type(conds).__name__}). Give one of:\n" +
                   "array_like,   i.e. conds = [None, 5, 1.2]\n" +
                   "UWQuantity,   i.e. conds = uw.quantity(10, 'metre')\n" +
                   "Pint Quantity, i.e. conds = 10*uw.units('metre')\n" +
@@ -5701,6 +5706,23 @@ class SolverBaseClass(uw_object):
                 f"{', '.join(str(c) for c in missing)}, which has none. Give one "
                 f"entry per field component, None for the free ones{example}, "
                 f"rather than a short value with components=.")
+
+        # A value that is not a real number (nan, sympy's or a float's; zoo; a
+        # complex constant) is refused in every model, with or without units
+        # (UNFILED 90); the free components (oo) are not values.
+        kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        for index, val in enumerate(list(conds)):
+            if isinstance(val, np.ndarray) and val.ndim == 0:
+                val = val.item()
+            if val is sympy.oo or val is -sympy.oo or val == sympy.oo or val == -sympy.oo:
+                continue
+            not_real = ((isinstance(val, sympy.Basic) and val.is_number
+                         and not val.is_extended_real)
+                        or (isinstance(val, (float, np.floating)) and val != val))
+            if not_real:
+                where = f" component {index}" if len(conds) > 1 else ""
+                raise ValueError(f"{kind_nr} condition on '{label}'{where}: the value "
+                                 f"{val} is not a real number.")
 
         # A nonzero plain number on a field with units, in a model with
         # reference quantities, is ambiguous (metres or model lengths?) and is
