@@ -7554,46 +7554,55 @@ def _gathered_vertices_2d(h_vertex, d_skin, reach_v):
     return d_skin < reach_v + 1.0 * h_vertex
 
 
-def _wall_refusal_2d(ring, X, on_wall, d_skin, h_vertex, clearance, width):
-    """The refusal for a 2-D cavity whose boundary ``ring`` reached the domain
-    wall, with the numbers that decide it, in mesh units: how far the cavity
-    reaches from the band's skin, how far the nearest wall vertex is from the
-    skin, and the two terms of the carve's reach at the wall vertex the ring
-    touched. The suggestions are guides: the cavity is re-cut wherever the band
-    is moved, so its reach changes too. The phrase "reached the domain wall"
-    leads, because callers match it to retry with other margins."""
-    ring = np.asarray([v for v in ring if v < len(X)], dtype=np.int64)
-    hit = ring[on_wall[ring]]
-    w = int(hit[np.argmin(d_skin[hit])])
-    reach = float(d_skin[ring].max())
-    walls = d_skin[on_wall]
-    wall = float(walls.min()) if walls.size else float("nan")
-    by_h, by_w = float(clearance * h_vertex[w]), 0.6 * float(width)
-    if by_h >= by_w:
-        lever = "reduce clearance or the cell size near the wall"
-    else:
-        lever = (f"narrow the band: its width sets the carve down to a width of "
-                 f"about {by_h / 0.6:.3g}, where clearance x h takes over")
-    # a wall elsewhere (the other side of the band) that the cavity would reach
-    # after the suggested move: moving away from one wall moves it onto the other
-    far = (on_wall & (d_skin < reach + (reach - wall))
-           & (np.linalg.norm(X - X[w], axis=1) > 4.0 * reach))
-    move = (f"move it at least about {reach - wall:.3g} further from the wall (a "
-            f"guide: the cavity is re-cut at the new position), or {lever}")
-    if far.any():
-        o = int(np.flatnonzero(far)[np.argmin(d_skin[far])])
-        move = (f"moving it about {reach - wall:.3g} away from this wall would bring "
-                f"the cavity onto the wall at ({X[o, 0]:.4g}, {X[o, 1]:.4g}): first "
-                f"{lever}, then move it if it is still refused")
+# The smallest gap, in cells of the wall beside it, between an interior band's
+# skin and a domain wall its cavity reaches. The cavity may run along the wall
+# (its wall vertices are protected, so the wall's edges and labels stay), but
+# the fill between the skin and the wall is a strip of that gap's width.
+# Measured on an annulus with a ladder ribbon at dips 15-45 degrees and two cell
+# sizes: the strip's smallest angle is about 1 degree at 0.01 cells, 8.5 at
+# 0.11, 15.7 at 0.21 and 22.5 at 0.31, and 32-39 degrees (as deep inside the
+# mesh) from about 0.5 cells on.
+_MIN_WALL_GAP_CELLS = 0.3
+
+
+def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex):
+    """The gap between the band's skin and the wall a 2-D cavity's ``ring``
+    runs along, and the wall's cell size there.
+
+    The gap is the smaller of the wall vertices' distance to the skin and the
+    skin's vertices' distance to the ring's wall edges (consecutive ring entries,
+    both existing wall vertices). The cell size is the mean length of the ring's wall edges
+    at the nearest wall vertex, or that vertex's ``h`` when no ring edge lies on
+    the wall. Returns ``(gap, h, point)``, ``point`` the nearest wall vertex."""
+    old = [int(v) for v in ring if v < len(X)]
+    W = np.asarray([v for v in old if on_wall[v]], dtype=np.int64)
+    d_w = _segments_distance(X[W], asm_pts, skin_edges)
+    w = int(W[np.argmin(d_w)])
+    gap = float(d_w.min())
+    ring = [int(v) for v in ring]
+    wall_edges = [(a, b) for a, b in zip(ring, ring[1:] + ring[:1])
+                  if a < len(X) and b < len(X) and on_wall[a] and on_wall[b]]
+    if wall_edges:
+        skin_v = np.unique(np.asarray(skin_edges, dtype=np.int64).ravel())
+        gap = min(gap, float(_segments_distance(asm_pts[skin_v], X, wall_edges).min()))
+    at_w = [float(np.linalg.norm(X[a] - X[b])) for a, b in wall_edges if w in (a, b)]
+    h = float(np.mean(at_w)) if at_w else float(h_vertex[w])
+    return gap, h, X[w]
+
+
+def _wall_gap_refusal_2d(gap, h, point):
+    """The refusal for an interior band closer to a wall than
+    ``_MIN_WALL_GAP_CELLS`` of the wall's cells: the gap, in cells and in mesh
+    units, and the two ways out."""
+    need = _MIN_WALL_GAP_CELLS * h
     return RuntimeError(
-        f"the ribbon's cavity reached the domain wall, touching it at "
-        f"({X[w, 0]:.4g}, {X[w, 1]:.4g}). In mesh units: the cavity reaches "
-        f"{reach:.3g} from the band's skin, and the nearest wall vertex is "
-        f"{wall:.3g} from the skin. At the touched vertex the carve takes the "
-        f"cells within max(clearance x h = {by_h:.3g}, 0.6 x width = "
-        f"{by_w:.3g}) of the skin, and the cavity's boundary is the ring of "
-        f"vertices around them. The volume must be interior, with clearance to "
-        f"spare: {move}")
+        f"the ribbon's band comes within {gap / h:.2f} cells ({gap:.3g}) of the domain "
+        f"wall at ({point[0]:.4g}, {point[1]:.4g}), whose cells there are {h:.3g}. An "
+        f"interior band needs at least {_MIN_WALL_GAP_CELLS:g} cells between its skin "
+        f"and the wall: the cells filled in between are slivers below that (smallest "
+        f"angle about 22 degrees at 0.3 cells, 1 degree at 0.01). Move the band at "
+        f"least {need - gap:.3g} further from the wall, or about {gap:.3g} closer, so "
+        f"that it reaches the wall and is placed as an outcrop.")
 
 
 def _place_thin_volume_2d(dm, polylines, width, label, label_value,
@@ -7901,8 +7910,12 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                         raise RuntimeError(
                             "a deleted vertex is on the cavity boundary")
                     if len(old_ring) and on_wall[old_ring].any():
-                        raise _wall_refusal_2d(old_ring, X, on_wall, d_skin,
-                                               h_vertex, clearance, width)
+                        # the cavity runs along the wall: placed, unless the
+                        # band is too close to it for the fill between
+                        gap, h_gap, at = _wall_gap_2d(outer, X, on_wall, asm_pts,
+                                                      skin_edges, h_vertex)
+                        if gap < _MIN_WALL_GAP_CELLS * h_gap:
+                            raise _wall_gap_refusal_2d(gap, h_gap, at)
                     carved.append((outer, kept_c, [], holes_k, None, []))
                 comps = []                  # handled
             for ring, comp in comps:
@@ -7961,8 +7974,12 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                 if chain_k is None:
                     if on_wall[np.asarray([v for v in ring
                                            if v < len(X)])].any():
-                        raise _wall_refusal_2d(ring, X, on_wall, d_skin,
-                                               h_vertex, clearance, width)
+                        # the cavity runs along the wall: placed, unless the
+                        # band is too close to it for the fill between
+                        gap, h_gap, at = _wall_gap_2d(ring, X, on_wall, asm_pts,
+                                                      skin_edges, h_vertex)
+                        if gap < _MIN_WALL_GAP_CELLS * h_gap:
+                            raise _wall_gap_refusal_2d(gap, h_gap, at)
                 else:
                     chain_ids = [len(X) + int(v) for v in chain_k]
                     chain_ends = (asm_pts[chain_k[0]], asm_pts[chain_k[-1]])
