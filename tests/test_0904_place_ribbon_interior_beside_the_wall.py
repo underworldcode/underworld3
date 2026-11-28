@@ -84,7 +84,7 @@ def _inspect(mesh, info, on_wall_of, wall_labels, near):
         for name in wall_labels:
             if on_wall_of[name](X[v]).all() and dm.getLabel(name).getValue(e) != value[name]:
                 unlabelled += 1
-    band_on_wall, smallest = 0, 180.0
+    band_on_wall, smallest, smallest_all = 0, 180.0, 180.0
     band = np.asarray(info["band"])
     for c in range(cS, cE):
         cl = dm.getTransitiveClosure(c)[0]
@@ -92,11 +92,14 @@ def _inspect(mesh, info, on_wall_of, wall_labels, near):
         touches = any(on_wall_of[n](P).any() for n in wall_labels)
         if touches and band[c - cS]:
             band_on_wall += 1
+        angle = _angles(P)
+        smallest_all = min(smallest_all, angle)
         if touches and np.linalg.norm(P.mean(0) - near) < 0.3:
-            smallest = min(smallest, _angles(P))
+            smallest = min(smallest, angle)
     comm = uw.mpi.comm
     return (comm.allreduce(band_on_wall), comm.allreduce(unlabelled),
-            comm.allreduce(smallest, op=MPI.MIN), "FaultPlus" in value)
+            comm.allreduce(smallest, op=MPI.MIN), "FaultPlus" in value,
+            comm.allreduce(smallest_all, op=MPI.MIN))
 
 
 OUTER = {"Upper": lambda P: np.linalg.norm(P, axis=1) > 1.0 - 1e-6}
@@ -106,10 +109,28 @@ OUTER = {"Upper": lambda P: np.linalg.norm(P, axis=1) > 1.0 - 1e-6}
 def test_a_band_two_cells_below_the_wall_is_placed_inside(annulus, k):
     mesh, h = annulus
     deep = _inspect(*_place(mesh, h, 6.0), OUTER, ["Upper"], R_HAT)
-    band_on_wall, unlabelled, smallest, split = _inspect(*_place(mesh, h, k), OUTER,
-                                                         ["Upper"], R_HAT)
+    band_on_wall, unlabelled, smallest, split, _all = _inspect(*_place(mesh, h, k), OUTER,
+                                                               ["Upper"], R_HAT)
     assert band_on_wall == 0 and unlabelled == 0 and split
     assert smallest >= 0.8 * deep[2], (smallest, deep[2])
+
+
+# just past the floor: 0.31 cells at h = 0.025 (k = 2.2) and 0.37 at h = 0.0125
+# (k = 2.25). Placed at both sizes, so the floor is in cells, not mesh units; and
+# no cell anywhere is a sliver (measured 22.5 and 24.3 degrees, against about 38
+# for the deep placement)
+JUST_PAST = {"h0.025": 2.2, "h0.0125": 2.25}
+
+
+def test_a_band_just_past_the_floor_is_placed_without_slivers(annulus, request):
+    mesh, h = annulus
+    k = JUST_PAST[request.node.callspec.id]
+    assert 0.3 < _band_gap_cells(h, k) < 0.4
+    deep = _inspect(*_place(mesh, h, 6.0), OUTER, ["Upper"], R_HAT)
+    band_on_wall, unlabelled, _smallest, split, smallest_all = _inspect(
+        *_place(mesh, h, k), OUTER, ["Upper"], R_HAT)
+    assert band_on_wall == 0 and unlabelled == 0 and split
+    assert smallest_all >= 0.5 * deep[4], (smallest_all, deep[4])
 
 
 def test_a_sliver_gap_is_refused_with_the_gap_in_cells(annulus):
@@ -139,7 +160,7 @@ def test_a_band_beside_a_box_corner_keeps_both_walls():
                                        clearance=0.3, split=True, mesher="ladder")
     walls = {"Top": lambda P: np.abs(P[:, 1] - 1) < 1e-9,
              "Right": lambda P: np.abs(P[:, 0] - 1) < 1e-9}
-    band_on_wall, unlabelled, _smallest, split = _inspect(mesh, info, walls,
+    band_on_wall, unlabelled, _smallest, split, _all = _inspect(mesh, info, walls,
                                                           ["Top", "Right"], np.array([1.0, 1.0]))
     dm = mesh.dm
     vS, vE = dm.getDepthStratum(0)

@@ -7565,13 +7565,14 @@ def _gathered_vertices_2d(h_vertex, d_skin, reach_v):
 _MIN_WALL_GAP_CELLS = 0.3
 
 
-def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex):
+def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs):
     """The gap between the band's skin and the wall a 2-D cavity's ``ring``
     runs along, and the wall's cell size there.
 
     The gap is the smaller of the wall vertices' distance to the skin and the
-    skin's vertices' distance to the ring's wall edges (consecutive ring entries,
-    both existing wall vertices). The cell size is the mean length of the ring's wall edges
+    skin's vertices' distance to the ring's wall edges (consecutive ring entries
+    that are an edge of the domain boundary, ``boundary_pairs``; a chord across a
+    corner cell joins two wall vertices but is not one). The cell size is the mean length of the ring's wall edges
     at the nearest wall vertex, or that vertex's ``h`` when no ring edge lies on
     the wall. Returns ``(gap, h, point)``, ``point`` the nearest wall vertex."""
     old = [int(v) for v in ring if v < len(X)]
@@ -7581,7 +7582,7 @@ def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex):
     gap = float(d_w.min())
     ring = [int(v) for v in ring]
     wall_edges = [(a, b) for a, b in zip(ring, ring[1:] + ring[:1])
-                  if a < len(X) and b < len(X) and on_wall[a] and on_wall[b]]
+                  if a < len(X) and b < len(X) and frozenset((a, b)) in boundary_pairs]
     if wall_edges:
         skin_v = np.unique(np.asarray(skin_edges, dtype=np.int64).ravel())
         gap = min(gap, float(_segments_distance(asm_pts[skin_v], X, wall_edges).min()))
@@ -7912,8 +7913,10 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                     if len(old_ring) and on_wall[old_ring].any():
                         # the cavity runs along the wall: placed, unless the
                         # band is too close to it for the fill between
-                        gap, h_gap, at = _wall_gap_2d(outer, X, on_wall, asm_pts,
-                                                      skin_edges, h_vertex)
+                        gap, h_gap, at = _wall_gap_2d(
+                            outer, X, on_wall, asm_pts, skin_edges, h_vertex,
+                            boundary_pairs or {frozenset((a, b)) for _e, a, b
+                                               in _boundary_edges(dm_work)})
                         if gap < _MIN_WALL_GAP_CELLS * h_gap:
                             raise _wall_gap_refusal_2d(gap, h_gap, at)
                     carved.append((outer, kept_c, [], holes_k, None, []))
@@ -7976,8 +7979,10 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                                            if v < len(X)])].any():
                         # the cavity runs along the wall: placed, unless the
                         # band is too close to it for the fill between
-                        gap, h_gap, at = _wall_gap_2d(ring, X, on_wall, asm_pts,
-                                                      skin_edges, h_vertex)
+                        gap, h_gap, at = _wall_gap_2d(
+                            ring, X, on_wall, asm_pts, skin_edges, h_vertex,
+                            boundary_pairs or {frozenset((a, b)) for _e, a, b
+                                               in _boundary_edges(dm_work)})
                         if gap < _MIN_WALL_GAP_CELLS * h_gap:
                             raise _wall_gap_refusal_2d(gap, h_gap, at)
                 else:
