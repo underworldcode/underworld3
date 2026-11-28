@@ -637,23 +637,31 @@ def _refuse_on_every_rank(error):
 
 
 def _rebuilt_refusal(module, qualname, text):
-    """The exception to raise for a refusal of type ``module.qualname``: that type
-    if it is a ValueError or TypeError (or a subclass) or underworld3's own and
-    can be made from the message alone, else a ValueError that names it."""
-    import importlib
-    cls = None
-    try:
-        cls = importlib.import_module(module)
-        for part in qualname.split("."):
-            cls = getattr(cls, part)
-    except (ImportError, AttributeError):
-        cls = None
+    """The exception to raise for a refusal of type ``module.qualname``.
+
+    The type is looked up, never imported (an import on another rank could fail
+    or have effects, and break the error path itself): a builtin exception, or
+    one of underworld3's own from a module already loaded. It is kept if it is a
+    ValueError or TypeError (or a subclass) or underworld3's own, and can be made
+    from the message alone. Anything else is a ValueError with the original
+    type's name as its prefix."""
+    import builtins
+    import sys
+    if module == "builtins":
+        owner = builtins
+    elif module.split(".")[0] == "underworld3":
+        owner = sys.modules.get(module)
+    else:
+        owner = None
+    cls = owner
+    for part in qualname.split(".") if owner is not None else ():
+        cls = getattr(cls, part, None)
     if isinstance(cls, type) and issubclass(cls, Exception) and (
             issubclass(cls, (ValueError, TypeError)) or module.split(".")[0] == "underworld3"):
         try:
             return cls(text)
         except TypeError:                   # its constructor wants more than a message
-            return (TypeError if issubclass(cls, TypeError) else ValueError)(text)
+            pass
     return ValueError(f"{qualname}: {text}")
 
 
