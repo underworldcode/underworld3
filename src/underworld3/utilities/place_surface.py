@@ -419,21 +419,31 @@ def _inside_polygon(P, q):
 
     Ray crossing, with the strictness the fill's precondition needs: a chain
     point exactly on the cavity boundary is as unplaceable as one beyond it.
+    On an edge means within 1e-12 of the polygon's diameter, the tolerance the
+    ring tests use, so the answer does not depend on the polygon's scale.
     """
-    x, y = float(q[0]), float(q[1])
-    inside = False
-    for (x0, y0), (x1, y1) in zip(P, np.vstack([P[1:], P[:1]])):
-        # On-edge: collinear and within the segment's span.
-        cross = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
-        if (abs(cross) < 1e-14 * max(abs(x1 - x0) + abs(y1 - y0), 1e-300)
-                and min(x0, x1) - 1e-14 <= x <= max(x0, x1) + 1e-14
-                and min(y0, y1) - 1e-14 <= y <= max(y0, y1) + 1e-14):
-            return False
-        if (y0 > y) != (y1 > y):
-            xi = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
-            if x < xi:
-                inside = not inside
-    return inside
+    return bool(_inside_polygon_many(P, np.asarray(q, dtype=float)[None, :2])[0])
+
+
+def _inside_polygon_many(P, Q):
+    """:func:`_inside_polygon` for every row of ``Q`` at once."""
+    P = np.asarray(P, dtype=float)
+    Q = np.asarray(Q, dtype=float).reshape(-1, 2)
+    tol = 1e-12 * float(np.linalg.norm(P.max(axis=0) - P.min(axis=0)))
+    x0, y0 = P[None, :, 0], P[None, :, 1]
+    R = np.roll(P, -1, axis=0)
+    x1, y1 = R[None, :, 0], R[None, :, 1]
+    x, y = Q[:, None, 0], Q[:, None, 1]
+    # on an edge: within tol of the edge's line and within its span
+    cross = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
+    on = ((np.abs(cross) <= tol * np.hypot(x1 - x0, y1 - y0))
+          & (np.minimum(x0, x1) - tol <= x) & (x <= np.maximum(x0, x1) + tol)
+          & (np.minimum(y0, y1) - tol <= y) & (y <= np.maximum(y0, y1) + tol))
+    straddle = (y0 > y) != (y1 > y)
+    dy = np.where(straddle, y1 - y0, 1.0)
+    xi = x0 + (y - y0) * (x1 - x0) / dy
+    hits = (straddle & (x < xi)).sum(axis=1)
+    return (hits % 2 == 1) & ~on.any(axis=1)
 
 
 def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
@@ -1085,6 +1095,7 @@ def _place_one_parallel(dm, pts, label, label_value, clearance, spacing):
                     f"{len(outside)} point(s) of the surface fall outside "
                     "the cavity cleared for it; raise `clearance`.")
 
+            _refuse_a_ring_touching_itself(Xall, ring)
             tris, extra = _gmsh_fill_2d(Xall, ring, chain)
             placed = np.vstack([pts_r, extra]) if len(extra) else pts_r
 
@@ -6574,28 +6585,72 @@ def _loop_self_crossings(P):
     runs along it through several points; two of its edges had orientations of
     exactly 0 and 5e-20 against each other, which a bare sign test read as
     opposite sides of a crossing, and refused the fill."""
+    P = np.asarray(P, dtype=float)
     n = len(P)
     if n < 4:
         return 0
+    a, b = P[:, None, :], np.roll(P, -1, axis=0)[:, None, :]
+    c, d = P[None, :, :], np.roll(P, -1, axis=0)[None, :, :]
 
-    def orient(a, b, c):
-        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    def orient(p, q, r):
+        return ((q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1])
+                - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0]))
 
-    def side(o, tol):
-        return 0 if abs(o) <= tol else (1 if o > 0 else -1)
+    tol = 1e-12 * (np.linalg.norm(b - a, axis=-1) * np.linalg.norm(d - c, axis=-1))
 
-    count = 0
-    for i in range(n):
-        A, B = P[i], P[(i + 1) % n]
-        for j in range(i + 2, n):
-            if i == 0 and j == n - 1:
-                continue
-            C, D = P[j], P[(j + 1) % n]
-            tol = 1e-12 * float(np.linalg.norm(B - A)) * float(np.linalg.norm(D - C))
-            if (side(orient(A, B, C), tol) * side(orient(A, B, D), tol) < 0
-                    and side(orient(C, D, A), tol) * side(orient(C, D, B), tol) < 0):
-                count += 1
-    return count
+    def side(o):
+        return np.where(np.abs(o) <= tol, 0, np.sign(o))
+
+    i, j = np.indices((n, n))
+    pairs = (j >= i + 2) & ~((i == 0) & (j == n - 1))
+    crossing = ((side(orient(a, b, c)) * side(orient(a, b, d)) < 0)
+                & (side(orient(c, d, a)) * side(orient(c, d, b)) < 0))
+    return int((crossing & pairs).sum())
+
+
+_RING_TOUCH_REL = 1e-9
+
+
+def _ring_self_touch(P):
+    """The closest a vertex of the closed polygon ``P`` comes to an edge of it that
+    does not end at that vertex, relative to the shorter of that edge and the
+    vertex's own two edges: ``(relative distance, vertex, edge)``, the edge named by
+    its first vertex. A touch (a vertex lying on another edge) is not a proper
+    crossing, so :func:`_loop_self_crossings` does not count it."""
+    P = np.asarray(P, dtype=float)
+    n = len(P)
+    if n < 4:
+        return np.inf, None, None
+    E = np.roll(P, -1, axis=0) - P
+    L = np.linalg.norm(E, axis=1)
+    rel = P[:, None, :] - P[None, :, :]                        # vertex i against edge j
+    u = np.clip((rel * E[None]).sum(-1) / (L * L)[None], 0.0, 1.0)
+    d = np.linalg.norm(rel - u[..., None] * E[None], axis=-1)
+    own = np.minimum(L, np.roll(L, 1))                         # vertex i's two edges
+    d = d / np.minimum(L[None, :], own[:, None])
+    i = np.arange(n)
+    d[i, i] = np.inf
+    d[i, (i - 1) % n] = np.inf
+    k = int(np.argmin(d))
+    return float(d.flat[k]), k // n, k % n
+
+
+def _refuse_a_ring_touching_itself(Xall, ring):
+    """Refuse a fill whose ring has a vertex on one of its own non-adjacent edges
+    (within ``_RING_TOUCH_REL`` of the edge): gmsh does not refuse such a boundary,
+    it spins (measured: a cavity ring with a rail point projected onto a wall edge of
+    the same ring, at 1e-15 of the edge; rings of placements that complete come no
+    closer than 1.8e-2). Raised before any meshing, inside the placement's failure
+    gather, so every rank refuses."""
+    P = np.asarray(Xall)[np.asarray(ring, dtype=int)]
+    rel, i, j = _ring_self_touch(P)
+    if rel <= _RING_TOUCH_REL:
+        raise ValueError(
+            f"the fill ring touches itself: its vertex at ({P[i][0]:.6g}, "
+            f"{P[i][1]:.6g}) lies on the ring's edge from ({P[j][0]:.6g}, "
+            f"{P[j][1]:.6g}) to ({P[(j + 1) % len(P)][0]:.6g}, "
+            f"{P[(j + 1) % len(P)][1]:.6g}), {rel:.1e} of the edge length away; "
+            f"the cavity's boundary pinches there and is not one this placement can fill")
 
 
 def _ring_crossings_with_holes(Xall, ring, holes):
@@ -6632,7 +6687,7 @@ def _ring_crossings_with_holes(Xall, ring, holes):
         crossings += int(((s1 * s2 < 0) & (s3 * s4 < 0)).sum())
         on_ring = _segments_distance(H, P, [(i, (i + 1) % len(P)) for i in range(len(P))]) \
             <= 1e-12 * scale
-        if any(not on and not _inside_polygon(P, q) for q, on in zip(H, on_ring)):
+        if (~on_ring & ~_inside_polygon_many(P, H)).any():
             outside += 1
     return crossings, outside
 
@@ -6647,7 +6702,8 @@ def _refuse_a_ring_crossing_the_band(Xall, ring, holes):
         raise ValueError(
             f"the fill ring crosses the band's skin {crossings} time(s) and leaves "
             f"{outside} hole(s) outside it; the cavity's boundary is not one this "
-            f"placement can fill")
+            f"placement can fill. It is met on the seam-conforming path, where a seam "
+            f"skirts the band's tip: use seams='gather' (the default)")
 
 
 def _segments_cross(P, Q, A, B):
@@ -6658,9 +6714,13 @@ def _segments_cross(P, Q, A, B):
     d3, d4 = orient(P, Q, A), orient(P, Q, B)
     if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
         return True
-    eps = 1e-14
-    return (abs(d1) < eps or abs(d2) < eps or abs(d3) < eps
-            or abs(d4) < eps) and (
+    # touching: relative, as the ring tests are (an orientation within 1e-12 of
+    # the two lengths' product, a span within 1e-12 of the longer)
+    lpq = float(np.hypot(Q[0] - P[0], Q[1] - P[1]))
+    lab = float(np.hypot(B[0] - A[0], B[1] - A[1]))
+    eps_o, eps = 1e-12 * lpq * lab, 1e-12 * max(lpq, lab)
+    return (abs(d1) <= eps_o or abs(d2) <= eps_o or abs(d3) <= eps_o
+            or abs(d4) <= eps_o) and (
         min(A[0], B[0]) - eps <= max(P[0], Q[0])
         and max(A[0], B[0]) + eps >= min(P[0], Q[0])
         and min(A[1], B[1]) - eps <= max(P[1], Q[1])
@@ -6732,11 +6792,10 @@ def _conform_fill_loops_2d(rings, X, victim, seam_edge_set, asm_pts,
                 # gmsh on one rank)
                 if _edge_meets_band(X[v1], X[v2], asm_pts, loops_asm):
                     raise RuntimeError(
-                        "seam-conforming placement: the band's tip lies across the "
-                        "seam near a span the band does not cross, so the straight "
-                        "connector closing that span would cut through the band. "
-                        "This path does not place it; use seams='gather' (the "
-                        "default).")
+                        "the band's tip lies across the seam near a span the band "
+                        "does not cross, so the straight connector closing that "
+                        "span would cut through the band. This path does not place "
+                        "it; use seams='gather' (the default).")
                 link(v1, v2)
         for i in range(n):
             if not removed[i]:
@@ -7175,6 +7234,7 @@ def _remove_embedded_2d(dm, label, label_value, clearance, verbose):
                     "the removal would strand a domain-wall vertex")
             victim |= orphan
 
+            _refuse_a_ring_touching_itself(X, ring)
             gap_tris, extra = _gmsh_fill_2d(X, ring, None)
             placed = np.asarray(extra, dtype=float).reshape(-1, 2)
 
@@ -7863,6 +7923,9 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     # connector back — the outcrop splice with the seam as the wall. The
     # band vertices both sides use become shared points of the rebuild.
     conform = seams == "conform" and comm.size > 1
+    # every refusal on the seam-conforming path is named as one: the users and
+    # the tests see one family, whichever check fires first
+    path = "seam-conforming path: " if conform else ""
     seam_edge_set = set()
     n_spine_moved = 0
     if conform:
@@ -7923,7 +7986,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     real = [f for f in failures if f]
     if real:
         raise RuntimeError(
-            f"place_thin_volume failed on the surgery rank: {real[0]}")
+            f"{path}place_thin_volume failed on the surgery rank: {real[0]}")
 
     # Seam-conforming: the victims on the seam are one decision on both
     # sides (their reach is SF-reconciled already; this makes it a gate
@@ -8067,9 +8130,9 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                         # others waited, and the outcome depended on the
                         # partition. The gathered path (the default) places it.
                         raise RuntimeError(
-                            "the ribbon's cavity reached the domain wall on the "
-                            "seam-conforming path, which does not yet place a band "
-                            "this close to a wall; use seams='gather' (the default), "
+                            "the ribbon's cavity reached the domain wall, and this "
+                            "path does not yet place a band this close to a wall; "
+                            "use seams='gather' (the default), "
                             "which places it when the band's skin is at least "
                             f"{_MIN_WALL_GAP_CELLS:g} wall cells from it")
                     carved.append((outer, kept_c, [], holes_k, None, []))
@@ -8292,6 +8355,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                     if n_x:
                         raise ValueError(
                             f"the fill ring crosses itself {n_x} time(s)")
+                    _refuse_a_ring_touching_itself(Xall, ring)
                     _refuse_a_ring_crossing_the_band(Xall, ring, holes)
                     gap_tris, extra = _gmsh_fill_2d(Xall, ring, None,
                                                     holes=holes,
@@ -8368,7 +8432,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     real = [f for f in failures if f]
     if real:
         raise RuntimeError(
-            f"place_thin_volume failed on the surgery rank: {real[0]}")
+            f"{path}place_thin_volume failed on the surgery rank: {real[0]}")
 
     n_cross_local = 0
     if surgery is not None:
@@ -8459,7 +8523,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     failures = comm.allgather(failure)
     real = [f for f in failures if f]
     if real:
-        raise RuntimeError(real[0])
+        raise RuntimeError(f"{path}{real[0]}")
 
     # The ligament cells: base cells the clipped-away assembly cells
     # cover (centroid inside one). Zone AND ligament labelled, so the band
@@ -8545,7 +8609,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
         failures = comm.allgather(failure)
         real = [f for f in failures if f]
         if real:
-            raise RuntimeError(real[0])
+            raise RuntimeError(f"{path}{real[0]}")
         n_wall = np.array([n_wall_local], dtype=np.int64)
         comm.Allreduce(MPI.IN_PLACE, n_wall, op=MPI.SUM)
         if int(n_wall[0]) != 2 + len(band_pairs):
@@ -8587,7 +8651,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     breaches = comm.allgather(breach)
     real = [b for b in breaches if b]
     if real:
-        raise RuntimeError(real[0])
+        raise RuntimeError(f"{path}{real[0]}")
 
     _validity_and_orientation_gates(new_dm, comm)
 
