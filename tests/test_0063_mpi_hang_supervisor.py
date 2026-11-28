@@ -240,15 +240,20 @@ def test_a_python_driver_is_not_asked_or_counted_as_a_rank(tmp_path):
     driver = tmp_path / "driver.py"
     driver.write_text(
         "import os, subprocess, sys\n"
+        "import signal\n"
         "print('driver', os.getpid(), flush=True)\n"
         f"kids = [subprocess.Popen([sys.executable, {str(rank)!r}],\n"
         "                         env=dict(os.environ, OMPI_COMM_WORLD_RANK=str(r))) for r in (0, 1)]\n"
+        # a dump of its own from some other SIGUSR1 (a user's kill to the group)
+        "os.kill(os.getpid(), signal.SIGUSR1)\n"
         "[k.wait() for k in kids]\n")
     completed, files = _hang(tmp_path, [sys.executable, str(driver)])
     driver_pid = completed.stdout.split("driver ", 1)[1].split()[0]
-    assert not [p for p in files if f"_pid_{driver_pid}_" in p.name], [p.name for p in files]
-    assert sorted(p.name.split("_pid_")[0] for p in files) == ["rank_0", "rank_1"]
-    assert all(p.stat().st_size > 0 for p in files)
+    ranks = sorted(p.name.split("_pid_")[0] for p in files if f"_pid_{driver_pid}_" not in p.name)
+    assert ranks == ["rank_0", "rank_1"], [p.name for p in files]
+    assert all(p.stat().st_size > 0 for p in files if f"_pid_{driver_pid}_" not in p.name)
+    assert "rank(s) unknown" not in completed.stdout and "rank unknown" not in completed.stdout, \
+        completed.stdout
 
 
 def test_a_launcher_that_forwards_the_signal_is_not_asked(tmp_path):

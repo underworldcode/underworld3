@@ -259,10 +259,14 @@ def _armed_ranks(job_pid, dump_dir):
     return {pid: v for pid, v in armed.items() if pid not in launchers}
 
 
-def _read_dumps(dump_dir):
-    """Every rank's samples, as ``{rank: (pid, [block, ...])}``."""
+def _read_dumps(dump_dir, only=None):
+    """Every rank's samples, as ``{rank: (pid, [block, ...])}``: only the files
+    named in ``only`` when it is given (the ones the request went to), so a
+    launcher holding a dump from some other SIGUSR1 is not read as a rank."""
     dumps = {}
     for path in sorted(Path(dump_dir).glob("rank_*_pid_*.stack")):
+        if only is not None and path.name not in only:
+            continue
         rank, pid, _token = _stack_name(path)
         blocks = _dump_blocks(path.read_text())
         if blocks:
@@ -405,7 +409,10 @@ def _diagnose(dumps, cpu_by_rank):
     def _where(rank):
         return signatures[rank][0] if signatures[rank] else "an unknown frame"
 
-    if len(tally) == 1:
+    if len(dumps) == 1:
+        lines.append(f"    one process answered; it is in "
+                     f"{majority[0] if majority else 'an unknown frame'}()")
+    elif len(tally) == 1:
         lines.append(f"    every rank is in {majority[0] if majority else 'the same place'}()"
                      " — no rank is the odd one out, so suspect a collective they "
                      "have all entered")
@@ -603,7 +610,7 @@ def _supervise(args, command, env, dump_dir, state):
 
         # One read: faulthandler appends, so each rank's file already holds
         # both samples in order.
-        dumps = _read_dumps(dump_dir)
+        dumps = _read_dumps(dump_dir, only=state["asked"])
 
         # Attribute CPU through the pid the handler recorded. Guessing which
         # rank owned which figure would produce a confident, wrong label.
@@ -611,7 +618,9 @@ def _supervise(args, command, env, dump_dir, state):
         cpu_by_rank = {rank: usage[pid] for rank, (pid, _blocks) in dumps.items()
                        if pid in usage}
 
-        for rank, name in sorted(armed.values()):
+        for rank, name in sorted(armed.values(),
+                                 key=lambda rn: (not rn[0].isdigit(),
+                                                 int(rn[0]) if rn[0].isdigit() else 0, rn[0])):
             try:
                 if (Path(dump_dir) / name).stat().st_size == 0:
                     print(f"    rank {rank} (pid {_stack_name(name)[1]}) did not answer "
