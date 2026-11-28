@@ -1,4 +1,4 @@
-"""A JIT compile leaves nothing behind in the temporary directory (UNFILED 93).
+"""A JIT compile leaves nothing behind in the temporary directory.
 
 Every compile built its extension in a directory of its own under a hard-coded
 ``/tmp`` and left it there: one ``fn_ptr_ext_<hash>_<pid>_<time>_<n>`` per
@@ -13,8 +13,9 @@ What is asserted:
   own scratch files included;
 * a solver whose kernels were loaded from a build directory that has since been
   removed still solves, exactly: u = x^2 - y^2 is harmonic and quadratic, so a
-  degree-2 field reproduces it to the solver's tolerance (1e-12 here);
-* ``debug=True`` keeps the directory, for reading the generated sources.
+  degree-2 field reproduces it (solver tolerance 1e-12, asserted to 1e-9), and
+  the module was stored in the disk cache before its build directory went;
+* ``debug=True``, or ``UW_JIT_KEEP_BUILD=1``, keeps the directory.
 """
 import os
 import tempfile
@@ -74,7 +75,7 @@ def test_n_compiles_leave_the_temporary_directory_as_they_found_it(private_tmp):
     assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
 
 
-def test_kernels_loaded_from_a_removed_build_directory_still_solve(private_tmp):
+def test_kernels_loaded_from_a_removed_build_directory_still_solve(private_tmp, tmp_path):
     tmp, built = private_tmp
     mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
     u = uw.discretisation.MeshVariable("u_0903", mesh, 1, degree=2)
@@ -95,10 +96,21 @@ def test_kernels_loaded_from_a_removed_build_directory_still_solve(private_tmp):
     err = np.abs(u.array[:, 0, 0] - (X[:, 0] ** 2 - X[:, 1] ** 2)).max()
     assert err < 1e-9, err
     assert sorted(os.listdir(tmp)) == []
+    # stored before the discard: removed first, store_module finds no .so and
+    # quietly stores nothing, and every other rank compiles its own copy
+    assert list((tmp_path / "jit-cache").glob("*.so")), "nothing reached the disk cache"
 
 
 def test_debug_keeps_the_build_directory(private_tmp):
     _tmp, built = private_tmp
     mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
     _compile(mesh, 7, debug=True, debug_name="T0903")
+    assert len(built) == 1 and os.path.exists(os.path.join(built[0], "cy_ext.h")), built
+
+
+def test_the_environment_keeps_the_build_directory(private_tmp, monkeypatch):
+    _tmp, built = private_tmp
+    monkeypatch.setenv("UW_JIT_KEEP_BUILD", "1")
+    mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
+    _compile(mesh, 11)
     assert len(built) == 1 and os.path.exists(os.path.join(built[0], "cy_ext.h")), built

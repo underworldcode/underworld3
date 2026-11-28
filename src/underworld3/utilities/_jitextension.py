@@ -1030,16 +1030,14 @@ def getext(
                         build_error = error
                     else:
                         if verbose:
-                            print(f"Location of compiled module: {tmpdir}"
-                              + ("" if debug else "\n(removed once loaded; debug=True keeps it)"),
-                              flush=True)
+                            print(f"Location of compiled module: {tmpdir}{_kept_note(debug)}", flush=True)
                         try:
                             _jc.store_module(
                                 source_hash, real_modname, tmpdir, constants_manifest
                             )
                         except Exception as error:
                             store_error = error
-                        _discard_build(tmpdir, keep=debug)
+                        _discard_build(tmpdir, keep=_keep_build(debug))
                 # Rank 0 has now published the entry, or failed to; the bcast
                 # waits for it, so no barrier is needed before it.
                 verdict = comm.bcast(
@@ -1072,7 +1070,7 @@ def getext(
                         except Exception as error:
                             fallback_error = error
                         else:
-                            _discard_build(_tmpdir, keep=debug)
+                            _discard_build(_tmpdir, keep=_keep_build(debug))
                 _raise_if_any_rank_failed(comm, real_modname, fallback_error)
             else:
                 if verbose and underworld3.mpi.rank == 0:
@@ -1100,16 +1098,14 @@ def getext(
                     if verbose and underworld3.mpi.rank == 0:
                         # Tests in test_0004_pointwise_fns parse this exact
                         # prefix to find the per-call build directory.
-                        print(f"Location of compiled module: {tmpdir}"
-                              + ("" if debug else "\n(removed once loaded; debug=True keeps it)"),
-                              flush=True)
+                        print(f"Location of compiled module: {tmpdir}{_kept_note(debug)}", flush=True)
                     try:
                         if cache:
                             _jc.store_module(
                                 source_hash, real_modname, tmpdir, constants_manifest
                             )
                     finally:
-                        _discard_build(tmpdir, keep=debug)
+                        _discard_build(tmpdir, keep=_keep_build(debug))
 
         if cache:
             _ext_dict[source_hash] = module
@@ -2162,17 +2158,34 @@ def _raise_if_any_rank_failed(comm, modname, error):
             f"rank:\n{_describe(error) or failed[ranks[0]]}") from error
 
 
+def _keep_build(debug):
+    """Whether a build directory is kept: ``debug=True``, or ``UW_JIT_KEEP_BUILD=1``
+    to keep the sources of the kernels a run actually compiles (``debug`` also
+    changes them, adding a trace to every kernel)."""
+    return bool(debug) or os.environ.get("UW_JIT_KEEP_BUILD", "").lower() in ("1", "true", "yes")
+
+
+def _kept_note(debug):
+    """What the verbose build line adds about the directory it names."""
+    return "" if _keep_build(debug) else "\n(removed once loaded; UW_JIT_KEEP_BUILD=1 keeps it)"
+
+
 def _discard_build(tmpdir, keep=False):
     """Remove a build directory once its module is loaded (and cached).
 
     The loaded module does not need it: the dynamic loader holds the mapped
     ``.so`` open, and an unlinked file stays readable for as long as it is
     mapped, on Linux and on macOS. Kept were one directory, and a dozen or more
-    inodes, per compile per rank, for good; they filled a server's ``/tmp``
-    (UNFILED 93). Rank-local and best-effort: a directory that cannot be removed
-    is left, and nothing is decided on it, so the ranks cannot diverge here.
+    inodes, per compile per rank, for good, and they filled a server's ``/tmp``.
+    Rank-local and best-effort: a directory that cannot be removed is left, and
+    nothing is decided on it, so the ranks cannot diverge here.
 
-    ``keep`` (``debug=True``) leaves it for reading the generated sources.
+    What is lost: a debugger reads no symbols from the deleted mapping, so
+    native frames inside a kernel show as ``??``, and a traceback through
+    ``cy_ext.pyx`` has no source lines; keep the build to have them. With
+    ``TMPDIR`` on NFS the client renames the mapped ``.so`` to ``.nfsXXXX``
+    rather than removing it, so an empty directory stays per compile; keep
+    ``TMPDIR`` on a local disk.
     """
     if keep or tmpdir is None:
         return
