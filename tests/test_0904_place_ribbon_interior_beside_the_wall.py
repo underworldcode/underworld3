@@ -179,7 +179,9 @@ def test_a_band_beside_a_box_corner_keeps_both_walls():
 
 def test_a_ring_another_rank_still_holds_is_not_measured():
     # the gathered path should leave no shared vertex on a cavity ring; one that
-    # does is refused rather than measured on part of the ring
+    # does is refused rather than measured on part of the ring. This tests the
+    # gate itself; it cannot pin the call site, since no real placement makes a
+    # shared ring vertex
     from underworld3.utilities.place_surface import _refuse_a_partial_ring
     ring = [3, 4, 5, 9, 12]                  # 12 is a new (fill) vertex, past n_old
     shared = np.zeros(10, dtype=bool)
