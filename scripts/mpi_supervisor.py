@@ -111,7 +111,10 @@ _rank = (os.environ.get("OMPI_COMM_WORLD_RANK")
 # Held open for the life of the process on purpose: faulthandler keeps the
 # descriptor, not this object, so letting it close would point the handler at
 # whatever reuses the fd.
-_path = os.path.join({str(dump_dir)!r}, "rank_%s_pid_%d.stack" % (_rank, os.getpid()))
+# The start token makes the name unique even when the job reuses a pid.
+import time
+_path = os.path.join({str(dump_dir)!r}, "rank_%s_pid_%d_%d.stack"
+                     % (_rank, os.getpid(), time.time_ns()))
 _stream = open(_path, "w")
 faulthandler.register(signal.SIGUSR1, file=_stream, all_threads=True, chain=False)
 
@@ -223,14 +226,21 @@ def _stack_signature(block):
     return tuple(frames[:4])
 
 
+def _stack_name(path):
+    """``(rank, pid, token)`` from ``rank_<r>_pid_<p>_<token>.stack``."""
+    rank, _, rest = Path(path).stem.removeprefix("rank_").partition("_pid_")
+    pid, _, token = rest.partition("_")
+    return rank, int(pid), int(token or 0)
+
+
 def _read_dumps(dump_dir):
     """Every rank's samples, as ``{rank: (pid, [block, ...])}``."""
     dumps = {}
     for path in sorted(Path(dump_dir).glob("rank_*_pid_*.stack")):
-        rank, _, pid = path.stem.removeprefix("rank_").partition("_pid_")
+        rank, pid, _token = _stack_name(path)
         blocks = _dump_blocks(path.read_text())
         if blocks:
-            dumps[rank] = (int(pid), blocks)
+            dumps[rank] = (pid, blocks)
     return dumps
 
 
@@ -505,8 +515,8 @@ def _tidy(handler_dir, dump_dir, ours, asked=None):
     directory. Kept, they filled a server's /tmp. A directory of our own making
     goes too once it is empty; one named by --artifacts stays.
 
-    After a dump request (``asked``, the pids it went to) an empty placeholder
-    of a process that was asked stays: it is the record of a rank (and its pid)
+    After a dump request (``asked``, the files of the processes it went to) an
+    empty placeholder of a process that was asked stays: it is the record of a rank (and its pid)
     that did not answer. One of a process no longer alive by then (a rank's
     compiler, a build) goes, so that record is not buried among them.
     """
@@ -514,10 +524,9 @@ def _tidy(handler_dir, dump_dir, ours, asked=None):
     asked = asked or set()
     for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
         try:
-            pid = int(path.stem.rsplit("_pid_", 1)[1])
-            if path.stat().st_size == 0 and pid not in asked:
+            if path.stat().st_size == 0 and path.name not in asked:
                 path.unlink()
-        except (OSError, ValueError):
+        except OSError:
             pass
     if ours:
         try:
@@ -559,9 +568,17 @@ def _supervise(args, command, env, dump_dir, state):
         ranks = _descendants(job.pid)
         # the job itself, when it is a Python process this module armed (a
         # serial job started with no launcher); a launcher is not signalled
-        if list(Path(dump_dir).glob(f"rank_*_pid_{job.pid}.stack")):
+        if list(Path(dump_dir).glob(f"rank_*_pid_{job.pid}_*.stack")):
             ranks = [job.pid] + ranks
-        state["asked"] = set(ranks)
+        # the files the request went to: for each asked pid, its newest file,
+        # which is the live process's (an earlier holder of a reused pid
+        # armed first, so its token is smaller)
+        newest = {}
+        for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
+            _rank, pid, token = _stack_name(path)
+            if pid in ranks and token >= newest.get(pid, (-1, None))[0]:
+                newest[pid] = (token, path.name)
+        state["asked"] = {name for _token, name in newest.values()}
         _request_dumps(ranks)
         time.sleep(SECONDS_TO_DUMP)
 

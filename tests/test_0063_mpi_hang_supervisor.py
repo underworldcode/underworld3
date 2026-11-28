@@ -212,7 +212,7 @@ def test_a_supervised_hang_keeps_its_stacks_and_a_silent_ranks_record(tmp_path):
     assert sorted(stacks) == ["rank_0", "rank_1"], sorted(p.name for p in kept[0].iterdir())
     assert stacks["rank_0"].stat().st_size > 0
     assert stacks["rank_1"].stat().st_size == 0, "the silent rank's record was not kept empty"
-    assert not list(kept[0].glob(f"*_pid_{helper.read_text()}.stack"))
+    assert not list(kept[0].glob(f"*_pid_{helper.read_text()}_*.stack"))
     assert not [d for d in tmp.iterdir() if d.name.startswith("uw-supervisor-")]
 
 
@@ -252,7 +252,7 @@ def test_a_supervisor_ended_by_sigterm_ends_the_job_then_tidies(tmp_path):
         "import glob, os, signal, sys, time\n"
         "def ended(*_):\n"
         "    mine = glob.glob(os.path.join(os.environ['TMPDIR'], 'uw-stacks-*',\n"
-        "                                  '*_pid_%d.stack' % os.getpid()))\n"
+        "                                  '*_pid_%d_*.stack' % os.getpid()))\n"
         f"    open({str(report)!r}, 'w').write('present' if mine else 'gone')\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGTERM, ended)\n"
@@ -353,3 +353,16 @@ def test_no_gdb_is_one_line_and_no_stack(supervisor, tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor.shutil, "which", lambda name: None)
     assert supervisor._collect_native_stacks(DUMPS, tmp_path) == [
         "    no gdb on PATH: Python stacks only"]
+
+
+def test_a_reused_pid_keeps_only_the_asked_processs_record(supervisor, tmp_path):
+    """Two processes of one job held pid 4242 in turn. The tidy keys on the file
+    the dump request went to (the newer start token), not on the pid."""
+    stacks = tmp_path / "stacks"
+    stacks.mkdir()
+    earlier, live = stacks / "rank_0_pid_4242_100.stack", stacks / "rank_0_pid_4242_200.stack"
+    earlier.touch()
+    live.touch()
+    assert supervisor._stack_name(live) == ("0", 4242, 200)
+    supervisor._tidy(tmp_path / "no-handler", stacks, ours=False, asked={live.name})
+    assert sorted(p.name for p in stacks.iterdir()) == [live.name]
