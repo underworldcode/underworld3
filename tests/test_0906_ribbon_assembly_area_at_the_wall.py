@@ -70,7 +70,8 @@ def test_the_check_accepts_round_off_and_refuses_a_missing_triangle():
     pts, tris, area = _strip()
     _check_assembly_area(pts, tris, area)
     # the wall's excess, scaled: 1.7e-10 on a perimeter of 0.48 and diameter 0.22
-    _check_assembly_area(pts, tris, area - 18 * 1.65e-9 * np.linalg.norm([8, 1]) * 0.9)
+    # the wall's excess, at its own scale: 1.7e-10 on an allowance of 1.0e-9
+    _check_assembly_area(pts, tris, area - 0.17 * 18 * 1e-8 * np.linalg.norm([8, 1]))
     with pytest.raises(RuntimeError, match="does not fill its own outlines"):
         _check_assembly_area(pts, tris[1:], area)
 
@@ -91,12 +92,34 @@ def test_a_missing_sliver_is_refused():
     sliver = [b, c, q]
     split = np.array([[a, b, q], [a, q, c], sliver])
     full = np.vstack([split, tris[1:]])
-    _check_assembly_area(pts, full, area)
-    with pytest.raises(RuntimeError, match="does not fill its own outlines"):
-        _check_assembly_area(pts, full[[i for i in range(len(full)) if i != 2]], area)
+    _check_assembly_area(pts, full, area, simply_connected=True)
+    with pytest.raises(RuntimeError, match="a cell is missing from inside"):
+        _check_assembly_area(pts, full[[i for i in range(len(full)) if i != 2]], area,
+                             simply_connected=True)
 
 
 def test_a_doubled_triangle_is_refused():
     pts, tris, area = _strip()
     with pytest.raises(RuntimeError, match="more than two triangles"):
         _check_assembly_area(pts, np.vstack([tris, tris[:1]]), area + 0.5)
+
+
+def test_a_missing_interior_cell_is_refused_whatever_its_size():
+    """Two rows of cells; one cell inside, touching the boundary only at a
+    vertex or not at all, removed. The hole fails the count exactly."""
+    n = 6
+    pts = np.array([[i, j] for i in range(n + 1) for j in range(3)], dtype=float)
+    tris = []
+    for i in range(n):
+        for j in range(2):
+            a, b = 3 * i + j, 3 * i + j + 1
+            c, d = a + 3, b + 3
+            tris += [[a, c, b], [b, c, d]]
+    tris = np.array(tris)
+    _check_assembly_area(pts, tris, float(2 * n), simply_connected=True)
+    # the upper triangle of the lower-row cell at i = 2 has the middle row's
+    # vertices and one interior edge more: removing it opens a hole
+    hole = [k for k, t in enumerate(tris) if set(t) == {7, 9, 10}][0]
+    with pytest.raises(RuntimeError, match="a cell is missing from inside"):
+        _check_assembly_area(pts, np.delete(tris, hole, axis=0), float(2 * n) - 0.5,
+                             simply_connected=True)
