@@ -233,6 +233,32 @@ def _stack_name(path):
     return rank, int(pid), int(token or 0)
 
 
+def _armed_ranks(job_pid, dump_dir):
+    """The processes to ask for a stack, as ``{pid: (rank, stack file name)}``.
+
+    Only processes this module armed, the job and its descendants that have a
+    stack file, are asked: a launcher that is not Python (mpirun, srun, a shell)
+    has none, and a SIGUSR1 sent to it may be forwarded to the ranks, which would
+    then dump twice. For a pid held in turn by two processes of the job, the
+    newest file is the live one (the earlier armed first, with a smaller token).
+
+    A Python process with an armed descendant of a different rank is a launcher
+    (a Python driver starting its ranks): it is neither asked nor counted, or it
+    would be named as the odd rank out. A rank's own helpers (a compile) inherit
+    its rank variable, so a rank with a helper running is still asked.
+    """
+    tree = [job_pid] + _descendants(job_pid)
+    newest = {}
+    for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
+        rank, pid, token = _stack_name(path)
+        if pid in tree and token >= newest.get(pid, (-1, None, None))[0]:
+            newest[pid] = (token, rank, path.name)
+    armed = {pid: (rank, name) for pid, (_token, rank, name) in newest.items()}
+    launchers = {pid for pid, (rank, _name) in armed.items()
+                 if any(q in armed and armed[q][0] != rank for q in _descendants(pid))}
+    return {pid: v for pid, v in armed.items() if pid not in launchers}
+
+
 def _read_dumps(dump_dir):
     """Every rank's samples, as ``{rank: (pid, [block, ...])}``."""
     dumps = {}
@@ -565,20 +591,9 @@ def _supervise(args, command, env, dump_dir, state):
                   if not overran else f"exceeded the {args.hard_cap:.0f} s cap")
         print(f"\n=== MPI SUPERVISOR: {reason} ===", flush=True)
 
-        ranks = _descendants(job.pid)
-        # the job itself, when it is a Python process this module armed (a
-        # serial job started with no launcher); a launcher is not signalled
-        if list(Path(dump_dir).glob(f"rank_*_pid_{job.pid}_*.stack")):
-            ranks = [job.pid] + ranks
-        # the files the request went to: for each asked pid, its newest file,
-        # which is the live process's (an earlier holder of a reused pid
-        # armed first, so its token is smaller)
-        newest = {}
-        for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
-            _rank, pid, token = _stack_name(path)
-            if pid in ranks and token >= newest.get(pid, (-1, None))[0]:
-                newest[pid] = (token, path.name)
-        state["asked"] = {name for _token, name in newest.values()}
+        armed = _armed_ranks(job.pid, dump_dir)
+        ranks = sorted(armed)
+        state["asked"] = {name for _rank, name in armed.values()}
         _request_dumps(ranks)
         time.sleep(SECONDS_TO_DUMP)
 
@@ -595,6 +610,14 @@ def _supervise(args, command, env, dump_dir, state):
         usage = _cpu_percent([pid for pid, _blocks in dumps.values()])
         cpu_by_rank = {rank: usage[pid] for rank, (pid, _blocks) in dumps.items()
                        if pid in usage}
+
+        for rank, name in sorted(armed.values()):
+            try:
+                if (Path(dump_dir) / name).stat().st_size == 0:
+                    print(f"    rank {rank} (pid {_stack_name(name)[1]}) did not answer "
+                          f"the dump request: its stack file is empty", flush=True)
+            except OSError:
+                pass
 
         if dumps:
             for line in _diagnose(dumps, cpu_by_rank):
