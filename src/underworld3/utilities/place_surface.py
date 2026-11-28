@@ -8242,13 +8242,17 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                     if dump_dir:
                         dump = _os.path.join(
                             dump_dir, f"place_fill_failure_rank{comm.rank}.npz")
-                        np.savez(dump, Xall=Xall, ring=np.asarray(ring),
-                                 holes=np.asarray(
-                                     [len(h) for h in holes] + sum(
-                                         ([int(v) for v in h] for h in holes),
-                                         [])),
-                                 seams=str(seams))
-                        where = f"fill inputs saved to {dump}"
+                        try:
+                            np.savez(dump, Xall=Xall, ring=np.asarray(ring),
+                                     holes=np.asarray(
+                                         [len(h) for h in holes] + sum(
+                                             ([int(v) for v in h] for h in holes),
+                                             [])),
+                                     seams=str(seams))
+                            where = f"fill inputs saved to {dump}"
+                        except OSError as save_error:
+                            # the refusal's own reason leads; the dump only adds
+                            where = f"the fill inputs could not be saved to {dump}: {save_error}"
                     else:
                         where = ("set UW_PLACE_FILL_DUMP to a directory to save the "
                                  "fill inputs")

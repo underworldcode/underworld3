@@ -714,6 +714,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_0786_stokes_rank_without_cells_parallel.py || status=1
 
+    # At three ranks the outcrop's surgery runs on a rank that is not rank 0, so the
+    # sliver warning's reduction over the ranks is exercised; at two it is not.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_0907_outcrop_sliver_warning_parallel.py || status=1
+
     # The parallel plotting helpers: the non-plotting ranks join the plotting
     # rank's global_evaluate with no points; at three ranks two of them do.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \

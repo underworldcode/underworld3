@@ -2,11 +2,12 @@
 
 The smallest angle where an outcropping band meets the wall is a minimum over the
 ranks, so it is the same on every rank even when only one of them holds wall cells;
-the warning is printed once (rank 0). With the top at 63.5 degrees on this annulus
-the outcrop's surgery runs on rank 1 at np 2, so rank 0 holds no wall cell of it and
-would report 180 without the reduction.
+the warning is printed once (rank 0). At np 2 rank 0 holds the band, so the run
+checks agreement and the single print. At np 3, with the top at 63.5 degrees on this
+annulus, the outcrop's surgery runs on a rank other than 0, which would report 180
+without the reduction: that run, always on in scripts/test.sh, is the one that tests it.
 
-    mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
+    mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
 """
 import numpy as np
 import pytest
