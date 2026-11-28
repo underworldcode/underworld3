@@ -8033,12 +8033,12 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
         comm.Allreduce(MPI.IN_PLACE, edge_owner, op=MPI.MIN)
         if (edge_owner >= comm.size).any():
             raise RuntimeError(
-                f"place_thin_volume: {int((edge_owner >= comm.size).sum())} "
+                f"{path}place_thin_volume: {int((edge_owner >= comm.size).sum())} "
                 "skin edge(s) face no rank's cavity; the reach did not cover "
                 "the band across the seam.")
         if (tri_owner >= comm.size).any():
             raise RuntimeError(
-                f"place_thin_volume: {int((tri_owner >= comm.size).sum())} "
+                f"{path}place_thin_volume: {int((tri_owner >= comm.size).sum())} "
                 "assembly cell(s) lie in no rank's cavity; the reach did not "
                 "cover the band across the seam.")
         # The two band cells of a SPINE edge stay with one rank. The seam
@@ -8064,7 +8064,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
             ts = tris_of_edge[(a, b)]
             if len(ts) == 2 and tri_owner[ts[0]] != tri_owner[ts[1]]:
                 raise RuntimeError(
-                    "place_thin_volume: a band cell meets two spines whose "
+                    f"{path}place_thin_volume: a band cell meets two spines whose "
                     "seam owners disagree (a junction on the seam); move "
                     "the seam or gather.")
 
