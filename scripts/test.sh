@@ -447,6 +447,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_0874_mirrored_mesh_cut_parallel.py
   # So is a ribbon beside a wall: placed gathered, refused seam-conforming, alike on every rank.
   batch 3 tests/parallel/test_0904_place_ribbon_beside_the_wall_parallel.py
+  # So is the outcrop sliver warning: the same angle on every rank, printed once.
+  batch 3 tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
   # So are the multigrid levels an adapt keeps, the same at any rank count (#865).
   batch 3 tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
   # So is a P3 velocity's route off native FMG, which PETSc cannot inject (#821).

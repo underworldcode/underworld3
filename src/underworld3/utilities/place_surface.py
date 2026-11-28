@@ -8235,16 +8235,25 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                 except Exception as exc:
                     # the fill's inputs, for inspection: a refused fill
                     # is a geometry question, and the ring is the answer
-                    dump = f"place_fill_failure_rank{comm.rank}.npz"
-                    np.savez(dump, Xall=Xall, ring=np.asarray(ring),
-                             holes=np.asarray(
-                                 [len(h) for h in holes] + sum(
-                                     ([int(v) for v in h] for h in holes),
-                                     [])),
-                             seams=str(seams))
+                    # written only where asked for (a directory named by
+                    # UW_PLACE_FILL_DUMP), never into the user's working directory
+                    import os as _os
+                    dump_dir = _os.environ.get("UW_PLACE_FILL_DUMP")
+                    if dump_dir:
+                        dump = _os.path.join(
+                            dump_dir, f"place_fill_failure_rank{comm.rank}.npz")
+                        np.savez(dump, Xall=Xall, ring=np.asarray(ring),
+                                 holes=np.asarray(
+                                     [len(h) for h in holes] + sum(
+                                         ([int(v) for v in h] for h in holes),
+                                         [])),
+                                 seams=str(seams))
+                        where = f"fill inputs saved to {dump}"
+                    else:
+                        where = ("set UW_PLACE_FILL_DUMP to a directory to save the "
+                                 "fill inputs")
                     raise RuntimeError(
-                        f"{type(exc).__name__}: {exc} [fill inputs saved "
-                        f"to {dump}]") from exc
+                        f"{type(exc).__name__}: {exc} [{where}]") from exc
                 n_all = len(Xall)
                 offset = n_rows
 

@@ -22,7 +22,10 @@ import underworld3 as uw
 from underworld3.utilities import place_surface
 from underworld3.utilities.place_surface import place_fault_ribbon_2d
 
-pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
+pytestmark = [pytest.mark.level_2, pytest.mark.tier_b,
+              # per-rank assertions; the parallel claims are in
+              # tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
+              pytest.mark.skipif(uw.mpi.size > 1, reason="serial: asserts on one rank's mesh")]
 
 
 def test_an_outcrop_beside_a_corner_reaching_the_other_wall_is_placed():
