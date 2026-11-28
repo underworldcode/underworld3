@@ -7627,7 +7627,8 @@ def _gathered_vertices_2d(h_vertex, d_skin, reach_v):
 _MIN_WALL_GAP_CELLS = 0.3
 
 
-def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs):
+def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs,
+                 among=None):
     """The gap between the band's skin and the wall a 2-D cavity's ``ring``
     runs along, and the wall's cell size there.
 
@@ -7637,7 +7638,12 @@ def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs
     true wall vertices; a chord across a corner cell joins two wall vertices but
     is not one, and a partition seam's edge is not a wall's). The cell size is the mean length of the ring's wall edges
     at the nearest wall vertex, or that vertex's ``h`` when no ring edge lies on
-    the wall. Returns ``(gap, h, point)``, ``point`` the nearest wall vertex."""
+    the wall. ``among`` (a vertex mask) limits both to part of the wall: an
+    outcrop's ring meets the wall it crosses at no gap at all, and the gap that
+    matters is to the other wall it runs along. Returns ``(gap, h, point)``,
+    ``point`` the nearest wall vertex."""
+    if among is not None:
+        on_wall = on_wall & among
     old = [int(v) for v in ring if v < len(X)]
     W = np.asarray([v for v in old if on_wall[v]], dtype=np.int64)
     d_w = _segments_distance(X[W], asm_pts, skin_edges)
@@ -8079,10 +8085,15 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                     off_band = [v for v in ring if v < len(X)
                                 and on_wall[v] and not near_touched[v]]
                     if off_band:
-                        raise RuntimeError(
-                            "the ribbon's cavity reached the domain "
-                            "boundary away from the outcrop band; only a "
-                            "one-band outcrop is built.")
+                        # the cavity runs along a second wall as well (a
+                        # band outcropping beside a corner): placed, under the
+                        # same gap rule as an interior band beside a wall
+                        _refuse_a_partial_ring(ring, shared_v, len(X))
+                        gap, h_gap, at = _wall_gap_2d(
+                            ring, X, on_wall, asm_pts, skin_edges, h_vertex,
+                            boundary_pairs, among=~near_touched)
+                        if gap < _MIN_WALL_GAP_CELLS * h_gap:
+                            raise _wall_gap_refusal_2d(gap, h_gap, at)
                 old_ring = np.asarray([v for v in ring if v < len(X)])
                 if victim[old_ring].any():
                     raise RuntimeError(
@@ -9594,6 +9605,51 @@ def _ribbon_region_marks(dm, extended, width, clearance, sizes, mesher):
     return marks
 
 
+# Below this smallest angle, in degrees, in the cells where an outcropping band meets
+# the wall, the placement warns. Measured on an annulus (dips 10-60 degrees, two cell
+# sizes): the angle there depends on where the band crosses the wall relative to the
+# wall's own vertices, and jumps from below 1 to 30 degrees between depths a tenth of
+# a cell apart. Moving the trace's top by 0.1-0.2 cells cleared 27 of 43 cases below
+# 5 degrees, and by up to 0.4 cells 33 of 43: nearly all at dips of 20 degrees and
+# more, about half at 10-15.
+_OUTCROP_SLIVER_DEG = 5.0
+
+
+def _outcrop_sliver_angle(dm, band, fault_labels=()):
+    """The smallest angle, in degrees, of the cells beside the wall where the band
+    meets it (band cells and their neighbours that touch a wall vertex); 180 when
+    the band does not reach the wall. The same on every rank (a minimum over them).
+
+    A split fault's sides are boundary too; their vertices (``fault_labels``, the
+    split's side labels) are not the wall's, since a fault is strictly interior."""
+    vS, vE = dm.getDepthStratum(0)
+    X = _coords(dm)[: vE - vS]
+    cells = _cells_anticlockwise(dm, X)
+    on_wall = _true_wall_vertex_mask(dm, len(X)).copy()
+    for name in fault_labels:
+        if not dm.hasLabel(name):
+            continue
+        lab = dm.getLabel(name)
+        for value in lab.getValueIS().getIndices():
+            for p in lab.getStratumIS(int(value)).getIndices():
+                for q in dm.getTransitiveClosure(int(p))[0]:
+                    if vS <= q < vE:
+                        on_wall[int(q) - vS] = False
+    band = np.asarray(band, dtype=bool)[: len(cells)]
+    smallest = 180.0
+    if band.any() and on_wall[cells[band]].any():
+        near = np.zeros(len(X), dtype=bool)
+        near[cells[band].ravel()] = True
+        beside = near[cells].any(axis=1) & on_wall[cells].any(axis=1)
+        for tri in cells[beside]:
+            P = X[tri]
+            for i in range(3):
+                u, w = P[(i + 1) % 3] - P[i], P[(i + 2) % 3] - P[i]
+                c = float(u @ w / (np.linalg.norm(u) * np.linalg.norm(w)))
+                smallest = min(smallest, float(np.degrees(np.arccos(np.clip(c, -1, 1)))))
+    return uw.mpi.comm.allreduce(smallest, op=MPI.MIN)
+
+
 def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
                           band_label="Band", band_value=71,
                           clearance=0.3, split=True, mesher="ladder",
@@ -9834,12 +9890,26 @@ def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
         half_reach=0.6 * float(width),
         overhang=0.5 * float(np.mean(spacing_all)))
 
+    # where an outcropping band meets the wall the cells can be slivers: a
+    # known limit of the outcrop path, warned about rather than refused
+    outcrop_angle = _outcrop_sliver_angle(
+        mesh.dm, band, [f"{label}{side}" for label, _P in traces for side in ("Plus", "Minus")])
+    if outcrop_angle < _OUTCROP_SLIVER_DEG:
+        uw.pprint(
+            f"place_fault_ribbon_2d: WARNING: where the band meets the domain wall, a "
+            f"cell's smallest angle is {outcrop_angle:.1f} degrees. This is a known "
+            f"limit of an outcropping band: the angle depends on where the band crosses "
+            f"the wall, relative to the wall's own vertices. Moving the trace's top by "
+            f"0.1-0.4 of a cell usually clears it (about three cases in four, fewer at "
+            f"dips below 20 degrees).")
+
     # The seam ligament's cells (empty under the gather): the band material
     # the fault is NOT cut through, for apply() to paint the weak plane on.
     ligament_mask = mesh.cells_labelled(band_label + "_ligament")
     info = {"n_cells": int(mesh.dm.getHeightStratum(0)[1]),
             "spacing": spacing_all, "n_rungs": rungs_all,
             "footprints": footprints, "band": band, "mesher": mesher,
+            "outcrop_min_angle": outcrop_angle,
             "extended": extended, "width": float(width),
             "margin_rings": margin_rings,
             "spines": [label for label, _P in spines],
