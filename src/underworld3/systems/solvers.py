@@ -2021,6 +2021,26 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             row = sympy.Matrix(conds.sym).reshape(1, dim)
             self.add_natural_bc(-row, boundary)
             return
+        # Every check, and the row, on each rank, then agreed: a refusal or
+        # any other error on one rank is raised on every rank (UNFILED 90); a
+        # TypeError from the row on one rank alone hung the others.
+        from underworld3.cython.generic_solvers import _refuse_on_every_rank
+        try:
+            row, entries, given_with_units = self._basal_traction_row(conds, boundary, dim)
+            error = None
+        except Exception as refused:        # agreed below and raised on every rank
+            row, error = None, refused
+        _refuse_on_every_rank(error)
+        from underworld3.function import functions_unit_system as _fus
+        if all(given_with_units(c) for c in entries):
+            with _fus._internal_resampling():
+                self.add_natural_bc(-row, boundary)
+        else:
+            self.add_natural_bc(-row, boundary)
+
+    def _basal_traction_row(self, conds, boundary, dim):
+        """``add_basal_traction`` on this rank: the checks, and the row of the
+        natural condition (not collective)."""
         # A traction given with units (or zero, or symbolic) is already in model
         # units here; it is not a plain number of the user's, so it passes the
         # plain-number refusal. A plain nonzero number given by the user still
@@ -2046,20 +2066,24 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # Units, zero, or a symbolic expression (read in model units).
             return (c is None or is_quantity(c) or is_zero(c)
                     or (isinstance(c, sympy.Basic) and not c.is_number))
-        # a value that is not a real number is refused in every model, on every
-        # rank together (UNFILED 90)
-        from underworld3.cython.generic_solvers import _not_real, _refuse_on_every_rank
-        refusal = None
+        # a value that is not a real number, a boolean, a string or a float
+        # infinity is refused in every model, as in add_condition (UNFILED 90)
+        from underworld3.cython.generic_solvers import _not_real
         for index, c in enumerate(entries):
             if c is None:
                 continue                                 # a free component (below)
             if isinstance(c, np.ndarray) and c.ndim == 0:
                 c = c.item()                             # a 0-d array is its number
+            where = f"add_basal_traction on '{boundary}' component {index}"
+            if isinstance(c, (bool, np.bool_, str)):
+                kind = "a str" if isinstance(c, str) else "a boolean"
+                raise ValueError(f"{where}: the value {c!r} is {kind}, not a number.")
+            if isinstance(c, (float, np.floating)) and np.isinf(c):
+                raise ValueError(f"{where}: the value {c} is not finite. Mark a free "
+                                 f"component with None (or sympy.oo).")
             why = _not_real(c)
-            if why is not None and refusal is None:
-                refusal = (f"add_basal_traction on '{boundary}' component {index}: the "
-                           f"value {c} {why}.")
-        _refuse_on_every_rank(refusal)
+            if why is not None:
+                raise ValueError(f"{where}: the value {c} {why}.")
         if uw.get_default_model().has_units():
             stress = (1 * uw.units("Pa")).dimensionality
             for index, c in enumerate(entries):
@@ -2091,11 +2115,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         # None is a free component, as in add_natural_bc: no traction is applied
         # in it (it raised a TypeError that named nothing)
         row = _nondimensional_row([sympy.oo if c is None else c for c in entries], dim)
-        if all(given_with_units(c) for c in entries):
-            with _fus._internal_resampling():
-                self.add_natural_bc(-row, boundary)
-        else:
-            self.add_natural_bc(-row, boundary)
+        return row, entries, given_with_units
 
     # ----- DEVSS: stabilising a discontinuous elastic stress -----
 

@@ -155,3 +155,38 @@ def test_none_in_a_basal_traction_is_a_free_component(no_references):
     bc = st.natural_bcs[-1]
     assert list(bc.components) == [0]
     assert float(bc.fn_f[0]) == -0.5
+
+
+@pytest.mark.parametrize("given, text", [
+    ((0.0, True), r"component 1: the value True is a boolean"),
+    ((0.0, float("inf")), r"component 1: the value inf is not finite\. Mark a free component with None"),
+    ((0.0, "abc"), r"component 1: the value 'abc' is a str"),
+], ids=["boolean", "inf", "string"])
+def test_a_basal_traction_meets_the_same_refusals(no_references, given, text):
+    """(0, True) raised a TypeError from the row, (0, inf) was silently free,
+    (0, "abc") was taken as the symbol -abc."""
+    _mesh_, st = _stokes()
+    with pytest.raises(ValueError, match=r"add_basal_traction on 'Bottom' " + text):
+        st.add_basal_traction(list(given), "Bottom")
+
+
+def test_a_quantity_that_is_infinite_is_not_a_free_marker(no_references):
+    _mesh_, st = _stokes()
+    with pytest.raises(ValueError, match=r"is not finite\. Mark a free component with None"):
+        st.add_dirichlet_bc((0.0, uw.quantity(float("inf"), "m/s")), "Left")
+
+
+def test_an_expression_holding_an_infinity_is_refused(no_references):
+    """It was taken as a component held at oo; the free marker is sympy.oo or None
+    given directly."""
+    _mesh_, st = _stokes()
+    e = uw.expression("e_inf_fu", sympy.oo, "an infinity")
+    with pytest.raises(ValueError, match="holds an infinity.*sympy.oo or None directly"):
+        st.add_dirichlet_bc((0.0, e), "Left")
+
+
+def test_the_all_free_message_is_on_one_line(no_references):
+    _mesh_, st = _stokes()
+    with pytest.raises(ValueError, match="frees every component") as refused:
+        st.add_basal_traction([None, None], "Bottom")
+    assert "\n" not in str(refused.value)

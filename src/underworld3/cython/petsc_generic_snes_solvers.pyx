@@ -599,6 +599,9 @@ def _not_real(val):
             val = sympy.sympify(unwrap(val, keep_constants=False))
         except (TypeError, ValueError, AttributeError, sympy.SympifyError):
             return None                      # not reduced here: not judged
+        if val in (sympy.oo, -sympy.oo):         # zoo is refused below, as not real
+            return ("holds an infinity, which is not a value; use sympy.oo or None "
+                    "directly as the free marker")
         if not val.is_number:
             leaves = {a: sympy.Dummy(real=True, nonzero=True)
                       for a in val.atoms(sympy.core.function.AppliedUndef)}
@@ -5680,6 +5683,13 @@ class SolverBaseClass(uw_object):
             if isinstance(q, pint.Quantity):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and np.isinf(si.magnitude):
+                # uw.quantity(inf, "m/s") is not finite; it was a free marker
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not finite. Mark a "
+                    f"free component with None (or sympy.oo).")
             if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
                 # uw.quantity(nan, "K") (UNFILED 90); add_condition agrees it
                 where = f" component {index}" if n_values > 1 else ""
@@ -5812,7 +5822,7 @@ class SolverBaseClass(uw_object):
             if not cpts_list:
                 raise ValueError(
                     f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
-                    f"condition on '{label}': every entry of {conds!r} is free (None or an "
+                    f"condition on '{label}': every entry of {tuple(conds)} is free (None or an "
                     f"infinity), so it frees every component and prescribes nothing. Give a "
                     f"value for at least one component.")
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
