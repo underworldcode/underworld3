@@ -580,6 +580,49 @@ _PIVOT_SUSPECT = 100.0
 _RESCALABLE_SPAN = 1.0e8
 
 
+def _not_real(val):
+    """Why a boundary value is not a usable real number, or None (UNFILED 90).
+
+    nan (a float's, numpy's or sympy's), zoo, and a complex constant (sympy's,
+    Python's or numpy's, with a nonzero imaginary part) are not real. A sympy
+    constant whose realness sympy cannot decide (exp(I/7) + exp(-I/7), an
+    unevaluated Integral) is not known to be real. A symbolic value (a field, a
+    coordinate) is not judged here."""
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        val = val.item()
+    if isinstance(val, (complex, np.complexfloating)):
+        if val.imag != 0:
+            return "is not a real number"
+        val = val.real
+    if isinstance(val, (float, np.floating)):
+        return "is not a real number" if val != val else None
+    if isinstance(val, sympy.Basic) and val.is_number:
+        real = val.is_extended_real
+        if real is False or val is sympy.nan:
+            return "is not a real number"
+        if real is None:
+            return ("is not known to be real. If it is, give its value: "
+                    "value.evalf(chop=True)")
+    return None
+
+
+def _refuse_on_every_rank(message):
+    """Raise ``message`` on every rank if any rank has one (UNFILED 90).
+
+    A boundary value can differ by rank (computed from rank-local data); a
+    refusal on one rank alone left the others in the solve's collectives, and
+    the run hung. Collective: every rank calls it, with or without a message."""
+    comm = uw.mpi.comm
+    messages = comm.allgather(message) if comm.size > 1 else [message]
+    ranks = [r for r, m in enumerate(messages) if m is not None]
+    if ranks:
+        text = messages[ranks[0]]
+        if len(ranks) < len(messages):
+            text += f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
+        raise ValueError(text)
+
+
+
 class SolverBaseClass(uw_object):
     r"""
     The Generic `Solver` is used to build the `SNES Solvers`
@@ -5563,10 +5606,9 @@ class SolverBaseClass(uw_object):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
             if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
-                # uw.quantity(nan, "K") is not a real number (UNFILED 90)
-                raise ValueError(
-                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
-                    f"condition on '{label}': the value {q} is not a real number.")
+                # uw.quantity(nan, "K"): its value is nan, refused with the others
+                # below, on every rank alike (UNFILED 90)
+                return float("nan")
             from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
@@ -5613,6 +5655,7 @@ class SolverBaseClass(uw_object):
                     or (isinstance(x, uw.function.quantities.UWQuantity)
                         and hasattr(x, "_pint_qty")))
 
+        lone = None
         if isinstance(conds, (tuple, list)):
             # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
@@ -5627,9 +5670,11 @@ class SolverBaseClass(uw_object):
                     processed_conds.append(x)
             conds = processed_conds
         elif isinstance(conds, (float, int, np.floating, np.integer)):
+            lone = conds
             conds = (conds,)
         elif isinstance(conds, np.ndarray) and conds.ndim == 0:
-            conds = (conds.item(),)         # a 0-d array is its number
+            lone = conds.item()
+            conds = (lone,)                 # a 0-d array is its number
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
@@ -5707,22 +5752,28 @@ class SolverBaseClass(uw_object):
                 f"entry per field component, None for the free ones{example}, "
                 f"rather than a short value with components=.")
 
-        # A value that is not a real number (nan, sympy's or a float's; zoo; a
-        # complex constant) is refused in every model, with or without units
-        # (UNFILED 90); the free components (oo) are not values.
+        # A value that is not a real number (nan, zoo, a complex constant) is
+        # refused in every model, with or without units, and a lone infinity (it
+        # frees every component, so nothing is prescribed). Decided on every rank
+        # together: a value can differ by rank (UNFILED 90).
         kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        refusal = None
+        if lone is not None and lone in (float("inf"), -float("inf")):
+            refusal = (f"{kind_nr} condition on '{label}': the value {lone} frees every "
+                       f"component, so nothing is prescribed. Give a value, or None for "
+                       f"each free component of a tuple.")
         for index, val in enumerate(list(conds)):
-            if isinstance(val, np.ndarray) and val.ndim == 0:
-                val = val.item()
-            if val is sympy.oo or val is -sympy.oo or val == sympy.oo or val == -sympy.oo:
+            if refusal is not None:
+                break
+            if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
                 continue
-            not_real = ((isinstance(val, sympy.Basic) and val.is_number
-                         and not val.is_extended_real)
-                        or (isinstance(val, (float, np.floating)) and val != val))
-            if not_real:
+            if isinstance(val, (float, np.floating)) and val in (float("inf"), -float("inf")):
+                continue
+            why = _not_real(val)
+            if why is not None:
                 where = f" component {index}" if len(conds) > 1 else ""
-                raise ValueError(f"{kind_nr} condition on '{label}'{where}: the value "
-                                 f"{val} is not a real number.")
+                refusal = f"{kind_nr} condition on '{label}'{where}: the value {val} {why}."
+        _refuse_on_every_rank(refusal)
 
         # A nonzero plain number on a field with units, in a model with
         # reference quantities, is ambiguous (metres or model lengths?) and is
