@@ -1801,8 +1801,9 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
             on_slit = bool(comm.allreduce(int(on_slit), op=MPI.MAX))
             if not on_slit:
                 # the sides of a fault this mesh does not record as split (a
-                # mesh read back from a file): both side labels present and
-                # touching the chain, so the advice is about the crossing
+                # mesh read back from a file): ANY pair of labels <n>Plus and
+                # <n>Minus is taken as a fault's sides, by name alone. When the
+                # chain touches one, the advice is about the crossing
                 stems = sorted({lname[:-4] for lname in
                                 (dm.getLabelName(i) for i in range(dm.getNumLabels()))
                                 if lname.endswith("Plus")
@@ -1814,10 +1815,11 @@ def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
                     for p in dm.getTransitiveClosure(int(v) + vS, useCone=False)[0])]
                 touched = sorted({t for names in comm.allgather(touched) for t in names})
                 if touched:
-                    raise ValueError(f"{caller}: the cut along {name!r} {problems[0]}: it "
-                                     f"crosses or touches the sides of an existing fault "
-                                     f"({', '.join(map(repr, touched))}). A fault cannot cross "
-                                     f"or end on another; use the offset form "
+                    raise ValueError(f"{caller}: the cut along {name!r} crosses or touches "
+                                     f"the sides of an existing fault "
+                                     f"({', '.join(map(repr, touched))}), and so it "
+                                     f"{problems[0]}. A fault cannot cross or end on "
+                                     f"another; use the offset form "
                                      f"(uw.meshing.prepare_fault_network).")
                 raise ValueError(f"{caller}: the cut along {name!r} {problems[0]}. "
                                  f"{advice(float(np.nanmedian(h)))}")
@@ -1939,7 +1941,10 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
         than 45 degrees) were put on, or leaves a point of the trace
         farther from its chain than half the local cell side (the base mesh's,
         before the cut). A chain that cuts across a corner by less than half a
-        cell is added.
+        cell is added. When such a chain crosses or touches an earlier fault's
+        sides, the message names that fault: one split here, or any pair of
+        labels ``<n>Plus`` and ``<n>Minus`` on the mesh (a mesh read back from
+        a file), which is taken as a fault's sides by name alone.
 
     Notes
     -----

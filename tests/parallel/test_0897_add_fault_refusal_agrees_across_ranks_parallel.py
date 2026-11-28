@@ -6,13 +6,20 @@ chain's pieces are joined at global vertex numbers over the gathered labelled
 edges. So every rank raises the same message or none does, and a chain that
 crosses a partition seam counts as one piece.
 
-What is asserted, at any rank count:
+What is asserted, at any rank count, with add_fault both gathered onto one rank
+(the add-on partition) and distributed (cut across the seams):
 
-* the traces of tests/test_0897 are added on every rank, including the three
-  whose first tip once lost its vertex;
+* every rank reaches the same outcome and the same message;
+* gathered, the traces of tests/test_0897 are added, including the three whose
+  first tip once lost its vertex, both tips are vertices of the fault on some
+  rank, and a 120-degree kink keeps its turn. Distributed, most of these traces
+  run along a partition seam somewhere and the split across the seams refuses
+  them first, so for those cases the distributed layout checks only that the
+  ranks agree; where one is added, its tips and turn are checked as gathered;
 * a chain labelled by hand along y = 0.5 across most of the distributed box is
   one piece and passes; the same chain with one edge left out is refused as two
-  pieces on every rank.
+  pieces on every rank;
+* a chain whose stray end lies on an edge held by two ranks is refused.
 
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0897_add_fault_refusal_agrees_across_ranks_parallel.py
     mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_0897_add_fault_refusal_agrees_across_ranks_parallel.py
@@ -78,13 +85,43 @@ def _added_or_along_a_seam(out, layout):
     assert out == "passed" or (layout == "distributed" and SEAM_ALONG in out), out
 
 
+def _on_the_chain(m2, points):
+    """For each point, whether it is a vertex of the fault's Plus chain on some
+    rank: reduced, so the same answer on every rank."""
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
+    dm = m2.dm
+    X = _coords(dm)
+    ends = _edge_vertices(dm)
+    eS, _ = dm.getDepthStratum(1)
+    b = [bb for bb in m2.boundaries if bb.name == "FPlus"][0]
+    lab = dm.getLabel("FPlus")
+    mine = np.zeros(len(points), dtype=np.int64)
+    if lab is not None and lab.getStratumSize(b.value):
+        mk = np.asarray(lab.getStratumIS(b.value).getIndices()) - eS
+        mk = mk[(mk >= 0) & (mk < len(ends))]
+        V = X[np.unique(ends[mk].ravel())]
+        if len(V):
+            mine = np.array([int(np.linalg.norm(V - p, axis=1).min() < 1e-12) for p in points])
+    uw.mpi.comm.Allreduce(MPI.IN_PLACE, mine, op=MPI.MAX)
+    return mine.tolist()
+
+
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
 @pytest.mark.parametrize("k, ds", [(3, 0.3), (4, 0.3), (4, 0.5), (0, 1.0)],
                          ids=["was_empty", "was_short", "tip_shared", "whole"])
 def test_a_cut_is_added_alike_on_every_rank(box, k, ds, layout):
-    # the first three once lost a tip's vertex to the next sample (see test_0897)
-    out = _same_everywhere(_outcome(lambda: box.add_fault(("F", _trace(k, ds)), **LAYOUTS[layout])))
+    # the first three once lost a tip's vertex to the next sample (see test_0897):
+    # added, both tips must be vertices of the fault
+    Q = _trace(k, ds)
+    held = {}
+
+    def add():
+        held["mesh"] = box.add_fault(("F", Q), **LAYOUTS[layout])
+
+    out = _same_everywhere(_outcome(add))
     _added_or_along_a_seam(out, layout)
+    if out == "passed":
+        assert _on_the_chain(held["mesh"], [Q[0], Q[-1]]) == [1, 1]
 
 
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
@@ -93,7 +130,6 @@ def test_a_kink_keeps_its_turn_on_every_rank(box, layout):
     # must be a vertex of the chain, wherever the chain's vertices are held
     import importlib.util
     import pathlib
-    from underworld3.utilities.line_cut import _coords, _edge_vertices
     path = pathlib.Path(__file__).parents[1] / "test_0897_add_fault_refuses_an_empty_or_partial_cut.py"
     spec = importlib.util.spec_from_file_location("t0897", path)
     t0897 = importlib.util.module_from_spec(spec)
@@ -108,20 +144,7 @@ def test_a_kink_keeps_its_turn_on_every_rank(box, layout):
     _added_or_along_a_seam(out, layout)
     if out != "passed":
         return
-    m2 = held["mesh"]
-    dm = m2.dm
-    X = _coords(dm)
-    ends = _edge_vertices(dm)
-    eS, _ = dm.getDepthStratum(1)
-    b = [bb for bb in m2.boundaries if bb.name == "FPlus"][0]
-    lab = dm.getLabel("FPlus")
-    mine = 0
-    if lab is not None and lab.getStratumSize(b.value):
-        mk = np.asarray(lab.getStratumIS(b.value).getIndices()) - eS
-        mk = mk[(mk >= 0) & (mk < len(ends))]
-        V = X[np.unique(ends[mk].ravel())]
-        mine = int(len(V) and np.linalg.norm(V - Q[5], axis=1).min() < 1e-12)
-    assert uw.mpi.comm.allreduce(mine, op=MPI.MAX) == 1
+    assert _on_the_chain(held["mesh"], [Q[5]]) == [1]
 
 
 def _label_on_y(dm, name, y, spans):

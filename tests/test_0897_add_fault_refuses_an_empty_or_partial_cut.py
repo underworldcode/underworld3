@@ -242,5 +242,7 @@ def test_a_crossing_of_an_unrecorded_fault_is_named(box):
               & (np.maximum(X[ends[:, 0], 1], X[ends[:, 1], 1]) <= 0.75 + 1e-9))
         for e in np.flatnonzero(on) + eS:
             dm.getLabel(side).setValue(int(e), 1)
-    with pytest.raises(ValueError, match="crosses or touches the sides of an existing fault"):
+    # the crossing leads, the piece count follows as its consequence
+    with pytest.raises(ValueError, match=r"the cut along 'Gap' crosses or touches the sides "
+                                         r"of an existing fault \('Old'\), and so it is in 2 pieces"):
         _refuse_an_empty_or_partial_cut(dm, "Gap", 7, poly)
