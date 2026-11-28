@@ -590,6 +590,21 @@ def _not_real(val):
     coordinate) is not judged here."""
     if isinstance(val, np.ndarray) and val.ndim == 0:
         val = val.item()
+    if isinstance(val, sympy.Basic) and not val.is_number:
+        # a named expression is judged by what it holds; a value with fields or
+        # coordinates in it, by its form with them as nonzero real symbols
+        # (I*x is not real wherever x is not 0)
+        from underworld3.function.expressions import unwrap
+        try:
+            val = sympy.sympify(unwrap(val, keep_constants=False))
+        except (TypeError, ValueError, AttributeError, sympy.SympifyError):
+            return None                      # not reduced here: not judged
+        if not val.is_number:
+            leaves = {a: sympy.Dummy(real=True, nonzero=True)
+                      for a in val.atoms(sympy.core.function.AppliedUndef)}
+            leaves.update({x: sympy.Dummy(real=True, nonzero=True) for x in val.free_symbols})
+            return ("is not a real number"
+                    if val.xreplace(leaves).is_extended_real is False else None)
     if isinstance(val, (complex, np.complexfloating)):
         if val.imag != 0:
             return "is not a real number"
@@ -5666,9 +5681,11 @@ class SolverBaseClass(uw_object):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
             if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
-                # uw.quantity(nan, "K"): its value is nan, refused with the others
-                # below, on every rank alike (UNFILED 90)
-                return float("nan")
+                # uw.quantity(nan, "K") (UNFILED 90); add_condition agrees it
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not a real number.")
             from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
@@ -5710,16 +5727,30 @@ class SolverBaseClass(uw_object):
             return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
 
         def is_quantity(x):
+            # a quantity with units (uw.quantity(0.5) has none: it is its number)
             import pint
             return (isinstance(x, pint.Quantity)
                     or (isinstance(x, uw.function.quantities.UWQuantity)
-                        and hasattr(x, "_pint_qty")))
+                        and getattr(x, "_pint_qty", None) is not None))
 
-        lone = None
+        def not_a_number(x, where):
+            """True (np.bool_) and a string are not numbers; True was taken as 1,
+            and a string failed only when the JIT compiled."""
+            if isinstance(x, (bool, np.bool_)) or isinstance(x, str):
+                kind = "a boolean" if not isinstance(x, str) else "a str"
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x!r} is {kind}, not a number.")
+
+        if isinstance(conds, (bool, np.bool_)):
+            not_a_number(conds, "")         # a lone string meets "Unsupported BC conds"
         if isinstance(conds, (tuple, list)):
             # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
             for index, x in enumerate(conds):
+                not_a_number(x, f" component {index}" if n_values > 1 else "")
+                if isinstance(x, (complex, np.complexfloating)) and x.imag == 0:
+                    x = float(x.real)                # 1+0j is 1: it meets the checks below
                 if x is None:
                     processed_conds.append(sympy.oo)
                 elif is_quantity(x):
@@ -5730,11 +5761,9 @@ class SolverBaseClass(uw_object):
                     processed_conds.append(x)
             conds = processed_conds
         elif isinstance(conds, (float, int, np.floating, np.integer)):
-            lone = conds
             conds = (conds,)
         elif isinstance(conds, np.ndarray) and conds.ndim == 0:
-            lone = conds.item()
-            conds = (lone,)                 # a 0-d array is its number
+            conds = (conds.item(),)         # a 0-d array is its number
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
@@ -5769,6 +5798,12 @@ class SolverBaseClass(uw_object):
                 if fn != sympy.oo and fn != -sympy.oo:
                     cpts_list.append(i)
 
+            if not cpts_list:
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}': every entry of {conds!r} is free (None or an "
+                    f"infinity), so it frees every component and prescribes nothing. Give a "
+                    f"value for at least one component.")
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
         else:
             raise TypeError("Unsupported BC 'components' argument")
@@ -5813,15 +5848,11 @@ class SolverBaseClass(uw_object):
                 f"rather than a short value with components=.")
 
         # A value that is not a real number (nan, zoo, a complex constant) is
-        # refused in every model, with or without units, and a lone infinity (it
-        # frees every component, so nothing is prescribed). add_condition agrees
-        # the refusal on every rank (UNFILED 90).
+        # refused in every model, with or without units (a value that frees every
+        # component is refused above). add_condition agrees the refusal on every
+        # rank (UNFILED 90).
         kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
         refusal = None
-        if lone is not None and lone in (float("inf"), -float("inf")):
-            refusal = (f"{kind_nr} condition on '{label}': the value {lone} frees every "
-                       f"component, so nothing is prescribed. Give a value, or None for "
-                       f"each free component of a tuple.")
         for index, val in enumerate(list(conds)):
             if refusal is not None:
                 break

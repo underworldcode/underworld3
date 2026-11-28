@@ -2051,6 +2051,10 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         from underworld3.cython.generic_solvers import _not_real, _refuse_on_every_rank
         refusal = None
         for index, c in enumerate(entries):
+            if c is None and refusal is None:
+                refusal = (f"add_basal_traction on '{boundary}' component {index}: None is "
+                           f"not a traction. Give 0 for no traction in a component.")
+                continue
             if isinstance(c, np.ndarray) and c.ndim == 0:
                 c = c.item()                             # a 0-d array is its number
             why = _not_real(c)
