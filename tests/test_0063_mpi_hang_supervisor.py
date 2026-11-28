@@ -190,8 +190,8 @@ def _two_ranks(tmp_path, rank0, rank1):
 def test_a_supervised_hang_keeps_its_stacks_and_a_silent_ranks_record(tmp_path):
     """The cleanup's counter-test: a job that was dumped keeps what it dumped, and
     a rank that did not answer keeps its empty stack file, the record that it was
-    there and silent. A rank's own python subprocess (as a build would run) gets
-    no stack file, so it cannot bury that record."""
+    there and silent. A rank's own python subprocess (as a build would run) has
+    exited by then, and its empty file goes, so it cannot bury that record."""
     helper = tmp_path / "helper_pid"
     rank0 = ("import subprocess, sys, time\n"
              f"p = subprocess.run([sys.executable, '-c', 'import os; print(os.getpid())'],\n"
@@ -214,6 +214,22 @@ def test_a_supervised_hang_keeps_its_stacks_and_a_silent_ranks_record(tmp_path):
     assert stacks["rank_1"].stat().st_size == 0, "the silent rank's record was not kept empty"
     assert not list(kept[0].glob(f"*_pid_{helper.read_text()}.stack"))
     assert not [d for d in tmp.iterdir() if d.name.startswith("uw-supervisor-")]
+
+
+def test_a_serial_supervised_hang_dumps_its_stack(tmp_path):
+    """No launcher: the supervisor starts the Python job itself, which is then the
+    job, not a descendant of it, and must be asked for its stack too."""
+    job = tmp_path / "serial_job.py"
+    job.write_text("import time\nprint('started', flush=True)\ntime.sleep(600)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    completed = subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", "5", "--", sys.executable, str(job)],
+        capture_output=True, text=True, timeout=BUDGET, env=dict(os.environ, TMPDIR=str(tmp)))
+    assert completed.returncode == 124, f"{completed.stdout}\n{completed.stderr}"
+    stacks = [p for d in tmp.iterdir() if d.name.startswith("uw-stacks-")
+              for p in d.glob("rank_*_pid_*.stack")]
+    assert len(stacks) == 1 and stacks[0].stat().st_size > 0, stacks
 
 
 def _gone(pid):
