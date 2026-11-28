@@ -5773,6 +5773,8 @@ class SolverBaseClass(uw_object):
             conds = (conds,)
         elif isinstance(conds, np.ndarray) and conds.ndim == 0:
             conds = (conds.item(),)         # a 0-d array is its number
+        elif isinstance(conds, (complex, np.complexfloating)) and conds.imag == 0:
+            conds = (float(conds.real),)    # 1+0j is 1, as in a tuple
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):

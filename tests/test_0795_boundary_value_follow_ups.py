@@ -1,7 +1,8 @@
 r"""Boundary values: the follow-ups to UNFILED 90 (row 119).
 
-- A complex with no imaginary part in a tuple, ``(1+0j,)``, slipped past the
-  ambiguous-plain-number refusal: it is its real part now.
+- A complex with no imaginary part, ``(1+0j,)`` or a lone ``1+0j``, slipped past
+  the ambiguous-plain-number refusal (or met "Unsupported BC conds"): it is its
+  real part now.
 - A condition with every component free (a lone ``sympy.oo``, ``(None,)`` on
   a scalar field, ``(None, None)``) prescribed nothing and failed at solve with
   an IndexError.
@@ -66,11 +67,12 @@ def _stokes():
 
 def test_a_complex_with_no_imaginary_part_meets_the_plain_number_refusal(units_model):
     _mesh_, poisson = _poisson(units="K")
-    for value in ((1.0,), (1 + 0j,), (np.complex128(1 + 0j),)):
+    for value in ((1.0,), (1 + 0j,), (np.complex128(1 + 0j),), 1 + 0j, np.complex128(1 + 0j)):
         with pytest.raises(ValueError, match="plain number 1 .* is ambiguous"):
             poisson.add_dirichlet_bc(value, "Left")
-    poisson.add_dirichlet_bc((0j,), "Left")                  # zero needs no units
-    assert float(poisson.essential_bcs[-1].fn[0]) == 0.0
+    for zero in ((0j,), 0j):
+        poisson.add_dirichlet_bc(zero, "Left")               # zero needs no units
+        assert float(poisson.essential_bcs[-1].fn[0]) == 0.0
 
 
 @pytest.mark.parametrize("value", [sympy.oo, (None,), (sympy.oo,), (-sympy.oo,)],
