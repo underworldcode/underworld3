@@ -7571,8 +7571,9 @@ def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs
 
     The gap is the smaller of the wall vertices' distance to the skin and the
     skin's vertices' distance to the ring's wall edges (consecutive ring entries
-    that are an edge of the domain boundary, ``boundary_pairs``; a chord across a
-    corner cell joins two wall vertices but is not one). The cell size is the mean length of the ring's wall edges
+    that are an edge of the domain boundary, ``boundary_pairs``, with both ends
+    true wall vertices; a chord across a corner cell joins two wall vertices but
+    is not one, and a partition seam's edge is not a wall's). The cell size is the mean length of the ring's wall edges
     at the nearest wall vertex, or that vertex's ``h`` when no ring edge lies on
     the wall. Returns ``(gap, h, point)``, ``point`` the nearest wall vertex."""
     old = [int(v) for v in ring if v < len(X)]
@@ -7582,7 +7583,8 @@ def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs
     gap = float(d_w.min())
     ring = [int(v) for v in ring]
     wall_edges = [(a, b) for a, b in zip(ring, ring[1:] + ring[:1])
-                  if a < len(X) and b < len(X) and frozenset((a, b)) in boundary_pairs]
+                  if a < len(X) and b < len(X) and frozenset((a, b)) in boundary_pairs
+                  and on_wall[a] and on_wall[b]]
     if wall_edges:
         skin_v = np.unique(np.asarray(skin_edges, dtype=np.int64).ravel())
         gap = min(gap, float(_segments_distance(asm_pts[skin_v], X, wall_edges).min()))
@@ -7911,14 +7913,17 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                         raise RuntimeError(
                             "a deleted vertex is on the cavity boundary")
                     if len(old_ring) and on_wall[old_ring].any():
-                        # the cavity runs along the wall: placed, unless the
-                        # band is too close to it for the fill between
-                        gap, h_gap, at = _wall_gap_2d(
-                            outer, X, on_wall, asm_pts, skin_edges, h_vertex,
-                            boundary_pairs or {frozenset((a, b)) for _e, a, b
-                                               in _boundary_edges(dm_work)})
-                        if gap < _MIN_WALL_GAP_CELLS * h_gap:
-                            raise _wall_gap_refusal_2d(gap, h_gap, at)
+                        # Seam-conforming, a cavity that runs along the wall is
+                        # still refused: at np 3 one rank's fill ring held a
+                        # chord across the band and gmsh spun on it while the
+                        # others waited, and the outcome depended on the
+                        # partition. The gathered path (the default) places it.
+                        raise RuntimeError(
+                            "the ribbon's cavity reached the domain wall on the "
+                            "seam-conforming path, which does not yet place a band "
+                            "this close to a wall; use seams='gather' (the default), "
+                            "which places it when the band's skin is at least "
+                            f"{_MIN_WALL_GAP_CELLS:g} of the wall's cells from it")
                     carved.append((outer, kept_c, [], holes_k, None, []))
                 comps = []                  # handled
             for ring, comp in comps:
