@@ -9,7 +9,7 @@ lost the middle of its dip scan to it.
 
 The wall's vertices are protected from the carve, so the cavity can run along the
 wall and keep the wall's edges and labels. It is placed now, unless the gap between
-the band's skin and the wall is below 0.3 of the wall's cells, where the cells
+the band's skin and the wall is below 0.3 wall cells, where the cells
 filled in between would be slivers; that refusal gives the gap in cells.
 
 The fixture is an annulus (inner radius 0.4) with one refinement, and a ribbon 2
@@ -175,3 +175,15 @@ def test_a_band_beside_a_box_corner_keeps_both_walls():
     assert band_on_wall == 0 and unlabelled == 0 and split
     # the corner vertex survives once, on whichever rank owns it
     assert uw.mpi.comm.allreduce(len(corner)) == 1
+
+
+def test_a_ring_another_rank_still_holds_is_not_measured():
+    # the gathered path should leave no shared vertex on a cavity ring; one that
+    # does is refused rather than measured on part of the ring
+    from underworld3.utilities.place_surface import _refuse_a_partial_ring
+    ring = [3, 4, 5, 9, 12]                  # 12 is a new (fill) vertex, past n_old
+    shared = np.zeros(10, dtype=bool)
+    _refuse_a_partial_ring(ring, shared, 10)
+    shared[5] = True
+    with pytest.raises(RuntimeError, match="does not cover the cavity ring"):
+        _refuse_a_partial_ring(ring, shared, 10)

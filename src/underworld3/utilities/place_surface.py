@@ -7593,9 +7593,26 @@ def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs
     return gap, h, X[w]
 
 
+def _refuse_a_partial_ring(ring, shared_v, n_old):
+    """Refuse to measure a wall gap on a cavity ring that another rank also holds.
+
+    The gathered path moves the band's star and one more layer onto the surgery
+    rank, so its ring should hold no vertex shared with another rank (measured:
+    none in 144 placements at 2-3 ranks). That rests on the reach arithmetic,
+    untested on a strongly graded mesh; a ring that still has a shared vertex is
+    partial here, and its gap and cell size would be wrong. The placement's
+    failure gather makes the refusal collective."""
+    old = np.asarray([int(v) for v in ring if int(v) < n_old], dtype=np.int64)
+    if old.size and shared_v[old].any():
+        raise RuntimeError(
+            "the gathered region does not cover the cavity ring: a vertex of it "
+            "is shared with another rank, so the gap to the wall cannot be measured "
+            "on this rank alone")
+
+
 def _wall_gap_refusal_2d(gap, h, point):
     """The refusal for an interior band closer to a wall than
-    ``_MIN_WALL_GAP_CELLS`` of the wall's cells: the gap, in cells and in mesh
+    ``_MIN_WALL_GAP_CELLS`` wall cells: the gap, in cells and in mesh
     units, and the two ways out."""
     need = _MIN_WALL_GAP_CELLS * h
     return RuntimeError(
@@ -7923,7 +7940,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                             "seam-conforming path, which does not yet place a band "
                             "this close to a wall; use seams='gather' (the default), "
                             "which places it when the band's skin is at least "
-                            f"{_MIN_WALL_GAP_CELLS:g} of the wall's cells from it")
+                            f"{_MIN_WALL_GAP_CELLS:g} wall cells from it")
                     carved.append((outer, kept_c, [], holes_k, None, []))
                 comps = []                  # handled
             for ring, comp in comps:
@@ -7984,6 +8001,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                                            if v < len(X)])].any():
                         # the cavity runs along the wall: placed, unless the
                         # band is too close to it for the fill between
+                        _refuse_a_partial_ring(ring, shared_v, len(X))
                         gap, h_gap, at = _wall_gap_2d(
                             ring, X, on_wall, asm_pts, skin_edges, h_vertex,
                             boundary_pairs or {frozenset((a, b)) for _e, a, b

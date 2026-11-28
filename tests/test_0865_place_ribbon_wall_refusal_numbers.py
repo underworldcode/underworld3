@@ -5,7 +5,7 @@ The fixture is an interior ribbon 0.1 from the outer wall of an annulus with cel
 was refused, first with "with clearance to spare" alone and then with the cavity's
 reach and the wall's distance. The wall's vertices are protected from the carve, so
 the cavity can run along the wall and keep its edges and labels, and a band whose skin
-is 0.3 or more of the wall's cells from it is now placed: here about 0.67 (0.0335 on
+is 0.3 wall cells or more from it is now placed: here about 0.67 (0.0335 on
 macOS, the same on Linux). The refusal left is for a sliver's gap (test_0904).
 """
 

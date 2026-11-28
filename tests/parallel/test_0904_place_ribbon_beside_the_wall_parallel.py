@@ -35,14 +35,42 @@ def _trace(k, theta=60.0, dip=30.0):
     return (1.0 - k * H) * r_hat + (H * np.arange(7))[:, None] * down
 
 
+def _checks(mesh):
+    """Every outer-wall edge keeps its label, and the fault's two sides hold
+    as many facets as each other; counted over the ranks (owned edges only)."""
+    dm = mesh.dm
+    vS, vE = dm.getDepthStratum(0)
+    eS, eE = dm.getDepthStratum(1)
+    X = dm.getCoordinatesLocal().array.reshape(-1, 2)
+    ghost = set()
+    if uw.mpi.size > 1:                 # serially the point SF has no graph
+        _n, leaves, _r = dm.getPointSF().getGraph()
+        ghost = {int(p) for p in (leaves if leaves is not None else [])}
+    value = {b.name: b.value for b in mesh.boundaries}
+    unlabelled = 0
+    sides = {"FaultPlus": 0, "FaultMinus": 0}
+    for e in range(eS, eE):
+        if e in ghost:
+            continue
+        v = [int(q) - vS for q in dm.getCone(e)]
+        if dm.getSupportSize(e) == 1 and (np.linalg.norm(X[v], axis=1) > 1 - 2e-4).all():
+            unlabelled += dm.getLabel("Upper").getValue(e) != value["Upper"]
+        for side in sides:
+            sides[side] += dm.getLabel(side).getValue(e) == value[side]
+    comm = uw.mpi.comm
+    return comm.allreduce(unlabelled), {s: comm.allreduce(n) for s, n in sides.items()}
+
+
 def _outcome(annulus, k, seams):
     try:
-        place_fault_ribbon_2d(annulus, [("Fault", _trace(k))], 2 * H, margin_rings=2,
+        placed, _info = place_fault_ribbon_2d(annulus, [("Fault", _trace(k))], 2 * H, margin_rings=2,
                               clearance=0.3, split=True, seams=seams,
                               # as the slab driver pairs them: the seam-conforming
                               # path takes the network mesher
                               mesher="ladder" if seams == "gather" else "network")
-        out = "placed"
+        unlabelled, sides = _checks(placed)
+        out = (f"placed (wall unlabelled {unlabelled}, Plus {sides['FaultPlus']}, "
+               f"Minus {sides['FaultMinus']})")
     except Exception as exc:     # noqa: BLE001 - compared across the ranks
         out = f"{type(exc).__name__}: {exc}"
     every = uw.mpi.comm.allgather(out)
@@ -52,7 +80,10 @@ def _outcome(annulus, k, seams):
 
 @pytest.mark.parametrize("k", [2.196, 2.5], ids=["gap0.31", "gap0.61"])
 def test_the_gathered_path_places_it(annulus, k):
-    assert _outcome(annulus, k, "gather") == "placed"
+    out = _outcome(annulus, k, "gather")
+    assert out.startswith("placed (wall unlabelled 0, "), out
+    plus, minus = (int(x.split()[-1]) for x in out[len("placed (wall unlabelled 0, "):-1].split(", "))
+    assert plus == minus > 0, out
 
 
 @pytest.mark.parametrize("k", [2.196, 2.5], ids=["gap0.31", "gap0.61"])
