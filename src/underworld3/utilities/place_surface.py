@@ -7481,20 +7481,36 @@ def _assembly_edges_on_polylines(asm_pts, edges, polylines, tol):
 def _check_assembly_area(asm_pts, asm_tris, cad_area):
     """Refuse an assembly mesh that does not fill its own CAD outlines.
 
-    The check is there to catch a missing or doubled piece, which is at least a
-    triangle's area. So the mesh may differ from the CAD by up to 1e-3 of its
-    smallest triangle, or 1e-9 of the CAD area if that is larger. Measured on
-    296 ladder assemblies (an annulus, dips 10-45 degrees, trace tops 0-3 cells
-    below the wall): every relative difference was at most 8.3e-16, except one
-    of 2.0e-8 (1.7e-10 in area, 1e-4 of the smallest triangle), where the trace's
-    top lies on the curved wall and the mesher puts that vertex 4.6e-9 from the
-    CAD's. The later collapse of boundary imprints removes it, and the final wall
-    vertices lie on the wall to round-off."""
-    P = asm_pts[asm_tris]
+    Two checks. No edge may border more than two triangles, which catches a
+    doubled cell of any size. And the mesh's area must match the CAD's to within
+    what a boundary vertex displaced along the outline can add: the perimeter
+    times 3e-9 of the assembly's diameter.
+
+    Measured: on 296 ladder assemblies (an annulus, dips 10-45 degrees, trace tops
+    0-3 cells below the wall) the areas agree to 8.3e-16 of the CAD's, except where
+    the trace's top lies on the curved wall. There the mesher puts that vertex
+    4.6e-9 from the CAD's, and the excess (1.7e-10, perimeter 0.48, diameter 0.22)
+    needs 1.65e-9 of the diameter. A strip of eight unit cells missing a 1e-6
+    sliver (perimeter 18, diameter 8.06) is refused only below 6.9e-9. So 3e-9 sits
+    within about a factor of two of each; an area check cannot do better than that
+    for a missing piece that small, which is what the edge check is for when the
+    piece is doubled rather than missing."""
+    from collections import Counter
+    tris = np.asarray(asm_tris, dtype=np.int64)
+    edges = Counter(tuple(sorted((int(a), int(b))))
+                    for t in tris for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])))
+    if any(c > 2 for c in edges.values()):
+        raise RuntimeError(
+            "the ribbon assembly has an edge shared by more than two triangles; the "
+            "layer mesh is not a single layer.")
+    P = asm_pts[tris]
     twice = np.abs((P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
                    - (P[:, 1, 1] - P[:, 0, 1]) * (P[:, 2, 0] - P[:, 0, 0]))
     mesh_area = float(twice.sum() / 2.0)
-    allowed = max(1e-3 * float(twice.min() / 2.0), 1e-9 * cad_area) if len(twice) else 0.0
+    perimeter = sum(float(np.linalg.norm(asm_pts[a] - asm_pts[b]))
+                    for (a, b), c in edges.items() if c == 1)
+    diameter = float(np.linalg.norm(asm_pts.max(axis=0) - asm_pts.min(axis=0))) if len(asm_pts) else 0.0
+    allowed = max(perimeter * 3e-9 * diameter, 1e-9 * cad_area)
     if abs(mesh_area - cad_area) > allowed:
         raise RuntimeError(
             f"the ribbon assembly meshed to area {mesh_area:.12e} "

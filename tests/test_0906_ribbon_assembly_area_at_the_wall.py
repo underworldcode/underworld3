@@ -8,8 +8,9 @@ was refused, and a fault there got this message in place of the split's own refu
 (its top on the boundary). Every other assembly measured agreed to 8.3e-16.
 
 What is asserted: the zone (split=False) is placed and reaches the wall; the fault
-(split=True) gets the split's boundary refusal; and the check itself accepts an
-excess of 1e-4 of the smallest triangle but refuses an assembly missing one triangle.
+(split=True) gets the split's boundary refusal; and the check itself accepts the
+wall's excess at its scale, refuses a missing triangle and a missing 1e-6 sliver,
+and refuses a doubled triangle.
 """
 import numpy as np
 import pytest
@@ -68,7 +69,34 @@ def _strip(n=8):
 def test_the_check_accepts_round_off_and_refuses_a_missing_triangle():
     pts, tris, area = _strip()
     _check_assembly_area(pts, tris, area)
-    # an excess of 1e-4 of the smallest triangle (0.5), as at the wall
-    _check_assembly_area(pts, tris, area - 1e-4 * 0.5)
+    # the wall's excess, scaled: 1.7e-10 on a perimeter of 0.48 and diameter 0.22
+    _check_assembly_area(pts, tris, area - 18 * 1.65e-9 * np.linalg.norm([8, 1]) * 0.9)
     with pytest.raises(RuntimeError, match="does not fill its own outlines"):
         _check_assembly_area(pts, tris[1:], area)
+
+
+def test_a_missing_sliver_is_refused():
+    """A strip of eight unit cells, one cell holding a sliver of area 1e-6 by an
+    interior diagonal. With the sliver gone the mesh is short by 1e-6 of 8: an
+    allowance tied to the smallest remaining triangle, or to 1e-3 of the CAD,
+    accepts it."""
+    pts, tris, area = _strip()
+    a, b, c = tris[0]                        # the first cell's lower triangle
+    eps = 2e-6 / np.linalg.norm(pts[b] - pts[c])
+    mid = 0.5 * (pts[b] + pts[c])
+    inward = pts[a] - mid
+    p = mid + eps * inward / np.linalg.norm(inward)
+    pts = np.vstack([pts, p])
+    q = len(pts) - 1
+    sliver = [b, c, q]
+    split = np.array([[a, b, q], [a, q, c], sliver])
+    full = np.vstack([split, tris[1:]])
+    _check_assembly_area(pts, full, area)
+    with pytest.raises(RuntimeError, match="does not fill its own outlines"):
+        _check_assembly_area(pts, full[[i for i in range(len(full)) if i != 2]], area)
+
+
+def test_a_doubled_triangle_is_refused():
+    pts, tris, area = _strip()
+    with pytest.raises(RuntimeError, match="more than two triangles"):
+        _check_assembly_area(pts, np.vstack([tris, tris[:1]]), area + 0.5)
