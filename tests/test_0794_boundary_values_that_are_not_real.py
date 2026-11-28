@@ -139,5 +139,5 @@ def test_a_lone_infinity_is_refused(value):
     """It freed every component, and the solve failed with an IndexError."""
     uw.reset_default_model()
     _mesh, poisson = _poisson()
-    with pytest.raises(ValueError, match="frees every component"):
+    with pytest.raises(ValueError, match="is not finite"):
         poisson.add_dirichlet_bc(value, "Left")

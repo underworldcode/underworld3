@@ -2051,10 +2051,8 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         from underworld3.cython.generic_solvers import _not_real, _refuse_on_every_rank
         refusal = None
         for index, c in enumerate(entries):
-            if c is None and refusal is None:
-                refusal = (f"add_basal_traction on '{boundary}' component {index}: None is "
-                           f"not a traction. Give 0 for no traction in a component.")
-                continue
+            if c is None:
+                continue                                 # a free component (below)
             if isinstance(c, np.ndarray) and c.ndim == 0:
                 c = c.item()                             # a 0-d array is its number
             why = _not_real(c)
@@ -2090,7 +2088,9 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                 f"add_basal_traction on '{boundary}': {len(entries)} entr"
                 f"{'y' if len(entries) == 1 else 'ies'} for a traction on a {dim}-D "
                 f"mesh. Give one entry per component, {dim} in all.")
-        row = _nondimensional_row(entries, dim)
+        # None is a free component, as in add_natural_bc: no traction is applied
+        # in it (it raised a TypeError that named nothing)
+        row = _nondimensional_row([sympy.oo if c is None else c for c in entries], dim)
         if all(given_with_units(c) for c in entries):
             with _fus._internal_resampling():
                 self.add_natural_bc(-row, boundary)

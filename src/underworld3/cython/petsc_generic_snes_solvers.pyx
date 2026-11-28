@@ -5735,14 +5735,23 @@ class SolverBaseClass(uw_object):
 
         def not_a_number(x, where):
             """True (np.bool_) and a string are not numbers; True was taken as 1,
-            and a string failed only when the JIT compiled."""
+            and a string failed only when the JIT compiled. A float or numpy
+            infinity is not finite: it was read as a free component, silently
+            ((0, float('inf'))). The free markers are None and sympy.oo."""
+            if isinstance(x, np.ndarray) and x.ndim == 0:
+                x = x.item()
+            if isinstance(x, (float, np.floating)) and np.isinf(x):
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x} is not finite. Mark a free "
+                    f"component with None (or sympy.oo).")
             if isinstance(x, (bool, np.bool_)) or isinstance(x, str):
                 kind = "a boolean" if not isinstance(x, str) else "a str"
                 raise ValueError(
                     f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
                     f"condition on '{label}'{where}: the value {x!r} is {kind}, not a number.")
 
-        if isinstance(conds, (bool, np.bool_)):
+        if not isinstance(conds, (tuple, list, str)):
             not_a_number(conds, "")         # a lone string meets "Unsupported BC conds"
         if isinstance(conds, (tuple, list)):
             # None is a free component (sympy.oo); a quantity becomes its value
@@ -5857,8 +5866,6 @@ class SolverBaseClass(uw_object):
             if refusal is not None:
                 break
             if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
-                continue
-            if isinstance(val, (float, np.floating)) and val in (float("inf"), -float("inf")):
                 continue
             why = _not_real(val)
             if why is not None:

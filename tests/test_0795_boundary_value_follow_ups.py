@@ -2,9 +2,12 @@ r"""Boundary values: the follow-ups to UNFILED 90 (row 119).
 
 - A complex with no imaginary part in a tuple, ``(1+0j,)``, slipped past the
   ambiguous-plain-number refusal: it is its real part now.
-- A condition with every component free (a lone ``sympy.oo``, ``(inf,)`` on a
-  scalar field, ``(None, None)``) prescribed nothing and failed at solve with an
-  IndexError.
+- A condition with every component free (a lone ``sympy.oo``, ``(None,)`` on
+  a scalar field, ``(None, None)``) prescribed nothing and failed at solve with
+  an IndexError.
+- A float or numpy infinity in any component was read as a free component,
+  silently; it is refused as not finite. The free markers are None and
+  ``sympy.oo`` (or ``-sympy.oo``).
 - ``uw.quantity(nan, "K")``'s refusal names the quantity, with its units.
 - A ``uw.expression`` holding nan or I was taken (NaN in the solution, or a solve
   error), and a symbolic value that is not real anywhere (``I*x``) was solved
@@ -13,7 +16,8 @@ r"""Boundary values: the follow-ups to UNFILED 90 (row 119).
   compiled.
 - ``uw.quantity(0.5)`` without units raised an AttributeError on every boundary
   path.
-- ``None`` in a basal traction raised a TypeError that named nothing.
+- ``None`` in a basal traction raised a TypeError that named nothing: it is a
+  free component, as in ``add_natural_bc``.
 """
 import numpy as np
 import pytest
@@ -69,8 +73,8 @@ def test_a_complex_with_no_imaginary_part_meets_the_plain_number_refusal(units_m
     assert float(poisson.essential_bcs[-1].fn[0]) == 0.0
 
 
-@pytest.mark.parametrize("value", [sympy.oo, (float("inf"),), (None,), (sympy.oo,)],
-                         ids=["lone-oo", "inf-tuple", "None-tuple", "oo-tuple"])
+@pytest.mark.parametrize("value", [sympy.oo, (None,), (sympy.oo,), (-sympy.oo,)],
+                         ids=["lone-oo", "None-tuple", "oo-tuple", "minus-oo-tuple"])
 def test_every_component_free_is_refused(no_references, value):
     _mesh_, poisson = _poisson()
     with pytest.raises(ValueError, match="frees every component"):
@@ -79,6 +83,20 @@ def test_every_component_free_is_refused(no_references, value):
     with pytest.raises(ValueError, match="frees every component"):
         st.add_dirichlet_bc((None, sympy.oo), "Left")
     st.add_dirichlet_bc((None, 0.0), "Left")                 # one free component is fine
+
+
+@pytest.mark.parametrize("given", [(0.0, float("inf")), (0.0, np.float32("-inf")),
+                                   (np.array(float("inf")), 0.0)],
+                         ids=["float-inf", "float32-minus-inf", "0d-inf"])
+def test_a_float_infinity_in_any_component_is_refused(no_references, given):
+    """It was read as a free component, silently: (0, float('inf')) left the
+    second component free. The free markers are None and sympy.oo."""
+    _mesh_, st = _stokes()
+    for add in (st.add_dirichlet_bc, st.add_natural_bc):
+        with pytest.raises(ValueError, match=r"is not finite\. Mark a free component with None"):
+            add(given, "Left")
+    st.add_dirichlet_bc((0.0, sympy.oo), "Left")              # the documented marker
+    assert list(st.essential_bcs[-1].components) == [0]
 
 
 def test_a_quantity_of_nan_is_named_with_its_units(units_model):
@@ -127,8 +145,11 @@ def test_a_quantity_without_units_is_its_number(no_references):
     assert [float(bc.fn[0]) for bc in poisson.essential_bcs] == [0.5, 0.5]
 
 
-def test_none_in_a_basal_traction_is_refused_by_name(no_references):
+def test_none_in_a_basal_traction_is_a_free_component(no_references):
+    """As in add_natural_bc: no traction in that component (it raised a TypeError
+    that named nothing)."""
     _mesh_, st = _stokes()
-    with pytest.raises(ValueError, match=r"add_basal_traction on 'Bottom' component 1: None "
-                                         r"is not a traction"):
-        st.add_basal_traction([0.0, None], "Bottom")
+    st.add_basal_traction([0.5, None], "Bottom")
+    bc = st.natural_bcs[-1]
+    assert list(bc.components) == [0]
+    assert float(bc.fn_f[0]) == -0.5
