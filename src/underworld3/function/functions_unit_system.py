@@ -543,9 +543,16 @@ def _global_evaluate_impl(
         _refuse_points_far_outside(expr, coords_for_cython, collective=True)
 
     # Call the original Cython implementation with all parameters
-    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly
+    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly.
+    # An expression that reads no mesh data (named constants only) goes as its
+    # reduced form: the Cython path lambdifies it as given, and a named
+    # constant's symbol was not defined there (NameError; UNFILED 105).
+    from .expressions import mesh_vars_in_expression, unwrap
+    expr_for_nd = expr
+    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
+        expr_for_nd = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)[0]
     raw_result = _global_evaluate_nd(
-        expr,  # Use original expression - Cython handles it
+        expr_for_nd,
         coords=coords_for_cython,
         coord_sys=coord_sys,
         other_arguments=other_arguments,
