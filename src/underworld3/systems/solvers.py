@@ -1017,6 +1017,15 @@ def _per_length_coefficient(solver, value, name, symbol):
         # an expression of named values (2*S, S*2.0, S + 1): with units, its
         # dimension is checked; without, a constant is a plain number
         units = uw.get_units(inner)
+        if units is not None and (1 * units).dimensionless and any(
+                getattr(getattr(a, "_sym", None), "_pint_qty", None) is not None
+                and not a._sym._pint_qty.dimensionless
+                for a in inner.atoms(UWexpression)):
+            # a quantity whose units cancel (a storage times a coordinate): it is
+            # not per unit length
+            raise ValueError(
+                f"{name} {inner} has the dimension dimensionless; a {name} is per unit "
+                f"length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
         if units is not None and not (1 * units).dimensionless:   # a plain number has none
             if (1 * units).dimensionality != (1 / uw.units("m")).dimensionality:
                 raise ValueError(

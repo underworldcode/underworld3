@@ -180,3 +180,17 @@ def test_an_expression_of_a_storage_quantity_is_checked_for_dimension():
             s.storage = 2 * uw.expression("S_pa2", uw.quantity(2, "Pa"), "s")
     finally:
         uw.reset_default_model()
+
+
+def test_a_storage_times_a_coordinate_is_refused_by_dimension_with_references():
+    """E(1e-4 1/m) * x is dimensionless with reference quantities (x has length
+    units there); it was taken, and solved differently in the two units modes.
+    Without references a coordinate has no units, so the product is not judged."""
+    _model(True)
+    try:
+        s, _h = _darcy(True)
+        x = s.mesh.X[0]
+        with pytest.raises(ValueError, match="per unit length"):
+            s.storage = uw.expression("S_x", uw.quantity(1e-4, "1/m"), "s") * x
+    finally:
+        uw.reset_default_model()
