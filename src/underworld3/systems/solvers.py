@@ -934,13 +934,41 @@ def _source_term_dimension(solver):
     if not uw.units.Quantity(1, str(field_units))._is_multiplicative:
         return None             # an offset unit (degC, degF)
     flux_units = uw.get_units(model.flux)
-    if flux_units is None:
+    gradient_units = uw.get_units(field.sym[0].diff(solver.mesh.X[0]))
+    if flux_units is None or gradient_units is None:
         return None
-    length = uw.units("m").dimensionality
-    flux_dim = uw.units(str(flux_units)).dimensionality
-    if flux_dim == uw.units(str(field_units)).dimensionality / length:
+    # The coefficient is the flux over the gradient, both read the same way: in a
+    # model without reference quantities the coordinates carry no units, so the
+    # gradient reads as the field's units, with no 1/m. The source is
+    # the coefficient times the field's units over a length squared, a
+    # coordinate counting as metres as in the rest of such a model.
+    coefficient = (uw.units(str(flux_units)).dimensionality
+                   / uw.units(str(gradient_units)).dimensionality)
+    if coefficient == uw.units("").dimensionality:
         return None             # a coefficient without units: not compared
-    return flux_dim / length
+    length = uw.units("m").dimensionality
+    return coefficient * uw.units(str(field_units)).dimensionality / length**2
+
+
+def _a_named_constant(value):
+    """Whether a named expression reduces to a constant (no field, coordinate or
+    other symbol)."""
+    reduced = sympy.sympify(uw.function.expressions.unwrap(value))
+    return not getattr(reduced, "free_symbols", None)
+
+
+def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
+    """Raise if ``dimensionality`` is not that of ``solver``'s flux divergence,
+    where that is known (:func:`_source_term_dimension`)."""
+    expected = _source_term_dimension(solver)
+    if expected is not None and dimensionality != expected:
+        flux_units = uw.get_units(solver.constitutive_model.flux)
+        raise ValueError(
+            f"The source term {value} has the dimension {dimensionality}; "
+            f"this solver's source term is the divergence of its flux, "
+            f"{expected} (the flux reads {flux_units}, from the constitutive "
+            f"model's parameters). Give the source in units of that dimension, "
+            f"or check the parameters' units if the flux's are not what you meant.")
 
 
 def _source_term_in_model_units(value, solver=None):
@@ -952,24 +980,30 @@ def _source_term_in_model_units(value, solver=None):
 
     A source term's dimension is not its field's: Poisson.f in K/s on a K field
     was divided by the field's temperature scale only, so the time scale was
-    ignored (UNFILED 53, 76). A quantity whose dimension is not that of the
-    flux's divergence (:func:`_source_term_dimension`) is refused; where that
-    dimension is unknown, it is not compared."""
+    ignored (UNFILED 53, 76). A quantity, or a named expression with units,
+    whose dimension is not that of the flux's divergence
+    (:func:`_source_term_dimension`) is refused; where that dimension is
+    unknown, or the named expression holds a field or coordinate, it is not
+    compared. A named expression is returned unchanged."""
     value = uw.function.quantities.from_raw_pint(value)
+    if isinstance(value, uw.function.expressions.UWexpression):
+        # A named source is converted on the expression path; its units are
+        # checked here all the same, where it is a constant. A quantity times a
+        # field reads without the field's units, so one that holds a field is
+        # not compared.
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        if units is not None and solver is not None:
+            dimensionality = uw.units(str(units)).dimensionality
+            if dimensionality != uw.units("").dimensionality:
+                _refuse_a_source_of_another_dimension(value, dimensionality, solver)
+        return value
     if (isinstance(value, uw.function.quantities.UWQuantity)
             and getattr(value, "_pint_qty", None) is not None):
         qty = value._pint_qty
         if qty.dimensionless:
             return float(qty.to("dimensionless").magnitude)
-        expected = _source_term_dimension(solver) if solver is not None else None
-        if expected is not None and qty.dimensionality != expected:
-            flux_units = uw.get_units(solver.constitutive_model.flux)
-            raise ValueError(
-                f"The source term {value} has the dimension {qty.dimensionality}; "
-                f"this solver's source term is the divergence of its flux, "
-                f"{expected} (the flux reads {flux_units}, from the constitutive "
-                f"model's parameters). Give the source in units of that dimension, "
-                f"or check the parameters' units if the flux's are not what you meant.")
+        if solver is not None:
+            _refuse_a_source_of_another_dimension(value, qty.dimensionality, solver)
         if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
             return float(qty.to_base_units().magnitude)
         nd = uw.non_dimensionalise(value)
