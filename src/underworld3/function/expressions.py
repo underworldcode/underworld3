@@ -1542,11 +1542,10 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity) and isinstance(other._sym, UWQuantity):
                 if _a_lazy_sum(self._sym, other._sym):
-                    # stays a sum of the two named expressions, so reassigning
-                    # either later is seen (folded, it kept the old value; row 127)
-                    return UWexpression(f"({self.name}+{other.name})",
-                                        Symbol.__add__(self, other),
-                                        _unique_name_generation=True)
+                    # stays a sum of the two named expressions, as a difference
+                    # does, so reassigning either later is seen (folded, it kept
+                    # the old value; row 127)
+                    return Symbol.__add__(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1567,10 +1566,9 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity):
                 if _a_lazy_sum(self._sym, other):
-                    # stays a sum, so reassigning the named one later is seen (row 127)
-                    return UWexpression(f"({self.name}+qty)",
-                                        Symbol.__add__(self, _quantity_as_expression(other)),
-                                        _unique_name_generation=True)
+                    # stays a sum, as a difference does, so reassigning the named
+                    # one later is seen (row 127)
+                    return Symbol.__add__(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(

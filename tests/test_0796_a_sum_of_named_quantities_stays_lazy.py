@@ -59,9 +59,32 @@ def test_a_named_quantity_plus_a_quantity_follows_a_reassignment(make):
     assert units is not None and (1 * units).dimensionality == q(1, "1/s")._pint_qty.dimensionality
 
 
+@pytest.mark.parametrize("make, units, before, after", [
+    (lambda A, B: (A + B) * q(1, "s"), "dimensionless", 3.0, 7.0),
+    (lambda A, B: q(1, "s") * (A + B), "dimensionless", 3.0, 7.0),
+    (lambda A, B: (A + B) / q(1, "1/s"), "dimensionless", 3.0, 7.0),
+    (lambda A, B: (A + B) ** 2, "1/s**2", 9.0, 49.0),
+    (lambda A, B: (A + B) * (A - B), "1/s**2", -3.0, 21.0),
+], ids=["times-a-quantity", "a-quantity-times", "over-a-quantity", "squared",
+        "times-a-difference"])
+def test_a_lazy_sum_in_a_product_keeps_units_and_follows(make, units, before, after):
+    """As a difference does: the units of the product, and its value after a
+    reassignment. A sum held in its own named expression came back with the
+    sum's units (second for (A + B) * 1 s) or was refused (over a quantity)."""
+    A, B = _expr("A_p", q(1, "1/s")), _expr("B_p", q(2, "1/s"))
+    e = make(A, B)
+    got = uw.get_units(e)
+    want = q(1, units)._pint_qty
+    assert (1 * got).dimensionality == want.dimensionality if got is not None \
+        else want.dimensionless
+    assert _reduce(e) == pytest.approx(before)
+    A.sym = q(5, "1/s")
+    assert _reduce(e) == pytest.approx(after)
+
+
 @pytest.mark.parametrize("route", ["graph", "expanded"])
 def test_a_reassignment_reaches_the_next_solve(route):
-    """A source c*(A + B): A reassigned between two solves changes the second."""
+    """A source c*(A + B)/(1 1/s): A reassigned between two solves changes the second."""
     uw.use_jit_route(route)
     try:
         mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
@@ -71,7 +94,7 @@ def test_a_reassignment_reaches_the_next_solve(route):
         c = _expr(f"c_s_{route}", 1.0)
         s = uw.systems.Poisson(mesh, u_Field=u)
         s.constitutive_model = uw.constitutive_models.DiffusionModel
-        s.f = c * (A + B)
+        s.f = c * (A + B) / q(1, "1/s")
         s.add_dirichlet_bc(0.0, "Left")
         s.add_dirichlet_bc(0.0, "Right")
         s.solve()
