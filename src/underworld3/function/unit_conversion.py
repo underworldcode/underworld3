@@ -357,6 +357,11 @@ def compute_expression_units(expr):
                 return None
 
         elif isinstance(expr, sympy.Add):
+            # a sum of temperatures: kelvin or a delta, by what it is (row 128)
+            from underworld3.units import _temperature_sum_units
+            temperature = _temperature_sum_units(expr)
+            if temperature is not None:
+                return temperature
             # Addition: all terms must have same units
             # Return units of first non-dimensionless term
             for arg in expr.args:

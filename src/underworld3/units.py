@@ -412,6 +412,41 @@ def _extract_units_from_sympy_expression(expr):
         return None
 
 
+def _temperature_sum_units(expr):
+    """The units of a sum of temperatures, from what it is (row 128): kelvin if
+    its absolute terms (points on an offset scale, kelvin temperatures) have
+    coefficients summing to 1 (a temperature: T - dT, T + dT), the difference's
+    delta unit if they sum to 0 (T2 - T1); None if a term is not a temperature
+    held in a named expression, or for any other sum. The first term's units,
+    used otherwise, labelled T - dT as a difference."""
+    import sympy
+    from underworld3.function.expressions import UWexpression
+    if not isinstance(expr, sympy.Add):
+        return None
+    net, delta_units, point_units, registry = sympy.S.Zero, None, None, None
+    for term in expr.args:
+        coeff, rest = term.as_coeff_Mul()
+        held = rest
+        while isinstance(held, UWexpression):
+            held = held._sym
+        pq = getattr(held, "_pint_qty", None)
+        if pq is None or pq.dimensionality != pq._REGISTRY.kelvin.dimensionality:
+            return None
+        registry = pq._REGISTRY
+        offset = getattr(held, "_offset_unit", None)
+        if offset is not None or not str(pq.units).startswith("delta_"):
+            net += coeff
+            if offset is not None and point_units is None:
+                point_units = pq._REGISTRY.Unit(f"delta_{offset}")
+        elif delta_units is None:
+            delta_units = pq.units
+    if net == 1:
+        return registry.kelvin
+    if net == 0:
+        return delta_units or point_units
+    return None
+
+
 def _analyze_expression_units(expr, unit_info_list):
     """
     Analyze a SymPy expression to determine its resultant units.
@@ -494,6 +529,9 @@ def _analyze_expression_units(expr, unit_info_list):
 
         # If expression is addition/subtraction, all terms must have same units
         if isinstance(expr, sympy.Add):
+            temperature = _temperature_sum_units(expr)
+            if temperature is not None:
+                return temperature
             if len(unit_info_list) >= 1:
                 # All terms should have the same units for valid addition
                 return unit_info_list[0][0]
