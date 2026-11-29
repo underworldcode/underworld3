@@ -311,6 +311,28 @@ def _si_magnitude_of(value):
     return pint_qty.to_base_units().magnitude
 
 
+def _as_assigned(value, variable):
+    """A value assigned to ``variable.array``, ready for the units pipeline.
+
+    - A variable's array view (``w.array[...] = v.array``) is its numbers as
+      displayed, with their units, so it is converted by them: 2 km copies as
+      2 km, not as 2 of the stored SI numbers.
+    - Without reference quantities, a plain number written to a variable with
+      units is in the variable's declared units, as ``.array`` shows them (3
+      written to a km variable reads back 3 km), and is stored as its SI value
+      (UNFILED 104)."""
+    import underworld3 as uw
+    if hasattr(value, "_get_array_data") and hasattr(value, "parent"):
+        value = value._get_array_data()
+    units = getattr(variable, "units", None)
+    if (units and not uw.get_default_model().has_units()
+            and not (hasattr(value, "magnitude") or hasattr(value, "value"))):
+        from ..scaling import units as ureg
+        value = ureg.Quantity(numpy.asarray(value, dtype=float),
+                              str(units)).to_base_units().magnitude
+    return value
+
+
 class _BaseMeshVariable(Stateful, uw_object):
     """
     The MeshVariable class generates a variable supported by a finite element mesh and the
@@ -2873,6 +2895,12 @@ class _BaseMeshVariable(Stateful, uw_object):
 
         - **Reading**: Returns values in physical units
         - **Writing**: Accepts physical units, converts to non-dimensional for storage
+        - **Copying**: ``w.array[...] = v.array`` converts ``v``'s values by
+          their units into ``w``'s
+        - **Without reference quantities** (strict units off), the variable
+          works in SI: ``.array`` shows its SI values in the declared unit, and
+          a plain number written to it is in the declared unit, what you see
+          is what you write (3 written to a km variable is stored as 3000 m)
 
         Returns
         -------
@@ -3016,6 +3044,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # This prevents subtle bugs where users assign dimensional values thinking
                 # they'll be stored as-is, but they get re-dimensionalized on read.
 
+                value = _as_assigned(value, self.parent)
                 has_unit_info = hasattr(value, 'magnitude') or hasattr(value, 'value')
                 model = uw.get_default_model()
                 var_has_units = hasattr(self.parent, 'units') and self.parent.units is not None
@@ -3361,6 +3390,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # - Use .array for unit-aware assignment (requires UnitAwareArray)
                 # - Use .data for non-dimensional assignment (plain arrays OK)
 
+                value = _as_assigned(value, self.parent)
                 has_unit_info = hasattr(value, 'magnitude') or hasattr(value, 'value')
                 model = uw.get_default_model()
                 var_has_units = hasattr(self.parent, 'units') and self.parent.units is not None
