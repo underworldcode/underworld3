@@ -117,3 +117,33 @@ def test_a_plain_number_on_a_vector_is_in_the_declared_unit():
     V = uw.discretisation.MeshVariable("V_pl104", _mesh(), 2, degree=1, units="km")
     V.array[...] = 3.0
     assert V.data.ravel()[0] == pytest.approx(3000.0)
+
+
+# a copy of another dimension is refused, as it is with reference quantities
+@pytest.mark.parametrize("src_units, src_si, dst_units", [
+    ("km", 2000.0, "K"), ("degC", 293.15, "m"), ("km", 2000.0, "m/s")],
+    ids=["km-into-K", "degC-into-m", "km-into-m/s"])
+def test_an_array_of_another_dimension_is_refused(src_units, src_si, dst_units):
+    mesh = _mesh()
+    v = uw.discretisation.MeshVariable("v_dm104", mesh, 1, degree=1, units=src_units)
+    w = uw.discretisation.MeshVariable("w_dm104", mesh, 1, degree=1, units=dst_units)
+    v.data[:] = src_si
+    w.data[:] = 7.0
+    with pytest.raises((ValueError, TypeError)):
+        w.array[...] = v.array
+    assert w.data.ravel()[0] == 7.0
+
+
+def test_a_quantity_of_another_dimension_is_refused():
+    T = uw.discretisation.MeshVariable("T_dq104", _mesh(), 1, degree=1, units="K")
+    with pytest.raises((ValueError, TypeError)):
+        T.array[...] = q(2, "km")
+
+
+def test_an_array_with_units_is_refused_by_a_variable_without_units():
+    mesh = _mesh()
+    v = uw.discretisation.MeshVariable("v_nu104", mesh, 1, degree=1, units="km")
+    w = uw.discretisation.MeshVariable("w_nu104", mesh, 1, degree=1)
+    v.data[:] = 2000.0
+    with pytest.raises(ValueError, match="no units"):
+        w.array[...] = v.array

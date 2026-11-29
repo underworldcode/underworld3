@@ -295,20 +295,24 @@ def _si_array_in(values, var_units):
     return UnitAwareArray(values, units=si).to(var_units)
 
 
-def _si_magnitude_of(value):
+def _si_magnitude_of(value, var_units):
     """The SI magnitude of a quantity or unit-aware array assigned to a variable
-    with units in a model without reference quantities (1 km is stored as 1000)."""
+    with units ``var_units`` in a model without reference quantities (1 km is
+    stored as 1000). It is converted to the variable's units first, so a value
+    of another dimension is refused (pint's DimensionalityError), as with
+    reference quantities."""
     import numpy as np
+    from ..scaling import units as ureg
     pint_qty = getattr(value, "_pint_qty", None)
     if pint_qty is None and hasattr(value, "units") and hasattr(value, "magnitude"):
-        pint_qty = np.asarray(value) * value.units
+        pint_qty = ureg.Quantity(np.asarray(value), str(value.units))
     if pint_qty is None:
         if hasattr(value, "value"):
             return value.value
         if hasattr(value, "magnitude"):
             return value.magnitude
         return value
-    return pint_qty.to_base_units().magnitude
+    return pint_qty.to(str(var_units)).to_base_units().magnitude
 
 
 def _as_assigned(value, variable):
@@ -316,15 +320,24 @@ def _as_assigned(value, variable):
 
     - A variable's array view (``w.array[...] = v.array``) is its numbers as
       displayed, with their units, so it is converted by them: 2 km copies as
-      2 km, not as 2 of the stored SI numbers.
+      2 km, not as 2 of the stored SI numbers. A view with units is refused
+      by a variable without units.
     - Without reference quantities, a plain number written to a variable with
       units is in the variable's declared units, as ``.array`` shows them (3
       written to a km variable reads back 3 km), and is stored as its SI value
       (UNFILED 104)."""
     import underworld3 as uw
-    if hasattr(value, "_get_array_data") and hasattr(value, "parent"):
-        value = value._get_array_data()
     units = getattr(variable, "units", None)
+    if hasattr(value, "_get_array_data") and hasattr(value, "parent"):
+        source_units = getattr(value.parent, "units", None)
+        if source_units and not units:
+            raise ValueError(
+                f"Cannot copy '{value.parent.name}.array', in {source_units}, into "
+                f"'{variable.name}', which has no units: there is no telling what "
+                f"its values would mean. Give '{variable.name}' units, or assign "
+                f"the numbers you mean, e.g. "
+                f"'{value.parent.name}.array.to(...).magnitude'.")
+        value = value._get_array_data()
     if (units and not uw.get_default_model().has_units()
             and not (hasattr(value, "magnitude") or hasattr(value, "value"))):
         from ..scaling import units as ureg
@@ -3139,7 +3152,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     elif hasattr(self.parent, 'units') and self.parent.units:
                         # Without reference quantities the variable works in SI:
                         # a quantity is stored as its SI value (1 km as 1000)
-                        value = _si_magnitude_of(value)
+                        value = _si_magnitude_of(value, self.parent.units)
                     else:
                         # No units mode - just extract value/magnitude
                         if hasattr(value, 'value'):
@@ -3475,7 +3488,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     elif hasattr(self.parent, 'units') and self.parent.units:
                         # Without reference quantities the variable works in SI:
                         # a quantity is stored as its SI value (1 km as 1000)
-                        value = _si_magnitude_of(value)
+                        value = _si_magnitude_of(value, self.parent.units)
                     else:
                         # No units mode - just extract value/magnitude
                         if hasattr(value, 'value'):
