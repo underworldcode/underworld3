@@ -611,16 +611,19 @@ def _uw_default_model():
 
 
 def _reduces_to_si(expression):
-    """Whether ``expression``'s value, as unwrap and evaluate give it, is its SI
-    value: an expression of named quantities (no coordinates, no fields) in a
-    model without reference quantities."""
+    """Whether ``expression``'s units are the SI units of the value unwrap and
+    evaluate give it: a SymPy expression (a named expression, or one built from
+    them) in a model without reference quantities. There, unwrap reduces every
+    named quantity to its SI value, and nothing else in an expression carries
+    units of its own (a field with units needs reference quantities, and a
+    coordinate reports none), so the units composed from its atoms are those of
+    the value once each is in SI: a named 1 km times a coordinate x is x km,
+    1000*x m. Objects that hold their own numbers in their declared units (a
+    quantity, a unit-aware array) are not SymPy expressions and keep them."""
     import sympy
-    from sympy.vector.scalar import BaseScalar
     if not isinstance(expression, sympy.Basic):
         return False
-    if _has_reference_scales(_uw_default_model()):
-        return False
-    return not expression.atoms(BaseScalar, sympy.core.function.AppliedUndef)
+    return not _has_reference_scales(_uw_default_model())
 
 
 def _si_units_of(units):
@@ -642,6 +645,15 @@ def _si_units_of(units):
 def get_units(expression, simplify: bool = False) -> Optional[Any]:
     """
     Get the units of an expression or quantity.
+
+    Two pairs go together, and only these: ``(q.value, q.units)`` of a quantity
+    or named expression (its declared magnitude and unit), and
+    ``(uw.unwrap(e), uw.get_units(e))`` or ``uw.function.evaluate(e)`` with its
+    units, for an expression. Without reference quantities ``unwrap`` gives an
+    expression's SI value, so ``get_units`` gives its SI units: a named 1 km
+    unwraps to 1000 and is in metres. Do not join a value from one pair with a
+    unit from the other (1000 with km is 1000 km). A bare quantity, and a
+    unit-aware array, keep their declared units, the units of their own numbers.
 
     This is the unified, public API for extracting units from any object type
     (variables, quantities, SymPy expressions, etc.). It replaces the previous
@@ -681,10 +693,10 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
 
     # Without reference quantities an expression of quantities reduces to its SI
     # value (unwrap, evaluate; UNFILED 103), so its units are the SI units of
-    # that value: a named 1 km is 1000 m, 9 delta_degF is 5 K. The declared unit
-    # with the SI number (1000 km) was a wrong pair for anyone joining them (a
-    # plot, a later .to). Objects that hold their own numbers in their declared
-    # units (a quantity, a unit-aware array, coordinates, fields) keep them.
+    # that value: a named 1 km is 1000 m, 9 delta_degF is 5 K, 1 km times x is
+    # 1000*x m. The declared unit with the SI number (1000 km) was a wrong pair
+    # for anyone joining them (a plot, a later .to). Objects that hold their own
+    # numbers in their declared units (a quantity, a unit-aware array) keep them.
     if _reduces_to_si(expression):
         units = _si_units_of(units)
 

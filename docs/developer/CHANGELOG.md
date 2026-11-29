@@ -39,6 +39,15 @@ changes. With reference quantities and scaling off, a quantity still reaches the
 solver by its magnitude in its own units; that mode is under review (UNFILED 98)
 and best avoided.
 
+`uw.get_units` follows: without reference quantities it gives an expression's
+SI units, the units of the value `unwrap` and `evaluate` give (a named 1 km
+unwraps to 1000 and is in metres; `L1 * x` is in metres). Two pairs go
+together, and only these: `(q.value, q.units)`, a quantity's or named
+expression's declared magnitude and unit, and `(uw.unwrap(e), uw.get_units(e))`
+(or `evaluate` and its units). Joining a value from one with a unit from the
+other is wrong (1000 with km). A bare quantity and a unit-aware array keep their
+declared units.
+
 A temperature in degC or degF is a point on its scale, so inside a product it is
 its absolute temperature: `alpha * uw.quantity(20, "degC")` uses 293.15 K. A
 temperature meant as a difference must be given as one,

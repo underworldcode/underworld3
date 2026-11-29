@@ -240,3 +240,66 @@ def test_evaluate_pairs_its_value_and_units_without_reference_quantities(held, d
     result = uw.function.evaluate(x, np.array([[0.5, 0.5]]))
     joined = uw.quantity(float(np.asarray(result).ravel()[0]), str(result.units))
     assert joined.to(declared)._pint_qty.magnitude == pytest.approx(held.to(declared)._pint_qty.magnitude)
+
+
+@pytest.mark.parametrize("make, km", [
+    (lambda L1, x, T: L1 * x, 0.5),
+    (lambda L1, x, T: T * L1, 2.0),
+    (lambda L1, x, T: L1 * x + q(500, "m") * x, 0.75),
+], ids=["L1-times-x", "field-times-L1", "mixed-sum-times-x"])
+def test_a_quantity_with_a_coordinate_or_a_field_pairs(make, km):
+    """evaluate at x = 0.5, a field T = 2, L1 = 1 km: the value and its label are
+    the hand value (L1*x labelled km read 500 km)."""
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    T = uw.discretisation.MeshVariable("T_pair", mesh, 1, degree=1)
+    T.data[:] = 2.0
+    e = make(_expr("L1_pair", q(1, "km")), mesh.X[0], T.sym[0])
+    result = uw.function.evaluate(e, np.array([[0.5, 0.5]]))
+    joined = uw.quantity(float(np.asarray(result).ravel()[0]), str(result.units))
+    assert joined.to("km")._pint_qty.magnitude == pytest.approx(km)
+    assert uw.quantity(float(uw.function.evaluate(e, np.array([[0.5, 0.5]])).ravel()[0]),
+                       str(uw.get_units(e))).to("km")._pint_qty.magnitude == pytest.approx(km)
+
+
+def test_a_source_built_from_a_quantity_times_a_coordinate_is_its_si_value():
+    """f = L1*x/(1 m) with L1 = 1 km solves as f = 1000*x."""
+    uw.reset_default_model()
+    values = []
+    for name in ("quantity", "plain"):
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
+                                            maxCoords=(1.0, 1.0))
+        u = uw.discretisation.MeshVariable(f"u_src_{name}", mesh, 1, degree=1)
+        s = uw.systems.Poisson(mesh, u_Field=u)
+        s.constitutive_model = uw.constitutive_models.DiffusionModel
+        x = mesh.X[0]
+        s.f = (_expr(f"L1_src_{name}", q(1, "km")) * x / q(1, "m")) if name == "quantity" else 1000.0 * x
+        s.add_dirichlet_bc(0.0, "Left")
+        s.add_dirichlet_bc(0.0, "Right")
+        s.solve()
+        values.append(float(np.asarray(u.data).max()))
+    assert values[0] == pytest.approx(values[1], rel=1e-9)
+
+
+def _probes():
+    """The non-SI quantity of every case above, named."""
+    out = []
+    for name, _run, _si, other in _CASES:
+        held = other()
+        if not isinstance(held, uw.function.expressions.UWexpression):
+            held = _expr(f"p_{name}", held)
+        out.append((name, held))
+    return out
+
+
+def test_every_probe_pairs_its_value_and_units():
+    """quantity(unwrap(x), get_units(x)) is x, for each probe of this file."""
+    uw.reset_default_model()
+    for name, x in _probes():
+        held = x._sym
+        value = float(uw.unwrap(x, keep_constants=False))
+        joined = uw.quantity(value, str(uw.get_units(x)))
+        declared = str(held._pint_qty.units)
+        assert joined.to(declared)._pint_qty.magnitude == pytest.approx(
+            held._pint_qty.magnitude), name
