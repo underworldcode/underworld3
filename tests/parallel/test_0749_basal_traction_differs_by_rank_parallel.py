@@ -5,7 +5,7 @@ on each rank, then agrees the outcome. A value on one rank alone that the row
 could not take (True raised a TypeError there) left the other ranks waiting in
 the agreement. At np 1 the one rank is the last, and refuses on its own.
 
-    python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0795_basal_traction_differs_by_rank_parallel.py
+    python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0749_basal_traction_differs_by_rank_parallel.py
 """
 import pytest
 
