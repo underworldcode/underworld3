@@ -209,3 +209,34 @@ def test_a_source_quantity_with_references_is_the_expression_source():
                            atol=1e-9 * np.abs(as_expression).max())
     finally:
         uw.reset_default_model()
+
+
+@pytest.mark.parametrize("held, declared", [
+    (uw.quantity(1, "km"), "km"),
+    (uw.quantity(2.5, "MPa*s"), "MPa*s"),
+    (uw.quantity(3, "cm/yr"), "cm/yr"),
+    (uw.quantity(9, "delta_degF"), "delta_degF"),
+    (uw.quantity(68, "degF"), "degF"),
+    (uw.quantity(20, "degC"), "degC"),
+], ids=["km", "MPa-s", "cm-per-yr", "delta-degF", "degF", "degC"])
+def test_the_value_and_the_units_pair_without_reference_quantities(held, declared):
+    """unwrap gives the SI value, so get_units gives its SI units: joined, they
+    are the quantity given (1000 labelled km was 1000 km)."""
+    uw.reset_default_model()
+    x = uw.expression(f"x_pair_{declared.replace('/', '_').replace('*', '_')}", held, "x")
+    value = float(uw.unwrap(x, keep_constants=False))
+    joined = uw.quantity(value, str(uw.get_units(x)))
+    assert joined.to(declared)._pint_qty.magnitude == pytest.approx(held.to(declared)._pint_qty.magnitude)
+
+
+@pytest.mark.parametrize("held, declared", [
+    (uw.quantity(1, "km"), "km"), (uw.quantity(9, "delta_degF"), "delta_degF"),
+    (uw.quantity(68, "degF"), "degF"),
+], ids=["km", "delta-degF", "degF"])
+def test_evaluate_pairs_its_value_and_units_without_reference_quantities(held, declared):
+    uw.reset_default_model()
+    uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0))
+    x = uw.expression(f"x_ev_{declared}", held, "x")
+    result = uw.function.evaluate(x, np.array([[0.5, 0.5]]))
+    joined = uw.quantity(float(np.asarray(result).ravel()[0]), str(result.units))
+    assert joined.to(declared)._pint_qty.magnitude == pytest.approx(held.to(declared)._pint_qty.magnitude)

@@ -605,6 +605,40 @@ def get_dimensionality(expression) -> Optional[Any]:
     return backend.get_dimensionality(quantity)
 
 
+def _uw_default_model():
+    import underworld3 as uw
+    return uw.get_default_model()
+
+
+def _reduces_to_si(expression):
+    """Whether ``expression``'s value, as unwrap and evaluate give it, is its SI
+    value: an expression of named quantities (no coordinates, no fields) in a
+    model without reference quantities."""
+    import sympy
+    from sympy.vector.scalar import BaseScalar
+    if not isinstance(expression, sympy.Basic):
+        return False
+    if _has_reference_scales(_uw_default_model()):
+        return False
+    return not expression.atoms(BaseScalar, sympy.core.function.AppliedUndef)
+
+
+def _si_units_of(units):
+    """The SI base units of a quantity in ``units`` (kelvin for a temperature,
+    on an offset scale or a difference); the units unchanged if they are not
+    pint units or are dimensionless."""
+    try:
+        q = 1 * units
+    except TypeError:
+        return units
+    if q.dimensionless:
+        return units
+    try:
+        return q.to_base_units().units
+    except Exception:
+        return units
+
+
 def get_units(expression, simplify: bool = False) -> Optional[Any]:
     """
     Get the units of an expression or quantity.
@@ -644,6 +678,15 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
 
     if not has_units or units is None:
         return None
+
+    # Without reference quantities an expression of quantities reduces to its SI
+    # value (unwrap, evaluate; UNFILED 103), so its units are the SI units of
+    # that value: a named 1 km is 1000 m, 9 delta_degF is 5 K. The declared unit
+    # with the SI number (1000 km) was a wrong pair for anyone joining them (a
+    # plot, a later .to). Objects that hold their own numbers in their declared
+    # units (a quantity, a unit-aware array, coordinates, fields) keep them.
+    if _reduces_to_si(expression):
+        units = _si_units_of(units)
 
     # Optionally simplify mixed units to base SI units
     if simplify:
