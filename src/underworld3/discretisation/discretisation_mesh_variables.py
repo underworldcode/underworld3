@@ -240,6 +240,29 @@ def _declared_layout(mesh, num_components, vtype):
     return vtype, num_components, None
 
 
+
+def _written_back(view, key, part):
+    """A slice of a variable's ``.array``, written back through the view when it
+    is modified (UNFILED 106). With units the slice is a converted copy, not a
+    view of the data: ``v = T.array[:2]; v[...] = q`` changed the copy only, and
+    the write was lost. Writing back goes through ``view[key] = part``, which
+    converts and scales it as a direct assignment does (and so is collective in
+    the same way). A view of the slice inherits the write-back; the whole slice
+    is written, so its shape is the key's. A copy of the slice holds other
+    memory and does not write back. A plain-array slice is a view of the data
+    already."""
+    from ..utilities.nd_array_callback import NDArray_With_Callback
+    if not isinstance(part, NDArray_With_Callback) or numpy.ndim(part) == 0:
+        return part
+
+    def write_back(array, change_info=None):
+        if numpy.shares_memory(array.view(type=numpy.ndarray), part.view(type=numpy.ndarray)):
+            view[key] = part
+
+    part.set_callback(write_back)
+    return part
+
+
 class _BaseMeshVariable(Stateful, uw_object):
     """
     The MeshVariable class generates a variable supported by a finite element mesh and the
@@ -2826,7 +2849,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return reshaped
 
             def __getitem__(self, key):
-                return self._get_array_data()[key]
+                return _written_back(self, key, self._get_array_data()[key])
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3168,7 +3191,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return unpacked
 
             def __getitem__(self, key):
-                return self._get_array_data()[key]
+                return _written_back(self, key, self._get_array_data()[key])
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
