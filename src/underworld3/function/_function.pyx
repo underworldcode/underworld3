@@ -344,6 +344,23 @@ def _collect_mesh_varfns(mesh):
     return varfns
 
 
+# An exact zero that varies with x. Every entry of an evaluated Matrix must be
+# an array (numpy cannot form a Matrix of mixed constants and arrays), so a zero
+# that depends on x is added before lambdify. It was the coordinate system's
+# independent_of_N, 1e-18*x*y: a real addition (2.5e-19 at (0.5, 0.5)), which a
+# non-dimensional result of 1e-14 read as a 1e-5 error, and one of 1e-25 lost
+# entirely. uw_zeros_like(x) is lambdified as numpy.zeros_like(x).
+_uw_zeros_like = sympy.Function("uw_zeros_like")
+_ZEROS_LIKE = {"uw_zeros_like": np.zeros_like}
+
+
+def _evaluation_zero(shape, coordinate):
+    """A Matrix of ``shape`` of exact zeros that depend on ``coordinate`` (a
+    BaseScalar), for evaluation only (the JIT does not know uw_zeros_like)."""
+    zero = _uw_zeros_like(coordinate)
+    return sympy.Matrix(*shape, lambda i, j: zero)
+
+
 def _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys=None, mesh=None):
     """
     Substitute interpolated values and evaluate expression via lambdify.
@@ -426,7 +443,8 @@ def _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys=None, m
         subbedexpr = subbedexpr.to_matrix(N)[0:dim, 0:dim]
 
     # 4. Create lambdified function and evaluate
-    lambfn = lambdify((r, varfns_symbols.values()), subbedexpr, docstring_limit=0)
+    lambfn = lambdify((r, varfns_symbols.values()), subbedexpr, docstring_limit=0,
+                      modules=[_ZEROS_LIKE, "scipy", "numpy"])
 
     coords_list = [coords[:, i] for i in range(dim)]
     results = lambfn(coords_list, interpolated_results.values())
@@ -1630,7 +1648,7 @@ def petsc_interpolate(   expr,
     # the fix for this. We add it here (so it is not visible in the user-space)
 
     if mesh is not None:
-        expr = expr + mesh.CoordinateSystem.zero_matrix(expr.shape)
+        expr = expr + _evaluation_zero(expr.shape, mesh.N.base_scalars()[0])
         ## NOTE: Use _unwrap_expressions (not fn_substitute_expressions) to prevent double-scaling
         expr = uw.function.expressions._unwrap_expressions(expr, keep_constants=False)
 
@@ -2022,12 +2040,12 @@ def rbf_evaluate(  expr,
         expr = sympy.simplify(expr)
 
     if mesh is not None:
-        expr = expr + mesh.CoordinateSystem.zero_matrix(expr.shape)
+        expr = expr + _evaluation_zero(expr.shape, mesh.N.base_scalars()[0])
         expr = uw.function.expressions._unwrap_expressions(expr, keep_constants=False)
     else:
         try:
             any_basis_vector = tuple(expr.atoms(sympy.vector.scalar.BaseScalar))[0]
-            expr = expr + any_basis_vector.CS.zero_matrix(expr.shape)
+            expr = expr + _evaluation_zero(expr.shape, any_basis_vector)
             expr = uw.function.expressions._unwrap_expressions(expr, keep_constants=False)
         except IndexError:
             pass
