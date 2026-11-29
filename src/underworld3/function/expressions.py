@@ -740,6 +740,18 @@ def live_expressions():
     return [UWexpression._expr_names[k] for k in sorted(UWexpression._expr_names)]
 
 
+def _a_lazy_sum(a, b):
+    """Whether the sum of two held quantities stays symbolic (row 127): both have
+    units of one dimension, and it is not a temperature. A temperature sum is
+    folded, so the offset-temperature rules refuse what they refuse (a point
+    plus a point); quantities of different dimensions are folded, so pint
+    refuses them."""
+    qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
+    if qa is None or qb is None or qa.dimensionality != qb.dimensionality:
+        return False
+    return qa.dimensionality != qa._REGISTRY.kelvin.dimensionality
+
+
 def _quantity_as_expression(quantity):
     """Wrap a bare UWQuantity as its own UWexpression atom, so that a sum or
     difference with a symbolic operand keeps it in the tree and unwrap
@@ -1529,6 +1541,12 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if isinstance(other, UWexpression):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity) and isinstance(other._sym, UWQuantity):
+                if _a_lazy_sum(self._sym, other._sym):
+                    # stays a sum of the two named expressions, so reassigning
+                    # either later is seen (folded, it kept the old value; row 127)
+                    return UWexpression(f"({self.name}+{other.name})",
+                                        Symbol.__add__(self, other),
+                                        _unique_name_generation=True)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1548,6 +1566,11 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if isinstance(other, UWQuantity):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity):
+                if _a_lazy_sum(self._sym, other):
+                    # stays a sum, so reassigning the named one later is seen (row 127)
+                    return UWexpression(f"({self.name}+qty)",
+                                        Symbol.__add__(self, _quantity_as_expression(other)),
+                                        _unique_name_generation=True)
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(
