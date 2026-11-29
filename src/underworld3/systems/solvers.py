@@ -1013,6 +1013,19 @@ def _per_length_coefficient(solver, value, name, symbol):
     field = getattr(getattr(solver, "Unknowns", None), "u", None)
     plain = (isinstance(inner, numbers.Number) and not isinstance(inner, bool)) or (
         isinstance(inner, sympy.Basic) and inner.is_number)
+    if not plain and isinstance(inner, sympy.Basic):
+        # an expression of named values (2*S, S*2.0, S + 1): with units, its
+        # dimension is checked; without, a constant is a plain number
+        units = uw.get_units(inner)
+        if units is not None and not (1 * units).dimensionless:   # a plain number has none
+            if (1 * units).dimensionality != (1 / uw.units("m")).dimensionality:
+                raise ValueError(
+                    f"{name} {inner} has the dimension {(1 * units).dimensionality}; a "
+                    f"{name} is per unit length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
+            return value if isinstance(value, UWexpression) else expression(symbol, value, name)
+        reduced = sympy.sympify(uw.unwrap(inner, keep_constants=False))
+        if reduced.is_number:
+            inner, plain = reduced, True
     if plain and not (isinstance(inner, numbers.Real) or (
             isinstance(inner, sympy.Basic) and inner.is_extended_real)):
         raise ValueError(

@@ -93,8 +93,12 @@ def test_a_storage_of_another_dimension_is_refused():
 
 
 @pytest.mark.parametrize("make", [lambda: np.int64(2), lambda: np.float32(2.0),
-                                  lambda: uw.expression("S_two", 2, "storage")],
-                         ids=["int64", "float32", "expression-of-2"])
+                                  lambda: uw.expression("S_two", 2, "storage"),
+                                  lambda: 2 * uw.expression("S_one", 1, "storage"),
+                                  lambda: uw.expression("S_one_b", 1, "storage") * 2.0,
+                                  lambda: uw.expression("S_one_c", 1, "storage") + 1],
+                         ids=["int64", "float32", "expression-of-2", "2-times-expression",
+                              "expression-times-2.0", "expression-plus-1"])
 def test_a_plain_storage_in_any_form_is_refused_with_references(make):
     _model(True)
     try:
@@ -162,5 +166,17 @@ def test_a_complex_storage_is_refused_with_a_message(make):
         s, _h = _darcy(True)
         with pytest.raises(ValueError, match="not a real number"):
             s.storage = make()
+    finally:
+        uw.reset_default_model()
+
+
+def test_an_expression_of_a_storage_quantity_is_checked_for_dimension():
+    """2*S with S a storage quantity is taken; with S in Pa it is refused."""
+    _model(True)
+    try:
+        s, _h = _darcy(True)
+        s.storage = 2 * uw.expression("S_q", uw.quantity(1e-4, "1/m"), "s")
+        with pytest.raises(ValueError, match="per unit length"):
+            s.storage = 2 * uw.expression("S_pa2", uw.quantity(2, "Pa"), "s")
     finally:
         uw.reset_default_model()
