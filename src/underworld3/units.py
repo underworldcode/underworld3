@@ -413,17 +413,18 @@ def _extract_units_from_sympy_expression(expr):
 
 
 def _temperature_sum_units(expr):
-    """The units of a sum of temperatures, from what it is (row 128): kelvin if
-    its absolute terms (points on an offset scale, kelvin temperatures) have
-    coefficients summing to 1 (a temperature: T - dT, T + dT), the difference's
-    delta unit if they sum to 0 (T2 - T1); None if a term is not a temperature
-    held in a named expression, or for any other sum. The first term's units,
-    used otherwise, labelled T - dT as a difference."""
+    """The units of a sum of named temperatures (row 128): kelvin, the size of
+    the value unwrap gives, whether the sum is a temperature (its absolute terms,
+    points on an offset scale and kelvin temperatures, have coefficients summing
+    to 1: T - dT) or a difference (they sum to 0: T2 - T1). None if a term is not
+    a temperature held in a named expression, or for any other sum. The first
+    term's units, used otherwise, labelled T - dT as a difference, and a
+    difference of degF points in degF, which unwrap's kelvin value is not."""
     import sympy
     from underworld3.function.expressions import UWexpression
     if not isinstance(expr, sympy.Add):
         return None
-    net, delta_units, point_units, registry = sympy.S.Zero, None, None, None
+    net, registry = sympy.S.Zero, None
     for term in expr.args:
         coeff, rest = term.as_coeff_Mul()
         held = rest
@@ -433,17 +434,10 @@ def _temperature_sum_units(expr):
         if pq is None or pq.dimensionality != pq._REGISTRY.kelvin.dimensionality:
             return None
         registry = pq._REGISTRY
-        offset = getattr(held, "_offset_unit", None)
-        if offset is not None or not str(pq.units).startswith("delta_"):
+        if getattr(held, "_offset_unit", None) is not None or not str(pq.units).startswith("delta_"):
             net += coeff
-            if offset is not None and point_units is None:
-                point_units = pq._REGISTRY.Unit(f"delta_{offset}")
-        elif delta_units is None:
-            delta_units = pq.units
-    if net == 1:
+    if net in (0, 1):
         return registry.kelvin
-    if net == 0:
-        return delta_units or point_units
     return None
 
 
