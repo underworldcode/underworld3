@@ -117,13 +117,13 @@ it learns from.
 
 ## Driving the model with an AI assistant
 
-<div class="cols">
+<div class="cols smaller">
 <div>
 
 Stuart's setup:
 
 - GPT-6 Luna in the Codex desktop environment
-- Ubuntu 26.04 in a virtual machine, 24 CPUs, 30 GiB
+- Ubuntu 26.04 in a virtual machine, 24 CPUs, 30&nbsp;GiB
 - Underworld3 v3.2.0, installed with `./uw setup`
 - one notebook, run on one MPI rank
 
@@ -140,6 +140,10 @@ The workflow:
 </div>
 </div>
 
+Install Underworld3 **locally** first: the assistant works on your
+machine, not on Binder. The Claude Code CLI installs with
+`./uw install-claude`; other assistants are installed separately, for now.
+
 An Underworld3 **MCP server**, so that an assistant can ask a run what
 happened (its steps, solves and problems) instead of reading files, is a
 work in progress.
@@ -153,6 +157,12 @@ reports. The human's job is the third step: reading what came back and
 deciding whether it is the model they meant. Stuart's note carries a careful
 disclaimer to this effect, which is the right attitude: the assistant is a
 fast, literal collaborator, not a referee.
+
+The assistant needs a local installation to run the notebooks it writes;
+Binder sessions are for trying the tutorials. The setup wizard's Developer
+option brings nodejs into the environment and offers to install the Claude
+Code CLI (or later: ./uw install-claude, then ./uw claude). Codex, which
+Stuart used, and other assistants have to be installed by hand for now.
 
 <--o-->
 
