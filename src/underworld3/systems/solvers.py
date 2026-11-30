@@ -2930,6 +2930,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return
 
         import warnings
+        # A mesh can have a hierarchy and still end on GAMG: the custom-P build
+        # failed, which pc_fallbacks records; "no hierarchy" is then wrong (#821).
+        has_hierarchy = (len(getattr(self.mesh, "dm_hierarchy", []) or []) > 1
+                         or getattr(self.mesh, "_custom_mg_coarse_meshes", None) is not None)
+        why = ("the custom-P multigrid could not be built on the mesh hierarchy "
+               "(solver.pc_fallbacks says why)" if has_hierarchy else
+               "no mesh hierarchy was available")
+        remedy = ("" if has_hierarchy else
+                  " Build the base mesh with refinement>=1 to get a hierarchy.")
         penalty = _penalty_value(self._penalty)
         cost = (f" The default penalty {penalty:g} is also active, and grad-div "
                 f"augmentation is exactly what drives '{installed}' into its "
@@ -2940,23 +2949,20 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             requested="custom-P geometric MG (no explicit choice was made)",
             installed=installed,
             reason="unavailable",
-            detail=f"the velocity block is running '{installed}' because no "
-                   f"mesh hierarchy was available. Build the base mesh with "
-                   f"refinement>=1, or adapt onto a child, to get FMG."
-                   + cost)
+            detail=f"the velocity block is running '{installed}' because {why}."
+                   + (" Build the base mesh with refinement>=1, or adapt onto a "
+                      "child, to get FMG." if not has_hierarchy else "") + cost)
         # attributed to the user's line: a fixed stacklevel landed on memprobe's
         # wrapper, and the filter then showed it once per process; rank 0 only,
         # as the solve's other warnings
         with uw.selective_ranks(0) as selected:
             if selected:
                 _warn_from_caller(
-                    f"Stokes: the velocity block fell back to '{installed}' — no mesh "
-                    f"hierarchy was available, so the custom-P multigrid could not be "
-                    f"built. FMG is 4x faster on this class of problem and does ~45x "
+                    f"Stokes: the velocity block fell back to '{installed}': {why}. "
+                    f"FMG is 4x faster on this class of problem and does ~45x "
                     f"less velocity work (#625); '{installed}' degrades under "
                     f"refinement until it hits its iteration cap, which corrupts the "
-                    f"Schur operator and stalls the pressure solve. Build the base mesh "
-                    f"with refinement>=1 to get a hierarchy." + cost,
+                    f"Schur operator and stalls the pressure solve." + remedy + cost,
                     RuntimeWarning)
 
     # @property
@@ -3885,6 +3891,18 @@ class SNES_Projection(_SmoothingLengthMixin, SNES_Scalar):
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
 
+    # A projection is a linear solve, warm-started by default once it has a
+    # solution, and the library re-solves its projections every step of a time loop
+    # (stress histories' commit, flux and forcing projections, semi-Lagrangian
+    # histories, the free surface's velocity, Darcy's velocity). Under the
+    # stationary reference its target is rtol * ||F(0)||, the whole field, so a step
+    # whose change stays inside that target takes no iteration and the projection
+    # keeps the previous step's answer; a history that stores it then drifts (the
+    # forward stress history: 6.4e-4 to 8.0e-3, from step 161 on). Measured against
+    # its own first residual, a warm projection reduces the step's change by rtol,
+    # a cold one is unchanged, and an unchanged field converges in one iteration.
+    _convergence_reference_rule = "increment"
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -4172,6 +4190,9 @@ class SNES_Vector_Projection(_SmoothingLengthMixin, SNES_Vector):
         ("uw_function", "the function being projected onto the mesh variable"),
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
+
+    # Measured against its own first residual, as SNES_Projection explains.
+    _convergence_reference_rule = "increment"
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4528,6 +4549,9 @@ class SNES_MultiComponent_Projection(_SmoothingLengthMixin, SNES_MultiComponent)
         ("uw_function", "the function being projected onto the mesh variable"),
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
+
+    # Measured against its own first residual, as SNES_Projection explains.
+    _convergence_reference_rule = "increment"
 
     @timing.routine_timer_decorator
     def __init__(
