@@ -72,3 +72,50 @@ def test_a_warm_projection_of_a_changed_field_iterates(kind):
     # The change is about 2e-5. Skipped, the warm answer is off by all of it; solved
     # to rtol of its own residual, by about 1e-3 of it.
     assert error < 1.0e-2 * change, (error, change)
+
+
+def _proxy_derivative(tag):
+    """An integration-point proxy under a derivative: evaluate and global_evaluate
+    both reach it through the mesh's cached evaluation projector."""
+    mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.1, qdegree=2)
+    x, _ = mesh.X
+    swarm = uw.swarm.Swarm(mesh)
+    M = uw.swarm.SwarmVariable(f"M1014{tag}", swarm, 1, proxy_location="integration_points")
+    swarm.populate(fill_param=3)
+    X = np.asarray(swarm._particle_coordinates.data)
+    M.data[:, 0] = X[:, 0] ** 2 + X[:, 1]
+    return M.sym[0].diff(x), M.sym[0].diff(mesh.X[1])
+
+
+PTS = np.array([[0.31, 0.4], [0.62, 0.3], [0.5, 0.5]])
+
+
+def _ev(f, expr):
+    return np.asarray(f(expr, PTS)).reshape(-1).copy()
+
+
+@pytest.mark.skipif(uw.mpi.size > 1, reason="evaluate is rank-local; the serial comparison")
+def test_an_evaluators_projection_does_not_depend_on_an_earlier_call():
+    """The evaluators' cached projector is an implementation detail: an answer must
+    not depend on what an earlier evaluate or global_evaluate left in it. Warm, it
+    stopped on its increment from that state (the rule above), and on test_0067's
+    case evaluate and global_evaluate of one expression differed by 3e-6."""
+    E = uw.function.evaluate
+    G = uw.function.global_evaluate
+    dfdx, dfdy = _proxy_derivative("a")
+    first = _ev(E, dfdx)
+    again = _ev(E, dfdx)
+    after_global = (_ev(G, dfdx), _ev(E, dfdx))
+    _ev(E, dfdy)                      # another expression through the same projector
+    after_other = _ev(E, dfdx)
+    assert np.array_equal(first, again)
+    assert np.array_equal(first, after_global[1])
+    assert np.array_equal(first, after_other)
+    assert np.array_equal(first, after_global[0])
+
+    # the other order, on a fresh mesh: global_evaluate first
+    dfdx2, _ = _proxy_derivative("b")
+    g_first = _ev(G, dfdx2)
+    e_second = _ev(E, dfdx2)
+    assert np.array_equal(g_first, e_second)
+    assert np.array_equal(g_first, first)
