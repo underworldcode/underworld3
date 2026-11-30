@@ -9,17 +9,16 @@ slides:
 
 <p class="subtitle">From prompts to mantle flow</p>
 
-After Stuart Clark (University of New South Wales), *work in progress*
+Louis Moresi (The Australian National University) and Stuart Clark (University of New South Wales)
 
-<p class="aside">Press <b>S</b> for speaker notes · Stuart's draft: <a href="https://github.com/StuartRClark/Underworld3_withChatGPT">github.com/StuartRClark/Underworld3_withChatGPT</a></p>
+<p class="aside">Press <b>S</b> for speaker notes</p>
 
 Note:
-This demo follows Stuart Clark's draft note "From prompts to mantle flow,
-building an Underworld3 model with GPT-6" (2026-11-18), which is being
-prepared for the Underworld Technical Notes. It is his work, shown here with
-his draft's figures; it has not been published yet. It replaces a separate
-talk on installation: installing is now one command, and the interesting
-question is what you do next.
+The demo follows Stuart Clark's work "From prompts to mantle flow,
+building an Underworld3 model with GPT-6", which is being prepared as an
+Underworld Technical Note; the figures are his. It replaces a separate talk
+on installation: installing is now one command (or none, on Binder), and the
+interesting question is what you do next.
 
 <--o-->
 
@@ -37,9 +36,9 @@ version of Underworld3. Nothing to install.
 <div>
 
 The **launcher** runs any public notebook repository with Underworld3:
+a course, or a paper's examples, with one link.
 
-- [Stuart's notebook on Binder](https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?urlpath=git-pull%3Frepo%3Dhttps%253A%252F%252Fgithub.com%252FStuartRClark%252FUnderworld3_withChatGPT%26branch%3Dmain%26urlpath%3Dlab%252Ftree%252FUnderworld3_withChatGPT%252Fannulus_mantle_convection.ipynb)
-- your own: [uw3-binder-launcher](https://github.com/underworldcode/uw3-binder-launcher) makes the link
+[github.com/underworldcode/uw3-binder-launcher](https://github.com/underworldcode/uw3-binder-launcher)
 
 </div>
 </div>
@@ -52,8 +51,7 @@ tutorials. The launcher repository pins the Underworld3 version (here the
 development branch) and can pull any public GitHub repository of notebooks
 into the session with nbgitpuller, so a course or a paper's examples can be
 run with one link. Binder is for trying things: sessions are small, time out
-when idle and keep nothing. Stuart's notebook was written against v3.2.0, so
-on development it may need small changes.
+when idle and keep nothing.
 
 <--o-->
 
@@ -113,6 +111,10 @@ The workflow:
 </div>
 </div>
 
+An Underworld3 **MCP server**, so that an assistant can ask a run what
+happened (its steps, solves and problems) instead of reading files, is a
+work in progress.
+
 <p class="moral"><b>Review everything.</b> Generated code can be incomplete
 or wrong; run it in a controlled environment and check it before you use it.</p>
 
@@ -131,15 +133,15 @@ fast, literal collaborator, not a referee.
 
 | Prompt | What it changed |
 |---|---|
-| "Build a notebook that installs and runs Underworld3 … an annulus mantle convection model with surface velocities in four parts …" | The whole model as one request, but run as a series of Stokes solves |
-| "… we need to run the Navier–Stokes solve from within UW3 itself and advect the temperatures." | A coupled flow and advection–diffusion run |
+| "Build a notebook that installs and runs Underworld3 … an annulus mantle convection model with surface velocities in four parts …" | The whole model as one request, but the temperature was not carried by the flow |
+| "… in reality we need to … advect the temperatures." | A coupled flow and advection–diffusion run |
 | "The velocities vary across the surface smoothly. Rather they should have discrete velocities …" | Plate-like sectors instead of a smooth curve |
 | "… 2 cm/yr anticlockwise, 2 cm/yr clockwise, 8 cm/yr anticlockwise, 8 cm/yr clockwise. Also, the plots should display as continuous …" | Four speeds in one model; smooth display |
 | "I would like a single prompt that would create the final output …" | A copy-ready prompt that rebuilds everything |
 
 </div>
 
-<p class="aside">Prompt excerpts from Stuart Clark's draft, lightly edited there for readability.</p>
+<p class="aside">Prompt excerpts, lightly edited for readability.</p>
 
 Note:
 Each prompt after the first corrects a misreading: the assistant took the
@@ -183,9 +185,6 @@ junction. All of it came from the prompts; none of it was written by hand.
 
 The assistant built what it was asked for. Checking it is still our job:
 
-- **Navier–Stokes for creeping flow.** The prompt asked for it, and the
-  assistant did not question it: the Reynolds number is about $10^{-18}$.
-  The standard choice is Stokes plus advection–diffusion.
 - **The 32.6 cm/yr peak speed** is the singularity where two plate sectors
   meet, not mantle flow; the imposed speeds peak at 8 cm/yr.
 - **The temperature ripples** come from the coarse mesh.
@@ -197,9 +196,10 @@ prompt for the next round.</p>
 
 Note:
 These are teaching points, not criticisms of the exercise: they are exactly
-what the inspect step is for. A user who knows the physics asks for Stokes;
-a user who reads the velocity map asks why the fastest flow sits at four
-points on the surface; a user who refines the mesh sees the ripples go. The
+what the inspect step is for. The assistant builds what the prompt asks for,
+so the physics has to be right in the prompt. A user who reads the velocity
+map asks why the fastest flow sits at four points on the surface; a user who
+refines the mesh sees the ripples go. The
 last one is ours: the assistant learned it from the tutorials, which is a
 good reason to keep the examples clean.
 
@@ -216,12 +216,11 @@ Stuart's copy-ready prompt (abridged):
 > a coarse test example, not a validated or converged mantle-convection
 > benchmark.
 
-- The full prompt, the executed notebook and the figures:
-  [github.com/StuartRClark/Underworld3_withChatGPT](https://github.com/StuartRClark/Underworld3_withChatGPT)
-- Without an assistant: install, `./uw jupyter lab`, and run the notebook
+- the full prompt, the executed notebook and the figures will be published
+  with the technical note
+- without an assistant: install, `./uw jupyter lab`, and run the notebook
 
 Note:
 The prompt describes the machine, the installation route, the model, and
-what to report, including the warning not to oversell the result. Changing
-"Navier–Stokes" to "Stokes" in it is a good first exercise. The draft is
+what to report, including the warning not to oversell the result. It is
 being rerun against the current development version of Underworld3.
