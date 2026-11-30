@@ -6,6 +6,7 @@ documentation at `presentations/NAME/`.
 
 ```bash
 pixi run -e slides docs-slides   # decks only, into docs/presentations/_build
+pixi run -e slides docs-slides-serve underworld3-fe-code   # live preview while editing
 pixi run -e dev docs-build       # Sphinx docs, then the decks (what ReadTheDocs runs)
 ```
 

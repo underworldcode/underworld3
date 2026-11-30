@@ -379,6 +379,7 @@ mkslides = ">=2.0,<3"
 [feature.slides.tasks]
 docs-slides = { cmd = "python -I docs/presentations/build_slides.py", description = "Build the presentations into docs/presentations/_build" }
 docs-slides-html = { cmd = "python -I docs/presentations/build_slides.py docs/_build/html/presentations", description = "Build the presentations into the Sphinx output" }
+docs-slides-serve = { cmd = "python -I docs/presentations/build_slides.py --serve", description = "Live preview of a deck: docs-slides-serve [NAME] [--addr=localhost:8000]" }
 
 # ============================================
 # ENVIRONMENT DEFINITIONS
