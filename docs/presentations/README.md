@@ -1,0 +1,25 @@
+# Presentations
+
+reveal.js slide decks about Underworld3, built with
+[MkSlides](https://github.com/MartenBE/mkslides) and published with the
+documentation at `presentations/NAME/`.
+
+```bash
+pixi run -e slides docs-slides   # decks only, into docs/presentations/_build
+pixi run -e dev docs-build       # Sphinx docs, then the decks (what ReadTheDocs runs)
+```
+
+- Every `NAME.md` here (except this README) is a deck. `<--o-->` starts the
+  next slide, `<--v-->` a slide below it (optional detail), and a line
+  starting `Note:` begins the speaker notes (press S).
+- Maths is ordinary LaTeX; `build_slides.py` escapes it so that reveal's
+  markdown pass leaves it intact.
+- Figures are `figures/NAME.svg`, with their sources in `figures/src/`. Drawn
+  figures follow the `uw-line-diagrams` house style.
+- Styling is `css/uw3-slides.css` (Jost, maroon titles).
+- The decks build in the small `slides` pixi environment (Python 3.13 +
+  MkSlides), separate from the PETSc stack.
+
+The same toolchain builds the teaching decks of the Computational Geodynamics
+Primer, e.g. *The finite element method: a first look*
+(<https://anu-rses-education.github.io/Computational-Geodynamics-Primer/book/slides/fem-introduction/>).

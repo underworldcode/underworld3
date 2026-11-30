@@ -1,0 +1,29 @@
+# MkSlides (reveal.js) configuration for the Underworld3 presentations.
+# The same toolchain as the Computational Geodynamics Primer's decks and the
+# EMSC3002 lectures. Each NAME.md beside this file is a deck, built to
+# presentations/NAME/ by build_slides.py (pixi run -e dev docs-slides).
+
+index:
+  title: Underworld3 presentations
+
+slides:
+  theme: white
+  highlight_theme: github
+  separator: "<--o-->"            # next slide
+  separator_vertical: "<--v-->"   # slide below (optional detail)
+  separator_notes: "^Note:"       # a "Note:" line starts the speaker notes (press S)
+
+revealjs:
+  width: 1200
+  height: 800
+  margin: 0.06
+  transition: fade
+  slideNumber: "c/t"
+  hash: true
+  center: true
+  katex:
+    version: "0.16.22"            # loaded from jsdelivr when the deck opens
+
+plugins:
+  - extra_css:
+      - css/uw3-slides.css
