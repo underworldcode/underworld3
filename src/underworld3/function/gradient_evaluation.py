@@ -364,9 +364,11 @@ def _evaluate_gradient_projection(scalar_var, coords, component=None):
 
     cache = mesh._gradient_cache[cache_name]
 
-    # Solve projections (warm-start from previous solution)
+    # Solve projections cold: the gradient must not depend on what an earlier
+    # call left in the cached projector (#1298's increment rule stops a warm
+    # projection on its own increment from that state)
     for proj_var, projector in cache['projectors']:
-        projector.solve(zero_init_guess=False)
+        projector.solve(zero_init_guess=True)
 
     # Evaluate gradient components at coordinates
     result = np.zeros((n_points, dim), dtype=np.float64)

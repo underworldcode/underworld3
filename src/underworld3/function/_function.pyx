@@ -1049,7 +1049,11 @@ def _project_to_work_variable(expr, mesh, smoothing=1e-6):
         # the O(100 MiB) leak guarded by tests/test_0006_memory_leak.py. If a
         # genuine cache-staleness recurs, invalidate the cached projector
         # targetedly rather than rebuilding on every call (issue #215, Bug 2).
-        projector.solve(zero_init_guess=False)
+        # Cold: an evaluator's answer must not depend on what an earlier call
+        # (evaluate or global_evaluate, any expression) left in the cached
+        # projector. Warm, it stopped on its increment from that state (#1298),
+        # and evaluate and global_evaluate of one expression differed by 3e-6.
+        projector.solve(zero_init_guess=True)
 
         # Fan flat result back to the tensor work variable
         for idx in range(n_components):
@@ -1077,8 +1081,9 @@ def _project_to_work_variable(expr, mesh, smoothing=1e-6):
     projector.uw_function = scalar_expr
     projector.smoothing = smoothing
     # _force_setup=True: rebuild solver state to avoid stale cached
-    # projector after Stokes/DM modifications (issue #215, Bug 2).
-    projector.solve(zero_init_guess=False, _force_setup=True)
+    # projector after Stokes/DM modifications (issue #215, Bug 2). Cold, as
+    # above: the answer must not depend on an earlier call's state (#1298).
+    projector.solve(zero_init_guess=True, _force_setup=True)
 
     return work_var
 
