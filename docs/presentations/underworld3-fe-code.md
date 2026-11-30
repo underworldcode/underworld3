@@ -646,7 +646,7 @@ represents.
 
 - Documentation and tutorials: [underworld3.readthedocs.io](https://underworld3.readthedocs.io/)
 - Install and a first model with an AI assistant: [Underworld3 quickstart, with AI](../underworld3-quickstart-ai/)
-- Run the tutorials in a browser: [Binder](https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?labpath=underworld3%2Fdocs%2Fbeginner%2Ftutorials%2FNotebook_Index.ipynb)
+- Run the tutorials in a browser: [Binder](https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?labpath=docs%2Fbeginner%2Ftutorials%2FNotebook_Index.ipynb)
 - Source: [github.com/underworldcode/underworld3](https://github.com/underworldcode/underworld3)
 - The finite element method itself: [the Primer deck](https://anu-rses-education.github.io/Computational-Geodynamics-Primer/book/slides/fem-introduction/) and the [Computational Geodynamics Primer](https://anu-rses-education.github.io/Computational-Geodynamics-Primer/book/)
 

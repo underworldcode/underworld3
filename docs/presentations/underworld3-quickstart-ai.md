@@ -23,10 +23,47 @@ question is what you do next.
 
 <--o-->
 
+## Zero install: run it on Binder
+
+<div class="cols">
+<div>
+
+<a href="https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?labpath=docs%2Fbeginner%2Ftutorials%2FNotebook_Index.ipynb"><img src="https://mybinder.org/badge_logo.svg" alt="Launch on Binder" style="height: 56px; border: 0; box-shadow: none; margin: 0"></a>
+
+The tutorials, in JupyterLab in your browser, with the **development**
+version of Underworld3. Nothing to install.
+
+</div>
+<div>
+
+The **launcher** runs any public notebook repository with Underworld3:
+
+- [Stuart's notebook on Binder](https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?urlpath=git-pull%3Frepo%3Dhttps%253A%252F%252Fgithub.com%252FStuartRClark%252FUnderworld3_withChatGPT%26branch%3Dmain%26urlpath%3Dlab%252Ftree%252FUnderworld3_withChatGPT%252Fannulus_mantle_convection.ipynb)
+- your own: [uw3-binder-launcher](https://github.com/underworldcode/uw3-binder-launcher) makes the link
+
+</div>
+</div>
+
+<p class="aside">mybinder.org is free and shared: a session takes a minute or two to start, is small, and is deleted when you leave.</p>
+
+Note:
+Binder starts a container with Underworld3 already built and opens the
+tutorials. The launcher repository pins the Underworld3 version (here the
+development branch) and can pull any public GitHub repository of notebooks
+into the session with nbgitpuller, so a course or a paper's examples can be
+run with one link. Binder is for trying things: sessions are small, time out
+when idle and keep nothing. Stuart's notebook was written against v3.2.0, so
+on development it may need small changes.
+
+<--o-->
+
 ## Installing takes five minutes
 
+Use the **development** branch for now: it moves quickly, and the
+documentation follows it.
+
 ```bash
-git clone https://github.com/underworldcode/underworld3
+git clone -b development https://github.com/underworldcode/underworld3
 cd underworld3
 ./uw setup
 ```
@@ -45,7 +82,8 @@ Note:
 The two questions are whether to build the adaptive-meshing (AMR) tools and
 which environment to install (the runtime one has visualisation and Jupyter).
 Everything is pinned, so a fresh install gives the same versions as everyone
-else's. Stuart used exactly this route: No AMR, Runtime, and the platform's
+else's. To update later: git pull, then ./uw setup again rebuilds. Stuart used
+this route (with the v3.2.0 release): No AMR, Runtime, and the platform's
 default MPI.
 
 <--o-->
