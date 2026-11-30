@@ -78,3 +78,25 @@
   font-size: 0.85em; font-style: italic;
 }
 .reveal blockquote p { margin: 0.3em 0; }
+
+/* strong, weak, template: three statements on one slide */
+.reveal .forms { font-size: 0.85em; }
+.reveal .forms p { margin: 0.5em 0 0.1em; }
+.reveal .forms .katex-display { margin: 0.2em 0 0.6em; }
+
+/* mock notebook cells: input in a grey box, output beside an Out label */
+.reveal .nb pre, .reveal .nbview pre { margin: 0.2em 0; font-size: 0.68em; border-left: 3px solid #bbb; }
+.reveal .nb pre code, .reveal .nbview pre code { background: #f5f5f5; padding: 0.4em 0.8em; }
+.reveal .nb .out { position: relative; padding-left: 3.2em; margin: 0.1em 0 0.6em; font-size: 0.8em; }
+.reveal .nb .out::before { content: "Out:"; position: absolute; left: 0; top: 0.9em; color: #b05050; font-family: var(--r-code-font); font-size: 0.7em; }
+.reveal .nb .out .katex-display { text-align: left; margin: 0.4em 0; }
+.reveal .nb .out .katex-display > .katex { text-align: left; }
+/* mock view() output: a white panel in the notebook's sans-serif */
+.reveal .nbview .panel {
+  border: 1px solid #ddd; padding: 0.4em 1em; margin-top: 0.3em;
+  font-family: system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; font-size: 0.78em; color: #222;
+}
+.reveal .nbview .panel h3 { color: #222; font-family: inherit; font-size: 1.5em; margin: 0.3em 0; }
+.reveal .nbview .panel p { margin: 0.4em 0; }
+.reveal .nbview .panel strong { color: #222; }
+.reveal .nbview .panel .katex-display { margin: 0.3em 0; }

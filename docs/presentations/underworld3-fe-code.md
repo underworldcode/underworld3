@@ -91,32 +91,251 @@ is the equation you meant. Nothing is evaluated until the solver needs it.
 
 <--o-->
 
+## The template, again
+
+Every conservation law has the same form; only the coloured terms change:
+
+$$
+\textcolor{#1b6f6a}{\dot{\mathbf u}} - \nabla \cdot \textcolor{#3a6ea5}{\mathbf F} - \textcolor{#b23a6e}{\mathbf h} = 0
+$$
+
+$$
+\def\arraystretch{2.2}
+\begin{array}{rl}
+\textcolor{#1b6f6a}{\underbrace{\left[ \frac{\partial T}{\partial t} + \mathbf v \cdot \nabla T \right]}_{\dot{\mathbf u}}}
+- \nabla \cdot \textcolor{#3a6ea5}{\underbrace{\left[ \kappa \nabla T \right]}_{\mathbf F}}
+- \textcolor{#b23a6e}{\underbrace{\left[ H \right]}_{\mathbf h}} = 0
+& \quad \text{heat} \\
+- \nabla \cdot \textcolor{#3a6ea5}{\underbrace{\left[ \eta \left( \nabla \mathbf u + \nabla \mathbf u^{\mathsf T} \right) - p \mathbf I \right]}_{\mathbf F}}
+- \textcolor{#b23a6e}{\underbrace{\left[ \rho \mathbf g \right]}_{\mathbf h}} = 0
+& \quad \text{Stokes flow}
+\end{array}
+$$
+
+The flux $\textcolor{#3a6ea5}{\mathbf F}$ comes from a **constitutive law**: a
+relation to the gradients, with material properties that we measure.
+
+Note:
+A reminder of the template from "The finite element method: a first look":
+a rate of change (including advection), the divergence of a flux, and a
+source. Heat, groundwater, slow viscous flow and inertial flow differ only in
+what goes in the three brackets. The colours are the ones used for these
+terms throughout; Underworld3's solvers are organised around exactly these
+three terms.
+
+<--o-->
+
+## Strong form, weak form, template
+
+Steady diffusion of $u$ with conductivity $\kappa$ and source $f$:
+
+<div class="forms">
+
+**Strong form**, at every point:
+$$
+-\nabla \cdot \left( \kappa \nabla u \right) = f \;\; \text{in } \Omega, \qquad
+u = g \;\; \text{on } \Gamma_D, \qquad
+\kappa \nabla u \cdot \mathbf n = q \;\; \text{on } \Gamma_N
+$$
+
+**Weak form**, multiplied by any $w$ (zero on $\Gamma_D$) and integrated by parts:
+$$
+\int_\Omega \nabla w \cdot \kappa \nabla u \, d\Omega
+- \int_\Omega w \, f \, d\Omega
+- \int_{\Gamma_N} w \, q \, d\Gamma = 0
+$$
+
+**Template**, the form PETSc assembles:
+$$
+\int_\Omega w \, \textcolor{#b23a6e}{f_0} \, d\Omega + \int_\Omega \nabla w \cdot \textcolor{#3a6ea5}{\mathbf F_1} \, d\Omega = \text{boundary terms},
+\qquad
+\textcolor{#b23a6e}{f_0} = \textcolor{#1b6f6a}{\dot{\mathbf u}} - \textcolor{#b23a6e}{\mathbf h} = -f,
+\quad
+\textcolor{#3a6ea5}{\mathbf F_1} = \textcolor{#3a6ea5}{\mathbf F} = \kappa \nabla u
+$$
+
+</div>
+
+Note:
+The three statements say the same thing. The strong form is the one in the
+textbook; the weak form is what the finite element method works with (the
+fixed value goes into the choice of functions, the flux condition into the
+boundary integral); the template is the weak form sorted into the terms that
+multiply w and the terms that multiply its gradient. A solver needs only
+f0 and F1 (and the boundary terms), so one code serves every equation of the
+template's shape. For time-dependent problems f0 also carries the rate of
+change, u̇.
+
+<--o-->
+
 ## The template, in code
-
-Each solver states its equation in the form PETSc assembles, the weak form
-
-$$
-\int_\Omega w \, f_0 \, d\Omega + \int_\Omega \nabla w \cdot \mathbf F_1 \, d\Omega = 0
-$$
-
-For steady diffusion, $\mathbf F_1$ is the flux from the constitutive model and $f_0 = -f$:
 
 ```python
 poisson = uw.systems.Poisson(mesh, u_Field=T)
+
+# F: the flux, from a constitutive model
 poisson.constitutive_model = uw.constitutive_models.DiffusionModel
 poisson.constitutive_model.Parameters.diffusivity = kappa
+
+# h: the source
 poisson.f = 1.0
 
-poisson.F1.sym        # the flux: kappa times the gradient of T
+# the terms the solver hands to PETSc
+poisson.F0.sym        # f0 = -f
+poisson.F1.sym        # F1 = kappa * grad(T)
 ```
 
+<div class="cols smaller">
+<div>
+
+- $\textcolor{#3a6ea5}{\mathbf F}$: `constitutive_model` and its `Parameters`
+- $\textcolor{#b23a6e}{\mathbf h}$: `poisson.f` (Stokes: `bodyforce`)
+
+</div>
+<div>
+
+- $\textcolor{#1b6f6a}{\dot{\mathbf u}}$: added by the time-dependent solvers
+- boundaries: `add_essential_bc`, `add_natural_bc`
+
+</div>
+</div>
+
 Note:
-This is the template of the Primer deck: the terms that multiply the weight
-function w (rates of change and sources) and the terms that multiply its
-gradient (the flux). The user does not write f0 and F1 directly; a solver
-builds them from its constitutive model, its source and its boundary terms,
-and they can be inspected (F0.sym, F1.sym). Stokes is the same with a body
-force and the deviatoric stress, plus the incompressibility constraint.
+The user sets the physical pieces: the constitutive model (which makes the
+flux), the source, and the boundary conditions. The solver assembles f0 and
+F1 from them; they are read-only expressions that can be inspected at any
+time. Stokes is the same with a body force and the deviatoric stress, plus
+the incompressibility constraint as a second equation.
+
+<--o-->
+
+## The same mathematics in the documentation
+
+<img class="fig" src="figures/api-poisson.png" style="width: 860px; border: 1px solid #ddd" alt="The Underworld3 API documentation for SNES_Poisson: the equation minus divergence of kappa grad u equals f, the flux F equals kappa grad u, and the entries for F0 (the source term) and F1 (the diffusive flux term).">
+
+The API reference is generated from the docstrings, with the equations
+rendered: the documentation states the same template as the code.
+<span class="aside">underworld3.readthedocs.io → API reference → solvers</span>
+
+Note:
+Every solver and constitutive model documents its equation in the template's
+terms. The screenshot is the Poisson solver's entry: its equation, the flux,
+and the two terms F0 and F1 that it builds.
+
+<--o-->
+
+## What you see in a notebook
+
+<div class="cols">
+<div class="nb" style="flex: 0 0 640px">
+
+```python
+gradT = mesh.vector.gradient(T.sym)
+kappa = 1 + gradT.dot(gradT)
+kappa
+```
+
+<div class="out">
+
+$$
+T_{,0}(\mathbf{x})^2 + T_{,1}(\mathbf{x})^2 + 1
+$$
+
+</div>
+
+```python
+poisson.F1.sym
+```
+
+<div class="out">
+
+$$
+\left[ \begin{matrix} \kappa T_{,0}(\mathbf{x}) & \kappa T_{,1}(\mathbf{x}) \end{matrix} \right]
+$$
+
+</div>
+
+```python
+poisson.F0.sym
+```
+
+<div class="out">
+
+$$
+\left[ \mathbf{x}^2 + \mathbf{y}^2 \right]
+$$
+
+</div>
+</div>
+<div>
+
+Every expression displays as mathematics, the way SymPy renders LaTeX.
+
+- $T_{,0}$, $T_{,1}$: the components of $\nabla T$
+- $\kappa$: the diffusivity, a named expression that can be expanded
+- $f_0 = -f$: the sign of the template
+
+</div>
+</div>
+
+Note:
+These are the outputs of the commands in a Jupyter notebook. A mesh variable
+appears as T(x), its derivatives as T with a comma subscript, and named
+quantities (the diffusivity, a viscosity) as single symbols that can be
+expanded when needed. The flux F1 here is kappa times the gradient, with
+kappa itself depending on the gradient: the nonlinear diffusion of the
+example.
+
+<--o-->
+
+## The model describes itself: view()
+
+<div class="cols">
+<div class="nbview" style="flex: 0 0 700px">
+
+```python
+poisson.view()
+```
+
+<div class="panel">
+
+### solver SNES_Poisson
+
+SNES_Poisson for T, 2-D
+
+Residual $\int F_0 \, \phi + F_1 \cdot \nabla \phi = 0$ with
+
+$$
+f_0(\mathbf{u}) = \left[ \mathbf{x}^2 + \mathbf{y}^2 \right]
+\qquad
+\mathbf{F}_1(\mathbf{u}) = \left[ \begin{matrix} \kappa T_{,0}(\mathbf{x}) & \kappa T_{,1}(\mathbf{x}) \end{matrix} \right]
+$$
+
+where $\kappa = T_{,0}(\mathbf{x})^2 + T_{,1}(\mathbf{x})^2 + 1$, Diffusivity
+
+**Boundary conditions:** essential on Bottom: $[0]$, essential on Top: $[1]$
+
+</div>
+</div>
+<div>
+
+`view()` shows any object:
+
+- a solver: its residual, terms, parameters and boundary conditions
+- a class, `uw.systems.Poisson.view()`: the equation it solves and its documentation
+- a mesh: cells, boundary names, cell quality
+- a constitutive model: the flux it defines and its parameters
+
+</div>
+</div>
+
+Note:
+view() works on classes and on instances. On the class it shows what the
+solver solves and how to set it up (the same text as the API reference); on
+an instance it shows the actual terms of this model, with this mesh variable,
+this conductivity and these boundary conditions. mesh.view() lists the
+dimension, number of cells, the boundary names you can attach conditions to,
+and the cell quality. The output here is abridged from a notebook.
 
 <--o-->
 
@@ -267,6 +486,42 @@ too aggressive from a poor starting point, so solvers can also use a Picard
 tangent or ramp from Picard to Newton (consistent_jacobian). The usual
 practice is to solve a linear version first and use it as the starting
 guess.
+
+<--v-->
+
+## The Jacobian, as SymPy writes it
+
+<div class="nb">
+
+```python
+poisson.solve()
+poisson._G3
+```
+
+<div class="out">
+
+$$
+\left[ \begin{matrix}
+\alpha_N \left( -\kappa + \partial_0 \kappa T_{,0}(\mathbf{x}) + \kappa \right) + \kappa & \alpha_N \partial_1 \kappa T_{,0}(\mathbf{x}) \\
+\alpha_N \partial_0 \kappa T_{,1}(\mathbf{x}) & \alpha_N \left( -\kappa + \partial_1 \kappa T_{,1}(\mathbf{x}) + \kappa \right) + \kappa
+\end{matrix} \right]
+$$
+
+</div>
+</div>
+
+$G_3 = \partial \mathbf F_1 / \partial \nabla u$: the conductivity $\kappa$ plus
+the derivative of $\kappa$ with respect to the gradient ($\partial_0\kappa =
+\partial \kappa / \partial T_{,0}$), weighted by $\alpha_N$, the Picard–Newton
+fraction: $\alpha_N = 0$ is a Picard step, $\alpha_N = 1$ full Newton.
+
+Note:
+This is the unsimplified output: SymPy differentiates the flux kappa grad T
+with respect to grad T. The terms -kappa + kappa cancel; what remains is
+kappa times the identity plus alpha_N times grad T times the derivative of
+kappa. The solver ramps alpha_N from Picard to Newton, so the Jacobian is
+safe far from the solution and converges quadratically near it. The user
+never writes this.
 
 <--v-->
 

@@ -24,3 +24,8 @@ pixi run -e dev docs-build       # Sphinx docs, then the decks (what ReadTheDocs
 The same toolchain builds the teaching decks of the Computational Geodynamics
 Primer, e.g. *The finite element method: a first look*
 (<https://anu-rses-education.github.io/Computational-Geodynamics-Primer/book/slides/fem-introduction/>).
+
+The notebook-output slides of `underworld3-fe-code` are mock-ups of real
+output: `figures/src/uw3-display.ipynb` runs the same commands, so the slides
+can be checked against it after API changes. `figures/api-poisson.png` is a
+screenshot of the API reference (ReadTheDocs, solvers → SNES_Poisson).
