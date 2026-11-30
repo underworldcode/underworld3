@@ -25,20 +25,22 @@ interesting question is what you do next.
 ## Zero install: run it on Binder
 
 <div class="cols">
-<div>
+<div style="flex: 1.9">
 
-<a href="https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?labpath=docs%2Fbeginner%2Ftutorials%2FNotebook_Index.ipynb"><img src="https://mybinder.org/badge_logo.svg" alt="Launch on Binder" style="height: 56px; border: 0; box-shadow: none; margin: 0"></a>
+<img class="fig shot" src="figures/binder-notebook.png" alt="JupyterLab on mybinder.org with the Underworld3 tutorials: the file browser lists notebooks 1 to 17, and notebook 8, Rayleigh-Bénard convection, is open, showing its equations, an annulus temperature field and the first code cells.">
+
+</div>
+<div class="smaller">
+
+<a href="https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?labpath=docs%2Fbeginner%2Ftutorials%2FNotebook_Index.ipynb"><img src="https://mybinder.org/badge_logo.svg" alt="Launch on Binder" style="height: 48px; border: 0; box-shadow: none; margin: 0"></a>
 
 The tutorials, in JupyterLab in your browser, with the **development**
 version of Underworld3. Nothing to install.
 
-</div>
-<div>
-
 The **launcher** runs any public notebook repository with Underworld3:
 a course, or a paper's examples, with one link.
 
-[github.com/underworldcode/uw3-binder-launcher](https://github.com/underworldcode/uw3-binder-launcher)
+[uw3-binder-launcher](https://github.com/underworldcode/uw3-binder-launcher)
 
 </div>
 </div>
@@ -83,6 +85,43 @@ Everything is pinned, so a fresh install gives the same versions as everyone
 else's. To update later: git pull, then ./uw setup again rebuilds. Stuart used
 this route (with the v3.2.0 release): No AMR, Runtime, and the platform's
 default MPI.
+
+<--o-->
+
+## The documentation
+
+<div class="cols" style="align-items: flex-start">
+<div>
+
+<img class="fig shot" src="figures/docs-usage-multigrid.png" alt="The usage guide Multigrid Preconditioning: FMG vs GAMG, explaining the two multigrid flavours and showing that building a mesh with refinement=2 is enough for Stokes to use geometric multigrid.">
+
+<p class="caption"><b>Usage guides</b> explain how and why: here,
+choosing a multigrid preconditioner</p>
+
+</div>
+<div>
+
+<img class="fig shot" src="figures/docs-api-advdiff.png" alt="The API reference for SNES_AdvectionDiffusion: the advection-diffusion equation with its time-derivative, flux and source terms marked, a description of the semi-Lagrangian method, and the list of parameters.">
+
+<p class="caption"><b>API reference</b>: every class, with the equation it
+solves and its parameters</p>
+
+</div>
+</div>
+
+<p class="aside">underworld3.readthedocs.io: Getting started (the tutorials),
+Advanced usage, API reference, Developer documentation</p>
+
+Note:
+Two kinds of page. The usage guides are written for a task: what the
+options are, which to choose and why, with a short working example; the
+multigrid page shows that one argument, refinement=2 on the mesh, is all a
+Stokes solve needs to use geometric multigrid. The API reference is built
+from the docstrings: each solver states the equation it solves in the
+template form (time derivative, flux, source), then its parameters. The
+"latest" version on ReadTheDocs follows the development branch. An AI
+assistant reads the same pages and the same tutorials, so they are also what
+it learns from.
 
 <--o-->
 

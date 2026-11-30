@@ -56,6 +56,9 @@
 
 /* figures */
 .reveal img.fig { display: block; margin: 0.3em auto; border: 0; box-shadow: none; }
+/* screenshots: a thin frame so the page edge shows against the slide */
+.reveal img.fig.shot { width: 100%; border: 1px solid #ccc; box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
+.reveal .caption { font-size: 0.6em; margin: 0.3em 0 0; text-align: center; }
 
 /* two columns */
 .reveal .cols { display: flex; gap: 1.2em; align-items: center; }
