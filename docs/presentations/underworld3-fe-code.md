@@ -250,7 +250,7 @@ poisson.F1.sym
 <div class="out">
 
 $$
-\left[ \begin{matrix} \kappa T_{,0}(\mathbf{x}) & \kappa T_{,1}(\mathbf{x}) \end{matrix} \right]
+\left[ \begin{matrix} \upkappa T_{,0}(\mathbf{x}) & \upkappa T_{,1}(\mathbf{x}) \end{matrix} \right]
 $$
 
 </div>
@@ -272,7 +272,7 @@ $$
 Every expression displays as mathematics, the way SymPy renders LaTeX.
 
 - $T_{,0}$, $T_{,1}$: the components of $\nabla T$
-- $\kappa$: the diffusivity, a named expression that can be expanded
+- $\upkappa$: the diffusivity, a named expression that can be expanded
 - $f_0 = -f$: the sign of the template
 
 </div>
@@ -308,10 +308,10 @@ Residual $\int F_0 \, \phi + F_1 \cdot \nabla \phi = 0$ with
 $$
 f_0(\mathbf{u}) = \left[ \mathbf{x}^2 + \mathbf{y}^2 \right]
 \qquad
-\mathbf{F}_1(\mathbf{u}) = \left[ \begin{matrix} \kappa T_{,0}(\mathbf{x}) & \kappa T_{,1}(\mathbf{x}) \end{matrix} \right]
+\mathbf{F}_1(\mathbf{u}) = \left[ \begin{matrix} \upkappa T_{,0}(\mathbf{x}) & \upkappa T_{,1}(\mathbf{x}) \end{matrix} \right]
 $$
 
-where $\kappa = T_{,0}(\mathbf{x})^2 + T_{,1}(\mathbf{x})^2 + 1$, Diffusivity
+where $\upkappa = T_{,0}(\mathbf{x})^2 + T_{,1}(\mathbf{x})^2 + 1$, Diffusivity
 
 **Boundary conditions:** essential on Bottom: $[0]$, essential on Top: $[1]$
 
@@ -502,26 +502,47 @@ poisson._G3
 
 $$
 \left[ \begin{matrix}
-\alpha_N \left( -\kappa + \partial_0 \kappa T_{,0}(\mathbf{x}) + \kappa \right) + \kappa & \alpha_N \partial_1 \kappa T_{,0}(\mathbf{x}) \\
-\alpha_N \partial_0 \kappa T_{,1}(\mathbf{x}) & \alpha_N \left( -\kappa + \partial_1 \kappa T_{,1}(\mathbf{x}) + \kappa \right) + \kappa
+\alpha_N \left( -\upkappa + \partial_0 \upkappa T_{,0}(\mathbf{x}) + \upkappa \right) + \upkappa & \alpha_N \partial_1 \upkappa T_{,0}(\mathbf{x}) \\
+\alpha_N \partial_0 \upkappa T_{,1}(\mathbf{x}) & \alpha_N \left( -\upkappa + \partial_1 \upkappa T_{,1}(\mathbf{x}) + \upkappa \right) + \upkappa
+\end{matrix} \right]
+$$
+
+</div>
+
+```python
+uw.expand(poisson._G3)
+```
+
+<div class="out">
+
+$$
+\left[ \begin{matrix}
+3.0 T_{,0}^2(\mathbf{x}) + T_{,1}^2(\mathbf{x}) + 1 & 2.0 T_{,0}(\mathbf{x}) T_{,1}(\mathbf{x}) \\
+2.0 T_{,0}(\mathbf{x}) T_{,1}(\mathbf{x}) & T_{,0}^2(\mathbf{x}) + 3.0 T_{,1}^2(\mathbf{x}) + 1
 \end{matrix} \right]
 $$
 
 </div>
 </div>
 
-$G_3 = \partial \mathbf F_1 / \partial \nabla u$: the conductivity $\kappa$ plus
-the derivative of $\kappa$ with respect to the gradient ($\partial_0\kappa =
-\partial \kappa / \partial T_{,0}$), weighted by $\alpha_N$, the Picard–Newton
-fraction: $\alpha_N = 0$ is a Picard step, $\alpha_N = 1$ full Newton.
+$G_3 = \partial \mathbf F_1 / \partial \nabla T$, with $\alpha_N$ the Picard–Newton fraction (0: Picard, 1: Newton).
+`uw.expand` substitutes the named expressions: with $\upkappa = 1 + |\nabla T|^2$ and
+$\alpha_N = 1$ this is $\upkappa \mathbf I + 2 \nabla T \otimes \nabla T$, the exact Newton tangent.
 
 Note:
-This is the unsimplified output: SymPy differentiates the flux kappa grad T
-with respect to grad T. The terms -kappa + kappa cancel; what remains is
-kappa times the identity plus alpha_N times grad T times the derivative of
-kappa. The solver ramps alpha_N from Picard to Newton, so the Jacobian is
-safe far from the solution and converges quadratically near it. The user
-never writes this.
+The first output is what the solver holds: the diffusivity is a named
+expression, and the derivative of the flux keeps it named (the -kappa + kappa
+terms are different objects, the named diffusivity and its stand-in in the
+derivative, so SymPy does not cancel them). uw.expand replaces each name by
+its definition; then everything cancels, and the result is the textbook
+Jacobian of kappa(grad T) grad T. This is after solve(), when the Newton
+fraction alpha_N has been ramped to 1, so it appears as a number. The user
+never writes this matrix.
+
+The expansion is for reading only. The solver compiles the unexpanded form,
+with each named expression computed once and shared in the generated C:
+simplifying large expressions before compiling can make them slower to
+compile and to evaluate, not faster.
 
 <--v-->
 

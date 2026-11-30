@@ -23,6 +23,10 @@ revealjs:
   center: true
   katex:
     version: "0.16.22"            # loaded from jsdelivr when the deck opens
+    macros:
+      # Underworld3 names the diffusivity \upkappa (upgreek), which neither
+      # KaTeX nor Jupyter's MathJax defines; the same macro fixes both
+      "\\upkappa": "\\mathrm{\\kappa}"
 
 plugins:
   - extra_css:
