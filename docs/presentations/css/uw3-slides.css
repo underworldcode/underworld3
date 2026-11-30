@@ -59,6 +59,9 @@
 /* screenshots: a thin frame so the page edge shows against the slide */
 .reveal img.fig.shot { width: 100%; border: 1px solid #ccc; box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
 .reveal .caption { font-size: 0.6em; margin: 0.3em 0 0; text-align: center; }
+/* two screenshots: images centred on each other, captions top-aligned below */
+.reveal .shotpair { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1.2em; align-items: center; }
+.reveal .shotpair .caption { align-self: start; }
 
 /* two columns */
 .reveal .cols { display: flex; gap: 1.2em; align-items: center; }

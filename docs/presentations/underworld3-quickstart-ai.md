@@ -90,23 +90,13 @@ default MPI.
 
 ## The documentation
 
-<div class="cols" style="align-items: flex-start">
-<div>
-
+<div class="shotpair">
 <img class="fig shot" src="figures/docs-usage-multigrid.png" alt="The usage guide Multigrid Preconditioning: FMG vs GAMG, explaining the two multigrid flavours and showing that building a mesh with refinement=2 is enough for Stokes to use geometric multigrid.">
-
+<img class="fig shot" src="figures/docs-api-advdiff.png" alt="The API reference for SNES_AdvectionDiffusion: the advection-diffusion equation with its time-derivative, flux and source terms marked, a description of the semi-Lagrangian method, and the list of parameters.">
 <p class="caption"><b>Usage guides</b> explain how and why: here,
 choosing a multigrid preconditioner</p>
-
-</div>
-<div>
-
-<img class="fig shot" src="figures/docs-api-advdiff.png" alt="The API reference for SNES_AdvectionDiffusion: the advection-diffusion equation with its time-derivative, flux and source terms marked, a description of the semi-Lagrangian method, and the list of parameters.">
-
 <p class="caption"><b>API reference</b>: every class, with the equation it
 solves and its parameters</p>
-
-</div>
 </div>
 
 <p class="aside">underworld3.readthedocs.io: Getting started (the tutorials),
