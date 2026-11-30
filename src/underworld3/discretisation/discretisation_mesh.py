@@ -252,6 +252,9 @@ def _from_plexh5(
     if comm == None:
         comm = PETSc.COMM_WORLD
 
+    # resolved before _short_io_path changes into the file's directory: a
+    # relative path resolved inside it names a file that does not exist
+    source_file = os.path.realpath(filename)
     with _short_io_path(filename) as io_filename:
         viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=comm)
         h5plex = PETSc.DMPlex().create(comm=comm)
@@ -259,6 +262,9 @@ def _from_plexh5(
         viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
         try:
             sf0 = h5plex.topologyLoad(viewer)
+            # the file whose point numbering sf0 maps from: read_checkpoint
+            # checks a variable file against it (UNFILED 48)
+            sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
             # DMPlexCoordinatesLoad restores the coordinates with their stored
             # block size but leaves the embedding dimension at the topological
@@ -1186,6 +1192,9 @@ class Mesh(Stateful, uw_object):
             self.sf = self.sf0.compose(self.sf1)
         else:
             self.sf = self.sf0  # could be None !
+        if not hasattr(self, "_sf_source_file"):
+            self._sf_source_file = (None if self.sf0 is None
+                                    else self.sf0.getAttr("_uw_source_file"))
 
         if self.name is None:
             self.name = "mesh"
@@ -1785,6 +1794,8 @@ class Mesh(Stateful, uw_object):
 
         # The matched SF replaces sf0 (which maps the file to the loaded DM,
         # now discarded); there is no later distribute to compose with.
+        # (it maps the same file's points, so the source recorded at load stands)
+        self._sf_source_file = (None if sf0 is None else sf0.getAttr("_uw_source_file"))
         self.sf0, self.sf1 = sf, None
 
         # Defer the deformed-coordinate stamp: the hierarchy and working dm
@@ -1850,7 +1861,11 @@ class Mesh(Stateful, uw_object):
                 if count:
                     left_off_surface |= _labels_holding_vertices(dm, put_back, boundary_names)
             self._refinement_left_off_surface = frozenset(left_off_surface)
+            # the walls are each rank's own, gathered for the message (#949);
+            # gathered before the branch, so every rank with a callback is here
+            walls = sorted(set().union(*uw.mpi.comm.allgather(left_off_surface)))
             if held:
+                remedy = getattr(refinement_callback, "remedy", None)
                 with uw.selective_ranks(0) as selected:
                     if selected:
                         import warnings
@@ -1859,7 +1874,11 @@ class Mesh(Stateful, uw_object):
                             f"The refinement callback would have turned cells inside "
                             f"out. {held} vertices it moved, over the hierarchy's "
                             f"{len(self.dm_hierarchy)} levels, stay where refinement "
-                            f"placed them instead (#946).",
+                            f"placed them instead"
+                            + (f", off the walls {walls}: a condition or a surface "
+                               f"placed on those walls sees them off the wall"
+                               if walls else "")
+                            + " (#946)." + (f" {remedy}" if remedy else ""),
                             UserWarning,
                         )
 
@@ -2608,12 +2627,29 @@ class Mesh(Stateful, uw_object):
         finest (:meth:`_move_coarse_levels_with_the_finest`). Collective.
         """
 
+        from underworld3.cython.petsc_maths import dm_force_coordinate_field
+
         self._move_coarse_levels_with_the_finest()
         dm_hierarchy = self.dm_hierarchy
 
+        # A clone does not carry the coordinate field (DMClone copies the
+        # coordinates, not the DMField over them), so PETSc creates it lazily
+        # the first time an assembly needs a cell's geometry -- and a rank
+        # holding no cells never does in the residual. Creating a PETSc object
+        # on the mesh's communicator takes a tag from that communicator, so the
+        # ranks' tag counters drift apart, and a later two-sided exchange on it
+        # (the next mesh load's label read) waits on messages under a tag the
+        # other ranks never use. The field is created here, where every rank
+        # clones. dm_force_coordinate_field also strips every label but depth
+        # and celltype from the clone's coordinate DM. On a refined mesh the
+        # levels' coordinate DMs carry the boundary labels, so the clones lose
+        # them; the solver reads its labels from the clone itself, not from its
+        # coordinate DM (#96).
         new_dm_hierarchy = []
         for dm in dm_hierarchy:
-            new_dm_hierarchy.append(dm.clone())
+            clone = dm.clone()
+            dm_force_coordinate_field(clone)
+            new_dm_hierarchy.append(clone)
 
         for i, dm in enumerate(new_dm_hierarchy[:-1]):
             new_dm_hierarchy[i + 1].setCoarseDM(new_dm_hierarchy[i])
@@ -5511,8 +5547,10 @@ class Mesh(Stateful, uw_object):
     def _rebuild_level_coordinate_field(self, level):
         """Rebuild the coordinate field (cell geometry, quadrature Jacobians) of a
         hierarchy level whose coordinates were just set, the way
-        ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s: a solver's clone of
-        the level inherits it."""
+        ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s. A solver's clone of
+        the level does not inherit the field (``DMClone`` copies the coordinates,
+        not the ``DMField`` over them): ``clone_dm_hierarchy`` creates the
+        clone's own, on every rank (#1271)."""
         if PETSc.Sys.getVersion() <= (3, 20, 5) and PETSc.Sys.getVersionInfo()["release"] == True:
             level.projectCoordinates(self.petsc_fe)
         elif hasattr(level, "createCoordinateSpace"):
@@ -5671,10 +5709,11 @@ class Mesh(Stateful, uw_object):
         Laplacian smoother do, at more than one rank), so that call is too
         late to read the built grid (#1091). The record costs one copy of the
         vertex coordinates per mesh. A mesh built over a DM that had already
-        moved (the add-on partition's copy of a level, a cut) records the
-        coordinates it was given, and reaches the level below through
-        ``_addon_reference``. A periodic mesh holds its coordinates cell by
-        cell and keeps no record."""
+        moved records the coordinates it was given: a cut reaches the level
+        below through ``_addon_reference``. The add-on partition's copy of a
+        moved level is the same mesh redistributed, and is given that level's
+        own record afterwards (``addon_partition.partition_addon``). A periodic
+        mesh holds its coordinates cell by cell and keeps no record."""
         self._record_transfer_geometry()
         self._as_built_vertices = self._transfer_vertices
         self._moved_since_built = False
@@ -6671,11 +6710,29 @@ class Mesh(Stateful, uw_object):
             iset.destroy()
             subdm.destroy()
 
+    def _petsc_layout_token(self):
+        """This rank's part of the mesh's parallel layout: the chart, the cell
+        count and the point SF's graph. Adding a variable rebuilds the DM but
+        keeps these, and so does moving the mesh. The same token on every rank
+        at a read means a vector this mesh wrote loads directly. Rank-local."""
+        import hashlib
+        pS, pE = self.dm.getChart()
+        cS, cE = self.dm.getHeightStratum(0)
+        digest = hashlib.sha1()
+        if uw.mpi.size > 1:
+            _nroots, leaves, remotes = self.dm.getPointSF().getGraph()
+            for arr in (leaves, remotes):
+                if arr is not None:
+                    digest.update(numpy.ascontiguousarray(arr).tobytes())
+        return (uw.mpi.size, int(pS), int(pE), int(cE - cS), digest.hexdigest())
+
     def _write_petsc_reload_file(self, checkpoint_file, variables, mode="w"):
         """Write compact DMPlex reload metadata and native global vectors."""
 
         old_dm_name = self.dm.getName()
         self.dm.setName("uw_mesh")
+        # resolved before _short_io_path changes directory (see _from_plexh5)
+        written_key = os.path.realpath(checkpoint_file)
 
         with _short_io_path(checkpoint_file) as io_filename:
             viewer = PETSc.ViewerHDF5().create(
@@ -6694,6 +6751,13 @@ class Mesh(Stateful, uw_object):
                     self._write_petsc_reload_variable(viewer, var)
 
                 uw.mpi.barrier()
+                # this mesh, in this layout, wrote the file: read_checkpoint on
+                # it may read it back directly (same_layout) when its own point
+                # map is for another file (UNFILED 48)
+                written = getattr(self, "_petsc_reload_written", None)
+                if written is None:
+                    written = self._petsc_reload_written = {}
+                written[written_key] = self._petsc_layout_token()
             finally:
                 viewer.popGroup()
                 viewer.popFormat()
@@ -8571,8 +8635,11 @@ class Mesh(Stateful, uw_object):
     # ownership unique: a point within the slab of a partition seam is claimed
     # by the ranks on both sides (measured by H1 on #1175: 30 to 2,690 points
     # per run claimed twice), and the rank that does not contain it evaluates
-    # it in a cell that does not (up to 2.8e-4 off, 1e-5 typical). Claiming by
-    # exact containment first is the follow-up named on #1175.
+    # it in a cell that does not (up to 2.8e-4 off, 1e-5 typical).
+    # global_evaluate therefore hands each point it holds without containing it
+    # to a rank that contains it, after its migration (#1178,
+    # _hand_points_to_containing_rank in function/_function.pyx); the face
+    # tolerance decides only for points no rank contains.
     _EVAL_FACE_TOL = 1.0e-2
     # Containment to rounding, relative like _EVAL_FACE_TOL. A point some local
     # cell contains to this tolerance is evaluated in that cell (#1115).
@@ -8672,6 +8739,22 @@ class Mesh(Stateful, uw_object):
                 dtype=numpy.int64,
             )
         return cells
+
+    def _contained_in_local_cells(self, coords):
+        """Whether a local cell contains each point (coords in model units),
+        with no face tolerance: the exact walk on a simplex mesh
+        (:meth:`_walk_to_owning_cells`), containment to rounding
+        (``_EVAL_CONTAIN_TOL``) on other meshes. Rank-local."""
+        coords = numpy.asarray(coords)
+        cStart, cEnd = self.dm.getHeightStratum(0)
+        if coords.shape[0] == 0 or cEnd == cStart:
+            return numpy.zeros(coords.shape[0], dtype=bool)
+        locator = self._simplex_locator()
+        if locator is not None:
+            cells, _, _ = self._walk_to_owning_cells(locator, coords)
+        else:
+            cells = self._get_closest_local_cells_internal(coords, tol=self._EVAL_CONTAIN_TOL)
+        return numpy.asarray(cells) >= 0
 
     def _simplex_locator(self):
         """The exact barycentric locator for this mesh's local cells, or None
@@ -11634,6 +11717,12 @@ class Mesh(Stateful, uw_object):
         if self.regions is not None:
             depth_label = self.dm.getLabel("depth")
             cell_is = depth_label.getStratumIS(self.dim)
+            # TODO(BUG): rank-local. A rank holding no cells skips this branch,
+            # so it neither creates _CellRegions_ nor sets rgLabel_name, while
+            # the others pass rgLabel="_CellRegions_" to adaptMetric. It matters
+            # only once a parallel remesher is in the build (none of ours adapts
+            # on more than one rank); the label and the name must then be made
+            # on every rank (review of #1287).
             if cell_is:
                 cells = cell_is.getIndices()
                 self.dm.createLabel("_CellRegions_")
@@ -11648,14 +11737,11 @@ class Mesh(Stateful, uw_object):
                                 rg.setValue(c, region.value)
                 rgLabel_name = "_CellRegions_"
 
-        # TODO(BUG): after metricCreateIsotropic on a rank with no cells, the next
-        # dm.distribute hangs, with cells [8, 8, 0] and not with cells on every rank.
-        # A clone, createGlobalVector, a norm, a barrier and a new variable all pass.
-        # No PETSc we build adapts on more than one rank yet, so nothing reaches
-        # it. See issue #975.
-        # Create the metric from the field
+        # Create the metric from the field, on every rank in step: a rank with
+        # no cells otherwise falls a tag behind and the next distribute hangs
+        # (#975)
         hvec = metric_field._lvec
-        metric_vec = self.dm.metricCreateIsotropic(hvec, metric_field.field_id)
+        metric_vec = adaptivity._isotropic_metric(self.dm, hvec, metric_field.field_id)
 
         if verbose:
             n_nodes_old = self.dm.getChart()[1] - self.dm.getChart()[0]

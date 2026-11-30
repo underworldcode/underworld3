@@ -2930,6 +2930,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return
 
         import warnings
+        # A mesh can have a hierarchy and still end on GAMG: the custom-P build
+        # failed, which pc_fallbacks records; "no hierarchy" is then wrong (#821).
+        has_hierarchy = (len(getattr(self.mesh, "dm_hierarchy", []) or []) > 1
+                         or getattr(self.mesh, "_custom_mg_coarse_meshes", None) is not None)
+        why = ("the custom-P multigrid could not be built on the mesh hierarchy "
+               "(solver.pc_fallbacks says why)" if has_hierarchy else
+               "no mesh hierarchy was available")
+        remedy = ("" if has_hierarchy else
+                  " Build the base mesh with refinement>=1 to get a hierarchy.")
         penalty = _penalty_value(self._penalty)
         cost = (f" The default penalty {penalty:g} is also active, and grad-div "
                 f"augmentation is exactly what drives '{installed}' into its "
@@ -2940,23 +2949,20 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             requested="custom-P geometric MG (no explicit choice was made)",
             installed=installed,
             reason="unavailable",
-            detail=f"the velocity block is running '{installed}' because no "
-                   f"mesh hierarchy was available. Build the base mesh with "
-                   f"refinement>=1, or adapt onto a child, to get FMG."
-                   + cost)
+            detail=f"the velocity block is running '{installed}' because {why}."
+                   + (" Build the base mesh with refinement>=1, or adapt onto a "
+                      "child, to get FMG." if not has_hierarchy else "") + cost)
         # attributed to the user's line: a fixed stacklevel landed on memprobe's
         # wrapper, and the filter then showed it once per process; rank 0 only,
         # as the solve's other warnings
         with uw.selective_ranks(0) as selected:
             if selected:
                 _warn_from_caller(
-                    f"Stokes: the velocity block fell back to '{installed}' — no mesh "
-                    f"hierarchy was available, so the custom-P multigrid could not be "
-                    f"built. FMG is 4x faster on this class of problem and does ~45x "
+                    f"Stokes: the velocity block fell back to '{installed}': {why}. "
+                    f"FMG is 4x faster on this class of problem and does ~45x "
                     f"less velocity work (#625); '{installed}' degrades under "
                     f"refinement until it hits its iteration cap, which corrupts the "
-                    f"Schur operator and stalls the pressure solve. Build the base mesh "
-                    f"with refinement>=1 to get a hierarchy." + cost,
+                    f"Schur operator and stalls the pressure solve." + remedy + cost,
                     RuntimeWarning)
 
     # @property
@@ -5948,6 +5954,26 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         self._solver_is_setup = False
 
     @property
+    def stress_transport(self) -> str:
+        """``"semi_lagrangian"``, the only stress history this solver carries.
+
+        Its flux history is the nodal semi-Lagrangian one, built with the
+        solver. The other flavours (``"integration_point"``, ``"forward"``,
+        ``"lagrangian"``, ``"eulerian"``, ``"none"``) are on
+        ``uw.systems.NavierStokes``.
+        """
+        return "semi_lagrangian"
+
+    @stress_transport.setter
+    def stress_transport(self, value):
+        if str(value) != "semi_lagrangian":
+            raise ValueError(
+                f"NavierStokesSLCN carries its stress history semi-Lagrangian only, so "
+                f"stress_transport={value!r} would be ignored; use 'semi_lagrangian', or "
+                "uw.systems.NavierStokes for 'integration_point', 'forward', "
+                "'lagrangian', 'eulerian' or 'none'.")
+
+    @property
     def DFDt(self):
         """Time derivative operator for stress flux."""
         return self.Unknowns.DFDt
@@ -6063,7 +6089,14 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         if trace is not None:
             trace.begin_step(timestep)
         self.DuDt.update_pre_solve(timestep, verbose=verbose, evalf=_evalf)
-        self.DFDt.update_pre_solve(timestep, verbose=verbose, evalf=_evalf)
+        # A stress history is committed after the solve, as the Stokes family
+        # commits it (_stress_history_post_solve), so its level 0 holds the
+        # stress the solve produced; recording it here, at the next step's
+        # start, left level 0 a step stale after every solve (#742). A purely
+        # viscous flux history keeps its record at the start of the step.
+        _commits_stress = getattr(_cm, "requires_stress_history", False)
+        self.DFDt.update_pre_solve(timestep, verbose=verbose, evalf=_evalf,
+                                   store_result=not _commits_stress)
         if trace is not None:
             trace.finish_step()
         if getattr(_cm, "requires_stress_history", False):
@@ -6090,6 +6123,9 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
             print(f"NS solver - post-solve DuDt update", flush=True)
 
         self.DuDt.update_post_solve(timestep, verbose=verbose, evalf=_evalf)
+        if _commits_stress:
+            self.DFDt.commit_flux_to_history(_history_record(self.constitutive_model),
+                                             verbose=verbose)
         self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=_evalf)
 
         self.is_setup = True
