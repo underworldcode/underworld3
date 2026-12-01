@@ -52,3 +52,26 @@ def test_global_evaluate_matches_evaluate(model, make):
     glob = uw.function.global_evaluate(e, pts)
     assert np.allclose(np.asarray(glob), np.asarray(local))
     assert str(getattr(glob, "units", None)) == str(getattr(local, "units", None))
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _e("pc_ge", q(50, "percent")),
+    lambda: _e("rat_ge", q(3, "m")) / _e("len_ge", q(2, "m")),
+], ids=["named-percent", "ratio-of-lengths"])
+def test_a_dimensionless_result_is_labelled_alike(model, make):
+    """global_evaluate labelled a dimensionless result None where evaluate
+    labels it dimensionless; the two now agree, value and label."""
+    if uw.get_default_model().has_units():
+        mesh = uw.meshing.StructuredQuadBox(
+            elementRes=(2, 2), minCoords=(q(0, "km"), q(0, "km")),
+            maxCoords=(q(1000, "km"), q(1000, "km")))
+        pts = q(np.array([[250.0, 250.0]]), "km")
+    else:
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                            maxCoords=(1.0, 1.0))
+        pts = np.array([[0.25, 0.25]])
+    e = make()
+    local = uw.function.evaluate(e, pts)
+    glob = uw.function.global_evaluate(e, pts)
+    assert np.allclose(np.asarray(glob), np.asarray(local))
+    assert str(getattr(glob, "units", None)) == str(getattr(local, "units", None))

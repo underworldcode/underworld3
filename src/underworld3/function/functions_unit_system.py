@@ -56,6 +56,16 @@ def _validate_coords_not_sequence(coords):
         )
 
 
+def _already_dimensional(expr, scaling_is_active):
+    """Whether ``expr`` evaluates to dimensional values already, so its result
+    is labelled with its units rather than re-dimensionalised: a named
+    expression with units, with scaling off. evaluate and global_evaluate
+    decide this alike."""
+    from .expressions import UWexpression
+    return (not scaling_is_active and isinstance(expr, UWexpression)
+            and expr.has_units)
+
+
 def _evaluate_impl(
     expr,
     coords,
@@ -152,11 +162,7 @@ def _evaluate_impl(
     # where T_left, T_right are UWQuantity with units 'K'.
     # Without scaling: unwrap returns dimensional values (300 K) - don't re-dim
     # With scaling: unwrap returns ND values (0.3 if T_scale=1000K) - MUST re-dim
-    expr_already_dimensional = (
-        not scaling_is_active
-        and isinstance(expr, UWexpression)
-        and expr.has_units
-    )
+    expr_already_dimensional = _already_dimensional(expr, scaling_is_active)
 
     # Step 2: OPTIMIZE - Check if unwrapped form is pure sympy (no mesh data)
     # If so, use fast lambdified evaluation instead of full RBF machinery
@@ -577,6 +583,14 @@ def _global_evaluate_impl(
         result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
+                # A named expression with units is already dimensional with
+                # scaling off: it is labelled, as evaluate labels it, rather
+                # than re-dimensionalised (a dimensionless one would come back
+                # unlabelled where evaluate says dimensionless)
+                if _already_dimensional(expr, scaling_is_active):
+                    if np.isscalar(raw_result):
+                        return quantity(float(raw_result), result_units)
+                    return UnitAwareArray(raw_result, units=result_units)
                 # Re-dimensionalize: ND value → dimensional value
                 dimensional_result = uw.dimensionalise(raw_result, target_dimensionality=result_dimensionality)
                 return dimensional_result
