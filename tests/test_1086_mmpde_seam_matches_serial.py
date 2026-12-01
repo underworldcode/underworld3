@@ -98,8 +98,12 @@ def _move_annulus(out, slip=False):
                                / float(((p1 - p0) ** 2).sum())))
     d2 = (x - p0[0] - t * (p1[0] - p0[0])) ** 2 + (y - p0[1] - t * (p1[1] - p0[1])) ** 2
     before = np.asarray(mesh.X.coords).copy()
+    # verbose: one line per outer iteration, from rank 0, as a heartbeat. The
+    # supervisor kills a run silent for 120 s; under suite load the np 5 run
+    # was slow but healthy and was killed (UNFILED 145). A real hang is still
+    # silent and still caught.
     uw.meshing.node_redistribution(mesh, 1 + 20.0 * sympy.exp(-d2 / 0.15**2),
-                                   slip_surfaces=slip,
+                                   slip_surfaces=slip, verbose=True,
                                    method_kwargs=dict(metric_eval="sympy"))
     _write(out, before, np.asarray(mesh.X.coords).copy())
 
@@ -146,8 +150,10 @@ def _move(case, out):
 def _run(case, ranks, out):
     root = Path(__file__).resolve().parents[1]
     launcher = [] if ranks == 1 else [str(Path(sys.executable).with_name("mpirun")), "-np", str(ranks)]
+    # -u: the worker's progress lines reach the supervisor as they are printed,
+    # not when a pipe buffer fills
     command = [sys.executable, str(root / "scripts/mpi_supervisor.py"), "--silence", "120", "--",
-               *launcher, sys.executable, "-m", "mpi4py", str(Path(__file__).resolve()),
+               *launcher, sys.executable, "-u", "-m", "mpi4py", str(Path(__file__).resolve()),
                case, str(out)]
     log = out.with_suffix(".log")
     with log.open("w") as fh:
