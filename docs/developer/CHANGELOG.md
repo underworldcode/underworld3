@@ -6,6 +6,55 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Without reference quantities, a quantity in any units means its SI value (November 2026, UNFILED 103)
+
+A behaviour change that fixes wrong answers. In a model with no reference
+quantities (the default) a quantity given in units other than SI base units was
+used by its bare magnitude whenever it reached the solver through a parameter, an
+expression, a body force or `evaluate`: the number was read as if it were in SI.
+Examples, each now right:
+
+- a viscosity of `uw.quantity(1e21, "MPa*s")` was used as 1e21 Pa s (a million times too small);
+- a diffusivity in mm²/s as m²/s, a permeability in mm/s as m/s;
+- a velocity in cm/yr or km/Myr as m/s where it enters an expression (an
+  advection velocity `V_fn`, a velocity inside a constitutive parameter); a rate
+  such as a source in K/hour as K/s;
+- a body force in kPa/m as Pa/m; a length in km or mm as m; a time in kyr or Myr
+  handed to a time-derivative manager as seconds;
+- `uw.function.evaluate` of an expression holding `uw.quantity(1000, "mm")` gave 1000.
+
+Now such a quantity reduces to its SI base value (`to_base_units()`) in both
+reducers, `unwrap` (every parameter, expression, JIT constant and `evaluate`) and
+`uw.non_dimensionalise`, and in the solvers' source terms. The forms converted
+are a `uw.quantity`, a raw pint quantity (`3 * uw.units.km`), a unit-aware array,
+a quantity converted with `.to(...)`, and a named expression holding any of
+these. A `delta_` unit converts as a difference: `uw.quantity(9, "delta_degF")`
+is 5. Boundary values given as quantities were converted
+already, and plain numbers and quantities in SI units give the same answers as
+before, bit for bit. A temperature in degC or degF is its absolute temperature in
+kelvin, and a `delta_` unit a difference, following the offset-temperature rules.
+Scripts that gave non-SI quantities without reference quantities change their
+answers: the new ones are right. With reference quantities and scaling on nothing
+changes. With reference quantities and scaling off, a quantity still reaches the
+solver by its magnitude in its own units; that mode is under review (UNFILED 98)
+and best avoided.
+
+`uw.get_units` follows: without reference quantities it gives an expression's
+SI units, the units of the value `unwrap` and `evaluate` give (a named 1 km
+unwraps to 1000 and is in metres; `L1 * x` is in metres). Two pairs go
+together, and only these: `(q.value, q.units)`, a quantity's or named
+expression's declared magnitude and unit, and `(uw.unwrap(e), uw.get_units(e))`
+(or `evaluate` and its units). Joining a value from one with a unit from the
+other is wrong (1000 with km). A bare quantity and a unit-aware array keep their
+declared units.
+
+A temperature in degC or degF is a point on its scale, so inside a product it is
+its absolute temperature: `alpha * uw.quantity(20, "degC")` uses 293.15 K. A
+temperature meant as a difference must be given as one,
+`uw.quantity(20, "delta_degC")`. (This was already so with reference quantities,
+and for a `uw.quantity` without them; it now holds for a raw pint quantity, a
+unit-aware array and a `.to(...)` quantity without references too.)
+
 ### `NavierStokesSLCN` with a viscoelastic model: stable at order 2; old checkpoints do not restart identically (November 2026, #1300)
 
 The momentum flux of a viscoelastic `NavierStokesSLCN` is now the model's stress, as
