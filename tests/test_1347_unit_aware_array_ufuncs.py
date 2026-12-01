@@ -142,3 +142,250 @@ def test_a_dot_product_of_two_vectors_keeps_the_units():
     result = np.dot(a, b)
     assert _same(getattr(result, "units", None), "m*s"), result
     assert float(getattr(result, "magnitude", result)) == pytest.approx(11.0)
+
+
+# --- review round 2 (UNFILED 147, widened) ------------------------------------
+# NumPy's function forms (np.sum, np.mean, ...) raised TypeError: the array's
+# __array_function__ returned NotImplemented for every function outside a short
+# list. In-place operators and out= kept the old label. Offset units passed
+# through abs and negative. A pint quantity on the left mislabelled the product.
+
+def _q_units(x):
+    """The units of an array or a scalar quantity result."""
+    return getattr(x, "units", None)
+
+
+def _q_value(x):
+    return np.asarray(getattr(x, "magnitude", x), dtype=float)
+
+
+@pytest.mark.parametrize("op, expected_value, expected_units", [
+    (np.sum, 6.0, "m"),
+    (np.mean, 2.0, "m"),
+    (np.std, np.std([1.0, 2.0, 3.0]), "m"),
+    (np.var, np.var([1.0, 2.0, 3.0]), "m**2"),
+    (np.linalg.norm, np.sqrt(14.0), "m"),
+    (np.prod, 6.0, "m**3"),
+    (np.median, 2.0, "m"),
+    (np.max, 3.0, "m"),
+    (np.min, 1.0, "m"),
+    (np.ptp, 2.0, "m"),
+], ids=["sum", "mean", "std", "var", "norm", "prod", "median", "max", "min", "ptp"])
+def test_a_reduction_function_carries_the_units(op, expected_value, expected_units):
+    result = op(_ua([1.0, 2.0, 3.0], "m"))
+    assert _same(_q_units(result), expected_units), (result, _q_units(result))
+    assert float(_q_value(result)) == pytest.approx(expected_value)
+
+
+@pytest.mark.parametrize("op, expected_values, expected_units", [
+    (np.cumsum, [1.0, 3.0, 6.0], "m"),
+    (np.diff, [1.0, 1.0], "m"),
+    (np.sort, [1.0, 2.0, 3.0], "m"),
+    (lambda a: np.sum(np.stack([a, a]), axis=0), [2.0, 4.0, 6.0], "m"),
+    (lambda a: np.prod(np.stack([a, a]), axis=0), [1.0, 4.0, 9.0], "m**2"),
+    (lambda a: np.var(np.stack([a, a]), axis=0), [0.0, 0.0, 0.0], "m**2"),
+], ids=["cumsum", "diff", "sort", "sum-axis", "prod-axis", "var-axis"])
+def test_an_array_function_carries_the_units(op, expected_values, expected_units):
+    result = op(_ua([1.0, 2.0, 3.0], "m"))
+    assert isinstance(result, UnitAwareArray), type(result)
+    assert _same(_units(result), expected_units), _units(result)
+    np.testing.assert_allclose(np.asarray(result), expected_values)
+
+
+@pytest.mark.parametrize("op, expected_value", [
+    (lambda a, b: np.einsum("i,i", a, b), 11.0),
+    (np.inner, 11.0),
+], ids=["einsum", "inner"])
+def test_a_contraction_multiplies_the_units(op, expected_value):
+    result = op(_ua([1.0, 2.0], "m"), _ua([3.0, 4.0], "s"))
+    assert _same(_q_units(result), "m*s"), (result, _q_units(result))
+    assert float(_q_value(result)) == pytest.approx(expected_value)
+
+
+def test_an_outer_product_and_einsum_to_an_array_multiply_the_units():
+    a, b = _ua([1.0, 2.0], "m"), _ua([3.0, 4.0], "s")
+    for result in (np.outer(a, b), np.einsum("i,j->ij", a, b)):
+        assert isinstance(result, UnitAwareArray), type(result)
+        assert _same(_units(result), "m*s"), _units(result)
+        np.testing.assert_allclose(np.asarray(result), [[3.0, 4.0], [6.0, 8.0]])
+
+
+def test_a_cumulative_product_is_refused():
+    # each entry has a different power of the units: no single unit to give it
+    a = _ua([1.0, 2.0, 3.0], "m")
+    for op in (np.cumprod, lambda x: x.cumprod()):
+        with pytest.raises(ValueError, match="cumulative product"):
+            op(a)
+
+
+def test_an_index_function_gives_plain_indices():
+    a = _ua([3.0, 1.0, 2.0], "m")
+    assert int(np.argmax(a)) == 0 and int(np.argmin(a)) == 1
+    np.testing.assert_array_equal(np.argsort(a), [1, 2, 0])
+    assert _units(np.argsort(a)) is None
+
+
+def test_an_unhandled_function_is_refused_with_a_way_out():
+    # a plain answer from a function that does not know about units reads as a
+    # bare number; refuse and name the way to ask for one
+    a = _ua([1.0, 2.0, 3.0], "m")
+    with pytest.raises(TypeError, match=r"np\.asarray|magnitude"):
+        np.gradient(a)
+
+
+def test_a_function_on_an_array_without_units_runs_as_on_a_plain_array():
+    a = UnitAwareArray(np.array([1.0, 2.0, 3.0]))
+    assert float(np.sum(a)) == pytest.approx(6.0)
+    np.testing.assert_allclose(np.gradient(a), [1.0, 1.0, 1.0])
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "std", "var", "prod", "max", "min", "cumsum"])
+def test_the_method_form_matches_the_function_form(name):
+    a = _ua([1.0, 2.0, 3.0], "m")
+    method, function = getattr(a, name)(), getattr(np, name)(a)
+    assert _same(_q_units(method), str(_q_units(function))), (method, function)
+    np.testing.assert_allclose(_q_value(method), _q_value(function))
+
+
+# In-place and out=: the result's units, not the target's old label.
+
+def _inplace(op, units="m"):
+    a = _ua([1.0, 2.0], units)
+    return op(a)
+
+
+def _pow2(a):
+    a **= 2
+    return a
+
+
+def _times_m(a):
+    a *= _ua([1.0, 1.0], "m")
+    return a
+
+
+def _over_m(a):
+    a /= _ua([1.0, 2.0], "m")
+    return a
+
+
+def _plus_km(a):
+    a += _ua([1.0, 1.0], "km")
+    return a
+
+
+def _sqrt_out(a):
+    np.sqrt(a, out=a)
+    return a
+
+
+def _multiply_out(a):
+    np.multiply(a, a, out=a)
+    return a
+
+
+@pytest.mark.parametrize("op, expected_values, expected_units", [
+    (_pow2, [1.0, 4.0], "m**2"),
+    (_times_m, [1.0, 2.0], "m**2"),
+    (_over_m, [1.0, 1.0], "dimensionless"),
+    (_plus_km, [1001.0, 1002.0], "m"),
+    (_sqrt_out, [1.0, np.sqrt(2.0)], "m**0.5"),
+    (_multiply_out, [1.0, 4.0], "m**2"),
+], ids=["ipow", "imul", "idiv", "iadd-km", "sqrt-out", "multiply-out"])
+def test_an_in_place_result_carries_the_new_units(op, expected_values, expected_units):
+    result = _inplace(op)
+    units = _units(result)
+    if expected_units == "dimensionless":
+        assert units is None or (1 * units).dimensionless, units
+    else:
+        assert _same(units, expected_units), units
+    np.testing.assert_allclose(np.asarray(result), expected_values)
+
+
+def test_an_in_place_scaling_keeps_the_units():
+    a = _ua([1.0, 2.0], "m")
+    a *= 2.0
+    assert _same(_units(a), "m")
+    np.testing.assert_allclose(np.asarray(a), [2.0, 4.0])
+
+
+# Offset units (degC): a sign or a magnitude of an offset temperature has no
+# meaning (pint refuses it on a scalar); the pint error from a product is
+# given in our words.
+
+@pytest.mark.parametrize("op", [np.abs, np.fabs, np.negative, lambda a: -a, abs],
+                         ids=["abs", "fabs", "negative", "neg-operator", "builtin-abs"])
+def test_an_offset_unit_refuses_a_sign_or_magnitude(op):
+    with pytest.raises(ValueError, match="offset"):
+        op(_ua([-10.0, 20.0], "degC"))
+
+
+@pytest.mark.parametrize("op", [lambda a, b: a @ b, np.dot, np.inner, np.outer],
+                         ids=["matmul", "dot", "inner", "outer"])
+def test_an_offset_unit_refuses_a_product_in_our_words(op):
+    with pytest.raises(ValueError, match="offset"):
+        op(_ua([10.0, 20.0], "degC"), _ua([10.0, 20.0], "degC"))
+
+
+# Mixed operands and the remaining ufuncs.
+
+def test_a_pint_quantity_on_the_left_multiplies_the_units():
+    ureg = uw.scaling.units
+    a = _ua([1.0, 2.0], "m")
+    product = (2.0 * ureg.m) * a
+    assert _same(_q_units(product), "m**2"), _q_units(product)
+    np.testing.assert_allclose(_q_value(product), [2.0, 4.0])
+    quotient = (2.0 * ureg.s) / a
+    assert _same(_q_units(quotient), "s/m"), _q_units(quotient)
+    np.testing.assert_allclose(_q_value(quotient), [2.0, 1.0])
+
+
+def test_a_pint_quantity_on_the_left_adds_in_consistent_units():
+    ureg = uw.scaling.units
+    total = (1.0 * ureg.km) + _ua([1.0, 2.0], "m")
+    np.testing.assert_allclose(_q_value((1 * _q_units(total)).to("m").magnitude
+                                        * _q_value(total)), [1001.0, 1002.0])
+
+
+@pytest.mark.parametrize("op, expected_values", [
+    (np.hypot, [5.0, 5.0]),
+    (np.maximum, [4.0, 4.0]),
+    (np.minimum, [3.0, 3.0]),
+], ids=["hypot", "maximum", "minimum"])
+def test_a_binary_ufunc_of_the_same_units_keeps_them(op, expected_values):
+    result = op(_ua([3.0, 4.0], "m"), _ua([4.0, 3.0], "m"))
+    assert isinstance(result, UnitAwareArray), type(result)
+    assert _same(_units(result), "m"), _units(result)
+    np.testing.assert_allclose(np.sort(np.asarray(result)), np.sort(expected_values))
+
+
+def test_a_binary_ufunc_of_mixed_units_converts():
+    result = np.maximum(_ua([500.0, 2000.0], "m"), _ua([1.0, 1.0], "km"))
+    assert _same(_units(result), "m"), _units(result)
+    np.testing.assert_allclose(np.asarray(result), [1000.0, 2000.0])
+    with pytest.raises(ValueError, match="units"):
+        np.hypot(_ua([1.0], "m"), _ua([1.0], "s"))
+
+
+def test_a_vector_matrix_product_agrees_with_dot():
+    a = _ua([1.0, 2.0, 3.0], "m")
+    for result in (a @ a, np.matmul(a, a), np.dot(a, a)):
+        assert _same(_q_units(result), "m**2"), (type(result), _q_units(result))
+        assert float(_q_value(result)) == pytest.approx(14.0)
+
+
+@pytest.mark.parametrize("join, shape", [(np.stack, (2, 3)), (np.vstack, (2, 3)),
+                                         (np.hstack, (6,)), (np.concatenate, (6,))],
+                         ids=["stack", "vstack", "hstack", "concatenate"])
+def test_a_join_keeps_numpy_shape_and_the_units(join, shape):
+    # np.stack, vstack and hstack all concatenated: stack([a, a]) had shape (6,)
+    a = _ua([1.0, 2.0, 3.0], "m")
+    result = join([a, a])
+    assert result.shape == shape and _same(_units(result), "m"), (result.shape, _units(result))
+
+
+def test_a_product_of_two_arrays_without_units_is_a_plain_product():
+    # the units of an array without units (None) were read as the unit "None"
+    a, b = UnitAwareArray(np.array([1.0, 2.0])), UnitAwareArray(np.array([3.0, 4.0]))
+    np.testing.assert_allclose(np.asarray(a * b), [3.0, 8.0])
+    np.testing.assert_allclose(np.asarray(a + b), [4.0, 6.0])
