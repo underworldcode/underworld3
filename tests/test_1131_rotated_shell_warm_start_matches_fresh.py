@@ -77,4 +77,7 @@ def test_a_warm_re_solve_matches_a_fresh_solve(cell):
     B = np.stack([np.cross(np.eye(3)[k], X).ravel() for k in range(3)], 1)
     coef, *_ = np.linalg.lstsq(B, vF.ravel(), rcond=None)
     share = np.linalg.norm(B @ coef) / np.linalg.norm(vF)
-    assert share < 1.0e-2, f"the fresh answer carries a rigid rotation of {share:.3e} of its norm"
+    # measured 2e-16 (round-off): the gauge removal leaves the answer orthogonal to
+    # the declared modes, which on the shell span the rigid rotations but for the
+    # zeroed constrained rows
+    assert share < 1.0e-12, f"the fresh answer carries a rigid rotation of {share:.3e} of its norm"

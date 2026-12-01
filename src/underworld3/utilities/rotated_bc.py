@@ -1227,12 +1227,22 @@ def _global_pressure_pin(dm):
     return (row if row == lowest else None), True
 
 
-def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge):
+def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
+                               solve_constrained=None):
     """Remove the rigid-rotation gauge (if it is a genuine null space of the
     constrained problem), scatter the composite global vector ``U`` into the
     velocity/pressure fields, and refresh the enhanced-variable caches. Shared by
     every exit of the rotated solve. Returns whether the gauge was
-    removed."""
+    removed.
+
+    ``solve_constrained(m, exact)``, from :func:`_constrained_mode_solver`, gives
+    for an admitted mode ``m`` (rotated frame) the direction along which the
+    solve's remaining equations leave the state free, or None where it cannot (the
+    exact modes ``exact`` are passed for the direct route, which cannot take them).
+    With it, a declared mode that the faceted walls satisfy only to a violation is
+    removed along that direction, the span of ``Â⁻¹ m``
+    (:func:`_remove_gauge_along_constrained_modes`); without it, along the mode
+    itself."""
     dm = solver.dm
     # Remove the rigid-rotation gauge — every mode that is a genuine null space of
     # the constrained problem (closed circular free-slip: one; full spherical
@@ -1267,6 +1277,9 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge)
             if _mode_satisfies_constraints(solver, Q, normal_rows, tg,
                                            report=gauge["modes"], declared=declared,
                                            declared_dofs=declared_dofs):
+                # a declared mode the walls satisfy only to a violation: zeroing its
+                # constrained rows makes it compatible, but not a null vector of Â
+                inexact = declared and gauge["modes"][-1]["viol"] >= _ROTATION_MODE_TOL
                 if declared:
                     # the constraint-compatible mode: v_n = 0 stays exact when
                     # it is projected out of U (#906)
@@ -1274,9 +1287,9 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge)
                     m = tg.duplicate()
                     Q.multTranspose(tr, m)
                     tr.destroy()
-                    live.append(m)
+                    live.append((m, inexact))
                 else:
-                    live.append(tg.copy())      # owned copy — pool vec goes back below
+                    live.append((tg.copy(), False))  # owned copy — pool vec goes back below
             elif gauge["modes"][-1]["rejected_by"] == "given_wall":
                 given_rejected.append(gauge["modes"][-1]["given_viol"])
             dm.restoreGlobalVec(tg)
@@ -1284,21 +1297,46 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge)
         # route builds none, so this verdict is the only one it gets
         if getattr(solver, "_rotated_use_lu", False):
             _warn_given_wall_rejections(solver, given_rejected, len(flags))
-        ortho = []
-        for w in live:
+        # the exact modes first, so each inexact one is orthogonalised against them
+        live.sort(key=lambda entry: entry[1])
+        ortho, inexact_flags = [], []
+        for w, inexact in live:
             for q in ortho:
                 w.axpy(-w.dot(q), q)
             nrm = w.norm()
             if nrm > 1e-14:
                 w.scale(1.0 / nrm)
                 ortho.append(w)
+                inexact_flags.append(inexact)
             else:
                 w.destroy()
         gauge["orthonormal"] = len(ortho)
-        for q in ortho:
-            U.axpy(-U.dot(q), q)
-            q.destroy()
+        gauge["along_constrained_modes"] = False
+        if any(inexact_flags) and solve_constrained is not None:
+            # The residual drops the equations along each admitted mode, so the
+            # remaining equations leave the state free along Â⁻¹m, not along m:
+            # on a faceted shell the declared rotations are not null vectors of Â
+            # (‖Â m‖ a few parts in a thousand of the velocity diagonal). Removing
+            # the gauge along m left a warm and a fresh solve of the same shell
+            # 1e-2 apart (UNFILED 99); along Â⁻¹m every solve lands on the one
+            # state orthogonal to the modes (row 33).
+            gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
+                U, ortho, inexact_flags, Q, normal_rows, solve_constrained)
+            gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
+        if gauge["along_constrained_modes"]:
             removed = True
+            for q in ortho:
+                q.destroy()
+        else:
+            if any(inexact_flags):
+                # no constrained solve to hand (an exit before any operator was
+                # built, or a direct solve that cannot take exact modes as well):
+                # the gauge is removed along the modes, as before row 33
+                gauge["along_constrained_modes_skipped"] = True
+            for q in ortho:
+                U.axpy(-U.dot(q), q)
+                q.destroy()
+                removed = True
     gauge["removed"] = removed
     solver._rotated_gauge_report = gauge
 
@@ -1316,6 +1354,137 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge)
     # the native copy-back path. See issue #410.
     solver._scatter_global_to_fields(U)
     return removed
+
+
+def _remove_gauge_along_constrained_modes(U, ortho, inexact_flags, Q, normal_rows,
+                                          solve_constrained):
+    """Remove from ``U`` (physical frame) the component the residual leaves free:
+    ``U -= D c`` with ``(Mᵀ D) c = Mᵀ U``, where ``M`` are the orthonormal admitted
+    modes ``ortho`` and ``D`` holds, for an exact mode, the mode itself and, for an
+    inexact one, ``Qᵀ d`` with ``d`` from ``solve_constrained`` (a direction in the
+    kernel of the solve's remaining equations, the span of ``Â⁻¹ M``). The result
+    is orthogonal to every mode and leaves those equations as they were. Returns False, changing nothing, if a
+    constrained solve is unavailable. COLLECTIVE: every rank walks the same modes."""
+    exact_rot = []
+    for q, inexact in zip(ortho, inexact_flags):
+        if not inexact:
+            e = q.duplicate()
+            Q.mult(q, e)
+            exact_rot.append(e)
+    directions = []
+    try:
+        for q, inexact in zip(ortho, inexact_flags):
+            if not inexact:
+                directions.append(q.copy())
+                continue
+            rhs = q.duplicate()
+            Q.mult(q, rhs)
+            _zero_rows_local(rhs, normal_rows)
+            w_rot = solve_constrained(rhs, exact_rot)
+            rhs.destroy()
+            if w_rot is None:
+                return False
+            w = q.duplicate()
+            Q.multTranspose(w_rot, w)
+            w_rot.destroy()
+            directions.append(w)
+        k = len(ortho)
+        G = np.array([[ortho[i].dot(directions[j]) for j in range(k)] for i in range(k)])
+        rhs_c = np.array([q.dot(U) for q in ortho])
+        c = np.linalg.solve(G, rhs_c)
+        for cj, d in zip(c, directions):
+            U.axpy(-float(cj), d)
+        return True
+    finally:
+        for v in directions + exact_rot:
+            v.destroy()
+
+
+def _constrained_mode_solver(solver, ctx, Aop, normal_rows, use_lu, pressure_vec):
+    """A ``solve_constrained(m, exact)`` for :func:`_finalize_rotated_solution`: a
+    direction ``d`` (rotated frame) along which the solve's remaining equations
+    leave the state free for the admitted mode ``m``, that is ``(I - P) Â d = 0``
+    with ``P`` the projection onto the admitted modes.
+
+    On the iterative route ``d = m - z``, where ``z`` solves ``Â z = Â m`` with the
+    KSP the solve built, its null space (the admitted modes and, for an enclosed
+    domain, the constant pressure) left as it is. That KSP satisfies the projected
+    equations, ``(I - P) Â z = (I - P) Â m``, so ``d`` lies in their kernel; it is
+    an ordinary, well-conditioned solve of the problem's own kind. Solving
+    ``Â w = m`` itself without the modes in the null space reaches the same
+    directions but against the near-singular rotations: measured on a shell at cell
+    0.3, 86 to 131 s per solve with the pressure sub-solve at its cap, against about
+    15 s for the whole solve. The direct-LU route has no null space and factors
+    ``Â`` (pinned) exactly, so there ``d = Â⁻¹ m``; with exact modes present as
+    well, ``Â`` is singular and it returns None.
+
+    The directions depend only on the operator, the mode and the tolerance, so they
+    are kept on ``ctx`` and reused while the operator's state is unchanged (a
+    re-solve on a cached operator costs no extra solve). Solved to the solve's own
+    tolerance: an error in ``d`` enters the answer scaled by the gauge component
+    removed, a fraction of the answer. Each solve's iterations, reason and wall
+    time are kept on ``solve.stats``. COLLECTIVE."""
+    import time
+
+    ksp = ctx["ksp"]
+    rtol = float(solver.tolerance)
+
+    def solve(m, exact):
+        if use_lu and exact:
+            return None
+        key = (Aop.stateGet(), rtol)
+        cache = ctx.setdefault("constrained_modes", {})
+        for cached_key, (cached_m, cached_d) in cache.items():
+            if cached_key[:2] == key:
+                diff = cached_m.copy()
+                diff.axpy(-1.0, m)
+                same = diff.norm() == 0.0
+                diff.destroy()
+                if same:
+                    solve.stats.append({"cached": True})
+                    return cached_d.copy()
+        start = time.perf_counter()
+        d = Aop.createVecRight()
+        d.set(0.0)
+        if use_lu:
+            b = m.copy()
+            ksp.solve(b, d)
+            b.destroy()
+        else:
+            b = Aop.createVecLeft()
+            Aop.mult(m, b)
+            nsp = ctx.get("nsp")
+            if nsp is not None:
+                nsp.remove(b)
+            saved_tol = ksp.getTolerances()
+            # the sub-solves back at their configured tolerances, not an increment's
+            _set_absolute_target(ksp, None, b, ctx)
+            ksp.setTolerances(rtol=rtol, atol=0.0)
+            try:
+                ksp.solve(b, d)
+            finally:
+                ksp.setTolerances(rtol=saved_tol[0], atol=saved_tol[1],
+                                  divtol=saved_tol[2], max_it=saved_tol[3])
+            b.destroy()
+            _warn_if_ksp_diverged(ksp, kind="rotated constrained gauge direction")
+            d.scale(-1.0)
+            d.axpy(1.0, m)                       # d = m - z
+            if pressure_vec is not None:
+                # the constant pressure is the solve's own gauge, fixed elsewhere
+                d.axpy(-d.dot(pressure_vec), pressure_vec)
+        _zero_rows_local(d, normal_rows)
+        solve.stats.append({"its": int(ksp.getIterationNumber()),
+                            "reason": int(ksp.getConvergedReason()),
+                            "seconds": round(time.perf_counter() - start, 3)})
+        for old_key in [kk for kk in cache if kk[:2] != key]:
+            old_m, old_d = cache.pop(old_key)
+            old_m.destroy()
+            old_d.destroy()
+        cache[key + (len(cache),)] = (m.copy(), d.copy())
+        return d
+
+    solve.stats = []
+    return solve
 
 
 def _gather_fields_to_global(solver):
@@ -2304,6 +2473,25 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            f"this number).")
 
     Fc.destroy()                     # residual output buffer (reaction persists in the result dict)
+    # The gauge is removed while the operator and its KSP are still at hand: an
+    # inexact declared mode is removed along Â⁻¹m, which takes a solve on them.
+    # On a raised failure the fields keep what they held (the caller raises).
+    solve_constrained = None
+    if (not linear_failure and remove_rotation_gauge and ctx is not None
+            and ctx.get("ksp") is not None):
+        pressure_vec = None
+        if use_pnull and ctx.get("nsp") is not None:
+            for vec in ctx["nsp"].getVecs():
+                sp = vec.getSubVector(pres_is)
+                is_pressure = sp.norm() > 0.0
+                vec.restoreSubVector(pres_is, sp)
+                if is_pressure:
+                    pressure_vec = vec
+        solve_constrained = _constrained_mode_solver(
+            solver, ctx, ctx["ksp"].getOperators()[0], normal_rows, use_lu, pressure_vec)
+    removed = (False if linear_failure
+               else _finalize_rotated_solution(solver, u, Q, normal_rows, remove_rotation_gauge,
+                                               solve_constrained=solve_constrained))
     if not rotation_reused:
         # A new workspace was built: the old one, its prolongation list and the
         # builders' intermediates were dropped, here or by the solver's own reset when
@@ -2355,9 +2543,6 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         Atot.destroy()                       # rotated operator + interface term
     if xhat is not None:
         xhat.destroy()                       # unused lift vector (loop exited before it)
-    # on a raised failure the fields keep what they held (the caller raises)
-    removed = (False if linear_failure
-               else _finalize_rotated_solution(solver, u, Q, normal_rows, remove_rotation_gauge))
 
     return {"Q": Q, "Qt": Qt, "reaction": reaction, "U": u,
             # the message the solver raises, after recording this result (#907)
@@ -2773,6 +2958,9 @@ def _destroy_rotated_ksp_ctx(ctx):
     if ctx.get("cns") is not None:
         ctx["cns"].destroy()
         ctx["cns"] = None
+    for cached_rhs, cached_w in (ctx.pop("constrained_modes", None) or {}).values():
+        cached_rhs.destroy()
+        cached_w.destroy()
 
 
 # A Schur right-hand side within this many machine epsilons of the round-off of its own
