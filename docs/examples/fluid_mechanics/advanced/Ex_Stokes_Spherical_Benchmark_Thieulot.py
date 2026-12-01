@@ -371,11 +371,11 @@ phi_uw = sp.Piecewise(
 # %%
 if analytical:
     # TODO: Consider uw.synchronised_array_update() for multi-variable assignment
-    p_ana.data[:, 0] = uw.function.evalf(p.subs({r: r_uw, theta: th_uw, phi: phi_uw}), p_ana.coords)
-    rho_ana.data[:, 0] = uw.function.evalf(rho.subs({r: r_uw, theta: th_uw, phi: phi_uw}), rho_ana.coords)
-    v_ana.data[:, 0] = uw.function.evalf(v_x.subs({r: r_uw, theta: th_uw, phi: phi_uw}), v_ana.coords)
-    v_ana.data[:, 1] = uw.function.evalf(v_y.subs({r: r_uw, theta: th_uw, phi: phi_uw}), v_ana.coords)
-    v_ana.data[:, 2] = uw.function.evalf(v_z.subs({r: r_uw, theta: th_uw, phi: phi_uw}), v_ana.coords)
+    p_ana.array[:, 0, 0] = uw.function.evaluate(p.subs({r: r_uw, theta: th_uw, phi: phi_uw}), p_ana.coords)[:, 0, 0]
+    rho_ana.array[:, 0, 0] = uw.function.evaluate(rho.subs({r: r_uw, theta: th_uw, phi: phi_uw}), rho_ana.coords)[:, 0, 0]
+    v_ana.array[:, 0, 0] = uw.function.evaluate(v_x.subs({r: r_uw, theta: th_uw, phi: phi_uw}), v_ana.coords)[:, 0, 0]
+    v_ana.array[:, 0, 1] = uw.function.evaluate(v_y.subs({r: r_uw, theta: th_uw, phi: phi_uw}), v_ana.coords)[:, 0, 0]
+    v_ana.array[:, 0, 2] = uw.function.evaluate(v_z.subs({r: r_uw, theta: th_uw, phi: phi_uw}), v_ana.coords)[:, 0, 0]
 
 # %% [markdown]
 """
@@ -489,14 +489,15 @@ stokes.add_natural_bc(vel_penalty * v_diff, "Upper")
 stokes.add_natural_bc(vel_penalty * v_diff, "Lower")
 
 # Pressure boundary conditions
+# (add_condition takes the solver's field number: velocity 0, pressure 1)
 stokes.add_condition(
-    p_uw.field_id, "dirichlet",
+    1, "dirichlet",
     sp.Matrix([0]), mesh.boundaries.Lower.name,
     components=(0)
 )
 
 stokes.add_condition(
-    p_uw.field_id, "dirichlet",
+    1, "dirichlet",
     sp.Matrix([0]), mesh.boundaries.Upper.name,
     components=(0)
 )
@@ -504,7 +505,7 @@ stokes.add_condition(
 if r_int != 0.0:
     ana_p = p.subs({r: r_uw, theta: th_uw, phi: phi_uw})
     stokes.add_condition(
-        p_uw.field_id, "dirichlet",
+        1, "dirichlet",
         sp.Matrix([ana_p]), mesh.boundaries.Internal.name,
         components=(0)
     )
@@ -526,7 +527,6 @@ stokes.petsc_options["ksp_type"] = "fgmres"
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_type", "kaskade")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_cycle_type", "w")
 
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
 stokes.petsc_options["fieldsplit_velocity_ksp_type"] = "fcg"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_type"] = "chebyshev"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_max_it"] = 5
@@ -717,7 +717,7 @@ if analytical:
     p_err_l2 = np.sqrt(p_err_I.evaluate()) / np.sqrt(p_ana_I.evaluate())
 
     uw.pprint('Relative error in velocity in the L2 norm: ', v_err_l2)
-    print('Relative error in pressure in the L2 norm: ', p_err_l2)
+    uw.pprint('Relative error in pressure in the L2 norm: ', p_err_l2)
 
 # %% [markdown]
 """

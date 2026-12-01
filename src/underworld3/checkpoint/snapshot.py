@@ -128,12 +128,27 @@ class Snapshot:
     swarm_mesh_names: dict[str, str] = field(default_factory=dict)
     swarm_generations: dict[str, int] = field(default_factory=dict)
     swarmvar_names: dict[str, list[str]] = field(default_factory=dict)
+    # Step state of the characteristic trace a swarm owns for its mid-time
+    # advection (swarm name -> CharacteristicTrace._step_state(), or None).
+    swarm_characteristics: dict[str, Any] = field(default_factory=dict)
     # State-bearer captures: list of (stable_key, state_dataclass).
     # stable_key is f"{type(obj).__name__}_{obj.instance_number}", matched
     # at restore against the same key derived from currently-registered
     # state-bearers. List preserves capture order — informational only,
     # since lookup is by key.
     state_bearers: list = field(default_factory=list)
+    # Expression captures: list of (stable_key, _sym, _wrapped). A parameter is
+    # not a mesh, a swarm or a state-bearer, so before this it was not captured
+    # at all and a restore returned the fields of one step with the parameters of
+    # another, silently. See _capture_expressions.
+    expressions: list = field(default_factory=list)
+    # Per-solver step state (solver name -> SolverStepState): what a solve
+    # leaves on its solver that steers the next one. Held here rather than
+    # through the state-bearer registry because solvers come and go (some are
+    # built on first use): a restore puts back the state of every solver that
+    # existed at capture, and returns any solver built since to the state of
+    # one that has never solved.
+    solver_states: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -188,13 +203,23 @@ def snapshot(model, *, path: Optional[str] = None) -> Snapshot:
         )
 
     snap = Snapshot(backend=InMemoryBackend())
-    for mesh in list(model._meshes.values()):
+    meshes = model._live_meshes()
+    for mesh in meshes:
         _capture_mesh(snap, mesh)
     for swarm in list(model._swarms.values()):
         _capture_swarm(snap, swarm)
     for obj in list(model._state_bearers):
         _capture_state_bearer(snap, obj)
+    _capture_expressions(snap)
+    for solver in _solvers_of(meshes):
+        snap.solver_states[solver.name] = copy.deepcopy(solver.state)
     return snap
+
+
+def _solvers_of(meshes):
+    """Every solver built on ``meshes`` (a list from ``Model._live_meshes``)."""
+    return [solver for mesh in meshes
+            for solver in mesh._equation_systems_register]
 
 
 def _capture_mesh(snap: Snapshot, mesh) -> None:
@@ -243,6 +268,69 @@ def _capture_state_bearer(snap: Snapshot, obj) -> None:
     snap.state_bearers.append((_state_bearer_key(obj), copy.deepcopy(state)))
 
 
+def _expression_key(expr) -> str:
+    """Stable per-process key for an expression, matching the state-bearer
+    convention: the class name and ``uw_object.instance_number``."""
+    return f"{type(expr).__name__}_{expr.instance_number}"
+
+
+def _capture_expressions(snap: Snapshot) -> None:
+    """Capture every live expression's contents.
+
+    A run that ramps a parameter (``kappa.sym = 7.0`` between steps) used to be
+    restorable in its FIELDS only: the mesh variables came back and the
+    parameters stayed wherever the run had left them, so a replayed step solved
+    a different problem from the one the transcript recorded — with no error, in
+    the one place a wrong answer is hardest to notice.
+
+    Contents are stored by REFERENCE, not deep-copied. ``_sym`` is a sympy
+    object and sympy objects are immutable, so the reference cannot go stale
+    under a later ``sym =`` assignment: that assignment REPLACES the object
+    rather than mutating it. Deep-copying instead would be actively wrong here —
+    an expression's ``_sym`` can carry mesh-variable symbols, and cloning that
+    graph would detach the restored parameter from the live mesh.
+    """
+    from underworld3.function.expressions import live_expressions
+
+    for expr in live_expressions():
+        try:
+            snap.expressions.append(
+                (_expression_key(expr), expr._sym, expr._wrapped)
+            )
+        except AttributeError:
+            # Not every expression subclass carries both slots; one that does
+            # not is one whose value is derived, and deriving it again is right.
+            continue
+
+
+def _restore_expressions(snap: Snapshot) -> None:
+    """Put captured expression contents back.
+
+    Matched by key against the expressions alive NOW. Two cases are deliberately
+    quiet rather than fatal, because neither means the restore is wrong:
+
+    * captured but no longer alive — the expression was dropped since; there is
+      nothing to write to;
+    * alive but not captured — it was created after the snapshot, so the
+      snapshot has no opinion about what it should hold.
+
+    Both differ from the state-bearer rule above, which raises: a missing
+    state-bearer means the snapshot came from a different Model, whereas
+    expressions are created and dropped freely throughout a normal run.
+    """
+    if not snap.expressions:
+        return
+    from underworld3.function.expressions import live_expressions
+
+    live = {_expression_key(e): e for e in live_expressions()}
+    for key, captured_sym, captured_wrapped in snap.expressions:
+        expr = live.get(key)
+        if expr is None:
+            continue
+        expr._sym = captured_sym
+        expr._wrapped = captured_wrapped
+
+
 def _capture_swarm(snap: Snapshot, swarm) -> None:
     payload = swarm.snapshot_payload()
     name = payload["name"]
@@ -261,6 +349,7 @@ def _capture_swarm(snap: Snapshot, swarm) -> None:
         snap.backend.save_vector(_swarmvar_key(name, var_clean_name), data)
         var_names.append(var_clean_name)
     snap.swarmvar_names[name] = var_names
+    snap.swarm_characteristics[name] = payload["characteristics"]
 
 
 # ----- Restore (orchestration) -----
@@ -307,50 +396,81 @@ def restore(model, snap: Snapshot) -> None:
             f"current {SNAPSHOT_SCHEMA_VERSION}; on-disk migration is v1.1"
         )
 
-    meshes_by_name = {m.name: m for m in model._meshes.values()}
-    swarms_by_name = {_swarm_stable_name(s): s for s in model._swarms.values()}
+    meshes = model._live_meshes()
+    meshes_by_name = {m.name: m for m in meshes}
+    swarms_by_name = {_swarm_stable_name(s): s for s in list(model._swarms.values())}
+    bearers_by_key = {_state_bearer_key(o): o for o in list(model._state_bearers)}
+
+    # Everything the snapshot names is looked up before anything is written, so a
+    # restore refused for a missing mesh, swarm or history manager leaves the model
+    # as it was, and the verdict is agreed across the ranks: a history manager
+    # collected on some ranks but still referenced on others (a rank-local reference
+    # to a dropped solver) made those ranks restore and the others raise, and the
+    # job hung in the next collective (#1041). The checks inside
+    # apply_snapshot_payload (a moved mesh, a changed layout) still run as each mesh
+    # is written, so a refusal there can leave earlier meshes restored.
+    problem = _agreed_problem(_restore_problem(snap, meshes_by_name, swarms_by_name,
+                                               bearers_by_key))
+    if problem is not None:
+        raise SnapshotInvalidatedError(problem)
 
     for mesh_name in snap.mesh_names:
-        mesh = meshes_by_name.get(mesh_name)
-        if mesh is None:
-            raise SnapshotInvalidatedError(
-                f"mesh {mesh_name!r} from snapshot is not registered on "
-                f"this Model; within-process restore requires the originating "
-                f"Model"
-            )
         payload = _build_mesh_payload(snap, mesh_name)
-        mesh.apply_snapshot_payload(payload)
+        meshes_by_name[mesh_name].apply_snapshot_payload(payload)
 
+    for swarm_name in snap.swarm_names:
+        payload = _build_swarm_payload(snap, swarm_name)
+        swarms_by_name[swarm_name].apply_snapshot_payload(payload)
+
+    for key, captured_state in snap.state_bearers:
+        bearers_by_key[key].state = copy.deepcopy(captured_state)
+
+    _restore_expressions(snap)
+
+    # What the next solves start from must be what it was at capture, not what
+    # the solves since left behind: each solver's step state comes back, and
+    # with it the preconditioner is rebuilt on the next solve. A solver built
+    # since the capture (some are built on first use) had not solved at the
+    # captured point, so it goes back to the state of one that never has.
+    for solver in _solvers_of(meshes):
+        captured = snap.solver_states.get(solver.name)
+        solver.state = (copy.deepcopy(captured) if captured is not None
+                        else type(solver.state)())
+
+
+def _restore_problem(snap, meshes_by_name, swarms_by_name, bearers_by_key):
+    """Why ``snap`` cannot be restored on this rank, or None."""
+    for mesh_name in snap.mesh_names:
+        if mesh_name not in meshes_by_name:
+            return (f"mesh {mesh_name!r} from snapshot is not registered on "
+                    f"this Model; within-process restore requires the originating "
+                    f"Model")
     for swarm_name in snap.swarm_names:
         swarm = swarms_by_name.get(swarm_name)
         if swarm is None:
-            raise SnapshotInvalidatedError(
-                f"swarm {swarm_name!r} from snapshot is not registered on "
-                f"this Model"
-            )
+            return f"swarm {swarm_name!r} from snapshot is not registered on this Model"
         expected_mesh_name = snap.swarm_mesh_names[swarm_name]
         if swarm.mesh.name != expected_mesh_name:
-            raise SnapshotInvalidatedError(
-                f"swarm {swarm_name!r} parent mesh changed from "
-                f"{expected_mesh_name!r} to {swarm.mesh.name!r} since "
-                f"snapshot"
-            )
-        payload = _build_swarm_payload(snap, swarm_name)
-        swarm.apply_snapshot_payload(payload)
+            return (f"swarm {swarm_name!r} parent mesh changed from "
+                    f"{expected_mesh_name!r} to {swarm.mesh.name!r} since snapshot")
+    for key, _captured_state in snap.state_bearers:
+        if key not in bearers_by_key:
+            return (f"state-bearer {key!r} from snapshot is not registered "
+                    f"on this Model: the object it was captured from (a "
+                    f"history manager, often a solver's DuDt) has been "
+                    f"collected, or this is not the originating Model. "
+                    f"Keep a reference to the solver for as long as its "
+                    f"snapshots are to be restored. Nothing was restored")
+    return None
 
-    if snap.state_bearers:
-        bearers_by_key = {
-            _state_bearer_key(o): o for o in list(model._state_bearers)
-        }
-        for key, captured_state in snap.state_bearers:
-            obj = bearers_by_key.get(key)
-            if obj is None:
-                raise SnapshotInvalidatedError(
-                    f"state-bearer {key!r} from snapshot is not registered "
-                    f"on this Model; restore requires the originating "
-                    f"Model"
-                )
-            obj.state = copy.deepcopy(captured_state)
+
+def _agreed_problem(problem):
+    """The first rank's ``problem`` (an error message, or None) on every rank, so a
+    restore refused anywhere is refused everywhere. COLLECTIVE."""
+    import underworld3 as uw
+
+    verdict = uw.mpi.first_verdict(problem, site="snapshot._agreed_problem")
+    return None if verdict is None else verdict.message
 
 
 def _build_mesh_payload(snap: Snapshot, mesh_name: str) -> dict:
@@ -383,4 +503,5 @@ def _build_swarm_payload(snap: Snapshot, swarm_name: str) -> dict:
             )
             for var_clean_name in snap.swarmvar_names[swarm_name]
         },
+        "characteristics": snap.swarm_characteristics.get(swarm_name),
     }

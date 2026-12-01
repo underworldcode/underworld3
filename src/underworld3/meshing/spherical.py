@@ -17,6 +17,7 @@ import math
 
 import underworld3 as uw
 from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
+from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
 from underworld3 import VarType
 from underworld3.coordinates import CoordinateSystemType
@@ -58,7 +59,9 @@ def SphericalShell(
     cellSize : float, default=0.1
         Target mesh element size.
     degree : int, default=1
-        Polynomial degree of finite element basis functions.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -130,6 +133,9 @@ def SphericalShell(
         )
 
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
     class boundaries(Enum):
         Lower = 11
         Upper = 12
@@ -211,7 +217,7 @@ def SphericalShell(
 
         gmsh.model.occ.synchronize()
 
-        gmsh.model.mesh.generate(3)
+        _generate_volume_on_convex_spheres()
         write_gmsh(uw_filename)
         gmsh.finalize()
 
@@ -324,7 +330,9 @@ def SphericalManifold(
     cellSize : float, default=0.1
         Target mesh element size (chord length).
     degree : int, default=1
-        Polynomial degree of finite element basis functions.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -377,6 +385,8 @@ def SphericalManifold(
         >>> phi   = sphere.X.spherical.phi      # longitude
     """
 
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
     class boundaries(Enum):
         Surface = 12  # the manifold itself (closed sphere has no boundary curve)
 
@@ -424,13 +434,21 @@ def SphericalManifold(
     # defaults coordDim = dim (= 2) and drops the z-coordinate, which
     # collapses the manifold to its xy-projection. We load the DM
     # directly here (rather than going through ``_from_gmsh``'s
-    # h5 round-trip, which currently loses the explicit coordinate
-    # dimension), then hand the DM to Mesh() which accepts either a
-    # filename or a DMPlex object.
+    # h5 round-trip, which lost the explicit coordinate dimension until
+    # #870; ``_from_plexh5`` now restores it), then hand the DM to Mesh()
+    # which accepts either a filename or a DMPlex object. A mesh built from
+    # a DM has no topology SF, so ``read_checkpoint`` on it needs
+    # ``same_layout=True``, or a mesh rebuilt from its checkpoint file.
+    # The option is global: left in place it would load every LATER gmsh
+    # mesh in this process with three coordinates (a 2-D box after a sphere
+    # failed on a 3:2 vector-length mismatch), so it is cleared once consumed.
     PETSc.Options().setValue("dm_plex_gmsh_spacedim", 3)
-    surface_dm = PETSc.DMPlex().createFromFile(
-        uw_filename, interpolate=True, comm=PETSc.COMM_WORLD,
-    )
+    try:
+        surface_dm = PETSc.DMPlex().createFromFile(
+            uw_filename, interpolate=True, comm=PETSc.COMM_WORLD,
+        )
+    finally:
+        PETSc.Options().delValue("dm_plex_gmsh_spacedim")
     surface_dm.setName("uw_mesh")
     surface_dm.markBoundaryFaces("All_Boundaries", 1001)
     assert surface_dm.getCoordinateDim() == 3, (
@@ -526,8 +544,10 @@ def SphericalShellInternalBoundary(
         The inner radius of the spherical shell. Default is 0.547.
     cellSize : float, optional
         The target size for the mesh elements. Default is 0.1.
-    degree : int, optional
-        The polynomial degree of the finite elements. Default is 1.
+    degree : int, default=1
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, optional
         The quadrature degree for integration. Default is 2.
     filename : str, optional
@@ -562,19 +582,17 @@ def SphericalShellInternalBoundary(
     ... )
     """
 
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
     class boundaries(Enum):
         Centre = 1
         Lower = 11
         Internal = 12
         Upper = 13
 
-    # This generator builds a SINGLE shell volume [radiusInner, radiusOuter] with
-    # the radiusInternal sphere *embedded* as a conformal internal surface (the
-    # `Internal` boundary). Because it is one OCC volume, gmsh cannot emit Inner/
-    # Outer region physical groups — so the Inner/Outer cell regions used by
-    # mesh.extract_region() are created AFTER import by classifying each cell by
-    # its centroid radius relative to radiusInternal (exact: the embedded surface
-    # is conformal, so no cell straddles it). See PR #242.
+    # Gmsh embeds the Internal surface in one OCC volume, so it supplies no
+    # Inner/Outer volume groups. Their labels are reconstructed from fitted
+    # mesh connectivity below, with Internal facets acting as barriers.
     class regions(Enum):
         Inner = 101
         Outer = 102
@@ -633,16 +651,25 @@ def SphericalShellInternalBoundary(
             bb = gmsh.model.get_bounding_box(dimtag[0], dimtag[1])
             return np.sqrt(bb[3]**2 + bb[4]**2 + bb[5]**2) / np.sqrt(3.0)
 
+        # TODO(BUG): the radii are told apart to within half a cell size, so a cell
+        # size of twice the gap between two radii or more matches both (radii 0.75
+        # and 1.0 at cell size 0.5 raise below). The tolerance belongs to the radii,
+        # not the cell size.
         volumes = gmsh.model.getEntities(3)
+        # The OCC radii are exact, so a surface or volume is told from its
+        # neighbour by a fraction of the gap between the radii. Half a cell, the
+        # earlier tolerance, is the whole gap on a coarse shell (#949).
+        radius_tolerance = 0.25 * min(radiusOuter - radiusInternal,
+                                      radiusInternal - radiusInner)
         shell_vols = [
             vol
             for vol in volumes
-            if np.isclose(bbox_radius(vol), radiusOuter, atol=cellSize * 0.5)
+            if np.isclose(bbox_radius(vol), radiusOuter, atol=radius_tolerance)
         ]
         duplicate_vols = [
             vol
             for vol in volumes
-            if np.isclose(bbox_radius(vol), radiusInternal, atol=cellSize * 0.5)
+            if np.isclose(bbox_radius(vol), radiusInternal, atol=radius_tolerance)
         ]
 
         if len(shell_vols) != 1:
@@ -666,14 +693,14 @@ def SphericalShellInternalBoundary(
         for surface in gmsh.model.getEntities(2):
             surface_tag = surface[1]
             r_est = bbox_radius(surface)
-            if np.isclose(r_est, radiusInner, atol=cellSize * 0.5):
+            if np.isclose(r_est, radiusInner, atol=radius_tolerance):
                 if surface_tag in shell_boundary:
                     lower_surface_tags.append(surface_tag)
                 else:
                     duplicate_lower_tags.append(surface_tag)
-            elif np.isclose(r_est, radiusOuter, atol=cellSize * 0.5):
+            elif np.isclose(r_est, radiusOuter, atol=radius_tolerance):
                 upper_surface_tags.append(surface_tag)
-            elif np.isclose(r_est, radiusInternal, atol=cellSize * 0.5):
+            elif np.isclose(r_est, radiusInternal, atol=radius_tolerance):
                 internal_surface_tags.append(surface_tag)
 
         if not lower_surface_tags or not upper_surface_tags or not internal_surface_tags:
@@ -702,7 +729,7 @@ def SphericalShellInternalBoundary(
 
         gmsh.model.addPhysicalGroup(shell_vol[0], [shell_vol[1]], 99999, "Elements")
 
-        gmsh.model.mesh.generate(3)
+        _generate_volume_on_convex_spheres()
         write_gmsh(uw_filename)
         gmsh.finalize()
 
@@ -720,30 +747,23 @@ def SphericalShellInternalBoundary(
     # is called if the general mesh routine does some refinement
     # and the new dm object needs some tweeks
 
+    # Refinement places the new vertices of each of the three surfaces on the chords
+    # of the coarse one; the callback moves them back onto their spheres, the
+    # embedded Internal surface included, so that the refined mesh is on the spheres
+    # registered for it below (#949 item 3).
     def spherical_mesh_refinement_callback(dm):
-        r_o = radiusOuter
-        r_i = radiusInner
-
         import underworld3 as uw
-
-        # print(f"Refinement callback - spherical", flush=True)
 
         c2 = dm.getCoordinatesLocal()
         coords = c2.array.reshape(-1, 3)
         R = np.sqrt(coords[:, 0] ** 2 + coords[:, 1] ** 2 + coords[:, 2] ** 2)
 
-        upperIndices = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
-            dm, "Upper"
-        )
-        coords[upperIndices] *= r_o / R[upperIndices].reshape(-1, 1)
-        # print(f"Refinement callback - Upper {len(upperIndices)}", flush=True)
-
-        lowerIndices = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
-            dm, "Lower"
-        )
-
-        coords[lowerIndices] *= r_i / (1.0e-16 + R[lowerIndices].reshape(-1, 1))
-        # print(f"Refinement callback - Lower {len(lowerIndices)}", flush=True)
+        for label, radius in (("Upper", radiusOuter), ("Lower", radiusInner),
+                              ("Internal", radiusInternal)):
+            indices = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
+                dm, label
+            )
+            coords[indices] *= radius / R[indices].reshape(-1, 1)
 
         c2.array[...] = coords.reshape(-1)
         dm.setCoordinatesLocal(c2)
@@ -776,27 +796,19 @@ def SphericalShellInternalBoundary(
 
     new_mesh.regions = regions
 
-    # Materialise the Inner/Outer cell regions on the DM (single-volume embed
-    # design — see note above — so gmsh emitted no region groups). Classify each
-    # LOCAL cell by centroid radius vs radiusInternal: the embedded internal
-    # surface is conformal, so every cell lies wholly inside or outside it, and
-    # the test is geometric/rank-local (partition-independent — no SF needed).
-    # extract_region("Inner"/"Outer") filters the DM on these labels.
-    _region_dm = new_mesh.dm
-    _cStart, _cEnd = _region_dm.getHeightStratum(0)
-    for _rname in (regions.Inner.name, regions.Outer.name):
-        if _region_dm.hasLabel(_rname):
-            _region_dm.removeLabel(_rname)
-        _region_dm.createLabel(_rname)
-    _inner_label = _region_dm.getLabel(regions.Inner.name)
-    _outer_label = _region_dm.getLabel(regions.Outer.name)
-    for _c in range(_cStart, _cEnd):
-        _centroid = _region_dm.computeCellGeometryFVM(_c)[1]
-        _rc = float(np.linalg.norm(_centroid))
-        if _rc < radiusInternal:
-            _inner_label.setValue(_c, regions.Inner.value)
-        else:
-            _outer_label.setValue(_c, regions.Outer.value)
+    # A tetrahedron outside the chordal interface can have every vertex on
+    # the sphere and a centroid below radiusInternal. Label the actual fitted
+    # sides by topology, not by a smooth-sphere radius test.
+    from underworld3.utilities._fitted_regions import _label_fitted_shell_regions
+
+    _label_fitted_shell_regions(
+        new_mesh.dm,
+        (boundaries.Lower.name, boundaries.Lower.value),
+        (boundaries.Upper.name, boundaries.Upper.value),
+        (boundaries.Internal.name, boundaries.Internal.value),
+        (regions.Inner.name, regions.Inner.value),
+        (regions.Outer.name, regions.Outer.value),
+    )
 
     # Full spherical shell with internal boundary: 3 rigid rotation modes
     x, y, z = new_mesh.X
@@ -851,8 +863,10 @@ def SegmentofSphere(
         The angular extent in latitude (degrees). Default is 90.0.
     cellSize : float, optional
         The target size for the mesh elements. Default is 0.1.
-    degree : int, optional
-        The polynomial degree of the finite elements. Default is 1.
+    degree : int, default=1
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, optional
         The quadrature degree for integration. Default is 2.
     filename : str, optional
@@ -882,6 +896,8 @@ def SegmentofSphere(
     ...     cellSize=0.05,
     ... )
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     class boundaries(Enum):
         Lower = 11
@@ -1015,7 +1031,7 @@ def SegmentofSphere(
 
         gmsh.model.occ.synchronize()
 
-        gmsh.model.mesh.generate(3)
+        _generate_volume_on_convex_spheres(centre=centroid)
         write_gmsh(uw_filename)
         gmsh.finalize()
 
@@ -1025,30 +1041,33 @@ def SegmentofSphere(
     # is called if the general mesh routine does some refinement
     # and the new dm object needs some tweeks
 
+    # The walls are spheres about ``centroid``, so the snap is about it: about
+    # the origin, a centroid off it moved the wall vertices off their sphere at
+    # refinement (#949: Lower vertices 0.25 to 0.55 from the centroid against a
+    # wall at 0.547, with the centroid at (0, 0, 0.3)).
     def spherical_mesh_refinement_callback(dm):
         r_o = radiusOuter
         r_i = radiusInner
 
         import underworld3 as uw
 
-        # print(f"Refinement callback - spherical", flush=True)
-
         c2 = dm.getCoordinatesLocal()
         coords = c2.array.reshape(-1, 3)
-        R = np.sqrt(coords[:, 0] ** 2 + coords[:, 1] ** 2 + coords[:, 2] ** 2)
+        centre = np.asarray(centroid, dtype=float)
+        offset = coords - centre
+        R = np.sqrt((offset ** 2).sum(axis=1))
 
         upperIndices = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
             dm, "Upper"
         )
-        coords[upperIndices] *= r_o / R[upperIndices].reshape(-1, 1)
-        # print(f"Refinement callback - Upper {len(upperIndices)}", flush=True)
+        coords[upperIndices] = centre + offset[upperIndices] * (
+            r_o / R[upperIndices].reshape(-1, 1))
 
         lowerIndices = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
             dm, "Lower"
         )
-
-        coords[lowerIndices] *= r_i / (1.0e-16 + R[lowerIndices].reshape(-1, 1))
-        # print(f"Refinement callback - Lower {len(lowerIndices)}", flush=True)
+        coords[lowerIndices] = centre + offset[lowerIndices] * (
+            r_i / (1.0e-16 + R[lowerIndices].reshape(-1, 1)))
 
         c2.array[...] = coords.reshape(-1)
         dm.setCoordinatesLocal(c2)
@@ -1111,7 +1130,9 @@ def CubedSphere(
         Number of elements along each edge of each cube face. Total
         elements approximately ``6 * numElements^2`` per radial layer.
     degree : int, default=1
-        Polynomial degree of finite element basis functions.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     simplex : bool, default=False
@@ -1165,6 +1186,8 @@ def CubedSphere(
     - ``unit_e_2``: longitude direction :math:`(\phi)`
 
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     class boundaries(Enum):
         Lower = 1
@@ -1272,6 +1295,13 @@ def CubedSphere(
         for _, line in gmsh.model.get_entities(1):
             gmsh.model.mesh.setTransfiniteCurve(line, numNodes=numElements + 1)
 
+        # TODO(BUG): a crease on a curve between two wall patches is not reached by
+        # the surface-by-surface flips below, so refinement holds back vertices off the
+        # wall (#949). Measured on development 2026-11-21, vertices held: numElements
+        # 2: 0 at refinement 1, 24 at 2; numElements 3: 1 and 21; numElements 4: 0
+        # and 0. The transfinite arrangement does not cure it: "AlternateRight" is
+        # the best (0 and 4 at numElements 3), and numElements 2 at refinement 2
+        # holds 24 under every arrangement.
         for _, surface in gmsh.model.get_entities(2):
             gmsh.model.mesh.setTransfiniteSurface(surface)
             if not simplex:
@@ -1284,7 +1314,7 @@ def CubedSphere(
                 gmsh.model.mesh.set_recombine(3, volume)
 
         # Generate Mesh
-        gmsh.model.mesh.generate(3)
+        _generate_volume_on_convex_spheres()
         write_gmsh(uw_filename)
         gmsh.finalize()
 
@@ -1330,6 +1360,15 @@ def CubedSphere(
         dm.setCoordinatesLocal(c2)
 
         return
+
+    # what to do when the refinement holds wall vertices back (#949, item 1):
+    # measured on development, a simplex mesh at numElements 4 held none at
+    # refinement 1 and 2, where 2 and 3 held up to 24
+    spherical_mesh_refinement_callback.remedy = (
+        "CubedSphere(simplex=True) leaves them on a crease between two wall "
+        "patches (#949). numElements=4 held none at refinements 1 and 2 "
+        "(measured); simplex=False has no such crease."
+        if simplex else None)
 
     new_mesh = Mesh(
         uw_filename,

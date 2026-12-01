@@ -59,10 +59,11 @@ from typing import Optional, Callable, Union
 
 import underworld3 as uw
 from underworld3.systems import SNES_Scalar, SNES_Vector, SNES_Stokes_SaddlePt
-from underworld3.cython.generic_solvers import SNES_MultiComponent
+from underworld3.cython.generic_solvers import SNES_MultiComponent, _warn_from_caller
 from underworld3 import VarType
 import underworld3.timing as timing
 from underworld3.utilities import memprobe
+from underworld3.utilities._petsc_tools import _fieldsplit_sub_ksps
 from underworld3.utilities._api_tools import (
     uw_object,
     SymbolicProperty,
@@ -83,6 +84,40 @@ def expression(*args, **kwargs):
     (see docs/developer/design/SYMBOL_DISAMBIGUATION_2025-12.md).
     """
     return public_expression(*args, _unique_name_generation=True, **kwargs)
+
+
+def _nondimensional_row(value, cdim):
+    """A ``(1, cdim)`` sympy row from a sequence whose entries may be
+    dimensional ``UWQuantity`` values (converted to the solver's non-dimensional
+    scale) or plain numbers / expressions."""
+    # TODO(DESIGN): SNES_Stokes.bodyforce repeats this conversion inline; share it.
+    row = []
+    for item in value:
+        if isinstance(item, uw.function.quantities.UWQuantity):
+            nd = uw.non_dimensionalise(item)
+            nd = nd.magnitude if hasattr(nd, "magnitude") else nd
+            if hasattr(nd, "shape") and tuple(nd.shape) == (1, 1):
+                nd = nd[0, 0]
+            row.append(nd)
+        else:
+            row.append(item)
+    return sympy.Matrix(row).reshape(1, cdim)
+
+
+def _history_record(constitutive_model):
+    """What a stress history stores: the model's memory part of the flux when
+    it separates one out (a solvent viscosity is rebuilt each step), else the
+    whole flux, in the model's encoding of it (:meth:`encode_history`)."""
+    flux = getattr(constitutive_model, "history_flux", None)
+    if flux is None:
+        flux = constitutive_model.flux
+    encode = getattr(constitutive_model, "encode_history", None)
+    return flux if encode is None else encode(flux)
+
+
+def _history_psi_fn(constitutive_model):
+    """:func:`_history_record`, transposed to the history's row layout."""
+    return _history_record(constitutive_model).T
 
 
 def _as_scalar(value):
@@ -157,6 +192,19 @@ def _apply_unit_aware_scaling(dt_nondimensional, field, mesh):
     return dt_nondimensional
 
 
+def _timestep_is_a_constant(dt):
+    """Whether a timestep enters the compiled kernels as a runtime constant.
+
+    A number does: every solve packs the constants again
+    (``_update_constants``), so a new one reaches the kernels with no rewire and
+    no recompile. Anything symbolic, an expression included, changes the kernels
+    themselves and needs the rewire, and so does a number replacing one (#1026).
+    """
+    if isinstance(dt, (int, float, np.number)):
+        return True
+    return isinstance(dt, sympy.Basic) and bool(dt.is_number)
+
+
 def _nondimensionalise_timestep(value):
     """Convert a dimensional (time-valued) timestep to its nondimensional value.
 
@@ -169,27 +217,59 @@ def _nondimensionalise_timestep(value):
 
     Returns
     -------
-    float or the original object
-        The nondimensional magnitude when the conversion applies, otherwise
-        ``value`` unchanged.
+    float, UWexpression, or the original object
+        A float for a number-like array, a dimensionless quantity, or a time
+        quantity reduced by the model's time scale; a ``UWexpression`` as it
+        is; anything else unchanged (assumed already nondimensional).
+
+    Raises
+    ------
+    ValueError
+        For a quantity or expression that is not a time (a length is not a
+        timestep), and for a time quantity or time-valued expression when the
+        model has no reference scales to reduce it by (#1031).
+
+    A ``UWexpression`` is returned as it is, so that a later ``E.sym = ...``
+    reaches the solver; a single-element array is a number, and comes back as
+    a float, so that it does not rewire the kernels on every step (#1031).
     """
+    from underworld3.function.expressions import UWexpression
+    from ..scaling import units as ureg
+
+    def _time_scale(what):
+        orchestration_model = uw.get_default_model()
+        scale = (getattr(orchestration_model, "fundamental_scales", None) or {}).get("time")
+        if scale is None:
+            raise ValueError(
+                f"timestep {what} has units, and this model has no reference scales "
+                f"to reduce it by: set them (model.set_reference_quantities), or pass "
+                f"a nondimensional number.")
+        return scale
+
+    if isinstance(value, np.ndarray) and value.size == 1:
+        return float(value.reshape(()))
+    if isinstance(value, UWexpression):
+        dims = value.dimensionality
+        if dims:
+            if dims != ureg.second.dimensionality:
+                raise ValueError(
+                    f"timestep {value} has dimension {dims}, not a time.")
+            _time_scale(value)
+        return value
     if not hasattr(value, "dimensionality"):
         return value
+    if not value.dimensionality:
+        # a ratio such as (600 kyr) / (20 Myr) is dimensionless but not reduced:
+        # its magnitude is 30 in kyr/Myr, 0.03 once reduced
+        pint_value = getattr(value, "_pint_qty", value)
+        if hasattr(pint_value, "to"):
+            return float(pint_value.to("dimensionless").magnitude)
+        return float(getattr(value, "magnitude", getattr(value, "value", value)))
+    if value.dimensionality != ureg.second.dimensionality:
+        raise ValueError(
+            f"timestep {value} has dimension {value.dimensionality}, not a time.")
+    time_scale = _time_scale(value)
     try:
-        from ..scaling import units as ureg
-
-        if value.dimensionality != ureg.second.dimensionality:
-            return value
-        orchestration_model = uw.get_default_model()
-        if not (
-            orchestration_model
-            and hasattr(orchestration_model, "fundamental_scales")
-            and orchestration_model.fundamental_scales
-        ):
-            return value
-        time_scale = orchestration_model.fundamental_scales.get("time")
-        if time_scale is None:
-            return value
 
         # Physical time / time scale = nondimensional time.
         # Must use to_reduced_units() to convert both quantities to the same
@@ -256,7 +336,7 @@ def _global_max_diffusivity(constitutive_K, mesh):
         diffusivity = K
 
     # If unit-aware (UnitAwareArray), nondimensionalise so the value is
-    # consistent with mesh._radii. Note: .magnitude alone would keep the
+    # consistent with mesh._cell_radii. Note: .magnitude alone would keep the
     # physical-units number, which would be wrong here.
     if hasattr(diffusivity, "units") and diffusivity.units is not None:
         diffusivity = uw.non_dimensionalise(diffusivity)
@@ -276,7 +356,7 @@ def _centroid_velocities_nd(V_fn, mesh, basis=None, ensure_2d=True):
 
     Shared by the ``estimate_dt`` implementations: the advective CFL limit
     needs per-element centroid velocities in the same (nondimensional)
-    scale as ``mesh._radii``.
+    scale as ``mesh._cell_radii``.
 
     Parameters
     ----------
@@ -303,7 +383,7 @@ def _centroid_velocities_nd(V_fn, mesh, basis=None, ensure_2d=True):
         vel = uw.function.evaluate(V_fn, mesh._centroids)
 
     # If unit-aware (UnitAwareArray), nondimensionalise so the values are
-    # consistent with mesh._radii. Note: .magnitude alone would keep the
+    # consistent with mesh._cell_radii. Note: .magnitude alone would keep the
     # physical-units numbers, which would be wrong here.
     if hasattr(vel, "units") and vel.units is not None:
         vel = uw.non_dimensionalise(vel)
@@ -361,7 +441,7 @@ def _advective_diffusive_dt(constitutive_K, V_fn, mesh, direction_aware=False,
     diffusivity_glob = _global_max_diffusivity(constitutive_K, mesh)
     vel = _centroid_velocities_nd(V_fn, mesh)
     vel_magnitudes = np.linalg.norm(vel, axis=1)
-    element_radii = mesh._radii
+    element_radii = mesh._cell_radii
 
     def _reduce_dt(per_elem):
         fin = per_elem[np.isfinite(per_elem)] if len(per_elem) else per_elem
@@ -384,7 +464,10 @@ def _advective_diffusive_dt(constitutive_K, V_fn, mesh, direction_aware=False,
         if tris is None:
             h_per_element = element_radii
         else:
-            coords = np.asarray(mesh.X.coords)
+            # model units: mesh.X.coords is dimensional in a model with
+            # reference scales, and read as model units it made the crossing
+            # time the length scale times too long (#891)
+            coords = np.asarray(mesh._coords)
             centroids = coords[tris].mean(axis=1)
             vhat = np.where(
                 vel_magnitudes[:, None] > 0,
@@ -409,14 +492,24 @@ def _advective_diffusive_dt(constitutive_K, V_fn, mesh, direction_aware=False,
 
 def _dimensionalise_dt(dt_estimate):
     """Return a timestep estimate with physical time units when a model with
-    reference scales is active, otherwise as a plain nondimensional scalar."""
+    reference scales is active, otherwise as a plain nondimensional scalar.
+
+    ``_as_scalar`` is applied BEFORE dimensionalising, not only in the
+    no-units fallback. ``np.squeeze`` promotes a Python float to a 0-d array,
+    and ``uw.dimensionalise`` maps an array to a ``UnitAwareArray`` — which
+    follows the transparent-container principle and drops its units under
+    arithmetic. A timestep is a scalar quantity, not a field, so the estimate
+    must come back as a ``UWQuantity``: the pattern's own idiom
+    ``dt = fraction * solver.estimate_dt()`` silently loses the units
+    otherwise, and the loss only surfaces later, wherever the bare number
+    meets the dimensional clock.
+    """
+    scalar = _as_scalar(np.squeeze(dt_estimate))
     try:
-        return uw.dimensionalise(np.squeeze(dt_estimate), {'[time]': 1})
+        return uw.dimensionalise(scalar, {'[time]': 1})
     except Exception:
-        # Sanctioned fallback: no active scaling model. _as_scalar because
-        # np.squeeze promotes a Python float to a 0-d array, which is not a
-        # number any caller expects (see _apply_unit_aware_scaling).
-        return _as_scalar(np.squeeze(dt_estimate))
+        # Sanctioned fallback: no active scaling model.
+        return scalar
 
 
 def _invalidate_solution_cache(u):
@@ -439,6 +532,7 @@ def _invalidate_solution_cache(u):
 
 from .ddt import SemiLagrangian as SemiLagrangian_DDt
 from .ddt import Lagrangian as Lagrangian_DDt
+from .ddt import Lagrangian_Swarm as Lagrangian_Swarm_DDt
 from .ddt import Eulerian as Eulerian_DDt
 from .ddt import Symbolic as Symbolic_DDt
 
@@ -463,6 +557,356 @@ class _ConstitutiveModelStateMixin:
 
     # Legacy abbreviated alias, kept for existing user code.
     CM_is_setup = constitutive_model_is_setup
+
+
+class _StressHistoryMixin:
+    """The viscoelastic stress history, shared by every solver whose
+    constitutive model carries one (Stokes, the thin sheet).
+
+    A model with ``requires_stress_history`` gets a history manager
+    (``Unknowns.DFDt``) from :meth:`_create_stress_history_ddt`; a solve then
+    runs :meth:`_stress_history_prepare` before the build,
+    :meth:`_stress_history_advance` once per step before the momentum solve,
+    and :meth:`_stress_history_post_solve` after it. The DEVSS hook is a no-op
+    here; the Stokes solver, which carries the split, overrides it.
+    """
+
+    def _devss_refresh(self, verbose=False):
+        """No DEVSS split on this solver."""
+        return
+
+    @property
+    def stress_transport(self) -> str:
+        """How a viscoelastic stress history is carried: ``"semi_lagrangian"``
+        (default), ``"integration_point"``, ``"forward"``, ``"lagrangian"`` or
+        ``"eulerian"``.
+
+        On a mesh with a split-node fault the default is ``"eulerian"`` instead,
+        and the tracing flavours (``"semi_lagrangian"``, ``"integration_point"``,
+        ``"forward"``) are refused when the history is made: a trace next to the
+        slit can read the other side of it (#871).
+
+        ``"forward"`` carries the stress from a fixed set of launch points inside
+        the cells (the integration points), one forward trajectory a step, and
+        fits the arrivals per cell; the constitutive flux is read at the launch
+        points through a continuous P1 projection. It holds the Maxwell
+        start-up below Courant one where the integration-point history rings
+        (see :class:`~underworld3.systems.ddt.ForwardSemiLagrangian`).
+
+        The semi-Lagrangian history traces the stress back along characteristics
+        and stores it on a nodal field, which the assembler then interpolates to
+        the integration points: two interpolations a step. ``"integration_point"``
+        traces back to the integration points themselves and holds the history
+        there, so it carries one evaluation error and needs no projection. The
+        Eulerian one transports the stress on the grid with the same
+        streamline-upwind stabilisation the Eulerian solvers use, and gives the
+        same answer on any partition. ``"lagrangian"`` carries the stress on a
+        swarm of material points the solver creates and advects, reading the
+        constitutive flux at the particles each step and never projecting it
+        back to the mesh: no numerical diffusion of the history, at the cost of
+        the swarm (see :class:`~underworld3.systems.ddt.Lagrangian`). ``"none"``
+        keeps the stress history on the grid and never transports it: the
+        choice when the displacement per step is far below a cell (a tidal or
+        seismic cycle), where every transport is a numerical cost with no
+        physics in it, and where a traced-back query across a split-node fault
+        can read the other side of the slit. The default
+        is ``"semi_lagrangian"``. Set
+        it before the constitutive model is assigned: assigning the model
+        creates the history, and the choice cannot change after that.
+        """
+        if hasattr(self, "_stress_transport"):
+            return self._stress_transport
+        # the effective default: on a mesh with a split-node fault the history
+        # is made on the grid (see _resolve_stress_transport_for_faults; this
+        # read is rank-local, the decision when the history is made is not)
+        return "eulerian" if getattr(self.mesh, "_fault_point_pairs", None) else "semi_lagrangian"
+
+    @stress_transport.setter
+    def stress_transport(self, value):
+        value = str(value)
+        if value not in ("semi_lagrangian", "integration_point", "forward",
+                         "lagrangian", "eulerian", "none"):
+            raise ValueError(
+                "stress_transport must be 'semi_lagrangian', 'integration_point', "
+                f"'forward', 'lagrangian', 'eulerian' or 'none', not {value!r}.")
+        if self.Unknowns.DFDt is not None:
+            raise RuntimeError(
+                "the stress history already exists: set stress_transport before the "
+                "constitutive model that asks for one.")
+        self._stress_transport = value
+
+
+    def _stress_history_prepare(self, timestep, _force_setup=False):
+        """Set the elastic timestep and the flags a rebuild depends on.
+
+        Runs BEFORE the solver is built. The effective order of the stress
+        history ramps over the opening steps, and when it changes the compiled
+        functions must be rewired; setting that flag after the build has already
+        decided whether to set up leaves the managed multigrid block asking a
+        preconditioner for sub-solvers it has not created (#727).
+        """
+        # dt_elastic must always equal the solve timestep. The constitutive
+        # model's VE formulas (eta_eff, stress history terms) all reference
+        # Parameters.dt_elastic. If it differs from the actual timestep,
+        # the stress computation is inconsistent with the time integration.
+        self.constitutive_model.Parameters.dt_elastic = timestep
+        # The integrator coefficients must be current BEFORE the history is
+        # first carried: a trace-back history initialises its first level from
+        # the constitutive flux of the velocity it finds, and with the
+        # exponential integrator that flux read the viscous-limit coefficients
+        # (alpha = phi = 0) until the update that used to follow the carry
+        # (#740). The BDF coefficients are refreshed again after the carry, as
+        # before, since they read the step history the carry updates.
+        self.constitutive_model._update_history_coefficients()
+
+        if _force_setup:
+            self._needs_function_rewire = True
+
+        # Re-setup when effective_order changes (DDt history ramp-up)
+        _current_eff_order = self.constitutive_model.effective_order
+        if _current_eff_order != self._prev_effective_order:
+            self._needs_function_rewire = True
+            self.constitutive_model._solver_is_setup = False
+        self._prev_effective_order = _current_eff_order
+
+        if not self.constitutive_model._solver_is_setup:
+            self._needs_function_rewire = True
+            self.DFDt.psi_fn = _history_psi_fn(self.constitutive_model)
+            # D starts from the velocity as it is now, so the DEVSS pair
+            # cancels on the first step as it does on every later one.
+            self._devss_refresh()
+
+    def _stress_history_advance(self, timestep, verbose=False, evalf=False):
+        """Carry the stress history to where the momentum solve will read it.
+
+        Runs AFTER the solver is built, and once per step: a solver that takes
+        several passes over the momentum equation (the Navier-Stokes one, with
+        its Picard corrections) must not advance the history once per pass.
+        """
+        if uw.mpi.rank == 0 and verbose:
+            print("Stokes solver - carry the stress history", flush=True)
+
+        self.DFDt.update_pre_solve(timestep, verbose=verbose, evalf=evalf,
+                                   store_result=False)
+        # Uniform pre-solve coefficient hook: each model refreshes its own BDF
+        # or exponential (α, φ) coefficients. No isinstance checks at the
+        # solver layer.
+        self.constitutive_model._update_history_coefficients()
+
+    def _stress_history_post_solve(self, timestep, verbose=False, evalf=False):
+        """Commit the stress the solve produced and shift the history levels."""
+        # The history manager places the new stress in level 0 and shifts the
+        # levels. A particle-carried history does that itself in its post-solve,
+        # by evaluating the new stress at its own particles.
+        if not self.DFDt.commits_flux_in_post_solve:
+            self.DFDt.commit_flux_to_history(_history_record(self.constitutive_model), verbose=verbose)
+
+        self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=evalf)
+        self._devss_refresh(verbose=verbose)
+
+        # Uniform post-solve hook for any extra integrator-state storage.
+        # VEP: no-op. ETD-2 / MaxwellExponentialFlowModel: refresh
+        # forcing_star with current ε̇^{n+1} so the next step's history
+        # term has access to ε̇ⁿ.
+        self.constitutive_model._update_history_post_solve()
+
+        self.is_setup = True
+        self.constitutive_model._solver_is_setup = True
+
+    #: The flavours that locate points along a trajectory and evaluate the stored
+    #: history there; next to a split-node fault that evaluation can read the
+    #: other side of the slit (#871).
+    _TRACING_STRESS_TRANSPORTS = ("semi_lagrangian", "integration_point", "forward")
+
+    def _resolve_stress_transport_for_faults(self):
+        """Keep a stress history from tracing across a split-node fault (#871).
+
+        A trajectory traced back (or forward) from a point within about h/2 of a
+        split-node fault can be located in a cell on the other side of the slit,
+        and the history read there belongs to the other block: measured as a
+        period-2-step slip-rate oscillation on a Maxwell thin sheet, removed by
+        the grid history. Until the trace respects the fault, a mesh with a
+        split-node fault gets the grid history (``"eulerian"``) by default, and a
+        tracing flavour chosen explicitly is refused. ``"none"`` (no transport)
+        and ``"lagrangian"`` (material points) do not trace and stay available.
+        Collective: every rank takes the same decision.
+        """
+        split = bool(getattr(self.mesh, "_fault_point_pairs", None))
+        split = bool(uw.mpi.comm.allreduce(int(split), op=uw.MPI.MAX))
+        if not split:
+            return
+        chosen = getattr(self, "_stress_transport", None)
+        if chosen is None:
+            self._stress_transport = "eulerian"
+        elif chosen in self._TRACING_STRESS_TRANSPORTS:
+            raise ValueError(
+                f"stress_transport={chosen!r} traces the stress history along "
+                "characteristics, and this mesh has a split-node fault: next to the "
+                "slit the trace can read the history on the other side of it (#871). "
+                "Use 'eulerian' (the default on a faulted mesh) or 'none' (for a "
+                "step that moves far less than a cell, as in a seismic or tidal cycle).")
+
+    def _create_stress_history_ddt(self, order=2):
+        """Create DFDt for stress history tracking (VE/VEP models).
+
+        Called automatically when a constitutive model with
+        ``requires_stress_history = True`` is assigned. Can also be called
+        explicitly to pre-create the DFDt with a specific order.
+        :attr:`stress_transport` chooses which flavour carries it.
+
+        Constitutive models can inject extra SemiLagrangian kwargs via the
+        ``stress_history_ddt_kwargs`` property — used e.g. by
+        ``MaxwellExponentialFlowModel`` to set ``with_forcing_history=True``.
+        """
+        if self.Unknowns.DFDt is not None:
+            return  # already created
+
+        self._resolve_stress_transport_for_faults()
+        self._order = order
+        # Constitutive model may request extra SemiLagrangian kwargs (e.g.
+        # with_forcing_history for ETD-2 integration).
+        cm = getattr(self, "constitutive_model", None)
+        ddt_kwargs = {}
+        if cm is not None:
+            ddt_kwargs = dict(getattr(cm, "stress_history_ddt_kwargs", {}))
+
+        common = dict(
+            vtype=uw.VarType.SYM_TENSOR,
+            degree=self.u.degree - 1,
+            continuous=True,
+            varsymbol=rf"{{F[ {self.u.symbol} ] }}",
+            verbose=self.verbose,
+            bcs=None,
+            order=order,
+            smoothing=0.0001,
+            # the history carries a stress (the flux handed over at construction
+            # is a zero placeholder, so it cannot say so itself), or the
+            # dimensionless log-conformation of one
+            units=uw.units.Pa if getattr(cm, "_stress_history", "stress") == "stress" else None,
+        )
+        if self.stress_transport == "integration_point":
+            unsupported = set(ddt_kwargs) - {"with_forcing_history"}
+            if unsupported:
+                raise NotImplementedError(
+                    f"{type(cm).__name__} asks its stress history for "
+                    f"{sorted(unsupported)}, which the integration-point flavour "
+                    "does not provide; use stress_transport='semi_lagrangian'.")
+            self.Unknowns.DFDt = uw.systems.ddt.IntegrationPointSemiLagrangian(
+                self.mesh,
+                sympy.Matrix.zeros(self.mesh.cdim, self.mesh.cdim),
+                self.u.sym,
+                **ddt_kwargs,
+                **{k: v for k, v in common.items() if k != "smoothing"},
+            )
+        elif self.stress_transport == "forward":
+            if ddt_kwargs:
+                raise NotImplementedError(
+                    f"{type(cm).__name__} asks its stress history for "
+                    f"{sorted(ddt_kwargs)}, which the forward flavour does not provide; "
+                    "use stress_transport='semi_lagrangian' for it.")
+            self.Unknowns.DFDt = uw.systems.ddt.ForwardSemiLagrangian(
+                self.mesh,
+                sympy.Matrix.zeros(self.mesh.cdim, self.mesh.cdim),
+                self.u.sym,
+                vtype=common["vtype"], varsymbol=common["varsymbol"], order=order,
+                units=common["units"],
+            )
+        elif self.stress_transport == "lagrangian":
+            if ddt_kwargs:
+                raise NotImplementedError(
+                    f"{type(cm).__name__} asks its stress history for "
+                    f"{sorted(ddt_kwargs)}, which the particle Lagrangian flavour does "
+                    "not provide; use stress_transport='semi_lagrangian' for it.")
+            # Order 1 BDF only for now: the exponential integrator is not
+            # validated on the particle flavour, and neither is order 2. Refuse cleanly rather than crash inside the first solve.
+            if getattr(cm, "_integrator", "bdf") != "bdf":
+                raise NotImplementedError(
+                    "the particle Lagrangian stress history supports the BDF "
+                    "integrator only; use stress_transport='semi_lagrangian' for the "
+                    "exponential one.")
+            if order > 1:
+                raise NotImplementedError(
+                    "the particle Lagrangian stress history is first order for now; "
+                    "use stress_transport='semi_lagrangian' for order 2.")
+            # The solver owns the swarm: Lagrangian creates and populates it, and
+            # carries the stress on it. Lagrangian_Swarm (a user-supplied swarm)
+            # stays available by passing DFDt= to the constructor.
+            # A cells proxy (discontinuous, reconstructed from the particles in
+            # each cell) is what the particle history is validated on
+            # (test_0070); the continuous nodal store the mesh flavours use is
+            # not the right target for a swarm-carried field.
+            lag_common = {k: v for k, v in common.items() if k != "continuous"}
+            self.Unknowns.DFDt = uw.systems.ddt.Lagrangian(
+                self.mesh,
+                sympy.Matrix.zeros(self.mesh.cdim, self.mesh.cdim),
+                self.u.sym,
+                continuous=False,
+                proxy_location="cells",
+                **lag_common,
+            )
+        elif self.stress_transport in ("eulerian", "none"):
+            if ddt_kwargs:
+                raise NotImplementedError(
+                    f"{type(cm).__name__} asks its stress history for "
+                    f"{sorted(ddt_kwargs)}, which only the semi-Lagrangian flavour "
+                    "provides; use stress_transport='semi_lagrangian' for it.")
+            # "none": the same grid store, with the transport switched off
+            self.Unknowns.DFDt = uw.systems.ddt.EulerianSUPG(
+                self.mesh,
+                sympy.Matrix.zeros(self.mesh.cdim, self.mesh.cdim),
+                self.u.sym,
+                transport_on_update=(self.stress_transport == "eulerian"),
+                **common,
+            )
+        else:
+            self.Unknowns.DFDt = uw.systems.ddt.SemiLagrangian(
+                self.mesh,
+                sympy.Matrix.zeros(self.mesh.cdim, self.mesh.cdim),
+                self.u.sym,
+                **ddt_kwargs,
+                **common,
+            )
+        # The stress flux 2·viscosity·E_eff contains psi_star[0] in E_eff's
+        # history term; the commit projection reads it through a frozen copy
+        # taken after the step's transport (see enable_source_snapshot).
+        self.Unknowns.DFDt.enable_source_snapshot()
+        # the history stores the model's encoding of a stress; an inflow datum
+        # is given as a stress and stored through the same encoding
+        self.Unknowns.DFDt._encode = getattr(cm, "encode_history", None)
+
+    @property
+    def tau(self):
+        r"""Deviatoric stress from the most recent solve.
+
+        When stress history is active (VEP), returns ``psi_star[0]`` which
+        contains the actual projected stress; a log-conformation history is
+        decoded into a projected stress variable. Otherwise falls through to
+        the base class lazy projection.
+        """
+        if self.Unknowns.DFDt is not None:
+            cm = self.constitutive_model
+            if getattr(cm, "_stress_history", "stress") == "stress":
+                return self.DFDt.psi_star[0]
+            if getattr(self, "_tau_decoded", None) is None:
+                # This solver's own: two viscoelastic solvers on one mesh each
+                # decode their own stress.
+                from underworld3.discretisation.discretisation_mesh_variables import (
+                    _mark_made_by, _owned_name)
+                self._tau_decoded = uw.discretisation.MeshVariable(
+                    _owned_name(self.mesh, "tau_decoded", lambda k: f"tau_decoded_{k}", self),
+                    self.mesh, (self.mesh.cdim, self.mesh.cdim),
+                    vtype=uw.VarType.SYM_TENSOR, degree=self.DFDt.psi_star[0].degree,
+                    continuous=True, units=uw.units.Pa if uw.get_default_model().has_units() else None)
+                _mark_made_by(self._tau_decoded, self)
+                self._tau_decode = uw.systems.Tensor_Projection(self.mesh, self._tau_decoded)
+                self._tau_decode.smoothing = 0.0
+                # The decoded stress is a return value of the solver: project it
+                # well below the momentum solve's own tolerance.
+                self._tau_decode.tolerance = 1.0e-10
+            self._tau_decode.uw_function = cm._carried_stress_sym(0)
+            self._tau_decode.solve()
+            return self._tau_decoded
+        return super().tau
 
 
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
@@ -502,6 +946,10 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     DeprecationWarning.
 
     """
+
+    _solver_terms = (
+        ("f", "volumetric source term"),
+    )
 
     @timing.routine_timer_decorator
     def __init__(
@@ -602,8 +1050,14 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
         """Set the source term (handles units and scaling)."""
         self._needs_function_rewire = True
 
-        # Handle UWQuantity with units - enforce "units everywhere" principle
-        if hasattr(value, "value") and hasattr(value, "units"):
+        # Handle UWQuantity with units - enforce "units everywhere" principle.
+        # The `.value`/`.units` duck-test also matches a UWexpression, which is
+        # a SYMBOLIC atom, not a plain quantity — unwrapping one here baked a
+        # live-rampable constants[] atom to a C literal at assignment time
+        # (`poisson.f = mesh.t` became a constant zero). UWQuantity and pint
+        # Quantity are not sympy objects; UWexpression is, so that separates them.
+        if (hasattr(value, "value") and hasattr(value, "units")
+                and not isinstance(value, sympy.Basic)):
             # Extract the plain value
             plain_value = float(value.value)
 
@@ -709,6 +1163,10 @@ class SNES_Darcy(SNES_Scalar):
     SNES_Poisson : Related diffusion-only solver.
     uw.constitutive_models.DarcyFlowModel : Constitutive model for Darcy flow.
     """
+
+    _solver_terms = (
+        ("f", "volumetric source/sink W"),
+    )
 
     @timing.routine_timer_decorator
     def __init__(
@@ -854,12 +1312,9 @@ class SNES_Darcy(SNES_Scalar):
         ``self.v`` contain the solution.
         """
 
-        if (not self.is_setup) or _force_setup:
-            self._setup_pointwise_functions(verbose)
-            self._setup_discretisation(verbose)
-            self._setup_solver(verbose)
-
-        # Solve pressure
+        # Solve pressure. The base solve sets the solver up through _build, which
+        # destroys the old SNES before it makes a new one; the setup run here
+        # before left it alive, a whole SNES per rebuild (#1026).
 
         super().solve(zero_init_guess, _force_setup,
                       divergence_retries=divergence_retries)
@@ -909,6 +1364,8 @@ class SNES_TransientDarcy(SNES_Darcy):
         Time integration order (BDF/Adams-Moulton history depth).
     theta : float, default=0.5
         Implicit time weighting (0=explicit, 0.5=Crank-Nicolson, 1=implicit).
+        With the default symbolic flux history it has no effect: the history
+        term is the current flux, so every step is backward Euler (#1029).
     degree : int, default=2
         Polynomial degree for finite element discretization.
     verbose : bool, default=False
@@ -999,13 +1456,13 @@ class SNES_TransientDarcy(SNES_Darcy):
 
     @delta_t.setter
     def delta_t(self, value):
-        self._needs_function_rewire = True
-        if hasattr(value, "value"):
-            self._delta_t.sym = value.value
-        elif hasattr(value, "magnitude"):
-            self._delta_t.sym = value.magnitude
-        else:
-            self._delta_t.sym = value
+        # a UWexpression is kept, so that a later E.sym reaches the solver;
+        # the helper has already reduced a time quantity to a number (#1031)
+        value = _nondimensionalise_timestep(value)
+        if not (_timestep_is_a_constant(value)
+                and _timestep_is_a_constant(self._delta_t.sym)):
+            self._needs_function_rewire = True
+        self._delta_t.sym = value
 
     @property
     def DuDt(self):
@@ -1098,12 +1555,18 @@ class SNES_TransientDarcy(SNES_Darcy):
 
         if not self.constitutive_model._solver_is_setup:
             self._needs_function_rewire = True
-            self.DFDt.psi_fn = self.constitutive_model.flux.T
+            self.DFDt.psi_fn = _history_psi_fn(self.constitutive_model)
 
-        if not self.is_setup:
-            self._setup_pointwise_functions(verbose)
-            self._setup_discretisation(verbose)
-            self._setup_solver(verbose)
+        # The symbolic flux history is compiled into F1, as in SNES_Diffusion:
+        # populated after the first build, it left F1 without its history term,
+        # theta times the flux (half at theta = 0.5), until something else
+        # rebuilt the kernels (#1027).
+        if isinstance(self.DFDt, Symbolic_DDt) and not self.DFDt._history_initialised:
+            self.DFDt.initialise_history()
+
+        # Through _build, which destroys the old SNES before it makes a new one;
+        # the setup run here before left it alive, a whole SNES per rebuild (#1026).
+        self._build(verbose)
 
         # Pre-solve: update history terms
         self.DuDt.update_pre_solve(timestep, verbose=verbose)
@@ -1169,7 +1632,9 @@ class SNES_Richards(SNES_TransientDarcy):
     order : int, default=1
         Time integration order.
     theta : float, default=0.5
-        Implicit time weighting.
+        Implicit time weighting. With the default symbolic flux history it has
+        no effect: the history term is the current flux, so every step is
+        backward Euler (#1029).
     degree : int, default=2
         Polynomial degree.
     verbose : bool, default=False
@@ -1332,7 +1797,7 @@ def _penalty_value(penalty_expression):
         return float("nan")      # symbolic: not a number, so not zero
 
 
-class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
+class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
     r"""
     Stokes equation solver for incompressible viscous flow.
 
@@ -1415,6 +1880,12 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
     >>> stokes.bodyforce = [0, -1]  # gravity
     >>> stokes.solve()
     """
+    #: DEVSS lag iterations on a plain Stokes solve: D is lagged data, so it has to
+    #: catch up with the strain rate before the added and subtracted terms cancel
+    #: (#754). Two passes suffice on a linear problem; the cap bounds a nonlinear one.
+    _DEVSS_MAX_LAG_ITERATIONS = 4
+    _DEVSS_LAG_TOLERANCE = 1.0e-8
+
 
     instances = 0
 
@@ -1446,6 +1917,15 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
 
         self._Estar = None
 
+        # DEVSS (Guenette & Fortin 1995): an artificial viscosity added to the
+        # momentum flux on the velocity and subtracted through a projected
+        # strain rate, so the velocity always sees an elliptic operator when the
+        # stress is elastic and lives in a coarser, discontinuous space. Off
+        # unless devss_viscosity is set; see _devss_flux.
+        self._devss_viscosity = None
+        self._devss_D = None
+        self._devss_flat = None
+        self._devss_projection = None
         self._penalty = expression(R"\uplambda", 0, "Numerical Penalty")
         # Whether `penalty` still holds its automatic value. An explicit
         # assignment latches this False and the auto default stands down --
@@ -1510,47 +1990,126 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         if F1_source is not None and linesearch is not None:
             self.petsc_options["snes_linesearch_type"] = linesearch
 
-    def _create_stress_history_ddt(self, order=2):
-        """Create DFDt for stress history tracking (VE/VEP models).
+    def add_basal_drag(self, conds, boundary, reference_velocity=None):
+        r"""Couple the model to what lies beneath ``boundary`` by a drag
+        :math:`-c\,(\mathbf{u} - \mathbf{u}_\mathrm{ref})` per unit area: a
+        natural condition :math:`c\,(\mathbf{u} - \mathbf{u}_\mathrm{ref})`.
 
-        Called automatically when a constitutive model with
-        ``requires_stress_history = True`` is assigned. Can also be called
-        explicitly to pre-create the DFDt with a specific order.
+        The thick form of ``ThinSheet.add_basal_drag``: a thin sheet modelled as
+        a thin 3-D layer takes the same line. ``reference_velocity`` is the
+        velocity of the substrate (``None``: a fixed base); for a viscous
+        substrate of viscosity :math:`\eta_a` and thickness :math:`h_a`,
+        :math:`c = \eta_a / h_a`. The drag acts on every component, so the base
+        also resists normal motion, which the sheet never has. ``conds`` is the
+        drag coefficient :math:`c`."""
+        u = self.Unknowns.u.sym
+        dim = self.mesh.dim
+        if reference_velocity is None:
+            reference = sympy.zeros(1, dim)
+        elif isinstance(reference_velocity, uw.discretisation.MeshVariable):
+            reference = sympy.Matrix(reference_velocity.sym).reshape(1, dim)
+        else:
+            reference = _nondimensional_row(reference_velocity, dim)
+        self.add_natural_bc(conds * (u - reference), boundary)
 
-        Constitutive models can inject extra SemiLagrangian kwargs via the
-        ``stress_history_ddt_kwargs`` property — used e.g. by
-        ``MaxwellExponentialFlowModel`` to set ``with_forcing_history=True``.
+    def add_basal_traction(self, conds, boundary):
+        r"""Apply a traction :math:`\mathbf{t}` (``conds``, force per unit area,
+        exerted on the model) on ``boundary``; the thick form of
+        ``ThinSheet.add_basal_traction``."""
+        dim = self.mesh.dim
+        if isinstance(conds, uw.discretisation.MeshVariable):
+            row = sympy.Matrix(conds.sym).reshape(1, dim)
+        else:
+            row = _nondimensional_row(conds, dim)
+        self.add_natural_bc(-row, boundary)
+
+    # ----- DEVSS: stabilising a discontinuous elastic stress -----
+
+    @property
+    def devss_viscosity(self):
+        r"""Artificial viscosity :math:`\eta_a` of the DEVSS split, or ``None``.
+
+        With a transported elastic stress the momentum flux is
+        :math:`2\eta_{\mathrm{eff}}\dot\varepsilon(\mathbf u) + c\,\sigma^*`, and as the
+        Weissenberg number rises the elastic term dominates: the velocity is
+        driven by the divergence of a field that is coarser than
+        :math:`\dot\varepsilon(\mathbf u)`, discontinuous across elements, and not
+        derived from the velocity. The discrete operator loses its viscous
+        character and the stress's inter-element jumps force the velocity at
+        mesh scale with nothing to damp them -- measured on the viscoelastic
+        cylinder with an integration-point stress history, 14% of the stress
+        by rms, every step.
+
+        DEVSS (Guenette & Fortin 1995) adds and subtracts a viscous term,
+
+        .. math::
+            \mathbf F_1 \mathrel{+}= 2\eta_a\,(\dot\varepsilon(\mathbf u) - \mathbf D),
+
+        with :math:`\mathbf D` the projection of the strain rate onto the
+        stress history's space, lagged one step. At convergence the two cancel
+        to projection error, so nothing physical is added; but the first term
+        is implicit in the velocity and the second is data, so a mesh-scale
+        velocity response -- which the projection does not carry -- sees the
+        full viscosity :math:`\eta_a` while smooth modes see none. It acts on
+        the RESPONSE to the discontinuous stress, not on the stress, so the
+        history keeps everything it carries. A natural value for our
+        discretised Maxwell element is the viscosity the time discretisation
+        removed, :math:`\eta - \eta_{\mathrm{eff}}`.
         """
-        if self.Unknowns.DFDt is not None:
-            return  # already created
+        return self._devss_viscosity
 
-        self._order = order
-        # Constitutive model may request extra SemiLagrangian kwargs (e.g.
-        # with_forcing_history for ETD-2 integration).
-        cm = getattr(self, "constitutive_model", None)
-        ddt_kwargs = {}
+    @devss_viscosity.setter
+    def devss_viscosity(self, value):
+        self._devss_viscosity = value
+        # The flux expression changes: the compiled functions must be rewired.
+        self._needs_function_rewire = True
+        cm = getattr(self, "_constitutive_model", None)
         if cm is not None:
-            ddt_kwargs = dict(getattr(cm, "stress_history_ddt_kwargs", {}))
+            cm._solver_is_setup = False
 
-        self.Unknowns.DFDt = uw.systems.ddt.SemiLagrangian(
-            self.mesh,
-            sympy.Matrix.zeros(self.mesh.dim, self.mesh.dim),
-            self.u.sym,
-            vtype=uw.VarType.SYM_TENSOR,
-            degree=self.u.degree - 1,
-            continuous=True,
-            varsymbol=rf"{{F[ {self.u.symbol} ] }}",
-            verbose=self.verbose,
-            bcs=None,
-            order=order,
-            smoothing=0.0001,
-            **ddt_kwargs,
-        )
-        # Stress flux = 2·viscosity·E_eff references psi_star[0] in E_eff's
-        # history term — without snapshot substitution the projection of
-        # flux→psi_star[0] becomes implicit in psi_star[0] and Min-mode at
-        # yield admits the wrong fixed point under timestep change.
-        self.Unknowns.DFDt.enable_source_snapshot()
+    def _devss_space(self):
+        """Build the projected strain rate and its projection on first use, in
+        the stress history's space (degree u-1, continuous)."""
+        if self._devss_D is not None:
+            return
+        dim = self.mesh.dim
+        columns = [(i, j) for i in range(dim) for j in range(i, dim)]
+        self._devss_columns = columns
+        self._devss_D = uw.discretisation.MeshVariable(
+            f"devss_D_{self.instance_number}", self.mesh, (dim, dim),
+            vtype=uw.VarType.SYM_TENSOR, degree=self.u.degree - 1, continuous=True,
+            varsymbol=rf"{{\mathbf{{D}}_{{{self.instance_number}}}}}")
+        self._devss_flat = uw.discretisation.MeshVariable(
+            f"devss_flat_{self.instance_number}", self.mesh, (1, len(columns)),
+            vtype=uw.VarType.MATRIX, degree=self.u.degree - 1, continuous=True)
+        self._devss_projection = SNES_MultiComponent_Projection(
+            self.mesh, u_Field=self._devss_flat, n_components=len(columns),
+            verbose=self.verbose)
+        self._devss_projection.smoothing = 0.0
+
+    def _devss_flux(self):
+        """The DEVSS term of the momentum flux, or a zero matrix when off."""
+        dim = self.mesh.dim
+        if self._devss_viscosity is None:
+            return sympy.zeros(dim, dim)
+        self._devss_space()
+        return 2 * self._devss_viscosity * (
+            sympy.Matrix(self.strainrate) - sympy.Matrix(self._devss_D.sym))
+
+    def _devss_refresh(self, verbose=False):
+        """Lag the projected strain rate: D <- projection of strain(u) now."""
+        if self._devss_viscosity is None:
+            return
+        self._devss_space()
+        E = sympy.Matrix(self.strainrate)
+        self._devss_projection.uw_function = sympy.Matrix(
+            [[E[i, j] for (i, j) in self._devss_columns]])
+        self._devss_projection.solve(verbose=verbose)
+        for k, (i, j) in enumerate(self._devss_columns):
+            values = self._devss_flat.array[:, 0, k]
+            self._devss_D.array[:, i, j] = values
+            if i != j:
+                self._devss_D.array[:, j, i] = values
 
     @timing.routine_timer_decorator
     @memprobe.instrument("Stokes.solve")
@@ -1567,7 +2126,8 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         order=None,
         picard: int = 0,
         divergence_retries: int = 0,
-        homotopy: bool = False,
+        _skip_stress_history: bool = False,
+        homotopy=False,
         homotopy_options: dict = None,
     ):
         """Solve the Stokes system, with optional viscoelastic stress history.
@@ -1590,8 +2150,12 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         timestep : float, optional
             Advection timestep. Required when stress history is active.
         time : float or Quantity, optional
-            Physical evaluation time for expressions using ``mesh.t``. This is
-            distinct from the viscoelastic integration ``timestep``.
+            Physical time for this solve, set as PETSc's time on the solver's
+            DM. This is distinct from the viscoelastic integration
+            ``timestep``. Expressions written with ``mesh.t`` do not follow
+            it: ``mesh.t`` carries the model clock
+            (``uw.get_default_model().tracker.time``), in source terms and
+            in essential conditions alike (#410). Set the clock.
         _force_setup : bool
             Force rebuild of pointwise functions.
         verbose : bool
@@ -1613,19 +2177,26 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
             kinks) to step off a bad Newton iterate. ``0`` preserves legacy
             behaviour (divergence is terminal). Typical useful value is 1.
             Only applies in the VE/VEP branch (``DFDt is not None``).
-        homotopy : bool, default=False
-            Solve a yielding model by marching the **yield homotopy** — the model's
-            δ-parameterised yield law is sharpened toward the exact ``Min`` over a
-            sequence of warm-started solves — instead of attempting the sharp surface
-            in one go. Requires ``constitutive_model.supports_yield_homotopy``.
-            Returns the march summary instead of ``None``.
+        homotopy : bool or "rate_strengthening", default=False
+            Solve a yielding model as a sequence of warm-started solves instead of
+            one. ``True`` marches the **yield homotopy** — the model's
+            δ-parameterised yield law is sharpened toward the exact ``Min`` —
+            and requires ``constitutive_model.supports_yield_homotopy``.
+            ``"rate_strengthening"`` ladders the model's declared
+            ``Parameters.plastic_rate_strengthening`` from the viscous limit down
+            to the problem as stated (``m = 1``). Any other value raises. Returns
+            the march summary instead of ``None``.
         homotopy_options : dict, optional
             March settings for
             :func:`~underworld3.systems.yield_continuation.yield_continuation`
             (``delta0``, ``down``, ``dmin``, ``entry_maxit``, ``step_maxit``,
-            ``retries``). All defaulted.
+            ``retries``) or
+            :func:`~underworld3.systems.yield_continuation.rate_strengthening_continuation`.
+            All defaulted.
         """
 
+        from underworld3.cython.generic_solvers import _check_homotopy_value
+        _check_homotopy_value(homotopy)
         if homotopy:
             # Each δ-step re-enters this method with homotopy=False, so per-solve
             # arguments are forwarded to EVERY step of the march rather than dropped.
@@ -1650,6 +2221,12 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
                     "picard. Use homotopy_options={'entry_maxit': ...} to size the "
                     "first solve."
                 )
+            if homotopy == "rate_strengthening":
+                from underworld3.systems.yield_continuation import rate_strengthening_continuation
+                options = dict(homotopy_options or {})
+                options.setdefault("verbose", verbose)
+                options.setdefault("solve_kwargs", inner)
+                return rate_strengthening_continuation(self, **options)
             return self._solve_yield_homotopy(
                 homotopy_options, verbose=verbose, solve_kwargs=inner
             )
@@ -1660,7 +2237,9 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         # bet is confirmed after setup, on either path.
         self._apply_automatic_penalty()
 
-        has_stress_history = self.Unknowns.DFDt is not None
+        # A solver that takes several passes over the momentum equation drives
+        # the stress history itself, once per step, and asks to be left alone.
+        has_stress_history = self.Unknowns.DFDt is not None and not _skip_stress_history
 
         if has_stress_history:
             if timestep is None:
@@ -1669,46 +2248,16 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
                     "Call stokes.solve(timestep=dt)"
                 )
 
-            # dt_elastic must always equal the solve timestep. The constitutive
-            # model's VE formulas (eta_eff, stress history terms) all reference
-            # Parameters.dt_elastic. If it differs from the actual timestep,
-            # the stress computation is inconsistent with the time integration.
-            self.constitutive_model.Parameters.dt_elastic = timestep
+            self._stress_history_prepare(timestep, _force_setup=_force_setup)
 
             if order is None or order > self._order:
                 order = self._order
 
-            if _force_setup:
-                self._needs_function_rewire = True
+            # Through _build, which destroys the old SNES before it makes a new one;
+            # the setup run here before left it alive, a whole SNES per rebuild (#1026).
+            self._build(verbose)
 
-            # Re-setup when effective_order changes (DDt history ramp-up)
-            _current_eff_order = self.constitutive_model.effective_order
-            if _current_eff_order != self._prev_effective_order:
-                self._needs_function_rewire = True
-                self.constitutive_model._solver_is_setup = False
-            self._prev_effective_order = _current_eff_order
-
-            if not self.constitutive_model._solver_is_setup:
-                self._needs_function_rewire = True
-                self.DFDt.psi_fn = self.constitutive_model.flux.T
-
-            if not self.is_setup:
-                self._setup_pointwise_functions(verbose)
-                self._setup_discretisation(verbose)
-                self._setup_solver(verbose)
-                self._check_velocity_preconditioner()
-
-            # 1. ADVECT stress history along characteristics
-            if uw.mpi.rank == 0 and verbose:
-                print(f"Stokes solver - advect stress history", flush=True)
-
-            self.DFDt.update_pre_solve(timestep, verbose=verbose, evalf=evalf,
-                                       store_result=False)
-            # Uniform pre-solve coefficient hook: VEP delegates to
-            # _update_bdf_coefficients(); MaxwellExponentialFlowModel updates
-            # α, φ on the DDt via _update_exp_coefficients(). No isinstance
-            # checks at the solver layer.
-            self.constitutive_model._update_history_coefficients()
+            self._stress_history_advance(timestep, verbose=verbose, evalf=evalf)
 
             # 2. SOLVE
             if uw.mpi.rank == 0 and verbose:
@@ -1727,53 +2276,10 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
             if uw.mpi.rank == 0 and verbose:
                 print(f"Stokes solver - store stress and shift history", flush=True)
 
-            # A particle-carried history (Lagrangian_Swarm) evaluates the new
-            # stress at its particles and shifts its own chain in
-            # update_post_solve; the projection and shift below are the
-            # nodal semi-Lagrangian history's.
-            if isinstance(self.DFDt, SemiLagrangian_DDt):
-                _advected_sigma_star = np.copy(self.DFDt.psi_star[0].array[...])
-
-                if getattr(self.DFDt, '_psi_star_use_multicomponent', False):
-                    # Multi-component projection of flux → psi_star[0].
-                    #
-                    # The DFDt's source-snapshot machinery (enabled once in
-                    # _create_stress_history_ddt) intercepts psi_fn assignment
-                    # to substitute psi_star[0] symbols with a frozen
-                    # psi_snapshot variable, refreshed each step in
-                    # update_pre_solve. So the projection's compiled source
-                    # reads from psi_snapshot (not psi_star[0] itself) and is a
-                    # true one-shot Galerkin projection — no implicit
-                    # fixed-point iteration.
-                    self.DFDt._psi_star_projection_solver.smoothing = 0.0
-                    self.DFDt._psi_star_projection_solver.solve(verbose=verbose)
-                    # Fan flat result back to psi_star[0] tensor variable
-                    for k, (i, j) in enumerate(self.DFDt._psi_star_indep_indices):
-                        vals = self.DFDt._psi_star_flat_var.array[:, 0, k]
-                        self.DFDt.psi_star[0].array[:, i, j] = vals
-                        if i != j:
-                            self.DFDt.psi_star[0].array[:, j, i] = vals
-                else:
-                    self.DFDt._psi_star_projection_solver.uw_function = self.constitutive_model.flux
-                    self.DFDt._psi_star_projection_solver.smoothing = 0.0
-                    self.DFDt._psi_star_projection_solver.solve(verbose=verbose)
-
-                for i in range(self.DFDt.order - 1, 0, -1):
-                    if i == 1:
-                        self.DFDt.psi_star[i].array[...] = _advected_sigma_star
-                    else:
-                        self.DFDt.psi_star[i].array[...] = self.DFDt.psi_star[i - 1].array[...]
-
-            self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=evalf)
-
-            # Uniform post-solve hook for any extra integrator-state storage.
-            # VEP: no-op. ETD-2 / MaxwellExponentialFlowModel: refresh
-            # forcing_star with current ε̇^{n+1} so the next step's history
-            # term has access to ε̇ⁿ.
-            self.constitutive_model._update_history_post_solve()
-
-            self.is_setup = True
-            self.constitutive_model._solver_is_setup = True
+            self._stress_history_post_solve(timestep, verbose=verbose, evalf=evalf)
+            # After the solve, as on the plain path: before it the split is not set
+            # up and has no velocity block to inspect (#827).
+            self._check_velocity_preconditioner()
 
         else:
             # Plain Stokes — no stress history
@@ -1785,20 +2291,53 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
                 time=time,
                 divergence_retries=divergence_retries,
             )
+            # DEVSS adds 2 eta_a (E - D) and relies on D tracking E for the pair to
+            # cancel, leaving only the unrepresentable part of the strain rate. The
+            # catch-up lived ONLY in the stress-history post-solve, so a plain Stokes
+            # solve never refreshed D: the term stayed a bare 2 eta_a E and the run
+            # silently used eta + eta_a, forever (#754).
+            #
+            # Refreshing after the solve is not enough on its own: D starts at zero, so
+            # the FIRST solve is still wrong and only a second call would be right. A
+            # steady problem is solved once. So lag-iterate here — refresh D from the
+            # velocity just found and solve again — until the pair has settled. On a
+            # time-stepping viscoelastic run the same catch-up happens across steps and
+            # this loop exits after its check solve.
+            # A composed solver (Navier-Stokes) makes several passes through here
+            # per step and refreshes D itself in its post-solve; the lag loop
+            # here is for the single-pass solve.
+            if self._devss_viscosity is not None and not _skip_stress_history:
+                for _ in range(self._DEVSS_MAX_LAG_ITERATIONS):
+                    before = np.array(self._devss_D.array, copy=True)
+                    self._devss_refresh(verbose=verbose)
+                    # the exit test is collective: every rank must take the same
+                    # number of solves, and a rank may hold no dofs at all
+                    D = np.asarray(self._devss_D.array)
+                    moved = float(np.abs(D - before).max()) if D.size else 0.0
+                    scale = float(np.abs(D).max()) if D.size else 0.0
+                    moved = uw.mpi.comm.allreduce(moved, op=uw.MPI.MAX)
+                    scale = max(uw.mpi.comm.allreduce(scale, op=uw.MPI.MAX), 1.0e-30)
+                    super().solve(
+                        zero_init_guess=False,
+                        _force_setup=False,
+                        verbose=verbose,
+                        picard=picard,
+                        time=time,
+                        divergence_retries=divergence_retries,
+                    )
+                    if moved <= self._DEVSS_LAG_TOLERANCE * scale:
+                        break
             # Confirm the preconditioner the automatic penalty was chosen for.
             self._check_velocity_preconditioner()
 
-    @property
-    def tau(self):
-        r"""Deviatoric stress from the most recent solve.
-
-        When stress history is active (VEP), returns ``psi_star[0]`` which
-        contains the actual projected stress. Otherwise falls through to the
-        base class lazy projection.
-        """
-        if self.Unknowns.DFDt is not None:
-            return self.DFDt.psi_star[0]
-        return super().tau
+    # What this Stokes solver was given, by the name it was given under. The
+    # residual shows the assembled product; this shows the name to change, so
+    # a buoyancy written as ``-rho0 * alpha * g * T * rhat`` appears under
+    # ``bodyforce`` rather than only as the coefficient it collapsed to.
+    _solver_terms = (
+        ("bodyforce", "body force per unit volume; F0 is its negative"),
+        ("penalty", "augmented-Lagrangian grad-div penalty (0 = off)"),
+    )
 
     # =========================================================================
     # PETSc Residual Templates
@@ -1818,7 +2357,7 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
 
     F1 = Template(
         r"\mathbf{F}_1\left( \mathbf{u} \right)",
-        lambda self: self.stress,
+        lambda self: self._flux_closure(self.stress_deviator),
         r"""Velocity equation flux/stress term (pointwise).
 
         The $\mathbf{F}_1$ tensor represents the stress response of the fluid,
@@ -1999,11 +2538,23 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         stress_deviator : Deviatoric (traceless) part, penalty-free.
         penalty : The augmentation, and its effect on the recovered pressure.
         """
+        return self._stress_from_deviator(self.stress_deviator)
+
+    def _stress_from_deviator(self, tau):
+        """The total stress built on a deviatoric stress ``tau``: less the
+        mechanical pressure, which carries the grad-div penalty."""
         mechanical_pressure = (
             self.p.sym[0]
             - self.penalty * self.constitutive_model.K * self.div_u
         )
-        return self.stress_deviator - sympy.eye(self.mesh.dim) * mechanical_pressure
+        return sympy.Matrix(tau) - sympy.eye(self.mesh.dim) * mechanical_pressure
+
+    def _flux_closure(self, tau):
+        """The momentum flux built on a deviatoric stress: the total stress
+        plus the DEVSS term. ``F1`` is this applied to the constitutive model's
+        flux; the Newton tangent applies it to the model's tangent flux
+        (``flux_jacobian``), so those terms stay in the tangent."""
+        return self._stress_from_deviator(tau) + self._devss_flux()
 
     @property
     def stress_1d(self):
@@ -2318,6 +2869,30 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         # Assigned through the expression, so the latch is untouched and the
         # value stays automatic.
 
+    def _record_pc_fallback(self, site, *, requested, installed, reason, detail=""):
+        """Record one preconditioner fallback / degrade / guard-skip decision.
+
+        This mirrors the generic SNES fallback recorder for Python-side Stokes
+        preconditioner checks. The record is written explicitly rather than
+        inferred from PETSc options or timings.
+        """
+        if not hasattr(self, "_pc_fallbacks"):
+            self._pc_fallbacks = {}
+
+        self._pc_fallbacks[site] = dict(
+            requested=requested,
+            installed=installed,
+            reason=reason,
+            detail=detail,
+        )
+
+    @property
+    def pc_fallbacks(self):
+        """Preconditioner fallback records for the current solver state."""
+        if not hasattr(self, "_pc_fallbacks"):
+            self._pc_fallbacks = {}
+        return self._pc_fallbacks
+
     def _check_velocity_preconditioner(self):
         """After setup: did the velocity block fall back off the multigrid?
 
@@ -2338,24 +2913,32 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         if getattr(self, "_pc_user_override", False):
             return                            # the user owns this block's pc_type
         # The rotated free-slip path builds its OWN fieldsplit KSP and leaves
-        # this one un-set-up, so asking it for sub-KSPs raises -- and PETSc
-        # prints a full error banner before the exception can be caught, which
-        # makes a healthy solve look broken. Skip it by the path rather than by
-        # catching. (Suppressing with pushErrorHandler was tried: it is global
-        # state and broke 23 unrelated tests.)
-        if getattr(self, "_rotated_freeslip_bcs", None):
+        # this one un-set-up: there is nothing here to inspect. A fault contact
+        # (split-node pairs) takes the same rotated loop with no free-slip wall
+        # registered, so it is skipped by its own marker.
+        if (getattr(self, "_rotated_freeslip_bcs", None)
+                or getattr(self, "_fault_contact_faults", None)):
             return
-        pc = self.snes.getKSP().getPC()
-        if pc.getType() != "fieldsplit":
-            return
-        try:
-            installed = pc.getFieldSplitSubKSP()[0].getPC().getType()
-        except Exception:
-            return                            # not set up: nothing to inspect
+        # A split that is not set up has no blocks -- after a rebuild, or a warm
+        # solve that converged before any linear solve -- and asking for them
+        # prints a PETSc banner even when caught (#827); the helper asks quietly.
+        blocks = _fieldsplit_sub_ksps(self.snes.getKSP().getPC())
+        if not blocks:
+            return                            # not a split, or not set up
+        installed = blocks[0].getPC().getType()
         if installed == "mg":
             return
 
         import warnings
+        # A mesh can have a hierarchy and still end on GAMG: the custom-P build
+        # failed, which pc_fallbacks records; "no hierarchy" is then wrong (#821).
+        has_hierarchy = (len(getattr(self.mesh, "dm_hierarchy", []) or []) > 1
+                         or getattr(self.mesh, "_custom_mg_coarse_meshes", None) is not None)
+        why = ("the custom-P multigrid could not be built on the mesh hierarchy "
+               "(solver.pc_fallbacks says why)" if has_hierarchy else
+               "no mesh hierarchy was available")
+        remedy = ("" if has_hierarchy else
+                  " Build the base mesh with refinement>=1 to get a hierarchy.")
         penalty = _penalty_value(self._penalty)
         cost = (f" The default penalty {penalty:g} is also active, and grad-div "
                 f"augmentation is exactly what drives '{installed}' into its "
@@ -2366,19 +2949,21 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
             requested="custom-P geometric MG (no explicit choice was made)",
             installed=installed,
             reason="unavailable",
-            detail=f"the velocity block is running '{installed}' because no "
-                   f"mesh hierarchy was available. Build the base mesh with "
-                   f"refinement>=1, or adapt onto a child, to get FMG."
-                   + cost)
-        warnings.warn(
-            f"Stokes: the velocity block fell back to '{installed}' — no mesh "
-            f"hierarchy was available, so the custom-P multigrid could not be "
-            f"built. FMG is 4x faster on this class of problem and does ~45x "
-            f"less velocity work (#625); '{installed}' degrades under "
-            f"refinement until it hits its iteration cap, which corrupts the "
-            f"Schur operator and stalls the pressure solve. Build the base mesh "
-            f"with refinement>=1 to get a hierarchy." + cost,
-            RuntimeWarning, stacklevel=3)
+            detail=f"the velocity block is running '{installed}' because {why}."
+                   + (" Build the base mesh with refinement>=1, or adapt onto a "
+                      "child, to get FMG." if not has_hierarchy else "") + cost)
+        # attributed to the user's line: a fixed stacklevel landed on memprobe's
+        # wrapper, and the filter then showed it once per process; rank 0 only,
+        # as the solve's other warnings
+        with uw.selective_ranks(0) as selected:
+            if selected:
+                _warn_from_caller(
+                    f"Stokes: the velocity block fell back to '{installed}': {why}. "
+                    f"FMG is 4x faster on this class of problem and does ~45x "
+                    f"less velocity work (#625); '{installed}' degrades under "
+                    f"refinement until it hits its iteration cap, which corrupts the "
+                    f"Schur operator and stalls the pressure solve." + remedy + cost,
+                    RuntimeWarning)
 
     # @property
     # def continuity_rhs(self):
@@ -2422,7 +3007,7 @@ class SNES_Stokes(_ConstitutiveModelStateMixin, SNES_Stokes_SaddlePt):
         vel_magnitudes = np.linalg.norm(vel, axis=1)
 
         # Get per-element radii (characteristic element size)
-        element_radii = self.mesh._radii
+        element_radii = self.mesh._cell_radii
 
         # Compute per-element advective timestep: dt_i = h_i / |v_i|
         # Avoid division by zero for elements with zero velocity
@@ -3301,6 +3886,11 @@ class SNES_Projection(_SmoothingLengthMixin, SNES_Scalar):
         Enable verbose output.
     """
 
+    _solver_terms = (
+        ("uw_function", "the function being projected onto the mesh variable"),
+        ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
+    )
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -3584,6 +4174,11 @@ class SNES_Vector_Projection(_SmoothingLengthMixin, SNES_Vector):
     SNES_Tensor_Projection : Tensor field projection.
     """
 
+    _solver_terms = (
+        ("uw_function", "the function being projected onto the mesh variable"),
+        ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
+    )
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -3746,8 +4341,13 @@ class SNES_Tensor_Projection(SNES_Projection):
         Target tensor mesh variable for the projection.
     scalar_Field : MeshVariable, optional
         Scalar work variable used internally.
-    degree : int, default=2
-        Polynomial degree for the finite element space.
+    degree : int, optional
+        Polynomial degree of the scalar work variable. By default the degree
+        of ``tensor_Field``, whose components are copied in and out of it
+        node for node; a work variable whose nodes are not the tensor's (for
+        a discontinuous tensor, or a ``scalar_Field`` of another degree) is
+        refused. At degree 0 the gradient of a component is zero, so
+        smoothing has no effect.
     verbose : bool, default=False
         Enable verbose output.
 
@@ -3770,10 +4370,12 @@ class SNES_Tensor_Projection(SNES_Projection):
         mesh: uw.discretisation.Mesh,
         tensor_Field: uw.discretisation.MeshVariable = None,
         scalar_Field: uw.discretisation.MeshVariable = None,
-        degree=2,
+        degree=None,
         verbose=False,
     ):
         self.t_field = tensor_Field
+        if degree is None:
+            degree = tensor_Field.degree if tensor_Field is not None else 2
 
         super().__init__(
             mesh=mesh,
@@ -3781,6 +4383,19 @@ class SNES_Tensor_Projection(SNES_Projection):
             degree=degree,
             verbose=verbose,
         )
+
+        # Each component is copied between the tensor and the work variable
+        # node for node, so the two must have the same nodes.
+        if tensor_Field is not None and (
+                self.u.degree != tensor_Field.degree
+                or bool(self.u.continuous) != bool(tensor_Field.continuous)):
+            raise ValueError(
+                f"Tensor_Projection: the work variable '{self.u.clean_name}' (degree "
+                f"{self.u.degree}, continuous={self.u.continuous}) does not have the nodes "
+                f"of the tensor '{tensor_Field.clean_name}' (degree {tensor_Field.degree}, "
+                f"continuous={tensor_Field.continuous}). Pass a scalar_Field with the "
+                f"tensor's degree and continuity."
+            )
 
         return
 
@@ -3914,6 +4529,11 @@ class SNES_MultiComponent_Projection(_SmoothingLengthMixin, SNES_MultiComponent)
     SNES_Projection : Scalar projection (Nc=1) — full mathematical detail.
     SNES_Tensor_Projection : Legacy per-component cycling projector.
     """
+
+    _solver_terms = (
+        ("uw_function", "the function being projected onto the mesh variable"),
+        ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
+    )
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4088,11 +4708,13 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
           non-nodal upstream points in cells with sharp gradients
           (e.g. thin boundary layers in deformed cells); legacy
           behaviour.
-        - ``"clamp"``: clip the FE trace-back result to
-          ``[nbr_min, nbr_max]`` of the ``k = dim + 1`` nearest
-          ``psi_star`` DOFs. Bit-identical to pure FE in smooth
-          regions; bounds overshoots where the FE interpolant would
-          otherwise leave the local data range.
+        - ``"clamp"``: clip the FE trace-back result to the range of
+          the ``psi_star`` DOFs on the closure of the cell containing
+          the departure point (#682; ``UW_MONOTONE_CLAMP_BOUND=nearest``
+          restores the earlier ``dim + 1`` nearest DOFs, to reproduce old
+          results only). Bit-identical to pure FE in smooth regions;
+          bounds overshoots where the FE interpolant would otherwise
+          leave the local data range.
         - ``"pick"``: keep the FE result where in-bounds; for
           out-of-bounds DOFs only, re-evaluate via Shepard's-method
           RBF. More conservative than clamp at the catastrophe edge.
@@ -4156,15 +4778,11 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     SNES_Navier_Stokes : Full momentum advection-diffusion.
     """
 
-    def _object_viewer(self):
-        from IPython.display import Latex, Markdown, display
+    _solver_terms = (
+        ("f", "volumetric source term"),
+        ("V_fn", "advecting velocity"),
+    )
 
-        super()._object_viewer()
-
-        ## feedback on this instance
-        display(Latex(r"$\quad\mathrm{u} = $ " + self.u.sym._repr_latex_()))
-        display(Latex(r"$\quad\mathbf{v} = $ " + self._V_fn._repr_latex_()))
-        display(Latex(r"$\quad\Delta t = $ " + self.delta_t._repr_latex_()))
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4423,21 +5041,11 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     @delta_t.setter
     def delta_t(self, value):
         """Set the timestep (handles unit conversion if provided)."""
-        # Skip the (expensive) function rewire when the timestep is unchanged.
-        # The comparison must tolerate UWexpressions / UWQuantities, hence the
-        # float() coercion via .data.
-        try:
-            old_dt = float(self._delta_t.data)
-            new_dt = float(value.data) if hasattr(value, 'data') else float(value)
-            if np.isclose(old_dt, new_dt, rtol=1e-12, atol=1e-15):
-                return
-        except (TypeError, ValueError):
-            # Non-numeric (e.g. symbolic) timestep: no stable comparison is
-            # possible — fall through and assign.
-            pass
-
-        self._needs_function_rewire = True
-        self._delta_t.sym = _nondimensionalise_timestep(value)
+        dt = _nondimensionalise_timestep(value)
+        if not (_timestep_is_a_constant(dt)
+                and _timestep_is_a_constant(self._delta_t.sym)):
+            self._needs_function_rewire = True
+        self._delta_t.sym = dt
 
     @timing.routine_timer_decorator
     def estimate_dt(self, direction_aware: bool = False, percentile: float = 0.0):
@@ -4459,7 +5067,7 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
             centroid) · v̂` over the cell vertices. This is the
             distance material actually traverses through the cell
             per unit ``|v|``, and is **always ≥ the isotropic
-            mesh._radii estimate**, by 1.5–3× for equant cells
+            mesh._cell_radii estimate**, by 1.5–3× for equant cells
             (geometric factor) and up to ~10× for cells that the
             mover has stretched along the flow direction. On
             adapted meshes the gain is substantial; on uniform
@@ -4530,12 +5138,11 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
 
         if not self.constitutive_model._solver_is_setup:
             self._needs_function_rewire = True
-            self.DFDt.psi_fn = self.constitutive_model.flux.T
+            self.DFDt.psi_fn = _history_psi_fn(self.constitutive_model)
 
-        if not self.is_setup:
-            self._setup_pointwise_functions(verbose)
-            self._setup_discretisation(verbose)
-            self._setup_solver(verbose)
+        # Through _build, which destroys the old SNES before it makes a new one;
+        # the setup run here before left it alive, a whole SNES per rebuild (#1026).
+        self._build(verbose)
 
         # Update History / Flux History terms
         # SemiLagrange and Lagrange may have different sequencing.
@@ -4563,6 +5170,154 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
         return
 
 
+class SNES_AdvectionDiffusion_Swarm(SNES_AdvectionDiffusion):
+    r"""Advection-diffusion with the value history carried on a swarm.
+
+    The particle counterpart of :class:`SNES_AdvectionDiffusion` (semi-Lagrangian,
+    ``AdvDiffusionSLCN``) and :class:`SNES_AdvectionDiffusion_Composed`
+    (streamline-upwind, ``AdvDiffusion``). The advected quantity's history rides
+    on a swarm of material points through a :class:`~underworld3.systems.ddt.Lagrangian_Swarm`
+    manager: after each solve the scalar is read at the particles and, on the next
+    advection, carried with them.
+
+    The swarm is **supplied by the caller and advected by its owner** — it is the
+    material swarm of a coupled model, not a private one created here (creating a
+    private swarm would defeat the purpose of a particle solver, which is to share
+    the one swarm every field rides on). This solver does not advect the swarm: in
+    a coupled model the flow solver advects it once a step; in a standalone run,
+    advect it yourself before each ``solve()``.
+
+    ``particle_update`` and ``step_averaging`` set how the mesh solution returns to
+    the particles. The default, PIC with ``step_averaging=1``, gives every particle
+    the full mesh solution each step, so the diffusion the mesh applied is captured
+    (a half-blend keeps the particle's old, sharper value and under-diffuses). Use
+    ``particle_update="flip"`` with ``residual_retention`` near
+    ``exp(-kappa dt pi^2 / h^2)`` to keep the sub-cell sharpness of a
+    weakly-diffusing field while still diffusing it correctly.
+
+    Geometry note: where the flow crosses the domain boundary, particles
+    advecting out are clamped against the wall and pile up in a thin layer, and a
+    high-degree per-cell projection of that layer overshoots (see ``proxy_degree``).
+    With the default degree-1 projection the solver holds a rotating square (which
+    the flow crosses on all four sides) as well as a disc, though a domain the flow
+    keeps well filled — a disc or annulus under rotation — is still the accurate
+    choice: there the rotating diffusing Gaussian matches the SLCN and SUPG solvers
+    over a full revolution.
+
+    Parameters
+    ----------
+    mesh, u_Field, V_fn, order, theta, restore_points_func, verbose
+        As for :class:`SNES_AdvectionDiffusion`.
+    swarm : underworld3.swarm.Swarm
+        The material swarm the history rides on. Required. Pass it EMPTY: the
+        solver declares its history variable on it, and swarm variables must be
+        declared before ``swarm.populate()``. Construct the solver, then populate
+        the swarm, then advect it each step (the flow solver does this in a
+        coupled model). The solver does NOT advect the swarm and does NOT diffuse
+        anything until a :class:`~underworld3.constitutive_models.DiffusionModel`
+        is assigned to ``constitutive_model`` (as for :class:`SNES_AdvectionDiffusion`).
+    particle_update : {"pic", "flip"}, default "pic"
+        How the mesh solution updates the particles after a solve.
+    step_averaging : int, default 1
+        PIC blend length; 1 takes the whole mesh solution each step.
+    residual_retention : float, default 1.0
+        FLIP residual scale (1 = full FLIP, 0 = PIC).
+    proxy_location : {"cells", "nodes", "integration_points"}, default "cells"
+        Where the swarm history's proxy mesh variable lives.
+    proxy_degree : int, default 1
+        Polynomial degree of the per-cell fit that projects the particle history
+        onto the mesh. Kept LOW on purpose: a high-degree per-cell least-squares
+        fit needs its particles to span the cell in every direction, and where
+        the flow clamps particles into a thin layer against a wall (an outflow
+        boundary) they lie on a line, so a degree-2 fit is only mildly
+        ill-conditioned — under the projector's guard — and overshoots the nodal
+        value, which then feeds the solve and diverges. Degree 1 needs three
+        spanning points, is well conditioned on the clamped layer, and holds a
+        rotating square (where the flow crosses the boundary) that degree 2 blows
+        up. Raise it for extra accuracy only where the flow keeps every cell's
+        particles well spread (a disc under rotation).
+    """
+
+    @timing.routine_timer_decorator
+    def __init__(
+        self,
+        mesh: uw.discretisation.Mesh,
+        u_Field: uw.discretisation.MeshVariable,
+        V_fn,
+        swarm: uw.swarm.Swarm,
+        order: int = 1,
+        particle_update: str = "pic",
+        step_averaging: int = 1,
+        residual_retention: float = 1.0,
+        proxy_location: str = "cells",
+        proxy_degree: int = 1,
+        restore_points_func: Callable = None,
+        verbose=False,
+        theta: float = 0.5,
+    ):
+        if swarm is None:
+            raise ValueError(
+                "SNES_AdvectionDiffusion_Swarm needs a swarm to carry the history on; "
+                "pass the material swarm (this solver does not create a private one). "
+                "Use AdvDiffusionSLCN for the mesh-based semi-Lagrangian scheme.")
+        if int(step_averaging) < 1:
+            raise ValueError(f"step_averaging must be >= 1, not {step_averaging!r}")
+        if abs(float(theta) - 0.5) > 1e-12:
+            warnings.warn(
+                "theta only sets the diffusive-flux time integration here; the swarm "
+                "value history is fixed Crank-Nicolson (theta=0.5). The two will be "
+                "inconsistent for theta != 0.5.", stacklevel=2)
+        DuDt = Lagrangian_Swarm_DDt(
+            swarm=swarm,
+            psi_fn=u_Field.sym,
+            vtype=uw.VarType.SCALAR,
+            degree=proxy_degree,
+            continuous=u_Field.continuous,
+            varsymbol=u_Field.symbol,
+            verbose=verbose,
+            order=order,
+            step_averaging=step_averaging,
+            proxy_location=proxy_location,
+            proxy_sampling="reconstruct",
+            particle_update=particle_update,
+            residual_retention=residual_retention,
+        )
+        super().__init__(
+            mesh,
+            u_Field,
+            V_fn,
+            order=order,
+            restore_points_func=restore_points_func,
+            verbose=verbose,
+            DuDt=DuDt,
+            theta=theta,
+        )
+        self.swarm = swarm
+        self._last_swarm_key = None
+        self._warned_static_swarm = False
+
+    def _swarm_position_key(self):
+        c = np.asarray(self.swarm._particle_coordinates.data)
+        return (c.shape, float(c.sum()), float((c * c).sum()))
+
+    @timing.routine_timer_decorator
+    def solve(self, *args, **kwargs):
+        # The solver does not advect the swarm (its owner does). If the swarm has
+        # not moved since the last solve, the material history is not being
+        # transported: warn once rather than return a plausible, un-advected field.
+        key = self._swarm_position_key()
+        if (self._last_swarm_key is not None and key == self._last_swarm_key
+                and not self._warned_static_swarm):
+            warnings.warn(
+                "AdvDiffusionSwarm: the swarm has not moved since the last solve, so the "
+                "material history is not being transported. Advect the swarm before each "
+                "solve() (swarm.advection(V, dt) in a standalone run; the flow solver in a "
+                "coupled model). This warning is issued once.", stacklevel=2)
+            self._warned_static_swarm = True
+        self._last_swarm_key = key
+        return super().solve(*args, **kwargs)
+
+
 class SNES_Diffusion(SNES_Scalar):
     r"""
     Diffusion equation solver using mesh-based finite elements.
@@ -4588,6 +5343,8 @@ class SNES_Diffusion(SNES_Scalar):
         Time integration order.
     theta : float, default=0.0
         Time integration parameter (0=explicit, 0.5=Crank-Nicolson, 1=implicit).
+        With the default symbolic flux history it has no effect: the history
+        term is the current flux, so every step is backward Euler (#1029).
     evalf : bool, default=False
         Numerically evaluate symbolic expressions during setup.
     verbose : bool, default=False
@@ -4608,14 +5365,10 @@ class SNES_Diffusion(SNES_Scalar):
     SNES_Poisson : Steady-state diffusion (no time derivative).
     """
 
-    def _object_viewer(self):
-        from IPython.display import Latex, Markdown, display
+    _solver_terms = (
+        ("f", "volumetric source term"),
+    )
 
-        super()._object_viewer()
-
-        ## feedback on this instance
-        display(Latex(r"$\quad\mathrm{u} = $ " + self.u.sym._repr_latex_()))
-        display(Latex(r"$\quad\Delta t = $ " + self.delta_t._repr_latex_()))
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4762,21 +5515,11 @@ class SNES_Diffusion(SNES_Scalar):
     @delta_t.setter
     def delta_t(self, value):
         """Set the timestep (handles unit conversion if provided)."""
-        # Skip the (expensive) function rewire when the timestep is unchanged.
-        # The comparison must tolerate UWexpressions / UWQuantities, hence the
-        # float() coercion via .data.
-        try:
-            old_dt = float(self._delta_t.data)
-            new_dt = float(value.data) if hasattr(value, 'data') else float(value)
-            if np.isclose(old_dt, new_dt, rtol=1e-12, atol=1e-15):
-                return
-        except (TypeError, ValueError):
-            # Non-numeric (e.g. symbolic) timestep: no stable comparison is
-            # possible — fall through and assign.
-            pass
-
-        self._needs_function_rewire = True
-        self._delta_t.sym = _nondimensionalise_timestep(value)
+        dt = _nondimensionalise_timestep(value)
+        if not (_timestep_is_a_constant(dt)
+                and _timestep_is_a_constant(self._delta_t.sym)):
+            self._needs_function_rewire = True
+        self._delta_t.sym = dt
 
     @timing.routine_timer_decorator
     def estimate_dt(self):
@@ -4848,14 +5591,18 @@ class SNES_Diffusion(SNES_Scalar):
 
         if not self.constitutive_model._solver_is_setup:
             self._needs_function_rewire = True
-            self.DFDt.psi_fn = self.constitutive_model.flux.T
+            self.DFDt.psi_fn = _history_psi_fn(self.constitutive_model)
             # self._flux =  self.constitutive_model.flux.T
             # self._flux_star =  self._flux.copy()
 
-        if not self.is_setup:
-            self._setup_pointwise_functions(verbose)
-            self._setup_discretisation(verbose)
-            self._setup_solver(verbose)
+        # Symbolic slots are embedded in F1 at compilation, unlike nodal
+        # histories. Populate them before building, not in the later hook.
+        if isinstance(self.DFDt, Symbolic_DDt) and not self.DFDt._history_initialised:
+            self.DFDt.initialise_history()
+
+        # Through _build, which destroys the old SNES before it makes a new one;
+        # the setup run here before left it alive, a whole SNES per rebuild (#1026).
+        self._build(verbose)
 
         # Update History / Flux History terms
         # SemiLagrange and Lagrange may have different sequencing.
@@ -4943,16 +5690,12 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     SNES_AdvectionDiffusion : Scalar advection-diffusion.
     """
 
-    def _object_viewer(self):
-        from IPython.display import Latex, Markdown, display
+    _solver_terms = (
+        ("bodyforce", "body force per unit volume; F0 is its negative"),
+        ("rho", "density multiplying the inertial terms"),
+        ("penalty", "augmented-Lagrangian grad-div penalty (0 = off)"),
+    )
 
-        super()._object_viewer()
-
-        ## feedback on this instance
-        display(Latex(r"$\quad\mathrm{u} = $ " + self.u.sym._repr_latex_()))
-        display(Latex(r"$\quad\mathbf{p} = $ " + self.p.sym._repr_latex_()))
-        display(Latex(r"$\quad\Delta t = $ " + self.delta_t._repr_latex_()))
-        display(Latex(rf"$\quad\rho = $" + self.rho._repr_latex_()))
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4993,7 +5736,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         self._penalty = expression(R"{\uplambda}", 0, "Incompressibility Penalty")
 
         self.restore_points_to_domain_func = restore_points_func
-        self._bodyforce = sympy.Matrix([[0] * self.mesh.dim]).T
+        # a row, as the setter stores it and F0's time term is (#1034)
+        self._bodyforce = sympy.Matrix([[0] * self.mesh.dim])
         self._constitutive_model = None
 
         # self._E = self.mesh.vector.strain_tensor(self.u.sym)
@@ -5069,7 +5813,11 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
 
         if DFDt is not None:
             # We can flag to only do this if the constitutive model has been updated
-            DFDt.psi_fn = self._constitutive_model.flux.T
+            if getattr(self._constitutive_model, "_stress_history", "stress") != "stress":
+                raise NotImplementedError(
+                    "SNES_NavierStokes reads its history as a flux (Adams-Moulton), so it cannot "
+                    "decode a log-conformation history; use uw.systems.NavierStokes")
+            DFDt.psi_fn = getattr(self._constitutive_model, 'history_flux', self._constitutive_model.flux).T
 
             F1 = expression(
                 r"\mathbf{F}_1\left( \mathbf{u} \right)",
@@ -5127,9 +5875,12 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
 
     @delta_t.setter
     def delta_t(self, value):
-        """Set the timestep value."""
-        self._needs_function_rewire = True
-        self._delta_t.sym = value
+        """Set the timestep (handles unit conversion if provided)."""
+        dt = _nondimensionalise_timestep(value)
+        if not (_timestep_is_a_constant(dt)
+                and _timestep_is_a_constant(self._delta_t.sym)):
+            self._needs_function_rewire = True
+        self._delta_t.sym = dt
 
     @property
     def rho(self):
@@ -5183,6 +5934,26 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         """Set the time derivative operator for velocity."""
         self.Unknowns.DuDt = DuDt_value
         self._solver_is_setup = False
+
+    @property
+    def stress_transport(self) -> str:
+        """``"semi_lagrangian"``, the only stress history this solver carries.
+
+        Its flux history is the nodal semi-Lagrangian one, built with the
+        solver. The other flavours (``"integration_point"``, ``"forward"``,
+        ``"lagrangian"``, ``"eulerian"``, ``"none"``) are on
+        ``uw.systems.NavierStokes``.
+        """
+        return "semi_lagrangian"
+
+    @stress_transport.setter
+    def stress_transport(self, value):
+        if str(value) != "semi_lagrangian":
+            raise ValueError(
+                f"NavierStokesSLCN carries its stress history semi-Lagrangian only, so "
+                f"stress_transport={value!r} would be ignored; use 'semi_lagrangian', or "
+                "uw.systems.NavierStokes for 'integration_point', 'forward', "
+                "'lagrangian', 'eulerian' or 'none'.")
 
     @property
     def DFDt(self):
@@ -5271,12 +6042,22 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
 
         if not self.constitutive_model._solver_is_setup:
             self._needs_function_rewire = True
-            self.DFDt.psi_fn = self.constitutive_model.flux.T
+            self.DFDt.psi_fn = _history_psi_fn(self.constitutive_model)
 
-        if not self.is_setup:
-            self._setup_pointwise_functions(verbose)
-            self._setup_discretisation(verbose)
-            self._setup_solver(verbose)
+        # A viscoelastic constitutive model integrates its stress over the
+        # solve step: it has to be told the step, and its integrator
+        # coefficients refreshed, exactly as the Stokes family does in
+        # _stress_history_prepare / _stress_history_advance. Without this the
+        # memory term was silently absent here (dt_elastic never set) and the
+        # exponential integrator ran in its viscous limit (#741).
+        _cm = self.constitutive_model
+        if getattr(_cm, "requires_stress_history", False) and hasattr(_cm.Parameters, "dt_elastic"):
+            _cm.Parameters.dt_elastic = timestep
+            _cm._update_history_coefficients()
+
+        # Through _build, which destroys the old SNES before it makes a new one;
+        # the setup run here before left it alive, a whole SNES per rebuild (#1026).
+        self._build(verbose)
 
         if uw.mpi.rank == 0 and verbose:
             print(f"NS solver - pre-solve DuDt update", flush=True)
@@ -5290,9 +6071,18 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         if trace is not None:
             trace.begin_step(timestep)
         self.DuDt.update_pre_solve(timestep, verbose=verbose, evalf=_evalf)
-        self.DFDt.update_pre_solve(timestep, verbose=verbose, evalf=_evalf)
+        # A stress history is committed after the solve, as the Stokes family
+        # commits it (_stress_history_post_solve), so its level 0 holds the
+        # stress the solve produced; recording it here, at the next step's
+        # start, left level 0 a step stale after every solve (#742). A purely
+        # viscous flux history keeps its record at the start of the step.
+        _commits_stress = getattr(_cm, "requires_stress_history", False)
+        self.DFDt.update_pre_solve(timestep, verbose=verbose, evalf=_evalf,
+                                   store_result=not _commits_stress)
         if trace is not None:
             trace.finish_step()
+        if getattr(_cm, "requires_stress_history", False):
+            _cm._update_history_coefficients()      # BDF reads the carried step history
 
         # Override AM coefficients if flux_order is explicitly set
         if self._flux_order is not None:
@@ -5315,6 +6105,9 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
             print(f"NS solver - post-solve DuDt update", flush=True)
 
         self.DuDt.update_post_solve(timestep, verbose=verbose, evalf=_evalf)
+        if _commits_stress:
+            self.DFDt.commit_flux_to_history(_history_record(self.constitutive_model),
+                                             verbose=verbose)
         self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=_evalf)
 
         self.is_setup = True

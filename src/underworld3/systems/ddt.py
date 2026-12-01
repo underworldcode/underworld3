@@ -66,6 +66,9 @@ from underworld3 import VarType
 import underworld3.timing as timing
 from underworld3.utilities._api_tools import uw_object
 from underworld3.utilities.unit_aware_array import UnitAwareArray
+from underworld3.utilities.unit_aware_array import _to_nondim_ndarray
+from underworld3.discretisation.discretisation_mesh_variables import (
+    _evaluated_in_storage_layout, _storage_components)
 from underworld3.checkpoint.state import SnapshottableState
 from underworld3.discretisation.remesh import RemeshPolicy, remap_var_set
 
@@ -104,6 +107,13 @@ class _DDtCoreState(SnapshottableState):
     history_initialised: bool = False
     n_solves_completed: int = 0
     dt: Any = None
+    # the characteristic trace this history samples from, when it has one:
+    # which recorded velocity levels are valid decides the mid-time velocity
+    # of the next trace-back (see CharacteristicTrace._step_state). A plain
+    # record rather than a nested dataclass because the disk snapshot writes
+    # this state field by field, and a dict is a field it can write. Added
+    # with a default, so states written before it still load (schema 1 kept).
+    characteristics: Any = None
 
 
 @dataclass
@@ -111,10 +121,39 @@ class DDtSymbolicState(_DDtCoreState):
     """Snapshot of a :class:`Symbolic` DDt instance's evolution state.
 
     ``Symbolic`` is the pure-symbolic flavor — ``psi_star`` history
-    slots hold sympy expressions (immutable), captured by value.
+    slots hold symbolic matrices whose containers are copied, but whose live
+    UWexpression atoms are retained by reference. This supports in-memory
+    backstepping, not isolation from subsequent changes to those atoms.
+    These references cannot be transported through disk snapshots; symbolic
+    history is currently skipped there. Reconstructing symbolic forms from
+    the solver would be needed for a general disk-restart guarantee.
     """
 
     psi_star: list = field(default_factory=list)
+
+    def __deepcopy__(self, memo):
+        """Copy history containers without reconstructing symbolic atoms.
+
+        SymPy matrices are value containers but their expression atoms include
+        UWexpression objects whose identity binds them to live parameter and
+        coefficient registries. Generic ``copy.deepcopy`` reconstructs those
+        Symbol subclasses without their wrapped value, producing invalid atoms
+        after snapshot restore. Matrix ``copy()`` keeps the immutable symbolic
+        atoms while separating the mutable history list and matrices.
+        """
+        import copy
+
+        duplicate = type(self)(
+            _schema_version=self._schema_version,
+            dt_history=copy.deepcopy(self.dt_history, memo),
+            history_initialised=self.history_initialised,
+            n_solves_completed=self.n_solves_completed,
+            dt=copy.deepcopy(self.dt, memo),
+            psi_star=[value.copy() for value in self.psi_star],
+        )
+        memo[id(self)] = duplicate
+        return duplicate
+
 
 
 @dataclass
@@ -142,6 +181,25 @@ class DDtSemiLagrangianState(_DDtCoreState):
     psi_star_var_names: list[str] = field(default_factory=list)
     forcing_star_var_name: Optional[str] = None
     with_forcing_history: bool = False
+
+
+@dataclass
+class DDtIntegrationPointState(_DDtCoreState):
+    """Snapshot of an :class:`IntegrationPointSemiLagrangian` instance: the
+    point-value slots and their nodal snapshots are mesh variables captured
+    by name; this carries the bookkeeping."""
+    psi_star_var_names: list[str] = field(default_factory=list)
+    psi_snap_var_names: list[str] = field(default_factory=list)
+    with_forcing_history: bool = False
+    history_committed: bool = False
+
+
+@dataclass
+class DDtForwardState(_DDtCoreState):
+    """Snapshot of a :class:`ForwardSemiLagrangian` instance: the fitted
+    field and the launch values are mesh variables captured by name."""
+    psi_star_var_names: list[str] = field(default_factory=list)
+    launch_var_name: str = ""
 
 
 @dataclass
@@ -180,6 +238,12 @@ def _as_float(value):
     if isinstance(value, (int, float)):
         return float(value)
     if hasattr(value, "magnitude") or hasattr(value, "dimensionality"):
+        if hasattr(value, "dimensionality") and not value.dimensionality:
+            # a ratio such as (600 kyr) / (20 Myr) is dimensionless but not
+            # reduced: its magnitude is 30 in kyr/Myr, 0.03 once reduced
+            pint_value = getattr(value, "_pint_qty", value)
+            if hasattr(pint_value, "to"):
+                return float(pint_value.to("dimensionless").magnitude)
         nd = uw.non_dimensionalise(value)
         if hasattr(nd, "magnitude"):
             return float(nd.magnitude)
@@ -192,52 +256,66 @@ def _as_float(value):
         return None
 
 
-def _to_nondim_ndarray(value, units=None):
-    """Reduce a possibly unit-carrying array to a plain non-dimensional ndarray.
+def _step_ratio(dt, dt_previous):
+    r"""The ratio :math:`\Delta t / \Delta t_{n-1}` of a step to the one before,
+    rationalised (``nsimplify``) so that equal steps give exactly 1 and the
+    equal-step weights to the last bit; 1 when either length is unknown or
+    symbolic."""
+    current, previous = _as_float(dt), _as_float(dt_previous)
+    if current is None or previous is None or previous == 0.0:
+        return sympy.Integer(1)
+    return sympy.nsimplify(abs(current) / abs(previous), rational=True)
 
-    The semi-Lagrangian trace-back, the DM point-location and all variable
-    storage operate in the mesh's NON-DIMENSIONAL coordinate/value space
-    (UW3 issue #267): every array entering that arithmetic must be a plain
-    ndarray of non-dimensional values. This is the single reduction used
-    by every coordinate / velocity / forcing unwrap in this module.
 
-    Parameters
-    ----------
-    value : array-like, UnitAwareArray, or Pint quantity
-        The array to reduce. A plain ndarray with ``units=None`` is
-        assumed to be non-dimensional already and is returned unchanged.
-    units : pint.Unit or str, optional
-        Units known out-of-band (e.g. from ``uw.get_units``) to attach
-        to a plain array before non-dimensionalising. Ignored when
-        ``value`` already carries units; ``None`` or ``"dimensionless"``
-        means no attachment.
+def _history_shape(psi_fn, vtype):
+    """The ``num_components`` a history store is built with. A MATRIX variable
+    takes its shape from the caller (``MeshVariable(name, mesh, (rows, cols),
+    vtype=MATRIX)``); every other type derives it from the mesh. So a MATRIX
+    history passes the shape of the field it tracks, which was left out and
+    made the store's constructor fail on ``None`` (#995)."""
+    if vtype == uw.VarType.MATRIX:
+        return tuple(sympy.Matrix(psi_fn).shape)
+    return None
 
-    Returns
-    -------
-    numpy.ndarray or original type
-        Non-dimensional plain array (unit-carrying input), or ``value``
-        unchanged (plain input with no ``units`` supplied).
+
+def _history_units(psi_fn, units=None):
+    """The units a history's stores are built with: ``units`` when given (a
+    solver knows what its history carries), else those of ``psi_fn``; ``None``
+    outside a model with reference quantities. The stores hold non-dimensional
+    values in ``.data`` whatever the units; the units only say what ``.array``
+    and ``evaluate`` read back as."""
+    if not uw.get_default_model().has_units():
+        return None
+    return units if units is not None else uw.get_units(psi_fn)
+
+
+def _history_evaluate(*args, **kwargs):
+    """``uw.function.evaluate`` for the solver's own history. Not a user query,
+    so the user-facing units refusals (far points, mixed units, unset
+    dimensional defaults) stand aside; every rank enters it alike."""
+    from underworld3.function.functions_unit_system import _internal_resampling
+    with _internal_resampling():
+        return uw.function.evaluate(*args, **kwargs)
+
+
+def _history_global_evaluate(*args, **kwargs):
+    """``uw.function.global_evaluate`` for the solver's own history (see
+    ``_history_evaluate``). Collective, entered on every rank."""
+    from underworld3.function.functions_unit_system import _internal_resampling
+    with _internal_resampling():
+        return uw.function.global_evaluate(*args, **kwargs)
+
+
+def _write_evaluated(var, values):
+    """Write an evaluation of a store's quantity into the store.
+
+    It is written column by column into ``.data``, the store's non-dimensional
+    storage, whatever units the store is built with.
     """
-    carries_units = isinstance(value, UnitAwareArray) or hasattr(value, "magnitude")
-    if not carries_units and units and str(units) != "dimensionless":
-        value = UnitAwareArray(np.asarray(value), units=units)
-        carries_units = True
-    if not carries_units:
-        return value
-    # TODO(BUG): a raw pint.Quantity input reaches uw.non_dimensionalise(),
-    # which crashes when reference scales are active (units.py protocol 5,
-    # invalid `dimensionality=` kwarg). Pre-existing — the unified unwrap
-    # sites had the same hasattr("magnitude") gate, and the DDt data paths
-    # only ever supply UnitAwareArray/plain ndarray from uw.function
-    # evaluate/global_evaluate. Fix belongs in units.py. See #328.
-    nd = uw.non_dimensionalise(value)
-    if isinstance(nd, UnitAwareArray):
-        return np.array(nd)
-    if hasattr(nd, "magnitude"):
-        return nd.magnitude
-    if hasattr(nd, "value"):
-        return nd.value
-    return np.asarray(nd)
+    stored = _evaluated_in_storage_layout(var, values)
+    for (i, j) in _storage_components(var.vtype, tuple(var.sym.shape)):
+        column = var._data_layout(i, j)
+        var.data[:, column] = stored[:, column]
 
 
 def _bdf_coefficients(order, dt_current, dt_history):
@@ -370,6 +448,10 @@ def _bdf_coefficients(order, dt_current, dt_history):
 from underworld3.function.expressions import UWexpression as _UWexpression
 
 
+_SCHEME_NAMES = {"c^{BDF}": "BDF", r"c^{\mathrm{BDF}}": "BDF",
+                 "a^{AM}": "Adams-Moulton", r"a^{\mathrm{AM}}": "Adams-Moulton"}
+
+
 def _create_coefficients(order, prefix, instance_id):
     """Create UWexpression objects for BDF or AM coefficients.
 
@@ -392,7 +474,8 @@ def _create_coefficients(order, prefix, instance_id):
         c = _UWexpression(
             rf"{prefix}_{{{i},{instance_id}}}",
             sym=0.0,
-            description=f"{prefix} coefficient {i} (DDt instance {instance_id})",
+            description=(f"{_SCHEME_NAMES.get(prefix, prefix)} coefficient {i} "
+                         f"of history {instance_id}"),
             _unique_name_generation=True,
         )
         coeffs.append(c)
@@ -420,44 +503,51 @@ def _update_am_values(coeffs, effective_order, theta=0.5):
     - Order 2: [5/12, 8/12, -1/12]
     - Order 3: [9/24, 19/24, -5/24, 1/24]
     """
+    # Exact, so the scheme's form prints as it is written: a^AM = 1/2, not
+    # 0.5, and 5/12 rather than 0.41666. The JIT sees the same double.
+    one = sympy.Integer(1)
     if effective_order <= 0:
-        values = [1.0]
+        values = [one]
     elif effective_order == 1:
-        values = [float(theta), 1.0 - float(theta)]
+        theta = sympy.nsimplify(theta, rational=True)
+        values = [theta, one - theta]
     elif effective_order == 2:
-        values = [5.0 / 12, 8.0 / 12, -1.0 / 12]
+        values = [sympy.Rational(5, 12), sympy.Rational(8, 12), sympy.Rational(-1, 12)]
     elif effective_order >= 3:
-        values = [9.0 / 24, 19.0 / 24, -5.0 / 24, 1.0 / 24]
+        values = [sympy.Rational(9, 24), sympy.Rational(19, 24),
+                  sympy.Rational(-5, 24), sympy.Rational(1, 24)]
 
     for i, v in enumerate(values):
         coeffs[i].sym = v
     for i in range(len(values), len(coeffs)):
-        coeffs[i].sym = 0.0
+        coeffs[i].sym = sympy.Integer(0)
 
 
 def _create_exp_coefficients(instance_id):
-    """Create UWexpression objects for the ETD-2 coefficients ``[α, φ]``.
+    """Create UWexpression objects for the ETD coefficients ``[α, φ]`` of a
+    viscoelastic constitutive model.
 
-    These are named to render as ``α_exp`` and ``φ_exp`` (with the
-    DDt instance id appended) so they remain visually distinct from
-    BDF/AM coefficients in symbolic output.
+    These are named to render as ``α_exp`` and ``φ_exp`` (with the model's
+    instance id appended) so they remain visually distinct from BDF/AM
+    coefficients in symbolic output. The model owns them because the
+    Maxwell time they come from is the model's.
     """
     alpha = _UWexpression(
         rf"{{\alpha^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
         sym=0.0,
-        description=f"Exp integrator α = exp(-Δt/τ) (DDt instance {instance_id})",
+        description=f"Exp integrator α = exp(-Δt/τ) (constitutive model {instance_id})",
         _unique_name_generation=True,
     )
     phi = _UWexpression(
         rf"{{\varphi^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
         sym=0.0,
-        description=f"Exp integrator φ = (1-α)/(Δt/τ) (DDt instance {instance_id})",
+        description=f"Exp integrator φ = (1-α)/(Δt/τ) (constitutive model {instance_id})",
         _unique_name_generation=True,
     )
     return [alpha, phi]
 
 
-def _update_exp_values(coeffs, dt, tau_eff):
+def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
     r"""Update exponential-integrator coefficient values for current state.
 
     Computes :math:`\alpha = e^{-\Delta t/\tau_\mathrm{eff}}` and
@@ -472,11 +562,30 @@ def _update_exp_values(coeffs, dt, tau_eff):
         Two-element list ``[α, φ]`` to update.
     dt : float or None
         Current timestep.
-    tau_eff : float or None
+    tau_eff : float, sympy expression or None
         Maxwell relaxation time (η_eff/μ). When None or non-positive,
-        defaults to the viscous limit.
+        defaults to the viscous limit. An expression (a viscosity that varies
+        in space) gives symbolic coefficients, evaluated pointwise.
+    dt_symbol : expression, optional
+        The timestep's own atom, used in the symbolic coefficients so that a
+        new step value reaches the kernels as a constant.
     """
     dt_f = _as_float(dt)
+    if (isinstance(tau_eff, sympy.Basic) and not tau_eff.is_number
+            and dt_f is not None and dt_f > 0.0):
+        # A Maxwell time that varies in space: alpha and phi are fields the
+        # kernels evaluate pointwise. The step enters as its own constant atom
+        # (dt_symbol), so a change of step updates a constant rather than a
+        # number frozen into the compiled kernel. tau <= 0 is the viscous limit
+        # there (x -> inf); the floor is the declared vanishing regulariser.
+        # phi = (1 - e^-x)/x is written with expm1, which keeps its digits as
+        # x -> 0 (the elastic limit) and gives 1/x as x -> inf.
+        from sympy.codegen.cfunctions import expm1
+        dt_s = dt_symbol if dt_symbol is not None else sympy.Float(dt_f)
+        x = dt_s / sympy.Max(tau_eff, uw.maths.functions.vanishing)
+        coeffs[0].sym = sympy.exp(-x)
+        coeffs[1].sym = -expm1(-x) / x
+        return
     tau_f = _as_float(tau_eff)
     if dt_f is None or tau_f is None or tau_f <= 0.0 or dt_f <= 0.0:
         alpha, phi = 0.0, 0.0  # viscous limit
@@ -542,10 +651,58 @@ class _DDtBase(uw_object):
     - **History symbols**: Symbolic stores raw sympy matrices in
       ``psi_star``; the storage-backed flavors store variables and
       contribute ``.sym`` (see :meth:`_history_syms`).
-    - **ETD-2 exp coefficients** exist only on the flavors used by the
-      Maxwell / viscoelastic relaxation path (``with_exp=True``:
-      Symbolic, Eulerian, SemiLagrangian).
     """
+
+    @classmethod
+    def describe_class(cls, depth=4):
+        """The scheme: its documentation and the arguments that set its
+        order and weighting — with no instance."""
+        import inspect
+        from underworld3.utilities.describe import record
+        doc = (cls.__doc__ or "").strip()
+        facts = {"scheme": cls.__name__}
+        try:
+            params = inspect.signature(cls.__init__).parameters
+            for key in ("order", "theta"):
+                if key in params and params[key].default is not inspect.Parameter.empty:
+                    facts[f"default {key}"] = params[key].default
+        except (TypeError, ValueError):
+            pass        # a class whose signature cannot be inspected reports no defaults
+        try:
+            from underworld3.utilities.capabilities import guides_for
+            linked = guides_for(cls.__name__)
+            if linked:
+                facts["guides"] = linked
+        except Exception:
+            pass        # outside a checkout there are no guides to list
+        return record("history_family", cls.__name__, doc.split("\n")[0], documentation=doc or None, facts=facts)
+
+    def describe(self, depth=4):
+        """What this history is, as data: the scheme (the class), its order,
+        its weighting, the field it tracks and the history slots it keeps.
+        The method metadata a run record needs to say which time integrator
+        a part used."""
+        import sympy
+        from underworld3.utilities.describe import record, term
+
+        facts = {"scheme": type(self).__name__, "order": getattr(self, "order", None)}
+        theta = getattr(self, "theta", None)
+        if theta is not None:
+            facts["theta"] = theta
+        terms = []
+        psi = getattr(self, "_psi_fn", None)
+        if psi is not None:
+            terms.append(term(getattr(self, "_psi_fn_symbol", "psi"), psi,
+                              description="the quantity tracked",
+                              symbol=getattr(self, "_psi_fn_symbol", None)))
+        slots = getattr(self, "psi_star", None) or []
+        if slots:
+            terms.append({"name": "history", "symbol": getattr(self, "_psi_star_symbol", None),
+                          "latex": ", ".join(sympy.latex(s) for s in slots),
+                          "text": ", ".join(str(s) for s in slots), "units": None,
+                          "description": f"{len(slots)} history slot(s)", "where": []})
+        doc = (type(self).__doc__ or "").strip().split("\n")[0]
+        return record("history", type(self).__name__, doc, facts=facts, terms=terms)
 
     def _init_history_tracking(self, order):
         """Deferred-initialisation and variable-dt bookkeeping attributes."""
@@ -554,11 +711,23 @@ class _DDtBase(uw_object):
         # composes its residual from :meth:`time_derivative` never recompiles
         # when the step changes.
         self._delta_t = _UWexpression(
-            rf"\Delta t_{{{self.instance_number}}}", 1.0, "DDt timestep",
+            rf"\Delta t_{{{self.instance_number}}}", 1.0, "timestep of this history",
             _unique_name_generation=True)
         # History tracking: deferred initialization and effective order
         self._history_initialised = False
         self._n_solves_completed = 0
+        # Snapshot substitution in the projection's source (see
+        # enable_source_snapshot): every flavour that projects a flux into its
+        # own history needs it, not only the semi-Lagrangian one.
+        self._psi_snapshot_enabled = False
+        self._psi_snapshot = None
+        # Set by commit_flux_to_history: the levels are already placed for this
+        # step, so a post-solve must not shift or re-record them again.
+        self._history_committed = False
+        # What the transported quantity is worth where the flow enters. Held on
+        # the base so a driver can set it whatever flavour it holds; see the
+        # inflow_value property for which flavours act on it.
+        self._inflow_value = None
         self._dt = None  # current timestep (set by solver or update_pre_solve)
         self._dt_history = [None] * order  # previous timesteps for variable-dt BDF
 
@@ -587,8 +756,8 @@ class _DDtBase(uw_object):
         """
         return self._delta_t
 
-    def _init_coefficient_expressions(self, order, theta, with_exp):
-        """Create BDF/AM (and optionally ETD-2 exp) coefficient UWexpressions.
+    def _init_coefficient_expressions(self, order, theta):
+        """Create the BDF/AM coefficient UWexpressions.
 
         The coefficients are routed through PetscDS constants[] (see the
         module-level coefficient helpers), so order ramp-up and variable
@@ -603,21 +772,120 @@ class _DDtBase(uw_object):
             Adams-Moulton order-1 implicitness for the startup values —
             ``self.theta`` for flavors that expose it, 0.5
             (Crank-Nicolson) for the Lagrangian flavors that don't.
-        with_exp : bool
-            Also create the ETD-2 ``[α, φ]`` coefficients used by
-            Maxwell-relaxation integration; values are pushed via
-            PetscDSSetConstants every step in ``update_exp_coefficients``
-            (Symbolic, Eulerian, SemiLagrangian only).
+
+        The exponential (ETD) coefficients are not here: each viscoelastic
+        constitutive model owns its own, formed from its own Maxwell time.
         """
         self._bdf_coeffs = _create_coefficients(order, r"c^{\mathrm{BDF}}", self.instance_number)
         self._am_coeffs = _create_coefficients(order, r"a^{\mathrm{AM}}", self.instance_number)
-        if with_exp:
-            self._exp_coeffs = _create_exp_coefficients(self.instance_number)
         # Initialise to order-1 / viscous values
         _update_bdf_values(self._bdf_coeffs, 1, None, [])
         _update_am_values(self._am_coeffs, 1, theta)
-        if with_exp:
-            _update_exp_values(self._exp_coeffs, None, None)
+
+    def _adjoint_support(self):
+        """Whether this history's shift admits a discrete adjoint.
+
+        ``(supported, reason)``, written onto the ``history_shift`` event.
+        The default is a refusal that names the class, so a scheme added
+        without a verdict shows up in the transcript as undeclared rather
+        than passing as either.
+        """
+        return (False, f"{type(self).__name__} declares no linearisation")
+
+    def _note_history_shift(self, dt, **detail):
+        """Tell the model's open step that this history advanced.
+
+        ``detail`` is whatever the scheme knows about the shift that a reader
+        of the record would want — for a semi-Lagrangian history, which
+        velocity levels the trace-back read, because that is the tie from
+        this step to the last one.
+
+        A history manager should shift EXACTLY ONCE per model step. Shifting
+        twice means the step was taken twice — a Picard iteration, a corrector
+        or a retry that called the solver again — and the field advances twice
+        while ``n_solves_completed`` (capped at ``order``) and ``dt_history``
+        look identical. Recording the shift lets ``model.step`` say so; without
+        it the mistake is invisible.
+
+        A no-op outside a ``model.step`` block.
+        """
+        try:
+            import underworld3 as uw
+
+            supported, why = self._adjoint_support()
+            part = f"{type(self).__name__}#{self.instance_number}"
+            uw.get_default_model()._part_objects[part] = self
+            uw.get_default_model()._record_step_event(
+                "history_shift", self._history_label(), dt=float(dt),
+                part=part,
+                tracks=self._tracked_expression(),
+                adjoint={"supported": bool(supported), "reason": why},
+                **detail,
+            )
+        except Exception:
+            # Charter S4 — sanctioned: the transcript is a RECORD of the run,
+            # never a participant in it. Every failure here is a failure to
+            # describe a step that has already happened correctly (no open
+            # model.step, no default model, a detail that will not serialise),
+            # and none of them is a reason to take down the solve that the
+            # record exists to describe. A step that goes unrecorded shows up
+            # as a gap in the transcript, which is the visible symptom.
+            pass
+
+    def _tracked_expression(self):
+        """What this history holds, as text, for the record."""
+        try:
+            return str(self.psi_fn)
+        except Exception:
+            return None
+
+    def _history_label(self):
+        """Name this history by what it TRACKS, for the step record.
+
+        Not by its ``psi_star`` slot, whose name is generated from the instance
+        number and tells a reader nothing.
+
+        A solver can carry two histories on one field: the field itself
+        (``DuDt``) and its flux (``DFDt``, the Crank–Nicolson midpoint's
+        :math:`\kappa \nabla T`). Both are semi-Lagrangian, both follow the
+        same characteristics, and only the first is the history of ``T``. They
+        are distinct parts in the record — different instance numbers — but
+        they must also READ as distinct, so a history of an expression in the
+        field is labelled ``F[T]`` rather than ``T``.
+        """
+        import re
+
+        tracked, bare = None, False
+        try:
+            psi = self.psi_fn
+            tracked = getattr(psi, "name", None)
+            if tracked is not None:
+                bare = True
+            else:
+                # a MeshVariable's .sym prints as "{name}(N.x, N.y)", possibly
+                # wrapped in a Matrix for a vector or tensor unknown; a
+                # derivative prints as "{name}_{,0}(N.x, N.y)"
+                text = str(psi)
+                match = re.search(r"\{([^{}]+)\}", text)
+                if match:
+                    tracked = match.group(1)
+                    bare = re.fullmatch(
+                        r"(Matrix\(\[\[)?\{" + re.escape(tracked)
+                        + r"\}\(N\.x(?:, N\.y)?(?:, N\.z)?\)(\]\]\))?",
+                        text) is not None
+        except Exception:
+            # Charter S4 — sanctioned: this is a best-effort READ of what the
+            # history tracks, for the label a report prints. The patterns above
+            # are matched against sympy's own printing, which is not a contract;
+            # when it does not match, `tracked` stays None and the report says
+            # less rather than saying something wrong. Nothing downstream
+            # depends on the name.
+            pass
+        if tracked is None:
+            tracked = getattr(self, "instance_number", "?")
+        elif not bare:
+            tracked = f"F[{tracked}]"
+        return f"{type(self).__name__}({tracked})"
 
     def _register_with_default_model(self):
         """Register with the active default model as a snapshot state-bearer.
@@ -639,11 +907,13 @@ class _DDtBase(uw_object):
 
     def _core_state_kwargs(self):
         """Common evolution-tracking fields for the State dataclasses."""
+        trace = getattr(self, "_characteristics", None)
         return dict(
             dt_history=list(self._dt_history),
             history_initialised=bool(self._history_initialised),
             n_solves_completed=int(self._n_solves_completed),
             dt=self._dt,
+            characteristics=trace._step_state() if trace is not None else None,
         )
 
     def _validate_state_schema(self, s, state_cls):
@@ -682,6 +952,9 @@ class _DDtBase(uw_object):
         self._history_initialised = bool(s.history_initialised)
         self._n_solves_completed = int(s.n_solves_completed)
         self._dt = s.dt
+        trace = getattr(self, "_characteristics", None)
+        if trace is not None:
+            trace._restore_step_state(s.characteristics)
         _update_bdf_values(
             self._bdf_coeffs, self.effective_order, self._dt, self._dt_history
         )
@@ -741,10 +1014,7 @@ class _DDtBase(uw_object):
     # ----- velocity-expression snapshots (mid-time trace-back) -----
     def _V_matrix(self):
         """``V_fn`` as a sympy row matrix (a mesh variable contributes its symbol)."""
-        V = self.V_fn
-        if hasattr(V, "sym") and not isinstance(V, sympy.Basic):
-            return sympy.Matrix(V.sym)
-        return sympy.Matrix(V)
+        return _velocity_row(self.V_fn, self.mesh.cdim)
 
     def _velocity_degree(self):
         """Degree of the nodal velocity cache: the highest degree among the
@@ -813,6 +1083,179 @@ class _DDtBase(uw_object):
         """Deprecated: use ``initialise_history`` instead."""
         self.initialise_history()
 
+    def _build_projection_source(self, source_fn):
+        """Construct the row matrix used as the projection's ``uw_function``.
+
+        Applies snapshot substitution (psi_star[0] → snap) when enabled.
+        Used by both ``psi_fn.setter`` and the ``initialise_history``
+        fallback path so substitution semantics are consistent.
+        """
+        if getattr(self, '_psi_star_use_multicomponent', False):
+            indep = self._psi_star_indep_indices
+            row = sympy.Matrix([[source_fn[i, j] for (i, j) in indep]])
+            if self._psi_snapshot_enabled and self._psi_snapshot is not None:
+                # .subs does not reach psi_star[0] held inside a UWexpression
+                # (at yield the viscosity reads E_eff_inv_II, whose .sym
+                # contains it), so that occurrence reads the history live. That
+                # is harmless only while the snapshot equals psi_star[0] at the
+                # commit, which commit_flux_to_history checks.
+                ps0 = self.psi_star[0]
+                psi_snapshot = self._psi_snapshot
+                substitutions = {
+                    ps0.sym[i, j]: psi_snapshot.sym[i, j]
+                    for i in range(self.mesh.dim)
+                    for j in range(self.mesh.dim)
+                }
+                row = row.subs(substitutions)
+            return row
+        else:
+            # Scalar / vector path: psi_star[0] is a scalar/vector field. If
+            # snapshot is needed for these vtypes, extend here similarly.
+            return source_fn
+
+    def enable_source_snapshot(self):
+        """Make the commit projection read a frozen copy of ``psi_star[0]``.
+
+        For a flux history the source expression (``psi_fn``) contains
+        ``psi_star[0]`` itself: a viscoelastic stress is formed from an
+        effective strain rate whose elastic term is the stored stress. The
+        snapshot is a separate mesh variable of ``psi_star[0]``'s shape, vtype
+        and degree, substituted for it in the projection's compiled source.
+        ``update_pre_solve`` refreshes it (a memcpy, no recompile) once the
+        step has carried the history, so it holds the history the solve reads.
+
+        The projection writes a separate flat variable, and nothing writes
+        ``psi_star[0]`` between that refresh and the commit, so the copy equals
+        ``psi_star[0]`` at the commit (difference 0.0 at every commit of a
+        rotating flow, nodal and Eulerian, 2026-10-22) and the projected
+        stress is the same with or without it. The order is the constraint:
+        refreshed before the carry, the copy holds the history where it was
+        made and the stored stress is rebuilt from it, so the record does not
+        move with the flow (see the warning in the stress-transport subsystem
+        notes).
+
+        Wired for tensor histories only. Idempotent.
+        """
+        if not getattr(self, '_psi_star_use_multicomponent', False):
+            # Currently only wired for tensor projections (the case that
+            # exposed the bug).  Scalar/vector extension is straightforward
+            # if needed later.
+            return
+
+        if self._psi_snapshot is None:
+            ps0 = self.psi_star[0]
+            # NOTE: this currently registers a persistent MeshVariable in the
+            # mesh DM, which is overkill for a transient buffer that's only
+            # read by this DDt's projection.  A future improvement would be
+            # a transient/scratch-variable mechanism (likely backed by
+            # PETSc's auxiliary Vec machinery — already used elsewhere in
+            # the codebase via DMSetAuxiliaryVec_UW) so the snapshot doesn't
+            # accumulate in the DM across DDt creations.  See:
+            # docs/developer/ai-notes/historical-notes.md for the
+            # variable-deletion limitation context.
+            self._psi_snapshot = uw.discretisation.MeshVariable(
+                f"psi_snapshot_{self.instance_number}",
+                self.mesh,
+                ps0.shape,
+                vtype=ps0.vtype,
+                degree=ps0.degree,
+                continuous=ps0.continuous,
+            )
+            # Initialise psi_snapshot's data to current psi_star[0]'s data
+            # so the source evaluates consistently before the first refresh.
+            self._psi_snapshot.data[...] = ps0.data[...]
+
+        self._psi_snapshot_enabled = True
+
+        # Re-run the psi_fn setter so the substitution is applied to the
+        # currently-installed projection source.
+        self.psi_fn = self._psi_fn
+
+    def _refresh_source_snapshot(self):
+        """Freeze the projection's input for this step (a memcpy, no recompile).
+
+        Routes through ``.data`` rather than ``.array`` to skip unit conversion
+        (both variables are non-dimensional) while keeping the callback sync
+        that pushes values into the underlying PETSc local vector.
+        """
+        if self._psi_snapshot_enabled and self._psi_snapshot is not None:
+            self._psi_snapshot.data[...] = self.psi_star[0].data[...]
+
+    def _check_snapshot_is_level_0(self):
+        """The commit's frozen source must be ``psi_star[0]`` as it is now.
+
+        The substitution of the snapshot for ``psi_star[0]`` does not reach an
+        occurrence wrapped in a ``UWexpression``, which reads the history live;
+        the two readings agree only while nothing has written ``psi_star[0]``
+        since the refresh. Collective: every rank raises or none does.
+        """
+        if not (self._psi_snapshot_enabled and self._psi_snapshot is not None):
+            return
+        local = np.asarray(self.psi_star[0].data)
+        moved = float(np.abs(np.asarray(self._psi_snapshot.data) - local).max()) if local.size else 0.0
+        moved = uw.mpi.comm.allreduce(moved, op=uw.MPI.MAX)
+        if moved != 0.0:
+            raise RuntimeError(
+                f"{type(self).__name__}: psi_star[0] was written after the source snapshot "
+                f"was taken (largest difference {moved:.3g}), so the commit projection would "
+                "read two different histories. Write the history before the step's "
+                "update_pre_solve, which refreshes the snapshot.")
+
+    #: A history that places the new flux on its own storage during
+    #: ``update_post_solve`` (the particle flavours evaluate it at their
+    #: particles) rather than through :meth:`commit_flux_to_history`.
+    commits_flux_in_post_solve = False
+
+    #: The forcing (strain-rate) history the second-order exponential
+    #: integrator reads; only :class:`SemiLagrangian` allocates one, on
+    #: request. ``None`` means the integrator runs at first order (#739).
+    forcing_star = None
+
+    def commit_flux_to_history(self, flux, verbose=False):
+        r"""Project ``flux`` into ``psi_star[0]`` and shift the history levels.
+
+        What a solver does after solving with a flux history (a viscoelastic
+        stress, say): the flux the constitutive model has just formed becomes
+        the new level 0, and the level that was 0 -- already carried to the new
+        configuration by ``update_pre_solve``, whether by a trace-back or by an
+        assembled transport -- becomes level 1. The shift is the history
+        manager's business, so every flavour does it the same way and a solver
+        does not need to know which one it holds.
+
+        ``flux`` is the expression to project (the constitutive model's flux).
+        It is ignored on the multi-component path, where the projection's source
+        was compiled once and is refreshed through the snapshot machinery (see
+        :meth:`enable_source_snapshot`).
+        """
+        if not hasattr(self, "_psi_star_projection_solver"):
+            self._setup_projections()
+
+        # The stores are non-dimensional work arrays: copies between them go
+        # through .data, never the unit-aware .array (#788).
+        level_0 = self.psi_star[0]
+        transported = np.array(level_0.data)
+
+        if getattr(self, "_psi_star_use_multicomponent", False):
+            # The snapshot machinery has frozen the projection's input, so this
+            # is a one-shot Galerkin projection and not a fixed-point iteration
+            # (which at a yield kink admits the wrong branch).
+            self._check_snapshot_is_level_0()
+            self._psi_star_projection_solver.smoothing = 0.0
+            self._psi_star_projection_solver.solve(verbose=verbose)
+            for k, (i, j) in enumerate(self._psi_star_indep_indices):
+                values = np.asarray(self._psi_star_flat_var.data[:, k])
+                level_0.data[:, level_0._data_layout(i, j)] = values
+        else:
+            self._psi_star_projection_solver.uw_function = flux
+            self._psi_star_projection_solver.smoothing = 0.0
+            self._psi_star_projection_solver.solve(verbose=verbose)
+
+        for level in range(self.order - 1, 0, -1):
+            self.psi_star[level].data[...] = (
+                transported if level == 1 else np.asarray(self.psi_star[level - 1].data))
+
+        self._history_committed = True
+
     # ----- The transport contract -----
     #
     # A solver that owns an unknown composes its residual from these terms
@@ -830,6 +1273,91 @@ class _DDtBase(uw_object):
     def integrator(self) -> str:
         """``"am"`` (the theta rule on the spatial terms) at order 1, ``"bdf"`` above."""
         return "am" if self.order == 1 else "bdf"
+
+    @property
+    def inflow_value(self):
+        r"""What enters the domain where the flow comes in, or ``None``.
+
+        A transported quantity needs data wherever the flow enters, and nowhere
+        else. Which parts of the boundary those are is not fixed: on a shedding
+        wake the outflow boundary carries reversed flow that migrates along it,
+        so the condition is applied by the sign of :math:`\mathbf{u}\cdot\mathbf{n}`
+        rather than by naming a boundary. Left ``None`` the transport is
+        unconstrained at an inflow, and whatever the solve produces there is
+        carried into the domain: measured on the viscoelastic cylinder, that is
+        what destroys the run (the stress maximum leaves the cylinder for the
+        outlet as soon as the wake reverses through it).
+
+        Set it to an expression of the unknown's shape -- for a stress history,
+        the relaxed stress of the incoming flow.
+
+        :class:`EulerianSUPG` compiles the value into a boundary term of its
+        transport solve; :class:`IntegrationPointSemiLagrangian` gives it to a
+        departure point restored to the boundary; :class:`ForwardSemiLagrangian`
+        fills the uncovered share of an inflow cell with it;
+        :class:`Lagrangian` gives it to every particle that entered through
+        an inflow: one whose back-trace over the step, or over one cell for a
+        particle the refill created, leaves the domain there (#783). The nodal
+        trace-back and :class:`Lagrangian_Swarm` (a swarm the caller advects)
+        do not use it: a departure point or a particle that lands outside the
+        domain is restored to the boundary and takes the transported field's
+        value THERE, which constrains the inflow but is not the value set.
+        Setting a value on such a flavour says so once rather than dropping it
+        in silence (#733).
+        """
+        return self._inflow_value
+
+    @inflow_value.setter
+    def inflow_value(self, value):
+        if value is not None:
+            value = sympy.Matrix(value)
+            if value.shape != self._unknown_shape():
+                raise ValueError(
+                    f"inflow_value has shape {value.shape}, but the transported "
+                    f"quantity is {self._unknown_shape()}.")
+            if not self.applies_inflow_value:
+                warnings.warn(
+                    f"{type(self).__name__} does not apply inflow_value: it "
+                    "restores an out-of-bounds departure point to the boundary "
+                    "and reads the transported field there, which constrains "
+                    "the inflow but is not the value you set. EulerianSUPG, "
+                    "IntegrationPointSemiLagrangian, ForwardSemiLagrangian and "
+                    "Lagrangian apply it (#733, #783).",
+                    stacklevel=2)
+        self._inflow_value = value
+
+    #: Whether this flavour compiles :attr:`inflow_value` into its transport.
+    applies_inflow_value = False
+
+    #: The owner's map from the carried quantity to what the history stores
+    #: (a solver sets its constitutive model's ``encode_history``); ``None``
+    #: stores the quantity itself.
+    _encode = None
+
+    def _inflow_record(self):
+        """:attr:`inflow_value` in the form the history stores."""
+        if self._encode is None:
+            return self._inflow_value
+        return sympy.Matrix(self._encode(self._inflow_value))
+
+    def _nondim_timestep(self, dt):
+        """The timestep as a non-dimensional model time (:func:`_as_float`); a
+        symbolic timestep passes through unchanged."""
+        reduced = _as_float(dt)
+        return dt if reduced is None else reduced
+
+    def _write_inflow(self, var, coords, rows):
+        """Overwrite ``rows`` of ``var`` with :attr:`inflow_value` evaluated at
+        ``coords`` (the positions of ALL the points, so that the read, which
+        is collective when the value holds a field, is made on every rank;
+        only ``rows`` are written). Storage is non-dimensional, so a value
+        that evaluates with units is reduced. A flavour that calls this sets
+        ``_components`` (its stored columns)."""
+        expr = self._inflow_record()
+        for column, (i, j) in enumerate(self._components):
+            vals = _history_evaluate(expr[i, j], coords)
+            var.data[rows, column] = np.asarray(
+                _to_nondim_ndarray(vals)).reshape(-1)[rows]
 
     def _unknown_shape(self):
         """Shape of the unknown as a matrix (``Symbolic`` stores ``_shape`` as data)."""
@@ -881,6 +1409,19 @@ class _DDtBase(uw_object):
 def _as_matrix(R):
     """A residual as a sympy Matrix: a bare scalar becomes ``(1, 1)``."""
     return R if isinstance(R, sympy.MatrixBase) else sympy.Matrix([[R]])
+
+
+def _velocity_row(V, dim):
+    """A velocity expression as a sympy row matrix: a mesh variable contributes
+    its symbol, and a ``(dim, 1)`` column is transposed to the ``(1, dim)`` row
+    it means (the trace reads row components; a column gave its first row, the
+    x component alone)."""
+    if hasattr(V, "sym") and not isinstance(V, sympy.Basic):
+        V = V.sym
+    V = sympy.Matrix(V)
+    if dim > 1 and V.shape == (dim, 1):
+        return V.T
+    return V
 
 
 def _as_row_vector(V_fn, dim):
@@ -963,6 +1504,9 @@ class Symbolic(_DDtBase):
     Lagrangian : Swarm-based material tracking.
     """
 
+    def _adjoint_support(self):
+        return (True, "implicit residual: the linearisation is the owning solver's Jacobian")
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -1004,7 +1548,7 @@ class Symbolic(_DDtBase):
         # Create the history list: each element is a Matrix of shape _shape.
         self.psi_star = [sympy.zeros(*self._shape) for _ in range(order)]
 
-        self._init_coefficient_expressions(order, self.theta, with_exp=True)
+        self._init_coefficient_expressions(order, self.theta)
 
         # Register with the active default model as a Snapshottable
         # state-bearer. Safe if no model is active.
@@ -1061,15 +1605,7 @@ class Symbolic(_DDtBase):
         self._shape = new_fn.shape
         return
 
-    def _object_viewer(self):
-        # Local import: IPython is an optional, notebook-only dependency.
-        from IPython.display import Latex, display
 
-        # Display the primary variable
-        display(Latex(rf"$\quad {self._psi_fn_symbol} = {sympy.latex(self._psi_fn)}$"))
-        # Display the history variable using the different symbol.
-        history_latex = ", ".join([sympy.latex(elem) for elem in self.psi_star])
-        display(Latex(rf"$\quad {self._psi_star_symbol} = \left[{history_latex}\right]$"))
 
     def update_history_fn(self):
         r"""Copy current :math:`\psi` to the first history slot ``psi_star[0]``."""
@@ -1106,7 +1642,7 @@ class Symbolic(_DDtBase):
         verbose: Optional[bool] = False,
     ):
         """Pre-solve update hook. Auto-initialises history on first call."""
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         if not self._history_initialised:
             self.initialise_history()
@@ -1124,7 +1660,7 @@ class Symbolic(_DDtBase):
         verbose: Optional[bool] = False,
     ):
         r"""Shift history chain after solve: :math:`\psi^{*n} \leftarrow \psi^{*(n-1)}`."""
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         if verbose:
             print(f"Updating history for ψ = {self.psi_fn}", flush=True)
@@ -1133,6 +1669,7 @@ class Symbolic(_DDtBase):
         for i in range(self.order - 1, 0, -1):
             self._dt_history[i] = self._dt_history[i - 1]
         self._dt_history[0] = dt
+        self._note_history_shift(dt)
 
         # Shift history: copy each element down the chain.
         for i in range(self.order - 1, 0, -1):
@@ -1147,18 +1684,6 @@ class Symbolic(_DDtBase):
     def _history_syms(self):
         """Symbolic stores raw sympy matrices in ``psi_star`` — return them as-is."""
         return list(self.psi_star)
-
-    def update_exp_coefficients(self, dt, tau_eff):
-        r"""Update the ETD-2 (exponential) coefficient values for this step.
-
-        Sets ``self._exp_coeffs[0].sym = α`` and ``self._exp_coeffs[1].sym = φ``
-        from current ``dt`` and ``tau_eff`` (Maxwell relaxation time
-        :math:`\tau = \eta_\mathrm{eff}/\mu`). Called by the constitutive
-        model (which owns τ_eff) before each solve, peer to the BDF/AM
-        coefficient updates that happen automatically in
-        ``update_pre_solve``.
-        """
-        _update_exp_values(self._exp_coeffs, dt, tau_eff)
 
 
 class Eulerian(_DDtBase):
@@ -1225,6 +1750,9 @@ class Eulerian(_DDtBase):
     Symbolic : For purely symbolic history (no mesh storage).
     """
 
+    def _adjoint_support(self):
+        return (True, "implicit residual: the linearisation is the owning solver's Jacobian")
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -1244,6 +1772,7 @@ class Eulerian(_DDtBase):
         order=1,
         smoothing=0.0,
         num_components=None,
+        units=None,
     ):
         super().__init__()
 
@@ -1297,10 +1826,11 @@ class Eulerian(_DDtBase):
                     degree=degree,
                     continuous=continuous,
                     varsymbol=rf"{varsymbol}^{{ {'*'*(i+1)} }}",
+                    units=_history_units(self._psi_fn, units),
                 )
             )
 
-        self._init_coefficient_expressions(order, self.theta, with_exp=True)
+        self._init_coefficient_expressions(order, self.theta)
 
         # Register with the active default model as a Snapshottable
         # state-bearer. Safe if no model is active.
@@ -1329,22 +1859,16 @@ class Eulerian(_DDtBase):
 
     @psi_fn.setter
     def psi_fn(self, new_fn):
-        """Set the tracked expression."""
+        """Set the tracked expression, and the source of any live projection."""
         self._psi_fn = new_fn
-        # self._psi_star_projection_solver.uw_function = self.psi_fn
-        return
+        if getattr(self, "_psi_star_projection_solver", None) is not None:
+            self._psi_star_projection_solver.uw_function = self._build_projection_source(new_fn)
 
-    def _object_viewer(self):
-        # Local import: IPython is an optional, notebook-only dependency.
-        from IPython.display import Latex, Markdown, display
-
-        super()._object_viewer()
-
-        ## feedback on this instance
-        display(Latex(rf"$\quad$History steps = {self.order}"))
 
     def _setup_projections(self):
-        """Initialize projection solvers for history updates."""
+        """Initialize projection solvers for history updates (once)."""
+        if getattr(self, "_psi_star_projection_solver", None) is not None:
+            return
         ### using this to store terms that can't be evaluated (e.g. derivatives)
         # The projection operator for mapping derivative values to the mesh - needs to be different for each variable type, unfortunately ...
         if self.vtype == uw.VarType.SCALAR:
@@ -1368,7 +1892,9 @@ class Eulerian(_DDtBase):
                     self.mesh, self.psi_star[0], verbose=False
                 )
         elif self.vtype == uw.VarType.SYM_TENSOR or self.vtype == uw.VarType.TENSOR:
-            dim = self.mesh.dim
+            # a tensor history has one index per EMBEDDING dimension (a 3x3
+            # stress on a sheet in three-space)
+            dim = self.mesh.cdim
             if self.vtype == uw.VarType.SYM_TENSOR:
                 Nc = math.comb(dim + 1, 2)  # 3 in 2D, 6 in 3D
                 self._psi_star_indep_indices = [
@@ -1398,15 +1924,20 @@ class Eulerian(_DDtBase):
             )
             self._psi_star_use_multicomponent = True
 
-        if getattr(self, '_psi_star_use_multicomponent', False):
-            # Flatten tensor to (1, Nc) row for multicomponent solver
-            indep = self._psi_star_indep_indices
-            row = sympy.Matrix([[self.psi_fn[i, j] for (i, j) in indep]])
-            self._psi_star_projection_solver.uw_function = row
-        else:
-            self._psi_star_projection_solver.uw_function = self.psi_fn
+        self._psi_star_projection_solver.uw_function = self._build_projection_source(
+            self.psi_fn)
         self._psi_star_projection_solver.bcs = self.bcs
         self._psi_star_projection_solver.smoothing = self.smoothing
+
+    def enable_source_snapshot(self):
+        """As :meth:`_DDtBase.enable_source_snapshot`, building the projection first.
+
+        This flavour builds its projection on first use, and only then knows
+        whether it is the multi-component one the snapshot is wired for; asked
+        before that, the base method would find no projection and do nothing.
+        """
+        self._setup_projections()
+        super().enable_source_snapshot()
 
     def update_history_fn(self):
         r"""Copy current :math:`\psi` to ``psi_star[0]`` via evaluation or projection.
@@ -1428,11 +1959,11 @@ class Eulerian(_DDtBase):
                 pass
 
         try:
-            self.psi_star[0].data[...] = uw.function.evaluate(
+            self.psi_star[0].data[...] = np.asarray(_to_nondim_ndarray(_history_evaluate(
                 self.psi_fn,
                 self.psi_star[0].coords,
                 evalf=self.evalf,
-            ).reshape(-1, max(self.psi_fn.shape))
+            ))).reshape(-1, max(self.psi_fn.shape))
         except Exception:
             # Sanctioned fallback: evaluate() cannot interpolate
             # expressions containing derivatives (e.g. flux terms) —
@@ -1458,6 +1989,9 @@ class Eulerian(_DDtBase):
 
     def set_initial_history(self, values, dt=None):
         r"""Plant history values for BDF restart or analytical IC.
+
+        The values are what the history stores: for a stress history whose
+        model stores the log-conformation, ``log(sigma/G + I)``.
 
         Bypasses the automatic ``effective_order`` ramp so the very
         first solve runs at the full BDF order rather than starting at
@@ -1513,15 +2047,20 @@ class Eulerian(_DDtBase):
         dt,
         evalf: Optional[bool] = False,
         verbose: Optional[bool] = False,
+        store_result: Optional[bool] = True,
     ):
         """Pre-solve: auto-initialise history and apply advection correction.
+
+        ``store_result`` is accepted for interface parity with the
+        semi-Lagrangian flavour (which can sample without storing) and is not
+        used here: this flavour has nothing to sample.
 
         On the first call, automatically initialises history from the
         current field values. If V_fn is set, also applies an explicit
         grid-based advection correction so that bdf() approximates the
         material derivative Dφ/Dt rather than ∂φ/∂t.
         """
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         if not self._history_initialised:
             self.initialise_history()
@@ -1530,10 +2069,20 @@ class Eulerian(_DDtBase):
         _update_bdf_values(self._bdf_coeffs, self.effective_order, self._dt, self._dt_history)
         _update_am_values(self._am_coeffs, self.effective_order, self.theta)
 
-        if self.V_fn is not None and dt is not None and self._advection_mode == "split":
-            self._apply_split_advection(dt, evalf)
+        self._carry_history(dt, evalf=evalf, verbose=verbose)
+
+        # Freeze the projection's source input at psi_star[0] as carried to
+        # this step, the history the solve reads. It must follow the carry:
+        # taken before it, the stored stress is rebuilt from the field that
+        # has not moved.
+        self._refresh_source_snapshot()
 
         return
+
+    def _carry_history(self, dt, evalf=False, verbose=False):
+        """Carry the stored history over the step: the explicit split correction."""
+        if self.V_fn is not None and dt is not None and self._advection_mode == "split":
+            self._apply_split_advection(dt, evalf)
 
     def _apply_split_advection(self, dt, evalf=False):
         """Explicit operator-splitting correction: ``psi_star[0] -= dt (V . grad) psi``."""
@@ -1546,19 +2095,25 @@ class Eulerian(_DDtBase):
         # psi_fn the shape is (1,1); for vector it is (1,dim).
         psi = self.psi_fn
         V = self.V_fn
-        ncomp = max(psi.shape)  # number of tracked components
+        # Every stored component: a symmetric tensor stores its upper triangle,
+        # each through the variable's own layout; a scalar or vector stores its
+        # flat entries in order.
+        level_0 = self.psi_star[0]
+        rows, cols = psi.shape
+        if self.vtype == uw.VarType.SYM_TENSOR:
+            pairs = [(i, j) for i in range(rows) for j in range(i, cols)]
+        else:
+            pairs = [(i, j) for i in range(rows) for j in range(cols)]
+        tensor = self.vtype in (uw.VarType.SYM_TENSOR, uw.VarType.TENSOR)
 
-        for c in range(ncomp):
-            # ∂φ_c/∂x_i for each spatial dimension
-            grad_c = sympy.Matrix([psi[c].diff(X[i]) for i in range(dim)])
-            # u·∇φ_c = V_i * ∂φ_c/∂x_i
-            advection_expr = sum(V[i] * grad_c[i] for i in range(dim))
-
-            advection_vals = uw.function.evaluate(
+        for flat, (i, j) in enumerate(pairs):
+            # u . grad(phi) for this component
+            advection_expr = sum(V[k] * psi[i, j].diff(X[k]) for k in range(dim))
+            advection_vals = _history_evaluate(
                 advection_expr, coords, evalf=evalf,
             ).reshape(-1)
-
-            self.psi_star[0].data[:, c] -= dt * advection_vals
+            column = level_0._data_layout(i, j) if tensor else flat
+            level_0.data[:, column] -= dt * advection_vals
 
     def update_post_solve(
         self,
@@ -1566,8 +2121,15 @@ class Eulerian(_DDtBase):
         evalf: Optional[bool] = False,
         verbose: Optional[bool] = False,
     ):
-        r"""Shift history chain after solve: :math:`\psi^{*n} \leftarrow \psi^{*(n-1)}`."""
-        self._dt = dt
+        r"""Shift history chain after solve: :math:`\psi^{*n} \leftarrow \psi^{*(n-1)}`.
+
+        A history committed this step (a flux projected into level 0 and the
+        levels shifted by :meth:`commit_flux_to_history`) is already placed:
+        shifting again pushes the new value straight into level 1 and loses the
+        level it should hold. Invisible at order 1, a 150-fold error at order 2
+        on the analytic Maxwell shear box.
+        """
+        self._dt = dt = self._nondim_timestep(dt)
 
         if verbose and uw.mpi.rank == 0:
             print(f"Update {self.psi_fn}", flush=True)
@@ -1576,22 +2138,22 @@ class Eulerian(_DDtBase):
         for i in range(self.order - 1, 0, -1):
             self._dt_history[i] = self._dt_history[i - 1]
         self._dt_history[0] = dt
+        self._note_history_shift(dt)
 
-        ### copy values down the chain
-        for i in range(self.order - 1, 0, -1):
-            self.psi_star[i].data[...] = self.psi_star[i - 1].data[...]
+        if self._history_committed:
+            self._history_committed = False
+        else:
+            ### copy values down the chain
+            for i in range(self.order - 1, 0, -1):
+                self.psi_star[i].data[...] = self.psi_star[i - 1].data[...]
 
-        ### update the history fn
-        self.update_history_fn()
+            ### update the history fn
+            self.update_history_fn()
 
         if self._n_solves_completed < self.order:
             self._n_solves_completed += 1
 
         return
-
-    def update_exp_coefficients(self, dt, tau_eff):
-        r"""Update the ETD-2 (exponential) coefficient values for this step."""
-        _update_exp_values(self._exp_coeffs, dt, tau_eff)
 
 
 class EulerianSUPG(Eulerian):
@@ -1673,6 +2235,8 @@ class EulerianSUPG(Eulerian):
         tau_shape: str = "inverse_sum",
         peclet_weight: float = 4.0,
         num_components=None,
+        transport_on_update: bool = False,
+        units=None,
     ):
         order = int(order)
         if order not in (1, 2, 3):
@@ -1693,15 +2257,25 @@ class EulerianSUPG(Eulerian):
         super().__init__(
             mesh, psi_fn, vtype, degree, continuous, V_fn=None, theta=theta,
             varsymbol=varsymbol, verbose=verbose, bcs=[] if bcs is None else bcs,
-            order=order, smoothing=smoothing, num_components=num_components,
+            order=order, smoothing=smoothing, num_components=num_components, units=units,
         )
         self._advection_mode = "assembled"
         self._integrator = "am" if order == 1 else "bdf"
+        # When the unknown is not the solver's own (a stress carried by a Stokes
+        # solve, say) the manager transports its history itself, on the grid,
+        # in place of a semi-Lagrangian trace-back. See _transport_history.
+        self.transport_on_update = bool(transport_on_update)
+        self._transport_theta = 0.5
+        self._transport_flat = None
+        self._transport_old = None
+        self._transport_solver = None
+        self._inflow_value = None
         self.V_fn = V_fn
         self.V_fn_history = None
         self.diffusivity = diffusivity
         self._tau_shape = str(tau_shape)
-        self._peclet_weight = float(peclet_weight)
+        # Exact, so 4 Pe_c^2 prints and cancels as 64, not 64.0.
+        self._peclet_weight = sympy.nsimplify(peclet_weight, rational=True)
 
         # The stabilisation knobs are runtime constants.
         tag = self.instance_number
@@ -1725,7 +2299,7 @@ class EulerianSUPG(Eulerian):
 
     @V_fn.setter
     def V_fn(self, value):
-        self._V_fn = None if value is None else _as_row_vector(value, self.mesh.dim)
+        self._V_fn = None if value is None else _as_row_vector(value, self.mesh.cdim)
 
     @property
     def integrator(self) -> str:
@@ -1735,7 +2309,7 @@ class EulerianSUPG(Eulerian):
         """The velocity carrying the unknown at ``states()[level]``."""
         if level == 0 or not self.V_fn_history:
             return self.V_fn
-        return _as_row_vector(self.V_fn_history[level - 1], self.mesh.dim)
+        return _as_row_vector(self.V_fn_history[level - 1], self.mesh.cdim)
 
     @property
     def tau_shape(self) -> str:
@@ -1743,7 +2317,7 @@ class EulerianSUPG(Eulerian):
 
     @property
     def peclet_weight(self) -> float:
-        return self._peclet_weight
+        return float(self._peclet_weight)
 
     @property
     def supg_weight(self) -> float:
@@ -1768,7 +2342,8 @@ class EulerianSUPG(Eulerian):
 
     def _convective(self, a, psi):
         r"""``(a . grad) psi`` entry by entry, a matrix of ``psi``'s shape."""
-        dim = self.mesh.dim
+        # velocity components: one per EMBEDDING dimension (three on a surface mesh)
+        dim = self.mesh.cdim
         grad = self.mesh.vector.gradient
 
         def entry(r, c):
@@ -1788,7 +2363,8 @@ class EulerianSUPG(Eulerian):
 
     def tau(self):
         r"""The stabilisation parameter :math:`\tau` (times the weights)."""
-        dim = self.mesh.dim
+        # velocity components: one per EMBEDDING dimension (three on a surface mesh)
+        dim = self.mesh.cdim
         a = self.advecting_velocity(0)
         a_mag2 = sum(a[0, i] ** 2 for i in range(dim))
         h = self.mesh.cell_size()
@@ -1800,23 +2376,26 @@ class EulerianSUPG(Eulerian):
         ct, cu, cv = self._tau_weights
         transient = (ct * c0 / self._delta_t) ** 2
         weight = self._supg_weight
+        # The regulariser that keeps every denominator finite is the library's
+        # named vanishing value, so the form prints it as a symbol.
+        eps = uw.maths.functions.vanishing
         if self._peclet_weight > 0.0:
             # Pe^2 / (Pe^2 + Pe_c^2) written without dividing by nu (1 for nu = 0).
             ah2 = a_mag2 * h ** 2
-            weight = weight * ah2 / (ah2 + 4 * self._peclet_weight ** 2 * nu ** 2 + 1.0e-30)
+            weight = weight * ah2 / (ah2 + 4 * self._peclet_weight ** 2 * nu ** 2 + eps)
         if self._tau_shape == "inverse_sum":
             advective = (cu * sympy.sqrt(a_mag2) / h) ** 2
             viscous = (cv * nu / h ** 2) ** 2
-            return weight / sympy.sqrt(transient + advective + viscous + 1.0e-30)
+            return weight / sympy.sqrt(transient + advective + viscous + eps)
         # The 1-D optimal shapes: tau = (h / 2|a|) xi(Pe), Pe = |a| h / (2 nu).
-        a_mag = sympy.sqrt(a_mag2 + 1.0e-30)
-        Pe = a_mag * h / (2 * nu + 1.0e-30)      # finite at zero diffusivity (the default)
+        a_mag = sympy.sqrt(a_mag2 + eps)
+        Pe = a_mag * h / (2 * nu + eps)      # finite at zero diffusivity (the default)
         if self._tau_shape == "brooks_hughes":
             xi = 1 / sympy.tanh(Pe) - 1 / Pe      # coth is not C99: the printer would rewrite it through exp
         else:
             xi = sympy.Min(Pe / 3, 1)
         tau_steady = h / (2 * a_mag) * xi
-        return weight / sympy.sqrt(transient + 1 / (tau_steady ** 2 + 1.0e-30))
+        return weight / sympy.sqrt(transient + 1 / (tau_steady ** 2 + eps))
 
     def stabilisation_flux(self, R):
         r"""The SUPG flux :math:`\tau\,R\otimes\mathbf{a}`, one row per component of ``R``.
@@ -1829,6 +2408,159 @@ class EulerianSUPG(Eulerian):
         R = _as_matrix(R)
         column = R.reshape(len(R), 1)
         return self.tau() * (column * self.advecting_velocity(0))
+
+    applies_inflow_value = True
+
+    @_DDtBase.inflow_value.setter
+    def inflow_value(self, value):
+        """As the base class, and then drop the transport solver: this flavour
+        compiles the condition into the weak form, so the solver is stale."""
+        _DDtBase.inflow_value.fset(self, value)
+        self._transport_solver = None
+
+    # ----- transporting the history on the grid -----
+
+    def _transport_components(self):
+        """Independent components of the history variable as ``(i, j)`` pairs.
+
+        A symmetric tensor contributes its upper triangle; every other shape
+        contributes every entry.
+        """
+        rows, cols = self.psi_star[0].shape
+        if self.vtype == uw.VarType.SYM_TENSOR:
+            return [(i, j) for i in range(rows) for j in range(i, cols)]
+        return [(i, j) for i in range(rows) for j in range(cols)]
+
+    @property
+    def transport_theta(self) -> float:
+        r"""Blend of the transport step: 0.5 Crank-Nicolson (default), 1 backward Euler.
+
+        Distinct from :attr:`theta`, which weights the SCHEME's spatial terms at
+        each stored level. The transport of a history level is a time
+        discretisation of the same physical step as the scheme around it, so it
+        must be of the same order: backward Euler here is first order and costs
+        a factor of eight on uniform translation (0.0139 against 0.109 at
+        Courant 0.6). There is no reason to lower it; the setter exists to make
+        that measurable rather than to recommend it.
+        """
+        return self._transport_theta
+
+    @transport_theta.setter
+    def transport_theta(self, value):
+        value = float(value)
+        if not 0.0 < value <= 1.0:
+            raise ValueError(f"transport_theta must be in (0, 1], not {value}.")
+        self._transport_theta = value
+
+    def _transport_residual(self, solver):
+        r"""Strong residual of one transport step, one entry per component.
+
+        The theta rule at :attr:`transport_theta`, Crank-Nicolson by default.
+        """
+        # velocity components: one per EMBEDDING dimension (three on a surface mesh)
+        dim = self.mesh.cdim
+        S, S_old = solver.u.sym, self._transport_old.sym
+        gradient = self.mesh.vector.gradient
+        a = self.advecting_velocity(0)
+        theta = self._transport_theta
+        entries = []
+        for k in range(S.shape[1]):
+            new = sum(a[0, i] * gradient(S[0, k])[0, i] for i in range(dim))
+            old = sum(a[0, i] * gradient(S_old[0, k])[0, i] for i in range(dim))
+            entries.append((S[0, k] - S_old[0, k]) / self._delta_t
+                           + theta * new + (1 - theta) * old)
+        return sympy.Matrix([entries])
+
+    def _transport_flux(self, solver):
+        """The SUPG flux of the transport step, one row per component."""
+        return self.stabilisation_flux(self._transport_residual(solver))
+
+    def _build_transport_solver(self):
+        """The implicit SUPG solve that carries one history level over a step.
+
+        The history's independent components are flattened onto one matrix
+        variable and marched together: backward Euler in time (the step is a
+        transport within a step, not the scheme's own time discretisation),
+        the manager's advecting velocity and its stabilisation parameter. No
+        boundary condition is imposed: the transported quantity is not the
+        solver's unknown and what enters at an inflow is the caller's to say.
+        """
+        from underworld3.utilities._api_tools import Template
+
+        components = len(self._transport_components())
+        tag = self.instance_number
+        self._transport_flat = uw.discretisation.MeshVariable(
+            f"psi_transport_{tag}", self.mesh, (1, components),
+            vtype=uw.VarType.MATRIX, degree=self.degree,
+            continuous=self.continuous, varsymbol=rf"{{\psi^{{T}}_{{{tag}}}}}")
+        self._transport_old = uw.discretisation.MeshVariable(
+            f"psi_transport_old_{tag}", self.mesh, (1, components),
+            vtype=uw.VarType.MATRIX, degree=self.degree,
+            continuous=self.continuous, varsymbol=rf"{{\psi^{{T-}}_{{{tag}}}}}")
+
+        class _HistoryTransport(uw.systems.SNES_MultiComponent):
+            F0 = Template(r"f_0", lambda solver: solver._manager._transport_residual(solver),
+                          "Transport of a history level: time derivative and advection.")
+            F1 = Template(r"\mathbf{F}_1", lambda solver: solver._manager._transport_flux(solver),
+                          "The SUPG flux of the transported history level.")
+
+        solver = _HistoryTransport(self.mesh, u_Field=self._transport_flat, verbose=self.verbose)
+        solver._manager = self
+        solver.constitutive_model = uw.constitutive_models.Constitutive_Model
+        if self._inflow_value is not None:
+            # The inflow condition, weakly: on each exterior face once, the term is the
+            # NEGATIVE part of u.n, so it is active exactly where the flow enters
+            # and vanishes where it leaves. Walls (u.n = 0) contribute nothing,
+            # so no boundary needs naming and a migrating inflow patch is covered.
+            a = self.advecting_velocity(0)
+            normal_flow = sum(a[0, i] * self.mesh.Gamma[i] for i in range(self.mesh.dim))
+            entering = sympy.Min(normal_flow, 0)
+            indices = self._transport_components()
+            incoming = self._inflow_record()
+            # Sign: `entering` is non-positive, so -entering is |u.n| on the
+            # inflow and zero elsewhere, and the term is dissipative in
+            # (sigma - sigma_in). With the sign the other way it amplifies:
+            # measured on the cylinder, the stress reached 16 within ten steps.
+            condition = sympy.Matrix([[
+                -entering * (self._transport_flat.sym[0, k] - incoming[i, j])
+                for k, (i, j) in enumerate(indices)]])
+            for boundary in self.mesh._boundaries_covering_the_exterior_once():
+                solver.add_natural_bc(condition, boundary.name)
+        solver.petsc_options["snes_rtol"] = 1.0e-8
+        solver.petsc_options["ksp_rtol"] = 1.0e-9
+        solver.petsc_options["ksp_type"] = "gmres"
+        solver.petsc_options["pc_type"] = "asm"
+        solver.petsc_options["sub_pc_type"] = "ilu"
+        self._transport_solver = solver
+        return solver
+
+    def _transport_history(self, dt, verbose=False):
+        """Carry every stored level forward by one step of the flow.
+
+        Each level is transported once per step, so the level that is two
+        steps old has been carried twice: the grid counterpart of sampling
+        the semi-Lagrangian trace-back at two departure points.
+        """
+        if self._transport_solver is None:
+            self._build_transport_solver()
+        indices = self._transport_components()
+        flat, previous = self._transport_flat, self._transport_old
+
+        for level in range(self.order):
+            history = self.psi_star[level]
+            for k, (i, j) in enumerate(indices):
+                flat.data[:, k] = np.asarray(history.data[:, history._data_layout(i, j)])
+            previous.data[...] = np.asarray(flat.data)
+            self._transport_solver.solve(verbose=verbose)
+            for k, (i, j) in enumerate(indices):
+                values = np.asarray(flat.data[:, k])
+                history.data[:, history._data_layout(i, j)] = values
+
+    def _carry_history(self, dt, evalf=False, verbose=False):
+        """When this manager owns the transport of its history, carry every
+        level forward by one step."""
+        if self.transport_on_update and self.V_fn is not None and dt:
+            self._transport_history(dt, verbose=verbose)
 
     def _object_viewer(self):
         from IPython.display import Latex, display
@@ -1863,8 +2595,9 @@ class CharacteristicTrace:
 
     A segment is ``("first", 0, dt)``: from the launch points, start velocity
     :math:`v^n` (``V_fn`` live), mid-time velocity
-    :math:`\tfrac32 v^n - \tfrac12 v^{n-1}` (``V_fn`` alone until a level is
-    recorded, or with ``midtime_velocity=False``); or ``("older", k, dt)``:
+    :math:`v^n + \tfrac{r}{2}(v^n - v^{n-1})`, :math:`r` the ratio of the step
+    to the last (``V_fn`` alone until a level is recorded, or with
+    ``midtime_velocity=False``); or ``("older", k, dt)``:
     one more step back through cached levels, start :math:`v^{n-k}`, mid
     :math:`\tfrac12 (v^{n-k} + v^{n-k-1})`. A chain of segments is cached by
     prefix, so slot ``k`` of a multi-segment history extends slot ``k-1``.
@@ -1883,16 +2616,14 @@ class CharacteristicTrace:
         self._cache = {}
         self._step = 0
         self._dt = None
+        self._recorded_dt = None       # length of the step that began with v^{n-1}
         self.n_velocity_evaluations = 0
         self.n_cache_hits = 0
 
     # -- the velocity ---------------------------------------------------------
 
     def V_matrix(self):
-        V = self.V_fn
-        if hasattr(V, "sym") and not isinstance(V, sympy.Basic):
-            return sympy.Matrix(V.sym)
-        return sympy.Matrix(V)
+        return _velocity_row(self.V_fn, self.mesh.cdim)
 
     def velocity_degree(self):
         _, varfns, _ = uw.function.expressions.mesh_vars_in_expression(self.V_matrix())
@@ -1907,7 +2638,7 @@ class CharacteristicTrace:
 
     def _new_level(self, k):
         snap = uw.discretisation.MeshVariable(
-            f"vtrace_{self.instance_number}_n{k}", self.mesh, self.mesh.dim,
+            f"vtrace_{self.instance_number}_n{k}", self.mesh, self.mesh.cdim,
             degree=self.velocity_degree(), continuous=True,
             varsymbol=rf"{{ V^{{ (n-{k}) }}_{{ [{self.instance_number}] }} }}",
             units=self.velocity_units(),
@@ -1931,9 +2662,9 @@ class CharacteristicTrace:
         return k == 0 or k <= self._levels_valid
 
     def _evaluate_into(self, level):
-        vals = uw.function.evaluate(self.V_matrix(), np.asarray(level["var"].coords_nd))
+        vals = _history_evaluate(self.V_matrix(), np.asarray(level["var"].coords_nd))
         vals = _to_nondim_ndarray(vals, units=self.velocity_units())
-        level["var"].data[...] = np.asarray(vals).reshape(-1, self.mesh.dim)
+        level["var"].data[...] = np.asarray(vals).reshape(-1, self.mesh.cdim)
 
     def initialise_levels(self, n):
         """Every cached level ``1 .. n-1`` <- ``V_fn`` now (a history starting
@@ -1954,14 +2685,20 @@ class CharacteristicTrace:
         self._evaluate_into(self._levels[1])
         self._levels_valid = min(self._levels_valid + 1, len(self._levels) - 1)
 
-    def midtime_expr(self):
-        r""":math:`\tfrac32 v^n - \tfrac12 v^{n-1}`, or :math:`v^n` alone."""
+    def midtime_expr(self, dt=None):
+        r"""The velocity at the middle of a step of length ``dt``,
+        :math:`v^n + \tfrac{r}{2}(v^n - v^{n-1})` with
+        :math:`r = \Delta t / \Delta t_{n-1}` the ratio of this step to the one
+        that began with :math:`v^{n-1}` (:math:`\tfrac32 v^n - \tfrac12 v^{n-1}`
+        for equal steps, and when either length is unknown); or :math:`v^n` alone
+        until a level is recorded."""
         if not self.midtime_velocity:
             return self.V_matrix()
         self.ensure_levels(2)
         if not self.level_valid(1):
             return self.V_matrix()
-        return self.V_matrix() * sympy.Rational(3, 2) - self.level_expr(1) * sympy.Rational(1, 2)
+        half_ratio = _step_ratio(dt, self._recorded_dt) / 2
+        return self.V_matrix() * (1 + half_ratio) - self.level_expr(1) * half_ratio
 
     def velocity_at(self, expr, coords, use_global=False, evalf=False,
                     subtract_v_mesh=False, v_mesh_var=None):
@@ -1973,13 +2710,13 @@ class CharacteristicTrace:
         evaluation so it inherits the unit treatment of ``V_fn``."""
         self.n_velocity_evaluations += 1
         if use_global:
-            v_result = uw.function.global_evaluate(expr, coords, evalf=evalf)
+            v_result = _history_global_evaluate(expr, coords, evalf=evalf)
             if subtract_v_mesh:
-                v_result = v_result - uw.function.global_evaluate(v_mesh_var.sym, coords, evalf=evalf)
+                v_result = v_result - _history_global_evaluate(v_mesh_var.sym, coords, evalf=evalf)
         else:
-            v_result = uw.function.evaluate(expr, coords)
+            v_result = _history_evaluate(expr, coords)
             if subtract_v_mesh:
-                v_result = v_result - uw.function.evaluate(v_mesh_var.sym, coords)
+                v_result = v_result - _history_evaluate(v_mesh_var.sym, coords)
         if isinstance(v_result, UnitAwareArray):
             v_at_pts = v_result[:, 0, :]
             if not isinstance(v_at_pts, UnitAwareArray):
@@ -1988,23 +2725,44 @@ class CharacteristicTrace:
             v_at_pts = np.asarray(v_result)
             v_at_pts = v_at_pts[:, 0, :] if v_at_pts.ndim == 3 else v_at_pts
         out = _to_nondim_ndarray(v_at_pts, units=uw.get_units(self.V_fn))
-        return np.asarray(out).reshape(coords.shape[0], self.mesh.dim)
+        return np.asarray(out).reshape(coords.shape[0], self.mesh.cdim)
 
     # -- the steps and the trace -----------------------------------------------
 
-    def begin_step(self, dt):
-        self._step += 1
-        self._dt = dt
+    def _step_state(self):
+        """What the trace carries from one step to the next: how many recorded
+        velocity levels are valid (which decides the mid-time velocity of the
+        next trace-back), the step count and the last step length. The levels'
+        values are mesh variables and travel with the fields."""
+        return {"levels_valid": int(self._levels_valid), "step": int(self._step),
+                "dt": self._dt, "recorded_dt": self._recorded_dt}
+
+    def _restore_step_state(self, record):
+        """Put back a :meth:`_step_state` record; ``None`` (a trace made after
+        the record was taken) returns the trace to its state before any step,
+        as does any entry a record lacks."""
+        record = record or {}
+        self._levels_valid = int(record.get("levels_valid", 0))
+        self._step = int(record.get("step", 0))
+        self._dt = record.get("dt")
+        self._recorded_dt = record.get("recorded_dt")
         self._cache.clear()
 
-    def finish_step(self):
-        """The velocity used this step becomes :math:`v^{n-1}`."""
+    def begin_step(self, dt):
+        self._step += 1
+        self._dt = _as_float(dt)       # non-dimensional, as the segments use
+        self._cache.clear()
+
+    def finish_step(self, dt=None):
+        """The velocity used this step becomes :math:`v^{n-1}`; ``dt`` is the
+        step's length, by default the one :meth:`begin_step` was given."""
         self.record_velocity()
+        self._recorded_dt = self._dt if dt is None else _as_float(dt)
 
     def _segment_exprs(self, seg):
         kind, k, _ = seg
         if kind == "first":
-            return self.V_matrix(), self.midtime_expr()
+            return self.V_matrix(), self.midtime_expr(seg[2])
         half = sympy.Rational(1, 2)
         return self.level_expr(k - 1), (self.level_expr(k - 1) + self.level_expr(k)) * half
 
@@ -2014,9 +2772,9 @@ class CharacteristicTrace:
         ``x_mid = x - dt/2 v_start(x)``, ``x_dep = x - dt v_mid(x_mid)``.
 
         ``key`` names the launch node set (a variable's ``_basis_key`` plus
-        a tag for the nudge); ``X_eval`` are the points where the first
-        segment's start velocity is evaluated when they differ from ``X0``
-        (the centroid-nudged nodes of the nodal history). Midpoints are
+        a tag); ``X_eval`` are the points where the first
+        segment's start velocity is evaluated when they differ from ``X0``.
+        Midpoints are
         clamped to the domain; the last point is clamped unless
         ``clamp_final`` is False (old-frame reach-back).
         """
@@ -2225,6 +2983,9 @@ class SemiLagrangian(_DDtBase):
     Lagrangian : For full particle-following Lagrangian tracking.
     """
 
+    def _adjoint_support(self):
+        return (False, "the departure-point trace is differentiable in the velocity, but the interpolation at the departure points is not materialised as an operator")
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -2245,6 +3006,7 @@ class SemiLagrangian(_DDtBase):
         theta: float = 0.5,
         old_frame_traceback: bool = False,
         midtime_velocity: bool = True,
+        units=None,
     ):
         super().__init__()
 
@@ -2256,8 +3018,9 @@ class SemiLagrangian(_DDtBase):
         self._psi_fn = psi_fn
         self.V_fn = V_fn
         self.order = order
-        # Mid-point velocity of the RK2 trace at the mid TIME (1.5 v^n -
-        # 0.5 v^{n-1}); False reproduces the pre-2026-09 v^n-only trace.
+        # Mid-point velocity of the RK2 trace at the mid TIME (v^n extrapolated
+        # half a step with the step ratio); False reproduces the pre-2026-09
+        # v^n-only trace.
         self.midtime_velocity = bool(midtime_velocity)
         if preserve_moments:
             raise NotImplementedError(
@@ -2272,8 +3035,9 @@ class SemiLagrangian(_DDtBase):
         # preserving FE accuracy elsewhere.
         #   None    → pure FE (legacy; can overshoot at non-nodal
         #             points in cells with sharp gradients)
-        #   "clamp" → B.2: clip FE result to [nbr_min, nbr_max] of
-        #             the k=dim+1 nearest psi_star DOFs
+        #   "clamp" → B.2: clip FE result to the [min, max] of the
+        #             psi_star DOFs in the closure of the cell it was
+        #             interpolated in (#682)
         #   "pick"  → B.1: keep FE if in nbr bounds, else re-evaluate
         #             via RBF (Shepard) at out-of-bounds DOFs
         # Settable after construction:
@@ -2342,8 +3106,6 @@ class SemiLagrangian(_DDtBase):
         # substituted with a frozen snapshot variable that's refreshed each
         # step from psi_star[0]'s data array. The projection becomes a true
         # one-shot Galerkin projection.
-        self._psi_snapshot_enabled = False
-        self._psi_snapshot = None
 
 
         if varsymbol is None:
@@ -2362,27 +3124,19 @@ class SemiLagrangian(_DDtBase):
         psi_star = []
         self.psi_star = psi_star
 
-        # Propagate units from psi_fn to psi_star if the model supports units.
-        # Internal psi_star variables should match the user's variable units when possible,
-        # but if no reference quantities are set, use unitless variables to avoid strict mode errors.
-        psi_units = uw.get_units(psi_fn)
-
-        # Check if the model can handle units (has reference quantities set)
-        model = uw.get_default_model()
-        if psi_units is not None and not model.has_units():
-            # Model doesn't have reference quantities - don't propagate units to internal vars
-            psi_units = None
+        psi_units = _history_units(psi_fn, units)
 
         for i in range(order):
             self.psi_star.append(
                 uw.discretisation.MeshVariable(
                     f"psi_star_sl_{self.instance_number}_{i}",
                     self.mesh,
+                    _history_shape(psi_fn, vtype),
                     vtype=vtype,
                     degree=self.degree,
                     continuous=self.continuous,
                     varsymbol=rf"{{ {varsymbol}^{{ {'*'*(i+1)} }} }}",
-                    units=psi_units,  # Inherit units from psi_fn (or None if model has no units)
+                    units=psi_units,
                 )
             )
 
@@ -2405,6 +3159,7 @@ class SemiLagrangian(_DDtBase):
             self.forcing_star = uw.discretisation.MeshVariable(
                 f"forcing_star_sl_{self.instance_number}",
                 self.mesh,
+                _history_shape(psi_fn, vtype),
                 vtype=vtype,
                 degree=self.degree,
                 continuous=self.continuous,
@@ -2415,7 +3170,7 @@ class SemiLagrangian(_DDtBase):
             self.forcing_star.remesh_policy = RemeshPolicy.CARRY
             self.forcing_star._remesh_managed_by = self
 
-        self._init_coefficient_expressions(order, self.theta, with_exp=True)
+        self._init_coefficient_expressions(order, self.theta)
 
         # Phase-2 remesh redesign: mark every DDt-owned mesh variable as
         # CARRY + operator-managed so the generic per-variable REMAP pass
@@ -2467,12 +3222,19 @@ class SemiLagrangian(_DDtBase):
                     verbose=False,
                 )
 
-        elif vtype == uw.VarType.SYM_TENSOR or vtype == uw.VarType.TENSOR:
+        elif vtype in (uw.VarType.SYM_TENSOR, uw.VarType.TENSOR, uw.VarType.MATRIX):
             dim = self.mesh.dim
             if vtype == uw.VarType.SYM_TENSOR:
                 Nc = math.comb(dim + 1, 2)
                 self._psi_star_indep_indices = [
                     (i, j) for i in range(dim) for j in range(i, dim)
+                ]
+            elif vtype == uw.VarType.MATRIX:
+                # every entry of the field's own shape is independent (#995)
+                rows, cols = _history_shape(psi_fn, vtype)
+                Nc = rows * cols
+                self._psi_star_indep_indices = [
+                    (i, j) for i in range(rows) for j in range(cols)
                 ]
             else:
                 Nc = dim * dim
@@ -2588,8 +3350,17 @@ class SemiLagrangian(_DDtBase):
             # behaviour for this DDt's stack.
             snap = {v: ctx.managed_snapshot[v]
                     for v in owned if v in ctx.managed_snapshot}
-            remap_var_set(self.mesh, owned,
-                          ctx.old_X, ctx.new_X, snap)
+            # The dispatcher does not let a hook's exception through, so a
+            # failed transfer is handed to the remesh, which raises on every
+            # rank once the move is complete (#960).
+            failed = remap_var_set(self.mesh, owned,
+                                   ctx.old_X, ctx.new_X, snap, raise_on_failure=False)
+            if failed:
+                pending = getattr(self.mesh, "_remesh_failed_transfer", None)
+                if pending is None:
+                    self.mesh._remesh_failed_transfer = list(failed)
+                else:
+                    pending.extend(failed)
             # The ALE pulse / old-frame reach are meaningless on a
             # discrete reset; clear any pending state so the next solve
             # does a plain (current-mesh) trace-back.
@@ -2662,95 +3433,7 @@ class SemiLagrangian(_DDtBase):
         self._psi_star_projection_solver.uw_function = self._build_projection_source(new_fn)
         return
 
-    def _build_projection_source(self, source_fn):
-        """Construct the row matrix used as the projection's ``uw_function``.
 
-        Applies snapshot substitution (psi_star[0] → snap) when enabled.
-        Used by both ``psi_fn.setter`` and the ``initialise_history``
-        fallback path so substitution semantics are consistent.
-        """
-        if getattr(self, '_psi_star_use_multicomponent', False):
-            indep = self._psi_star_indep_indices
-            row = sympy.Matrix([[source_fn[i, j] for (i, j) in indep]])
-            if self._psi_snapshot_enabled and self._psi_snapshot is not None:
-                ps0 = self.psi_star[0]
-                psi_snapshot = self._psi_snapshot
-                substitutions = {
-                    ps0.sym[i, j]: psi_snapshot.sym[i, j]
-                    for i in range(self.mesh.dim)
-                    for j in range(self.mesh.dim)
-                }
-                row = row.subs(substitutions)
-            return row
-        else:
-            # Scalar / vector path: psi_star[0] is a scalar/vector field. If
-            # snapshot is needed for these vtypes, extend here similarly.
-            return source_fn
-
-    def enable_source_snapshot(self):
-        """Enable snapshot substitution in the projection's source field.
-
-        Call this once when the source expression (``psi_fn``) references
-        ``psi_star[0]`` itself — without it the projection's residual
-        ``(target − flux(psi_star[0]))·weight`` is implicit in the target
-        because target and source share the same data field. With Min-mode
-        plasticity at the yield kink, the implicit projection admits two
-        fixed points (elastic and yield branches); under timestep change the
-        iteration drifts to the elastic-branch fixed point and σ violates
-        the yield surface.
-
-        The snapshot is a separate mesh variable matching ``psi_star[0]``'s
-        shape/vtype/degree. Each call to ``update_pre_solve`` copies
-        ``psi_star[0].array → psi_snapshot.array``, freezing the source's
-        input for the upcoming projection. Substitution makes the
-        projection's compiled C code read from ``psi_snapshot.array``
-        instead of ``psi_star[0].array`` — there's no recompile per step,
-        just a memcpy.
-
-        Idempotent: safe to call more than once.
-        """
-        if not getattr(self, '_psi_star_use_multicomponent', False):
-            # Currently only wired for tensor projections (the case that
-            # exposed the bug).  Scalar/vector extension is straightforward
-            # if needed later.
-            return
-
-        if self._psi_snapshot is None:
-            ps0 = self.psi_star[0]
-            # NOTE: this currently registers a persistent MeshVariable in the
-            # mesh DM, which is overkill for a transient buffer that's only
-            # read by this DDt's projection.  A future improvement would be
-            # a transient/scratch-variable mechanism (likely backed by
-            # PETSc's auxiliary Vec machinery — already used elsewhere in
-            # the codebase via DMSetAuxiliaryVec_UW) so the snapshot doesn't
-            # accumulate in the DM across DDt creations.  See:
-            # docs/developer/ai-notes/historical-notes.md for the
-            # variable-deletion limitation context.
-            self._psi_snapshot = uw.discretisation.MeshVariable(
-                f"psi_snapshot_{self.instance_number}",
-                self.mesh,
-                ps0.shape,
-                vtype=ps0.vtype,
-                degree=ps0.degree,
-                continuous=ps0.continuous,
-            )
-            # Initialise psi_snapshot's data to current psi_star[0]'s data
-            # so the source evaluates consistently before the first refresh.
-            self._psi_snapshot.data[...] = ps0.data[...]
-
-        self._psi_snapshot_enabled = True
-
-        # Re-run the psi_fn setter so the substitution is applied to the
-        # currently-installed projection source.
-        self.psi_fn = self._psi_fn
-
-    def _object_viewer(self):
-        # Local import: IPython is an optional, notebook-only dependency.
-        from IPython.display import Latex, Markdown, display
-
-        super()._object_viewer()
-
-        display(Latex(rf"$\quad$History steps = {self.order}"))
 
     def initialise_history(self):
         r"""Initialize all history slots to the current value of :math:`\psi`.
@@ -2763,11 +3446,7 @@ class SemiLagrangian(_DDtBase):
         coords_nd = _to_nondim_ndarray(self.psi_star[0].coords)
 
         try:
-            eval_result = uw.function.evaluate(self.psi_fn, coords_nd)
-            psi_units = self.psi_star[0].units
-            if psi_units is not None and not isinstance(eval_result, UnitAwareArray):
-                eval_result = UnitAwareArray(eval_result, units=psi_units)
-            self.psi_star[0].array[...] = eval_result
+            _write_evaluated(self.psi_star[0], _history_evaluate(self.psi_fn, coords_nd))
         except Exception:
             # Fallback: project psi_fn onto psi_star[0] via the SNES projector.
             # Route through the shared builder so snapshot substitution
@@ -2792,6 +3471,9 @@ class SemiLagrangian(_DDtBase):
 
     def set_initial_history(self, values, dt=None):
         r"""Plant history values for BDF restart or analytical IC.
+
+        The values are what the history stores: for a stress history whose
+        model stores the log-conformation, ``log(sigma/G + I)``.
 
         Bypasses the automatic ``effective_order`` ramp so the very
         first solve runs at the full BDF order rather than starting
@@ -2907,7 +3589,7 @@ class SemiLagrangian(_DDtBase):
         layout as ``psi_star[0]``, "evaluate at own nodes" is exactly that
         variable's nodal data, so we copy it directly — no point location.
 
-        Returns an array shaped like ``psi_star[0].array`` for that case, or
+        Returns the non-dimensional values, shaped (N, 1, 1), for that case, or
         ``None`` (caller falls back to ``evaluate``) for non-scalar or
         expression ``psi_fn`` (e.g. a flux with derivatives).
         """
@@ -2920,27 +3602,26 @@ class SemiLagrangian(_DDtBase):
             if hit is None:
                 return None
             var, comp = hit
-            vflat = np.asarray(var.array)
-            vflat = vflat.reshape(vflat.shape[0], -1)
-            out = np.array(np.asarray(self.psi_star[0].array))
-            oflat = out.reshape(out.shape[0], -1)
-            if vflat.shape[0] != oflat.shape[0] or oflat.shape[1] != 1:
+            # The direct copy reads the NON-DIMENSIONAL storage, and returns a
+            # plain array, which _write_evaluated stores as non-dimensional.
+            # Reading the dimensional var.array and stripping its units stored
+            # a 500 K value as 500 where 0.5 is right (#992). Only scalars and
+            # vectors, whose storage column is the component index; any other
+            # layout falls back to evaluate.
+            if var.vtype not in (uw.VarType.SCALAR, uw.VarType.VECTOR):
                 return None
-            oflat[:, 0] = vflat[:, comp]
-            return out
+            # Columns from the trailing shape, not reshape(n, -1): a rank with
+            # no nodes holds zero rows, and NumPy cannot infer -1 from zero
+            # elements. The ValueError sent that rank alone down the evaluate
+            # route, and the step hung (review of #1234).
+            vflat = np.asarray(var.data)
+            vflat = vflat.reshape(vflat.shape[0], int(np.prod(vflat.shape[1:])))
+            store = np.asarray(self.psi_star[0].data)
+            if vflat.shape[0] != store.shape[0] or int(np.prod(store.shape[1:])) != 1:
+                return None
+            return np.array(vflat[:, comp]).reshape(-1, 1, 1)
         except Exception:
             return None
-
-    def _midtime_velocity_expr(self):
-        r"""Velocity at :math:`t^{n+1/2}` for the mid-point stage of the
-        trace-back: :math:`\tfrac32 v^n - \tfrac12 v^{n-1}` once a previous
-        velocity has been recorded, else :math:`v^n`. :math:`v^{n-1}` is
-        ``V_fn`` as evaluated at the previous step and cached at the nodes,
-        so any expression (``-v``, ``v/2``, ``c(t) v``, ``v - v_mesh``) is
-        carried as it was then."""
-        if not getattr(self, "midtime_velocity", True):
-            return None
-        return self.characteristics.midtime_expr()
 
     def _record_velocity_history(self):
         """Cache ``V_fn`` evaluated at the true nodes as v^{n-1} for the
@@ -2949,14 +3630,6 @@ class SemiLagrangian(_DDtBase):
         Blankenbach 1a wall Nusselt number by 0.9 %."""
         if getattr(self, "_owns_characteristics", True):
             self.characteristics.finish_step()
-
-    def _centroid_shifted_var_coords(self, var):
-        """ND node coordinates of ``var`` nudged 0.1 % toward their cell
-        centroids (see :meth:`_centroid_shifted_node_coords`)."""
-        coords = np.asarray(var.coords_nd)
-        cellid = self.mesh.get_closest_cells(coords).reshape(-1)
-        cent = np.asarray(self.mesh._centroids)[cellid]
-        return 0.999 * coords + 0.001 * cent
 
     def _velocity_nd_at(
         self,
@@ -3021,12 +3694,23 @@ class SemiLagrangian(_DDtBase):
         dt_physical: Optional[float] = None,
     ):
         """Post-solve: record timestep and increment solve counter."""
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         # Record timestep history for variable-dt BDF
         for i in range(self.order - 1, 0, -1):
             self._dt_history[i] = self._dt_history[i - 1]
         self._dt_history[0] = dt
+        # The tie to the previous step: the trace-back read the velocity at
+        # this step and, for the midpoint, at the last one. That dependence
+        # on v and its history is what the record has to carry for a reader
+        # asking what this shift was computed FROM.
+        trace = getattr(self, "characteristics", None)
+        self._note_history_shift(
+            dt,
+            velocity=str(getattr(trace, "V_fn", self.V_fn))[:80],
+            past_velocity_levels=int(getattr(trace, "_levels_valid", 0)),
+            midtime_velocity=bool(getattr(trace, "midtime_velocity", False)),
+        )
 
         if self._n_solves_completed < self.order:
             self._n_solves_completed += 1
@@ -3067,92 +3751,73 @@ class SemiLagrangian(_DDtBase):
                 phi * self.psi_star[i - 1].array[...] + (1 - phi) * self.psi_star[i].array[...]
             )
 
-    def _centroid_shifted_node_coords(self):
-        r"""ND node coordinates of ``psi_star[0]``, nudged toward cell centroids.
+    def carried_tensors(self, level: int = 0):
+        """The carried history as one tensor per vertex, non-dimensional, with the
+        vertices: ``(values[n, d, d], coords[n, cdim])``."""
+        history = self.psi_star[level]
+        dim = self.mesh.dim
+        values = np.asarray(_to_nondim_ndarray(np.asarray(history.array), units=history.units)).reshape(-1, dim, dim)
+        points = _to_nondim_ndarray(history.coords).reshape(-1, self.mesh.cdim)
+        return values, points
 
-        Point-location and FE interpolation are ambiguous exactly on
-        element edges/vertices (worst on quad meshes at the domain
-        boundary), so the sample points are moved 0.1 % of the way toward
-        the centroid of their owning cell: far enough to make cell
-        ownership unambiguous, close enough not to bias the sampled
-        values. Coordinates are plain non-dimensional arrays — never raw
-        ``.magnitude``, which would be dimensional metres (see
-        ``_to_nondim_ndarray`` and issue #267).
+    def _node_coords_nd(self):
+        r"""ND node coordinates of ``psi_star[0]``, where the trace starts.
+
+        The exact nodes: a node at rest traces to itself and samples the
+        history at its own vertex, where a continuous field has one value
+        whichever cell is chosen. These used to be nudged 0.1 % toward the
+        centroid of the closest cell; the closest cell a rank can see depends
+        on the partition, so the nudge made the trace's start, and the record
+        step's route, differ between serial and parallel, and it moved a
+        static field by the nudge at every record (#1237). Coordinates are
+        plain non-dimensional arrays -- never raw ``.magnitude``, which would
+        be dimensional metres (see ``_to_nondim_ndarray`` and issue #267).
         """
-        psi_star_0_coords_nd = _to_nondim_ndarray(self.psi_star[0].coords)
+        return _to_nondim_ndarray(self.psi_star[0].coords)
 
-        cellid = self.mesh.get_closest_cells(
-            psi_star_0_coords_nd,
-        )
-        centroid_coords = self.mesh._centroids[cellid]
-
-        shift = 0.001
-        return (1.0 - shift) * psi_star_0_coords_nd[:, :] + shift * centroid_coords[
-            :, :
-        ]
-
-    def _record_current_field_into_history(
-        self, node_coords_nd, evalf, verbose, oldframe_active
-    ):
+    def _record_current_field_into_history(self, node_coords_nd, evalf, verbose):
         r"""Record the current value of :math:`\psi` into ``psi_star[0]``.
 
-        Three routes, in order of preference:
+        Three routes, in order of preference, the same on any number of ranks:
 
-        1. direct nodal copy of the tracked field's data (parallel, or
-           old-frame reach-back);
-        2. pointwise evaluation of ``psi_fn`` at the centroid-shifted
-           node coordinates (the validated serial path);
+        1. direct nodal copy of the tracked field's data, when ``psi_fn`` is
+           a single component of a mesh variable laid out as ``psi_star[0]``;
+        2. pointwise evaluation of ``psi_fn`` at the node coordinates;
         3. an L2 projection for expressions that ``evaluate`` cannot
            handle (e.g. the NS viscous flux, which contains derivatives).
         """
         try:
-            # Use shifted ND coords to avoid quad mesh boundary issues
-            # node_coords_nd is slightly shifted toward cell centroids
-            # evaluate() treats plain numpy as ND [0-1] coordinates.
-            #
-            # PARALLEL band-aid (parallel-singular-corruption, 2026-05):
-            # this "record current field into psi_star" step samples psi_fn
-            # at its OWN node coords. On-vertex sampling + first-pass
-            # get_closest_cells mis-locates at a process seam under MPI,
-            # recording a spurious history value that the implicit solve
-            # then propagates (the seam spike in adaptive advection-
-            # diffusion). When psi_fn is a single mesh-variable component on
-            # this mesh (the SLCN adv-diff case), "evaluate at own nodes" ==
-            # the field's nodal data, so under MPI copy it directly (exact,
-            # no point location). Serial keeps the validated shifted-
-            # evaluate path bit-identically; non-scalar / expression psi_fn
-            # falls back to evaluate(). Proper fix (remap-on-adapt / ALE)
-            # tracked separately.
-            # Old-frame: record the history by a DIRECT nodal carry
-            # of the field rather than re-evaluating psi_fn at the
-            # (centroid-shifted) nodes of the DEFORMED mesh. The
-            # re-evaluate injects boundary-layer interpolation error
-            # that grows with mesh distortion and then rides the
-            # old-geometry sample below — the exact value we want is
-            # the carried nodal value (cf. the lagged-clone "store
-            # primitives" principle). Reuses the parallel direct-copy
-            # path, which returns None for non-scalar / expression
-            # psi_fn (those fall back to evaluate).
-            _direct = (self._record_psi_star_from_field_data()
-                       if (uw.mpi.size > 1 or oldframe_active) else None)
+            # "Evaluate psi_fn at its own nodes" is, for a mesh-variable
+            # component, exactly that variable's nodal data: copy it, with no
+            # point location (which mis-locates on-vertex points at a process
+            # seam, and on a deformed mesh re-injects interpolation error).
+            # The copy used to be taken only in parallel or old-frame, with
+            # serial evaluating at nudged nodes, so serial and parallel took
+            # different routes and differed by the nudge (#1237). The copy
+            # returns None for an expression psi_fn, which is evaluated.
+            _direct = self._record_psi_star_from_field_data()
+            # One route on every rank: the routes differ in their collectives.
+            if uw.mpi.size > 1 and not uw.mpi.comm.allreduce(_direct is not None,
+                                                             op=uw.MPI.LAND):
+                _direct = None
             if _direct is not None:
                 eval_result = _direct
             else:
-                eval_result = uw.function.evaluate(
+                eval_result = _history_evaluate(
                     self.psi_fn,
                     node_coords_nd,
                     evalf=evalf,
                 )
-            # Wrap result with units if psi_star has units but eval didn't return UnitAwareArray
-            psi_star_units = self.psi_star[0].units
-            if psi_star_units is not None and not isinstance(eval_result, UnitAwareArray):
-                eval_result = UnitAwareArray(eval_result, units=psi_star_units)
-
-            self.psi_star[0].array[...] = eval_result
+            _write_evaluated(self.psi_star[0], eval_result)
 
         except Exception:
             # Fallback to projection solver for expressions that can't be directly evaluated
             # (e.g., containing derivatives — true for the NS viscous flux every step).
+            # With the source snapshot enabled this projection reads the
+            # snapshot, which update_pre_solve otherwise refreshes only after
+            # the trace-back: refresh it here, so the record reads the history
+            # as it is now.
+            self._refresh_source_snapshot()
             # Route via _build_projection_source so the (1, Nc) row-matrix flattening
             # required by SNES_MultiComponent_Projection is applied for tensor vtypes.
             # Without this, a (dim, dim) tensor function meets a (1, Nc) solver field
@@ -3174,34 +3839,8 @@ class SemiLagrangian(_DDtBase):
                     if i != j:
                         self.psi_star[0].array[:, j, i] = vals
 
-    def _nondim_timestep(self, dt):
-        r"""Reduce ``dt`` to a plain non-dimensional model-time value.
-
-        The semi-Lagrangian trace-back is performed ENTIRELY in the mesh's
-        NON-DIMENSIONAL (DM) coordinate space: evaluate()/global_evaluate
-        treat plain arrays as DM coords and the DM point-location uses DM
-        values (0..L_model, NOT dimensional metres). So coords, velocity
-        AND dt are all reduced to non-dimensional values, whether or not
-        the model carries units. (Previously the has_units branch kept
-        dimensional coords/velocity and left dt unitless -> a 'meter' vs
-        'meter/second' subtraction crash and mislocation against the ND
-        DM; UW3 issue #267.)
-        """
-        if hasattr(dt, "magnitude") or hasattr(dt, "value"):
-            # dt carries units -> non-dimensionalise it
-            dt_nondim = uw.non_dimensionalise(dt, uw.get_default_model())
-            if hasattr(dt_nondim, "magnitude"):
-                return float(dt_nondim.magnitude)
-            elif hasattr(dt_nondim, "value"):
-                return float(dt_nondim.value)
-            else:
-                return float(dt_nondim)
-        else:
-            # already non-dimensional model-time
-            return dt
-
     def _trace_departure_points(
-        self, i, node_coords_nd, dt_for_calc, evalf, subtract_v_mesh, oldframe_active
+        self, i, dt_for_calc, evalf, subtract_v_mesh, oldframe_active
     ):
         r"""RK2 midpoint trace-back: departure points for history slot ``i``.
 
@@ -3221,16 +3860,15 @@ class SemiLagrangian(_DDtBase):
         any foot that falls outside the old mesh, matching the validated
         prototype, which omits this clamp).
         """
-        # One RK2 segment from the true nodes, the start velocity taken at
-        # the centroid-nudged coordinates (node_coords_nd). Served from the
-        # shared trace: a second history on the same nodes, or an older slot
-        # of this one, reuses the departure points computed here.
+        # One RK2 segment from the nodes, the start velocity taken there.
+        # Served from the shared trace: a second history on the same nodes,
+        # or an older slot of this one, reuses the departure points computed
+        # here.
         return self.characteristics.departure_points(
-            (_basis_key_of(self.psi_star[i]), "nudged"),
+            (_basis_key_of(self.psi_star[i]), "nodes"),
             np.asarray(self.psi_star[i].coords_nd),
             (("first", 0, dt_for_calc),),
             evalf=evalf,
-            X_eval=node_coords_nd,
             clamp_final=not oldframe_active,
             subtract_v_mesh=subtract_v_mesh,
             v_mesh_var=getattr(self, "_v_mesh_var", None),
@@ -3278,33 +3916,36 @@ class SemiLagrangian(_DDtBase):
         if oldframe_active:
             with self.mesh.ephemeral_coords():
                 self.mesh._deform_mesh(oldframe_X)
-                value_at_end_points = uw.function.global_evaluate(
+                value_at_end_points = _history_global_evaluate(
                     expr_to_evaluate,
                     end_pt_coords,
                     evalf=evalf,
                     monotone=monotone_mode,
                 )
         else:
-            value_at_end_points = uw.function.global_evaluate(
+            value_at_end_points = _history_global_evaluate(
                 expr_to_evaluate,
                 end_pt_coords,
                 evalf=evalf,
                 monotone=monotone_mode,
             )
 
-        # CRITICAL FIX (2025-11-27): If psi_star has units, ensure the assigned
-        # value also has units. global_evaluate may return plain arrays.
-        psi_star_units = self.psi_star[i].units
-        if psi_star_units is not None and not isinstance(value_at_end_points, UnitAwareArray):
-            value_at_end_points = UnitAwareArray(value_at_end_points, units=psi_star_units)
-
-        self.psi_star[i].array[...] = value_at_end_points
+        _write_evaluated(self.psi_star[i], value_at_end_points)
 
         # TODO(DESIGN): a moment-preserving correction (restore mean and L2
         # moment of psi_star after the semi-Lagrangian update) was removed
         # here as dead code — see git history for the sketch if the
         # `preserve_moments` option is ever implemented.
 
+    # TODO(BUG): on a mesh with a split-node fault the trace-back samples the
+    # history with a point evaluation, which is unreliable within about h/2 of
+    # the slit and can read the other side of the fault. Measured 2026-10-09 on
+    # a Maxwell thin sheet with a sliding Coulomb fault: a period-2-step
+    # oscillation of the near-tip slip rate (amplitude doubling at half dt,
+    # unchanged by a 1e-11 solver tolerance) and patchy stress along the trace,
+    # both gone with the grid (Eulerian SUPG) history. A Stokes viscoelastic
+    # model with a split fault uses this history by default and is exposed too.
+    # See issue #871.
     def update_pre_solve(
         self,
         dt: float,
@@ -3342,7 +3983,7 @@ class SemiLagrangian(_DDtBase):
             to force a particular mode for one call.
         """
 
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         # Resolve monotone_mode: explicit kwarg overrides instance attr.
         if monotone_mode == "__instance__":
@@ -3371,17 +4012,6 @@ class SemiLagrangian(_DDtBase):
                             and self._oldframe_X is not None)
         _oldframe_X = self._oldframe_X
 
-        # Refresh the source-snapshot variable so the projection's source
-        # field captures psi_star[0]'s state from BEFORE this step's solve.
-        # Per-step memcpy keeps the snapshot machinery aligned with
-        # psi_star[0] without recompiling the projection.  Routes through
-        # ``.data`` rather than ``.array`` to skip unit conversion (both
-        # variables already live in non-dimensional space) while keeping
-        # the callback sync that pushes values into the underlying PETSc
-        # local Vec.
-        if self._psi_snapshot_enabled and self._psi_snapshot is not None:
-            self._psi_snapshot.data[...] = self.psi_star[0].data[...]
-
         # Update coefficient values for current effective_order and dt
         _update_bdf_values(self._bdf_coeffs, self.effective_order, self._dt, self._dt_history)
         _update_am_values(self._am_coeffs, self.effective_order, self.theta)
@@ -3397,17 +4027,15 @@ class SemiLagrangian(_DDtBase):
         #    When store_result=False (e.g. VE stress history), skip this —
         #    psi_star[0] already contains the projected actual stress from
         #    the previous solve and we want to advect *that*, not the flux.
-        node_coords_nd = self._centroid_shifted_node_coords()
+        node_coords_nd = self._node_coords_nd()
 
         if store_result:
-            self._record_current_field_into_history(
-                node_coords_nd, evalf, verbose, _oldframe_active
-            )
+            self._record_current_field_into_history(node_coords_nd, evalf, verbose)
 
         # 3. Trace the characteristics back and sample each history slot
         #    at its departure points. Work from the oldest slot backwards
         #    so we don't overwrite history terms we still need to sample.
-        dt_for_calc = self._nondim_timestep(dt)
+        dt_for_calc = dt
 
         # Phase-2 ALE: if an adapt stashed Δx, build v_mesh = Δx / dt as
         # a per-DDt MeshVariable now so the trace-back below can use
@@ -3435,13 +4063,21 @@ class SemiLagrangian(_DDtBase):
             _ale_this_iter = _ale_active and not (store_result and i == 0)
 
             end_pt_coords = self._trace_departure_points(
-                i, node_coords_nd, dt_for_calc, evalf,
+                i, dt_for_calc, evalf,
                 _ale_this_iter, _oldframe_active,
             )
             self._sample_history_at_departure(
                 i, end_pt_coords, evalf, monotone_mode,
                 _oldframe_active, _oldframe_X,
             )
+
+        # Freeze the projection's source input at psi_star[0] as carried to
+        # this step: the history the solve reads. It must follow the trace:
+        # taken before it, the stored stress is rebuilt from the field that
+        # has not moved. A memcpy, no recompile; ``.data``
+        # skips unit conversion (both variables are non-dimensional) and keeps
+        # the callback sync into the PETSc local Vec.
+        self._refresh_source_snapshot()
 
         # The velocity used this step becomes v^{n-1} for the next
         # step's mid-time extrapolation.
@@ -3463,26 +4099,6 @@ class SemiLagrangian(_DDtBase):
             self._oldframe_X = None
 
         return
-
-    def update_exp_coefficients(self, dt, tau_eff):
-        r"""Update the scalar ETD-2 (exponential) coefficient UWexpressions.
-
-        Sets ``self._exp_coeffs[0].sym = α = exp(-Δt/τ_eff)`` and
-        ``self._exp_coeffs[1].sym = φ = (1-α)/(Δt/τ_eff)`` so the next solve
-        uses the correct exponential coefficients via PetscDSSetConstants
-        on the next ``_update_constants`` call.
-        """
-        _update_exp_values(self._exp_coeffs, dt, tau_eff)
-
-    @property
-    def _exp_alpha(self):
-        """Convenience accessor for the ETD-2 ``α`` coefficient UWexpression."""
-        return self._exp_coeffs[0]
-
-    @property
-    def _exp_phi(self):
-        """Convenience accessor for the ETD-2 ``φ`` coefficient UWexpression."""
-        return self._exp_coeffs[1]
 
     def update_forcing_history(self, forcing_fn=None, evalf=False, verbose=False):
         r"""Refresh ``forcing_star`` from ``forcing_fn`` via direct nodal evaluation.
@@ -3536,7 +4152,7 @@ class SemiLagrangian(_DDtBase):
         def _eval_nd(component_expr):
             """Evaluate component at coords and non-dimensionalise to a
             plain 1-D float array suitable for nodal storage."""
-            result = uw.function.evaluate(component_expr, coords_nd, evalf=evalf)
+            result = _history_evaluate(component_expr, coords_nd, evalf=evalf)
             # If the evaluation returned units (model is unit-aware),
             # non-dimensionalise before storing — keeps forcing_star's
             # internal storage non-dimensional like psi_star.
@@ -3636,6 +4252,15 @@ class Lagrangian(_DDtBase):
     Lagrangian_Swarm : For user-provided swarms.
     """
 
+    def _adjoint_support(self):
+        return (True, "a copy on the particle set; valid while that set is fixed across the step — the swarm's advection record says whether it was")
+
+    commits_flux_in_post_solve = True
+
+    #: A particle that entered through an inflow this step takes
+    #: :attr:`inflow_value` (see :meth:`_apply_inflow_value`).
+    applies_inflow_value = True
+
     instances = (
         0  # count how many of these there are in order to create unique private mesh variable ids
     )
@@ -3655,6 +4280,9 @@ class Lagrangian(_DDtBase):
         order=1,
         smoothing=0.0,
         fill_param=3,
+        proxy_location="cells",
+        proxy_sampling="reconstruct",
+        units=None,
     ):
         super().__init__()
 
@@ -3667,6 +4295,8 @@ class Lagrangian(_DDtBase):
         self.V_fn = V_fn
         self.verbose = verbose
         self.order = order
+        psi_units = _history_units(psi_fn, units)
+        self._components = _storage_components(vtype, tuple(sympy.Matrix(psi_fn).shape))
 
         self._init_history_tracking(order)
 
@@ -3681,15 +4311,36 @@ class Lagrangian(_DDtBase):
                     vtype=vtype,
                     proxy_degree=degree,
                     proxy_continuous=continuous,
+                    proxy_location=proxy_location,
+                    proxy_sampling=proxy_sampling,
                     varsymbol=rf"{varsymbol}^{{ {'*'*(i+1)} }}",
+                    units=psi_units,
                 )
             )
 
         # No user-settable theta on the swarm-based Lagrangian flavors:
         # Crank-Nicolson (0.5) is their fixed Adams-Moulton value.
-        self._init_coefficient_expressions(order, 0.5, with_exp=False)
+        self._init_coefficient_expressions(order, 0.5)
 
         dudt_swarm.populate(fill_param)
+        # The class owns this swarm and carries the stress on it, so it also
+        # keeps it populated: without refilling starved cells, a flow that
+        # carries particles out through an open boundary empties the downstream
+        # cells and the proxy has nothing to interpolate. The control both fills
+        # starved cells and caps over-full ones (a bare refill-only dict grows
+        # the swarm without bound where particles pile up against a wall): the
+        # bounds are set from the initial occupancy, with a floor at the linear
+        # fit minimum.
+        # The manager applies the control itself after each advection rather
+        # than leaving it on the swarm, so it knows which particles the refill
+        # created: those are the ones an inflow datum must reach (#783).
+        _npart = int(uw.mpi.comm.allreduce(np.asarray(dudt_swarm._particle_coordinates.data).shape[0], op=uw.MPI.SUM))
+        _ncell = int(uw.mpi.comm.allreduce(mesh._centroids.shape[0], op=uw.MPI.SUM))
+        _mean = _npart / max(_ncell, 1)
+        self._population_control = {
+            "min_per_cell": max(mesh.dim + 1, int(0.5 * _mean)),
+            "max_per_cell": max(2 * (mesh.dim + 1), int(3.0 * _mean)),
+        }
 
         # Register with the active default model as a Snapshottable
         # state-bearer. Safe if no model is active.
@@ -3737,17 +4388,6 @@ class Lagrangian(_DDtBase):
         # No theta parameter on this flavor — fixed Crank-Nicolson value.
         self._restore_core_state(s, am_theta=0.5)
 
-    def _object_viewer(self):
-        # Local import: IPython is an optional, notebook-only dependency.
-        from IPython.display import Latex, Markdown, display
-
-        super()._object_viewer()
-
-        ## feedback on this instance
-        # Note: dt_physical is not tracked on the Lagrangian DDt classes,
-        # so the viewer reports the expression and history depth only.
-        display(Latex(r"$\quad\psi = $ " + sympy.sympify(self.psi_fn)._repr_latex_()))
-        display(Latex(rf"$\quad$History steps = {self.order}"))
 
     def initialise_history(self):
         r"""Initialize all history slots to the current value of :math:`\psi`.
@@ -3756,20 +4396,21 @@ class Lagrangian(_DDtBase):
         be called manually after setting initial conditions.
         """
         psi_star_0 = self.psi_star[0]
-        # Component-wise write through the canonical (N, components) storage.
-        # Indexing the SwarmVariable itself (``psi_star_0[i, j]``) returns a
-        # *symbolic* component with no ``.data`` — the modern component
-        # address is ``.data[:, var._data_layout(i, j)]`` (audit SWARM-06).
+        # Every component evaluated before any is written (audit SWARM-06): a
+        # partial write marks the proxy stale and a later evaluation of a psi_fn
+        # that reads psi_star would see a half-updated history.
         coords = np.asarray(self.swarm._particle_coordinates.data)
+        updated = {}
         for i in range(psi_star_0.shape[0]):
             for j in range(psi_star_0.shape[1]):
-                updated_psi = uw.function.evaluate(
-                    self.psi_fn[i, j],
-                    coords,
-                )
-                psi_star_0.data[:, psi_star_0._data_layout(i, j)] = np.asarray(
-                    updated_psi
-                ).reshape(-1)
+                ij = psi_star_0._data_layout(i, j)
+                if ij in updated:
+                    continue
+                updated[ij] = np.asarray(_to_nondim_ndarray(
+                    _history_evaluate(self.psi_fn[i, j], coords)
+                )).reshape(-1)
+        for ij, vals in updated.items():
+            psi_star_0.data[:, ij] = vals
 
         # Copy to all other history slots
         for k in range(1, self.order):
@@ -3800,9 +4441,15 @@ class Lagrangian(_DDtBase):
         dt: float,
         evalf: Optional[bool] = False,
         verbose: Optional[bool] = False,
+        store_result: bool = True,
+        **_ignored,
     ):
-        """Pre-solve: auto-initialise history on first call."""
-        self._dt = dt
+        """Pre-solve: auto-initialise history on first call.
+
+        ``store_result`` is accepted for a uniform hook signature and ignored:
+        this flavour records the stress at its particles in the post-solve.
+        """
+        self._dt = dt = self._nondim_timestep(dt)
 
         if not self._history_initialised:
             self.initialise_history()
@@ -3813,19 +4460,85 @@ class Lagrangian(_DDtBase):
 
         return
 
+    def _apply_inflow_value(self, dt, created):
+        r"""Give every particle that entered this step the inflow datum.
+
+        No particle arrives from outside: the population control CREATES the
+        particles of an emptied inlet cell, at lattice points anywhere in the
+        cell, and gives them a reconstruction from the nearest old particles,
+        which is the wrong state for fluid that has just entered. The inlet
+        then carries a smear of whatever was upstream a step ago and hands it
+        downstream (#783).
+
+        A particle entered if its back-trace leaves the domain and the flow
+        comes in where it left. The trace is :math:`x - \hat{u}\,s` with
+        :math:`s = |u|\,\Delta t` for a particle that moved (the test the
+        integration-point flavour applies to a restored departure point,
+        #745) and :math:`s = 2\,r_{\rm cell}` for one created this step, the
+        last ``created`` rows in storage, whose position inside the cell says
+        nothing about when it entered; :math:`r_{\rm cell}` is the RMS
+        vertex-to-centroid distance, so :math:`2r` is the cell's own extent
+        (0.9 to 1.3 of the edge on triangles). The trace of a particle beside
+        a wall can leave through the wall, at a corner, along a curved wall,
+        or where the flow separates, so the boundary velocity decides: at the
+        point where the trace left, the flow must cross the boundary inward
+        at more than 30 degrees. A no-slip wall has no velocity there and a
+        free-slip wall only a tangential one. Collective: the velocities and
+        the datum are read on every rank.
+
+        TODO(DESIGN): a trace that wraps through a periodic seam also reads as
+        entered, as it does in the integration-point rule (#745).
+        """
+        if self._inflow_value is None:
+            return
+        swarm = self.swarm
+        dim = self.mesh.dim
+        dt = self._nondim_timestep(dt)
+        X = np.asarray(swarm._particle_coordinates.data).reshape(-1, dim)
+        U = np.asarray(_to_nondim_ndarray(_history_evaluate(self.V_fn, X))).reshape(X.shape[0], dim)
+        speed = np.linalg.norm(U, axis=1)
+        moving = speed > 0.0
+        direction = np.zeros_like(U)
+        direction[moving] = U[moving] / speed[moving, None]
+        distance = speed * dt
+        if created > 0:
+            cells = np.asarray(swarm._owning_cells())[-created:]
+            distance[-created:] = np.maximum(
+                distance[-created:], 2.0 * np.asarray(self.mesh._cell_radii)[cells])
+        departure = X - direction * distance[:, None]
+        restored = np.asarray(self.mesh.return_coords_to_bounds(departure.copy())).reshape(departure.shape)
+        outward = departure - restored
+        left = moving & np.any(outward != 0.0, axis=1)
+        # The boundary velocity where each trace left; read on every rank.
+        U_boundary = np.asarray(_to_nondim_ndarray(
+            _history_evaluate(self.V_fn, restored[left]))).reshape(-1, dim)
+        crossing = np.einsum("ij,ij->i", U_boundary, outward[left])
+        steep = crossing < -0.5 * np.linalg.norm(U_boundary, axis=1) * np.linalg.norm(outward[left], axis=1)
+        entered = np.zeros(X.shape[0], dtype=bool)
+        entered[np.nonzero(left)[0][steep]] = True
+        n_entered = int(entered.sum())
+        if uw.mpi.size > 1:
+            n_entered = uw.mpi.comm.allreduce(n_entered, op=uw.MPI.SUM)
+        if n_entered == 0:
+            return
+        for slot in self.psi_star:
+            self._write_inflow(slot, X, entered)
+
     def update_post_solve(
         self,
         dt: float,
         evalf: Optional[bool] = False,
         verbose: Optional[bool] = False,
+        **_ignored,
     ):
         """Shift history chain and advect swarm after solve."""
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         # Record timestep history for variable-dt BDF
         for i in range(self.order - 1, 0, -1):
             self._dt_history[i] = self._dt_history[i - 1]
         self._dt_history[0] = dt
+        self._note_history_shift(dt)
 
         for h in range(self.order - 1):
             i = self.order - (h + 1)
@@ -3837,22 +4550,24 @@ class Lagrangian(_DDtBase):
 
             self.psi_star[i].array[...] = self.psi_star[i - 1].array[...]
 
-        # Now update the swarm variable
-
+        # Now update the swarm variable. psi_fn is the constitutive flux and
+        # reads psi_star[0] itself, so every component is evaluated BEFORE any is
+        # written: writing one marks the proxy stale, and a later evaluation
+        # would then read a history that is half new (audit SWARM-06, the reason
+        # Lagrangian_Swarm computes all its components first).
         psi_star_0 = self.psi_star[0]
-        # Grab the current psi values at the (pre-advection) particle
-        # positions via the canonical component storage (audit SWARM-06).
         coords = np.asarray(self.swarm._particle_coordinates.data)
+        updated = {}
         for i in range(psi_star_0.shape[0]):
             for j in range(psi_star_0.shape[1]):
-                updated_psi = uw.function.evaluate(
-                    self.psi_fn[i, j],
-                    coords,
-                    evalf=evalf,
-                )
-                psi_star_0.data[:, psi_star_0._data_layout(i, j)] = np.asarray(
-                    updated_psi
-                ).reshape(-1)
+                ij = psi_star_0._data_layout(i, j)
+                if ij in updated:
+                    continue
+                updated[ij] = np.asarray(_to_nondim_ndarray(
+                    _history_evaluate(self.psi_fn[i, j], coords, evalf=evalf)
+                )).reshape(-1)
+        for ij, vals in updated.items():
+            psi_star_0.data[:, ij] = vals
 
         # Now update the swarm locations
 
@@ -3861,6 +4576,8 @@ class Lagrangian(_DDtBase):
             delta_t=dt,
             restore_points_to_domain_func=self.mesh.return_coords_to_bounds,
         )
+        created, _ = self.swarm.repopulate(**self._population_control)
+        self._apply_inflow_value(dt, created)
 
         if self._n_solves_completed < self.order:
             self._n_solves_completed += 1
@@ -3961,6 +4678,11 @@ class Lagrangian_Swarm(_DDtBase):
     Eulerian : Pure mesh-based history (no particle tracking).
     """
 
+    def _adjoint_support(self):
+        return (True, "a copy on the particle set; valid while that set is fixed across the step — the swarm's advection record says whether it was")
+
+    commits_flux_in_post_solve = True
+
     instances = (
         0  # count how many of these there are in order to create unique private mesh variable ids
     )
@@ -4055,7 +4777,7 @@ class Lagrangian_Swarm(_DDtBase):
 
         # No user-settable theta on the swarm-based Lagrangian flavors:
         # Crank-Nicolson (0.5) is their fixed Adams-Moulton value.
-        self._init_coefficient_expressions(order, 0.5, with_exp=False)
+        self._init_coefficient_expressions(order, 0.5)
 
         # Register with the active default model as a Snapshottable
         # state-bearer. Safe if no model is active.
@@ -4077,17 +4799,6 @@ class Lagrangian_Swarm(_DDtBase):
         # No theta parameter on this flavor — fixed Crank-Nicolson value.
         self._restore_core_state(s, am_theta=0.5)
 
-    def _object_viewer(self):
-        # Local import: IPython is an optional, notebook-only dependency.
-        from IPython.display import Latex, Markdown, display
-
-        super()._object_viewer()
-
-        ## feedback on this instance
-        # Note: dt_physical is not tracked on the Lagrangian DDt classes,
-        # so the viewer reports the expression and history depth only.
-        display(Latex(r"$\quad\psi = $ " + sympy.sympify(self.psi_fn)._repr_latex_()))
-        display(Latex(rf"$\quad$History steps = {self.order}"))
 
     def initialise_history(self):
         r"""Initialize all history slots to the current value of :math:`\psi`.
@@ -4103,12 +4814,12 @@ class Lagrangian_Swarm(_DDtBase):
         coords = np.asarray(self.swarm._particle_coordinates.data)
         for i in range(psi_star_0.shape[0]):
             for j in range(psi_star_0.shape[1]):
-                updated_psi = uw.function.evaluate(
+                updated_psi = _history_evaluate(
                     self.psi_fn[i, j],
                     coords,
                 )
                 psi_star_0.data[:, psi_star_0._data_layout(i, j)] = np.asarray(
-                    updated_psi
+                    _to_nondim_ndarray(updated_psi)
                 ).reshape(-1)
 
         # Copy to all other history slots
@@ -4146,7 +4857,7 @@ class Lagrangian_Swarm(_DDtBase):
         arguments (the nodal manager's ``store_result``, ``dt_physical``,
         ``monotone_mode``) are accepted and ignored so a solver written for
         the nodal history can drive this one."""
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         if not self._history_initialised:
             self.initialise_history()
@@ -4177,9 +4888,9 @@ class Lagrangian_Swarm(_DDtBase):
         for i in range(slot.shape[0]):
             for j in range(slot.shape[1]):
                 ij = slot._data_layout(i, j)
-                out[:, ij] = np.asarray(
-                    uw.function.evaluate(mv.sym[i, j], coords, evalf=evalf)
-                ).reshape(-1)
+                out[:, ij] = np.asarray(_to_nondim_ndarray(
+                    _history_evaluate(mv.sym[i, j], coords, evalf=evalf)
+                )).reshape(-1)
         return out
 
     def update_post_solve(
@@ -4200,7 +4911,7 @@ class Lagrangian_Swarm(_DDtBase):
         new (audit SWARM-06); a shift before the evaluation would hand the
         stress expression the wrong levels.
         """
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
 
         phi = 1 / self.step_averaging
         psi_star_0 = self.psi_star[0]
@@ -4215,14 +4926,15 @@ class Lagrangian_Swarm(_DDtBase):
                 ij = psi_star_0._data_layout(i, j)
                 if ij in updated:
                     continue                       # symmetric storage: one evaluation per slot
-                updated[ij] = np.asarray(
-                    uw.function.evaluate(self.psi_fn[i, j], coords, evalf=evalf)
-                ).reshape(-1)
+                updated[ij] = np.asarray(_to_nondim_ndarray(
+                    _history_evaluate(self.psi_fn[i, j], coords, evalf=evalf)
+                )).reshape(-1)
 
         # Record timestep history for variable-dt BDF
         for i in range(self.order - 1, 0, -1):
             self._dt_history[i] = self._dt_history[i - 1]
         self._dt_history[0] = dt
+        self._note_history_shift(dt)
 
         for h in range(self.order - 1):
             i = self.order - (h + 1)
@@ -4259,34 +4971,6 @@ def _psi_shape_for(vtype, cdim):
     return None                     # MATRIX and friends: shape is the caller's
 
 
-def _storage_components(vtype, shape):
-    """(i, j) of the symbolic matrix that each stored column holds.
-
-    A vector or tensor field stores one dof per INDEPENDENT component, which
-    is not the same as one per matrix entry: a symmetric tensor in 2-D has a
-    2x2 symbolic form and three stored columns. The order is the one the
-    variable's own ``.sym`` reconstructs from — diagonal first, then the
-    off-diagonals in row-major upper-triangular order — and
-    ``test_0066_integration_point_slcn.py`` asserts that round trip, so
-    a change of convention fails there rather than silently transposing a
-    stress.
-
-    The tensor dimension is read off ``shape``, not off ``mesh.dim``: on a
-    manifold the two differ (a spherical surface is dim 2, cdim 3) and the
-    variable sizes its storage by the embedding dimension, which is what
-    ``.sym`` is shaped by.
-    """
-    if vtype == uw.VarType.SCALAR or shape == (1, 1):
-        return [(0, 0)]
-    if shape[0] == 1:                                    # VECTOR
-        return [(0, j) for j in range(shape[1])]
-    if vtype == uw.VarType.SYM_TENSOR:
-        dim = shape[0]
-        return ([(i, i) for i in range(dim)]
-                + [(i, j) for i in range(dim) for j in range(i + 1, dim)])
-    return [(i, j) for i in range(shape[0]) for j in range(shape[1])]
-
-
 class IntegrationPointSemiLagrangian(_DDtBase):
     r"""Semi-Lagrangian history stored at the mesh integration points.
 
@@ -4318,7 +5002,7 @@ class IntegrationPointSemiLagrangian(_DDtBase):
     history needs.
 
     What is not here (yet): units-aware velocity reduction, ALE / old-frame
-    trace-back, forcing history, checkpoint state. Use
+    trace-back. Use
     :class:`SemiLagrangian` for those, or :class:`Lagrangian_Swarm` when the
     history should ride on particles rather than on the rule.
 
@@ -4331,6 +5015,66 @@ class IntegrationPointSemiLagrangian(_DDtBase):
     ``V_fn`` may be any expression (``-v``, ``v/2``, ``c(t) v``); the
     velocity history caches it by evaluation at each time level.
     """
+
+    def _adjoint_support(self):
+        return (False, "the departure-point trace is differentiable in the velocity, but the interpolation at the departure points is not materialised as an operator")
+
+    #: Departure points restored to the boundary take :attr:`inflow_value`
+    #: there when one is set (#745); without one they sample the edge.
+    applies_inflow_value = True
+
+    _commit_projection = None
+    _commit_flat = None
+
+    def commit_flux_to_history(self, flux, verbose=False):
+        """Project the new flux into the nodal snapshot and read it at the
+        points, then shift both ladders.
+
+        Two ladders have to move together here. ``psi_star`` holds the history
+        at the integration points, where the assembler reads it; ``psi_snap``
+        holds it nodally, which is what the next trace-back samples at the
+        departure points. A flux committed only to ``psi_star`` does not
+        survive a step -- the fill overwrites it from ``psi_snap`` -- so the
+        committed stress goes to both.
+
+        The projection, rather than a pointwise evaluation, is what the nodal
+        trace-back does and is what the snapshot needs: the trace-back samples
+        the snapshot between its nodes, so the snapshot has to be the L2 fit of
+        the flux on the history space, not the flux read at the nodes. Its
+        target is a separate field from the flux's inputs, so the projection is
+        explicit and needs no snapshot substitution.
+        """
+        history = self.psi_star[0]
+        flux = sympy.Matrix(flux)
+        columns = _storage_components(self.vtype, flux.shape)
+
+        if self._commit_projection is None:
+            self._commit_flat = uw.discretisation.MeshVariable(
+                f"flux_nodal_{self.instance_number}", self.mesh, (1, len(columns)),
+                vtype=uw.VarType.MATRIX, degree=self.degree,
+                continuous=self.continuous,
+                varsymbol=rf"{{F^{{\mathrm{{nodal}}}}_{{{self.instance_number}}}}}")
+            self._commit_projection = uw.systems.solvers.SNES_MultiComponent_Projection(
+                self.mesh, u_Field=self._commit_flat, n_components=len(columns),
+                verbose=self.verbose)
+        self._commit_projection.uw_function = sympy.Matrix(
+            [[flux[i, j] for (i, j) in columns]])
+        self._commit_projection.smoothing = self._store_smoothing_alpha()
+        self._commit_projection.solve(verbose=verbose)
+
+        # Oldest first, so each level reads the one above before it is written.
+        for level in range(self.order - 1, 0, -1):
+            self.psi_star[level].data[...] = self.psi_star[level - 1].data[...]
+            self.psi_snap[level].data[...] = self.psi_snap[level - 1].data[...]
+
+        points = np.asarray(history.integration_points).reshape(-1, self.mesh.cdim)
+        for column in range(len(columns)):
+            nodal = self._commit_flat.data[:, column]
+            self.psi_snap[0].data[:, column] = np.asarray(nodal).reshape(-1)
+            history.data[:, column] = np.asarray(_history_evaluate(
+                self._commit_flat.sym[0, column], points)).reshape(-1)
+
+        self._history_committed = True
 
     def __init__(
         self,
@@ -4346,13 +5090,21 @@ class IntegrationPointSemiLagrangian(_DDtBase):
         order: int = 1,
         theta: float = 0.5,
         monotone_mode: Optional[str] = None,
-        **_unsupported,
+        with_forcing_history: bool = False,
+        store_smoothing: float = 0.0,
+        units=None,
+        **_unsupported,      # TODO(BUG): swallowed without a stated failure mode (Charter 5)
     ):
         super().__init__()
         self.vtype = vtype
         self.monotone_mode = monotone_mode
+        self.with_forcing_history = bool(with_forcing_history)
+        self.store_smoothing = store_smoothing
         self.mesh = mesh
-        self.bcs = list(bcs) if bcs is not None else []   # per instance, never a shared default
+        if bcs:
+            raise ValueError("IntegrationPointSemiLagrangian applies no boundary conditions to its "
+                             "store; an inflow is set through inflow_value")
+        self.bcs = []
         self.verbose = verbose
         self.degree = degree
         self.continuous = continuous
@@ -4376,10 +5128,7 @@ class IntegrationPointSemiLagrangian(_DDtBase):
             varsymbol = rf"u_{{ [{self.instance_number}] }}"
         inst = self.instance_number
 
-        psi_units = uw.get_units(self._psi_fn)
-        if psi_units is not None and not uw.get_default_model().has_units():
-            psi_units = None
-        self._psi_units = psi_units
+        psi_units = _history_units(self._psi_fn, units)
 
         # A vector or tensor history is one dof per INDEPENDENT component per
         # point. The trace-back and the weighted sums are shape-agnostic, so
@@ -4423,7 +5172,104 @@ class IntegrationPointSemiLagrangian(_DDtBase):
         # V_fn evaluated at the nodes at that time, so V_fn may be any
         # expression (variables, ramping constants, swarm proxies).
         self._n_v = max(order, 2)          # velocity levels the segments read
-        self._init_coefficient_expressions(order, self.theta, with_exp=False)
+        self._init_coefficient_expressions(order, self.theta)
+        self._register_with_default_model()
+        # The forcing (strain-rate) history the second-order exponential
+        # integrator reads. Unlike the nodal flavour, which re-evaluates the
+        # strain rate at its nodes, this one is carried along the same
+        # characteristic as the stress: ``forcing_star`` at the points is what
+        # the parcel saw a step ago, sampled from the continuous snapshot at
+        # the departure point. Committed from the solved strain rate in
+        # :meth:`update_forcing_history` (the constitutive model's post-solve
+        # hook), traced in :meth:`_fill_slots`.
+        self.forcing_star = None
+        self._forcing_projection = None
+        self._forcing_flat = None
+        if self.with_forcing_history:
+            self.forcing_star = uw.discretisation.IntegrationPointVariable(
+                f"forcing_star_ip_{inst}", mesh, vtype=vtype,
+                varsymbol=rf"{{ \dot\varepsilon^{{ * }}_{{ [{inst}] }} }}", units=None)
+            self.forcing_snap = uw.discretisation.MeshVariable(
+                f"forcing_snap_ip_{inst}", mesh, vtype=vtype,
+                degree=degree, continuous=continuous,
+                varsymbol=rf"{{ \dot\varepsilon^{{ (n) }}_{{ [{inst}] }} }}", units=None)
+
+    @property
+    def state(self) -> "DDtIntegrationPointState":
+        return DDtIntegrationPointState(
+            **self._core_state_kwargs(),
+            psi_star_var_names=[ps.clean_name for ps in self.psi_star],
+            psi_snap_var_names=[ps.clean_name for ps in self.psi_snap],
+            with_forcing_history=bool(self.with_forcing_history),
+            history_committed=bool(getattr(self, "_history_committed", False)),
+        )
+
+    @state.setter
+    def state(self, s: "DDtIntegrationPointState") -> None:
+        self._validate_state_schema(s, DDtIntegrationPointState)
+        self._validate_psi_star_names(s.psi_star_var_names)
+        if s.psi_snap_var_names != [ps.clean_name for ps in self.psi_snap]:
+            raise ValueError("psi_snap variable names changed since snapshot")
+        if s.with_forcing_history != bool(self.with_forcing_history):
+            raise ValueError("with_forcing_history differs between snapshot and instance")
+        self._restore_core_state(s, am_theta=self.theta)
+        self._history_committed = bool(s.history_committed)
+
+    @property
+    def store_smoothing(self) -> float:
+        r"""Coefficient :math:`c` of the Laplacian term in the store projection,
+        :math:`\alpha = c\,h(\mathbf{x})^2` with :math:`h` the local cell size.
+
+        Every step the new flux is L2-projected onto the continuous snapshot and
+        read back at the points. That cycle is a consistent-mass Galerkin
+        transport of the carried stress and has no dissipation at the cell
+        scale, so below Courant one a cell-scale mode of the stress grows from
+        round-off at a rate :math:`\gamma` set by the elastic feedback (about
+        2.4 per unit time on the Maxwell Waters-King start-up, 1.8 with a
+        solvent fraction of 0.2, and negligible at 0.59). The term
+        :math:`\alpha\nabla^2` in the projection multiplies wavenumber
+        :math:`k` by :math:`1/(1+\alpha k^2)` once per step, so the mode is held
+        when :math:`\alpha (\pi/h)^2 \gtrsim \gamma\,\Delta t`, i.e.
+        :math:`\alpha \approx \gamma\,\Delta t\,(h/\pi)^2`. Measured on the
+        1/32 mesh at :math:`\Delta t = 0.01`: 1e-5 holds it for eight time
+        units at 0.1% on the peak, 3e-5 holds it unconditionally at 0.5%,
+        1e-4 costs 3%. In units of the mesh cell-size field (RMS vertex-to-
+        centroid distance, about 2h/3 on triangles) that is :math:`c` between
+        0.03 and 0.07; the irregular mesh needs 0.07. Zero (the default) is
+        the plain projection. Only the stress store is smoothed; the forcing
+        history is not.
+        """
+        return self._store_smoothing
+
+    @store_smoothing.setter
+    def store_smoothing(self, value):
+        value = float(value)
+        if value < 0.0:
+            raise ValueError(f"store_smoothing must be >= 0, got {value}")
+        self._store_smoothing = value
+
+    def carried_tensors(self, level: int = 0):
+        """The carried history as one tensor per point, non-dimensional, with the
+        points: ``(values[n, d, d], coords[n, cdim])``. The integration-point
+        storage keeps the independent components in columns; this is the one
+        place that unpacks them."""
+        history = self.psi_star[level]
+        dim = self.mesh.dim
+        cols = _storage_components(self.vtype, (dim, dim))
+        data = np.asarray(history.data)
+        values = np.zeros((data.shape[0], dim, dim))
+        for k, (i, j) in enumerate(cols):
+            values[:, i, j] = data[:, k]
+            values[:, j, i] = data[:, k]
+        points = np.asarray(history.integration_points).reshape(-1, self.mesh.cdim)
+        return values, points
+
+    def _store_smoothing_alpha(self):
+        """The smoothing the store projection uses this step: a field, so the
+        dose follows the local cell on a graded mesh."""
+        if self._store_smoothing <= 0.0:
+            return 0.0
+        return self._store_smoothing * self.mesh.cell_size() ** 2
 
     def spatial_weights(self):
         """As the base class, except that at ``theta = 1`` the old-level
@@ -4565,23 +5411,8 @@ class IntegrationPointSemiLagrangian(_DDtBase):
                     stacklevel=3,
                 )
 
-    def _object_viewer(self):
-        from IPython.display import Latex, Markdown, display
-        super()._object_viewer()
-        display(Latex(r"$\quad\psi = $ " + self.psi_fn._repr_latex_()))
-        display(Latex(r"$\quad\mathbf{v} = $ " + sympy.Matrix(self.V_fn)._repr_latex_()))
-        display(Latex(rf"$\quad$History steps = {self.order} (at the integration points)"))
 
     # ------------------------------------------------------------------
-    def _nudged_node_coords(self, var):
-        """ND node coordinates of ``var`` moved 0.1 % toward their cell
-        centroids so boundary nodes locate unambiguously (see
-        :meth:`SemiLagrangian._centroid_shifted_node_coords`)."""
-        coords = np.asarray(var.coords_nd)
-        cellid = self.mesh.get_closest_cells(coords).reshape(-1)
-        cent = np.asarray(self.mesh._centroids)[cellid]
-        return 0.999 * coords + 0.001 * cent
-
     def _record_current(self):
         """Snapshot slot 0 <- the current solution and velocity."""
         ps = self.psi_snap[0]
@@ -4591,7 +5422,7 @@ class IntegrationPointSemiLagrangian(_DDtBase):
         ):
             ps.data[...] = self._psi_meshVar.data[...]
         else:
-            self._write_components(ps, self.psi_fn, self._nudged_node_coords(ps))
+            self._write_components(ps, self.psi_fn, np.asarray(ps.coords_nd))
 
     def _write_components(self, var, expr, coords, evaluate=None, **kwargs):
         """Evaluate ``expr`` at ``coords`` and store it component by component.
@@ -4605,7 +5436,7 @@ class IntegrationPointSemiLagrangian(_DDtBase):
         for column, (i, j) in enumerate(self._components):
             vals = evaluate(expr[i, j], coords, **kwargs)
             var.data[:, column] = np.asarray(
-                _to_nondim_ndarray(vals, units=self._psi_units)
+                _to_nondim_ndarray(vals)
             ).reshape(-1)
 
     def _segment_dt(self, j, dt):
@@ -4634,10 +5465,65 @@ class IntegrationPointSemiLagrangian(_DDtBase):
                 evaluate=uw.function.global_evaluate,
                 evalf=evalf, monotone=self.monotone_mode,
             )
+            if self._inflow_value is not None:
+                # A departure point that left the domain was restored to the
+                # boundary by the trace. What it should carry is the stress of
+                # the fluid ENTERING there, not a sample of the boundary edge:
+                # on a box channel that edge sample fed a growing mode in the
+                # inlet cell column (#745). The unclamped end point says which
+                # points left.
+                X_raw = trace.departure_points(key, X0, tuple(segments), evalf=evalf,
+                                               clamp_final=False)
+                left = np.any(np.abs(np.asarray(X_raw) - np.asarray(X)) > 0.0, axis=1)
+                # every rank decides together whether the (collective) read happens
+                any_left = uw.mpi.comm.allreduce(int(left.any()), op=uw.MPI.SUM) if uw.mpi.size > 1 else int(left.any())
+                if any_left:
+                    self._write_inflow(self.psi_star[k], X, left)
+            if k == 0 and self.forcing_star is not None:
+                # the strain rate the parcel saw a step ago, at the same
+                # departure point as its stress
+                self._write_components(
+                    self.forcing_star, self.forcing_snap.sym, X,
+                    evaluate=uw.function.global_evaluate, evalf=evalf,
+                )
+
+    def update_forcing_history(self, forcing_fn=None, evalf=False, verbose=False):
+        """Commit the solved strain rate as the forcing history: an L2 fit onto
+        the continuous snapshot, read back at the points. Same construction
+        as :meth:`commit_flux_to_history`, for the same reason -- the next
+        trace-back samples the snapshot between its nodes. A no-op unless
+        ``with_forcing_history`` was asked for."""
+        if self.forcing_star is None or forcing_fn is None:
+            return
+        forcing = sympy.Matrix(forcing_fn)
+        columns = _storage_components(self.vtype, forcing.shape)
+        if self._forcing_projection is None:
+            self._forcing_flat = uw.discretisation.MeshVariable(
+                f"forcing_nodal_{self.instance_number}", self.mesh, (1, len(columns)),
+                vtype=uw.VarType.MATRIX, degree=self.degree, continuous=self.continuous,
+                varsymbol=rf"{{E^{{\mathrm{{nodal}}}}_{{{self.instance_number}}}}}")
+            self._forcing_projection = uw.systems.solvers.SNES_MultiComponent_Projection(
+                self.mesh, u_Field=self._forcing_flat, n_components=len(columns),
+                verbose=self.verbose)
+        self._forcing_projection.uw_function = sympy.Matrix(
+            [[forcing[i, j] for (i, j) in columns]])
+        self._forcing_projection.smoothing = 0.0
+        self._forcing_projection.solve(verbose=verbose)
+        points = np.asarray(self.forcing_star.integration_points).reshape(-1, self.mesh.cdim)
+        for column in range(len(columns)):
+            self.forcing_snap.data[:, column] = np.asarray(
+                self._forcing_flat.data[:, column]).reshape(-1)
+            self.forcing_star.data[:, column] = np.asarray(_history_evaluate(
+                self._forcing_flat.sym[0, column], points)).reshape(-1)
 
     def initialise_history(self):
         """Start every snapshot and slot from the current field, so
-        ``bdf()`` is zero on the first step."""
+        ``bdf()`` is zero on the first step. A history already placed by
+        :meth:`commit_flux_to_history` is the start, and is kept."""
+        if self._history_committed:
+            self.characteristics.initialise_levels(self._n_v)
+            self._history_initialised = True
+            return
         self._record_current()
         for k in range(1, self.order):
             self.psi_snap[k].data[...] = self.psi_snap[0].data[...]
@@ -4648,18 +5534,32 @@ class IntegrationPointSemiLagrangian(_DDtBase):
             self.psi_star[k].data[...] = self.psi_star[0].data[...]
         self._history_initialised = True
 
-    def update_pre_solve(self, dt, evalf=False, verbose=False, **_ignored):
-        self._dt = dt
+    def update_pre_solve(self, dt, evalf=False, verbose=False,
+                         store_result=True, **_ignored):
+        """Carry the history to the departure points of this step.
+
+        ``store_result=False`` says the snapshots already hold what is to be
+        transported and must not be rebuilt from ``psi_fn`` -- the viscoelastic
+        case, where ``psi_fn`` is the constitutive flux and the flux is a
+        function of the history. Recording it there applies the constitutive
+        update a second time on a field that is already the stress: on the
+        analytic Maxwell shear box that overshoots the relaxed stress by 12.8%
+        where the nodal and grid flavours sit at 1.5% (#732). The snapshots are
+        placed by ``commit_flux_to_history`` instead, and the shift with them.
+        """
+        self._dt = dt = self._nondim_timestep(dt)
         if not self._history_initialised:
             self.initialise_history()
         _update_bdf_values(self._bdf_coeffs, self.effective_order, self._dt, self._dt_history)
         _update_am_values(self._am_coeffs, self.effective_order, self.theta)
-        for k in range(self.order - 1, 0, -1):
-            self.psi_snap[k].data[...] = self.psi_snap[k - 1].data[...]
+        if store_result:
+            for k in range(self.order - 1, 0, -1):
+                self.psi_snap[k].data[...] = self.psi_snap[k - 1].data[...]
         trace = self.characteristics
         if self._owns_characteristics:
             trace.begin_step(dt)
-        self._record_current()
+        if store_result:
+            self._record_current()
         self._fill_slots(dt, evalf)
         if self._owns_characteristics:
             trace.finish_step()
@@ -4668,9 +5568,436 @@ class IntegrationPointSemiLagrangian(_DDtBase):
         self.update_pre_solve(dt, evalf=evalf, verbose=verbose, **kwargs)
 
     def update_post_solve(self, dt, evalf=False, verbose=False, **_ignored):
-        self._dt = dt
+        self._dt = dt = self._nondim_timestep(dt)
         for i in range(self.order - 1, 0, -1):
             self._dt_history[i] = self._dt_history[i - 1]
         self._dt_history[0] = dt
+        self._note_history_shift(dt)
         if self._n_solves_completed < self.order:
             self._n_solves_completed += 1
+
+
+class ForwardSemiLagrangian(_DDtBase):
+    r"""Semi-Lagrangian history carried forward from a fixed set of launch
+    points inside the cells, read by the weak form through a per-cell fit.
+
+    The carried field is known at the launch points, the mesh's integration
+    points with their quadrature weights scaled by the cell measure. Each step
+    every point is moved forward one step along the velocity, the arrivals in
+    each cell are fitted by weighted least squares to a linear polynomial, and
+    that discontinuous P1 field is ``psi_star[0]``, what the weak form reads.
+    After the solve the new flux is projected onto the continuous P1 space and
+    read at the launch points. Nothing persists at the arrivals: one fixed
+    point set, one velocity-dependent map, one fit, no particle state and no
+    repopulation.
+
+    Why this form. The launch points are inside the cells, so no point sits
+    on a no-slip wall with zero velocity (the nodal history's wall-layer
+    defect); the arrivals are fitted per cell (measured 17 s a step on the
+    confined cylinder against 28 for the integration-point history, which
+    samples its store at every foot); and the wall stress it carries is the
+    more self-consistent (the drag by stress integral and by reaction agree
+    to 1.4% where the integration-point history has them 12% apart).
+    It is, like the integration-point history, a consistently transported
+    scheme with no dissipation of its own at the cell scale: below Courant one
+    on a Maxwell element a cell-scale mode grows from round-off, and the
+    read-back projection needs :attr:`flux_smoothing` for the same reason and
+    at the same dose as the integration-point store. See
+    :doc:`/developer/subsystems/stress-transport`.
+
+    First order only. In parallel the arrivals that left their rank travel
+    with their values and weights to every rank, and each rank keeps the ones
+    that landed in its own cells, so a point that crosses a seam is fitted by
+    the rank that owns its arrival cell. A point that leaves the domain is
+    dropped, so a periodic seam is not crossed. The launch set and the cell
+    geometry are taken once from the mesh, so the flavour does not follow a
+    mesh that moves. An inflow cell (a boundary cell whose boundary face has
+    fluid entering) that receives less than it launched has the missing share
+    filled with :attr:`inflow_value` when one is set; a cell whose arrivals
+    cannot determine a linear fit keeps its previous fit, the one piece of
+    state carried between steps.
+
+    TODO(DESIGN): periodic seams (wrap the end point), moving meshes (refresh
+    on the topology version).
+    """
+
+    applies_inflow_value = True
+
+    def _adjoint_support(self):
+        return (
+            False,
+            "the forward trace is differentiable in the velocity, but the "
+            "per-cell least-squares fit of the arrivals is not materialised "
+            "as an operator, and which cell an arrival lands in — and so "
+            "which fit reads it — is piecewise constant in the velocity",
+        )
+
+    def __init__(
+        self,
+        mesh,
+        psi_fn,
+        V_fn,
+        vtype=VarType.SCALAR,
+        varsymbol: Optional[str] = None,
+        order: int = 1,
+        theta: float = 0.5,
+        units=None,
+        **_unsupported,
+    ):
+        super().__init__()
+        if order != 1:
+            raise NotImplementedError("ForwardSemiLagrangian carries one level; order must be 1")
+        if mesh.cdim != mesh.dim:
+            raise NotImplementedError("ForwardSemiLagrangian fits in the embedding coordinates; no manifolds")
+        if _unsupported:
+            warnings.warn(f"ForwardSemiLagrangian ignores {sorted(_unsupported)}: it has one level, "
+                          "a linear fit per cell and no smoothing or monotone option", stacklevel=2)
+        self.vtype = vtype
+        self.mesh = mesh
+        self.degree = 1
+        self.continuous = False
+        self.order = 1
+        self.theta = float(theta)
+        self.V_fn = V_fn
+        self._psi_fn = psi_fn if isinstance(psi_fn, sympy.Matrix) else sympy.Matrix([[psi_fn]])
+        expected = _psi_shape_for(vtype, mesh.cdim)
+        if expected is not None and tuple(self._psi_fn.shape) != expected:
+            raise ValueError(f"ForwardSemiLagrangian: psi_fn has shape {tuple(self._psi_fn.shape)} "
+                             f"but vtype={vtype} on a cdim={mesh.cdim} mesh needs {expected}")
+        self._init_history_tracking(1)
+        if varsymbol is None:
+            varsymbol = rf"u_{{ [{self.instance_number}] }}"
+        inst = self.instance_number
+        psi_units = _history_units(self._psi_fn, units)
+        self.psi_star = [
+            uw.discretisation.MeshVariable(
+                f"psi_star_fwd_{inst}", mesh, vtype=vtype, degree=1, continuous=False,
+                varsymbol=rf"{{ {varsymbol}^{{ * }} }}", units=psi_units)
+        ]
+        self._components = _storage_components(vtype, tuple(self.psi_star[0].sym.shape))
+        self.num_components = len(self._components)
+        # The launch set: the integration points, cell-major in the rule's order,
+        # with the rule's weights scaled by the cell measure (a share of area).
+        # The launch values live in an integration-point variable so a snapshot
+        # captures them with every other variable; the class reads them as columns.
+        self._launch_var = uw.discretisation.IntegrationPointVariable(
+            f"launch_fwd_{inst}", mesh, vtype=vtype,
+            varsymbol=rf"{{ {varsymbol}^{{ \ell }} }}", units=psi_units)
+        launch_var = self._launch_var
+        self._launch = np.array(np.asarray(launch_var.coords_nd).reshape(-1, mesh.cdim))
+        self._nq = int(launch_var.num_points_per_cell)
+        if self._nq < mesh.dim + 1:
+            raise ValueError(f"ForwardSemiLagrangian needs at least {mesh.dim + 1} integration points per "
+                             f"cell for a linear fit; this mesh's rule has {self._nq} (raise qdegree)")
+        w_ref = np.asarray(mesh.integration_rule.getData()[1]).reshape(-1)
+        self._cell_measure = self._cell_measures()
+        self._launch_cell = np.repeat(np.arange(self._cell_measure.size), self._nq)
+        self._launch_weights = np.tile(w_ref, self._cell_measure.size) * self._cell_measure[self._launch_cell] / w_ref.sum()
+        self._n_relocated = 0          # arrivals this rank took from other ranks at the last carry
+        self._launch_geometry = self._geometry_stamp()
+        self._bface_cell, self._bface_centroid, self._bface_normal = self._boundary_faces()
+        # The flux read at the launch points, through a continuous P1 projection.
+        # `flux_smoothing` is the Laplacian coefficient of that projection, a
+        # number or a field (length^2): c * mesh.cell_size()**2 with c between
+        # 0.03 and 0.07 is the dose the integration-point store needs below
+        # Courant one on a Maxwell element, and this cycle needs the same.
+        self.flux_smoothing = 0.0
+        self._flux_var = uw.discretisation.MeshVariable(
+            f"flux_fwd_{inst}", mesh, (1, self.num_components), vtype=VarType.MATRIX,
+            degree=1, continuous=True, varsymbol=rf"{{ F^{{\mathrm{{nodal}}}}_{{ [{inst}] }} }}")
+        self._flux_projection = None
+        self._n_v = 2
+        self._init_coefficient_expressions(1, self.theta)
+        self._register_with_default_model()
+
+    @property
+    def _launch_values(self):
+        """The carried values at the launch points, one column per component."""
+        return np.asarray(self._launch_var.data)
+
+    @_launch_values.setter
+    def _launch_values(self, values):
+        # one write, one PETSc flush (a per-column write is a collective
+        # round trip per component)
+        self._launch_var.data[:, :] = np.asarray(values).reshape(self._launch.shape[0], self.num_components)
+
+    @property
+    def state(self) -> "DDtForwardState":
+        return DDtForwardState(
+            **self._core_state_kwargs(),
+            psi_star_var_names=[ps.clean_name for ps in self.psi_star],
+            launch_var_name=self._launch_var.clean_name,
+        )
+
+    @state.setter
+    def state(self, s: "DDtForwardState") -> None:
+        self._validate_state_schema(s, DDtForwardState)
+        self._validate_psi_star_names(s.psi_star_var_names)
+        if s.launch_var_name != self._launch_var.clean_name:
+            raise ValueError("launch variable name changed since snapshot")
+        self._restore_core_state(s, am_theta=self.theta)
+
+    # ------------------------------------------------------------------
+    def _geometry_stamp(self):
+        """The mesh geometry the launch set was built for: the vertex count and
+        the coordinate sum (a moved or re-meshed mesh changes one of them; adding
+        a variable, which rebuilds the DM, changes neither)."""
+        coords = np.asarray(self.mesh.X.coords)
+        return (coords.shape, float(coords.sum()))
+
+    def _cell_measures(self):
+        """Area (2-D) or volume (3-D) of every cell, in cell order."""
+        dm = self.mesh.dm
+        c0, c1 = dm.getHeightStratum(0)
+        return np.array([dm.computeCellGeometryFVM(c)[0] for c in range(c0, c1)])
+
+    def _boundary_faces(self):
+        """For every face on the domain boundary: its owning cell, its centroid
+        and its outward normal (centroid of the face away from the centroid of
+        the cell: outward on a convex cell). The inflow test reads the velocity
+        at these centroids."""
+        dm = self.mesh.dm
+        d = self.mesh.dim
+        c0, c1 = dm.getHeightStratum(0)
+        f0, f1 = dm.getHeightStratum(1)
+        cells, centroids, normals = [], [], []
+        # A face with one local cell is a domain boundary face OR a partition face;
+        # the mesh's own boundary label tells them apart.
+        label = dm.getLabel("All_Boundaries") if dm.hasLabel("All_Boundaries") else None
+        if label is None and uw.mpi.size > 1:
+            raise RuntimeError("ForwardSemiLagrangian: the mesh has no All_Boundaries label, so "
+                               "partition faces cannot be told from domain faces in parallel")
+        for f in range(f0, f1):
+            if dm.getSupportSize(f) != 1:
+                continue
+            if label is not None and label.getValue(f) == -1:
+                continue
+            c = dm.getSupport(f)[0] - c0
+            _, fc, fn = dm.computeCellGeometryFVM(f)
+            _, cc, _ = dm.computeCellGeometryFVM(c + c0)
+            # the face's own normal (the centroid difference is the cell's median,
+            # normal to the face only on a right cell), pointing out of the cell
+            n = np.asarray(fn[:d], dtype=float)
+            if np.dot(n, np.asarray(fc[:d]) - np.asarray(cc[:d])) < 0.0:
+                n = -n
+            cells.append(c); centroids.append(np.asarray(fc[:d])); normals.append(n / np.linalg.norm(n))
+        return (np.array(cells, dtype=int),
+                np.array(centroids).reshape(-1, d), np.array(normals).reshape(-1, d))
+
+    def _inflow_cells(self, trace, evalf):
+        """Boundary cells whose boundary face has fluid entering now. The
+        velocity read is collective, so a rank with no boundary face still
+        takes part, with no points."""
+        mask = np.zeros(self._cell_measure.size, dtype=bool)
+        v = trace.velocity_at(trace.V_matrix(), self._bface_centroid, use_global=True, evalf=evalf)
+        if self._bface_cell.size == 0:
+            return mask
+        v = np.asarray(v).reshape(-1, self.mesh.dim)
+        # a wall with u.n = 0 to round-off (free slip) must not flip in and out
+        entering = np.einsum("fi,fi->f", v, self._bface_normal) < -1.0e-10 * (np.abs(v).max() if v.size else 0.0)
+        mask[self._bface_cell[entering]] = True
+        return mask
+
+    @property
+    def psi_fn(self):
+        r"""Current symbolic expression :math:`\psi` being tracked."""
+        return self._psi_fn
+
+    @psi_fn.setter
+    def psi_fn(self, new_fn):
+        new_fn = new_fn if isinstance(new_fn, sympy.Matrix) else sympy.Matrix([[new_fn]])
+        expected = _psi_shape_for(self.vtype, self.mesh.cdim)
+        if expected is not None and tuple(new_fn.shape) != expected:
+            raise ValueError(f"ForwardSemiLagrangian: psi_fn has shape {tuple(new_fn.shape)}, needs {expected}")
+        self._psi_fn = new_fn
+
+    def _object_viewer(self):
+        from IPython.display import Latex, display
+        super()._object_viewer()
+        display(Latex(r"$\quad\psi = $ " + self.psi_fn._repr_latex_()))
+        display(Latex(r"$\quad\mathbf{v} = $ " + sympy.Matrix(self.V_fn)._repr_latex_()))
+        display(Latex(r"$\quad$Carried forward from the integration points, fitted per cell"))
+
+    def _evaluate_at_launch(self, expr):
+        """Every stored component of ``expr`` at the launch points, as columns,
+        through the continuous P1 projection."""
+        expr = sympy.Matrix(expr)
+        if self._flux_projection is None:
+            self._flux_projection = uw.systems.solvers.SNES_MultiComponent_Projection(
+                self.mesh, u_Field=self._flux_var, n_components=self.num_components)
+        self._flux_projection.uw_function = sympy.Matrix([[expr[i, j] for (i, j) in self._components]])
+        self._flux_projection.smoothing = self.flux_smoothing
+        self._flux_projection.solve()
+        out = np.empty_like(self._launch_values)
+        for k in range(self.num_components):
+            out[:, k] = _to_nondim_ndarray(_history_evaluate(self._flux_var.sym[0, k], self._launch)).reshape(-1)
+        return out
+
+    def carried_tensors(self, level: int = 0):
+        """The carried values as one tensor per launch point, non-dimensional,
+        with the points: ``(values[n, d, d], coords[n, cdim])``."""
+        dim = self.mesh.dim
+        values = np.zeros((self._launch.shape[0], dim, dim))
+        for k, (i, j) in enumerate(self._components):
+            values[:, i, j] = self._launch_values[:, k]
+            if self.vtype == VarType.SYM_TENSOR:
+                values[:, j, i] = self._launch_values[:, k]
+        return values, self._launch
+
+    # ------------------------------------------------------------------
+    def _fit_arrivals(self, X, values, cell=None, inflow=None):
+        """Weighted least-squares linear fit of the carried values at their
+        arrival points, cell by cell, written into ``psi_star[0]``.
+
+        ``cell`` is the owning cell of each arrival when it is known exactly
+        (the launch points themselves). Otherwise the arrivals of every rank
+        are gathered with their values and weights, each rank keeps the ones
+        in its partition and locates them in its cells; a point outside the
+        domain (it left through an outflow) is dropped.
+        A boundary cell that lost more points than it received has the
+        missing share filled with the inflow value at its own dofs, weighted
+        by that share: the state of the part of the cell nothing has reached
+        is the incoming fluid. A cell whose arrivals cannot determine a linear
+        fit keeps its previous one.
+        """
+        mesh = self.mesh
+        d = mesh.dim
+        npar = d + 1
+        ncell = self._cell_measure.size
+        w = self._launch_weights
+        if cell is None:
+            if uw.mpi.size > 1:
+                # Only the points that left this rank's partition travel: each rank
+                # offers its leavers to everyone and keeps the offered points that
+                # land in its own cells. At Courant one that is the seam layer, not
+                # the whole set. A rank with no cells owns nothing and keeps nothing.
+                # Ownership is by strict containment (face tolerance zero), not the
+                # evaluation locator's slab: a point a hair across a seam face would
+                # otherwise be kept by the rank it left and fitted into the wrong
+                # cell. The locators are local; the exchange is the only collective
+                # and every rank makes it, a rank with no cells contributing and
+                # taking nothing. (comm.allgather rather than gather_data: the rows
+                # are vectors, and gather_data flattens.)
+                X, values = np.asarray(X), np.asarray(values)
+                own = np.asarray(mesh._get_closest_local_cells_internal(X, tol=0.0), dtype=int).reshape(-1)
+                stay = own >= 0
+                comm = uw.mpi.comm
+                offered = np.concatenate(comm.allgather(X[~stay]), axis=0)
+                offered_values = np.concatenate(comm.allgather(values[~stay]), axis=0)
+                offered_w = np.concatenate(comm.allgather(w[~stay]), axis=0)
+                taken = np.asarray(mesh._get_closest_local_cells_internal(offered, tol=0.0), dtype=int).reshape(-1)
+                take = taken >= 0
+                self._n_relocated = int(take.sum())
+                X = np.concatenate([X[stay], offered[take]], axis=0)
+                values = np.concatenate([values[stay], offered_values[take]], axis=0)
+                w = np.concatenate([w[stay], offered_w[take]], axis=0)
+                cell = np.concatenate([own[stay], taken[take]])
+            else:
+                # the same strict rule as the parallel path, so a partition does
+                # not change which cell a point on a face is fitted into
+                cell = np.asarray(mesh._get_closest_local_cells_internal(X, tol=0.0), dtype=int).reshape(-1)
+                inside = cell >= 0
+                X, values, w, cell = X[inside], values[inside], w[inside], cell[inside]
+        centroid = np.asarray(mesh._centroids)[:, :d]
+        h = np.sqrt(self._cell_measure) if d == 2 else np.cbrt(self._cell_measure)
+        # centred on the cell and scaled by its size, so the constant is c0 and the
+        # moment matrix is well conditioned exactly when the arrivals span the cell
+        A = np.concatenate([np.ones((X.shape[0], 1)), (X[:, :d] - centroid[cell]) / h[cell, None]], axis=1)
+        M = np.zeros((ncell, npar, npar))
+        np.add.at(M, cell, w[:, None, None] * A[:, :, None] * A[:, None, :])
+        R = np.zeros((ncell, npar, self.num_components))
+        np.add.at(R, cell, w[:, None, None] * A[:, :, None] * values[:, None, :])
+        received = np.bincount(cell, weights=w, minlength=ncell)
+        dofs = np.asarray(self.psi_star[0].coords_nd).reshape(-1, mesh.cdim)
+        ndof = dofs.shape[0] // ncell if ncell else 0
+        dofs = dofs.reshape(ncell, ndof, mesh.cdim)
+        Adof = np.concatenate([np.ones((ncell, ndof, 1)), (dofs[:, :, :d] - centroid[:, None, :]) / h[:, None, None]], axis=2)
+        if self._inflow_value is not None and inflow is not None:
+            deficit = np.clip(self._cell_measure - received, 0.0, None) * inflow
+            fed = deficit > 0.0
+            # evaluate is collective: every rank reads the inflow value at every
+            # boundary-cell dof, whether or not any of its cells is short
+            bcells = np.flatnonzero(np.isin(np.arange(ncell), self._bface_cell))
+            filled = np.column_stack([
+                _to_nondim_ndarray(_history_evaluate(self._inflow_record()[i, j],
+                                                        dofs[bcells].reshape(-1, mesh.cdim))
+                                   ).reshape(-1)
+                for (i, j) in self._components]).reshape(bcells.size, ndof, self.num_components)
+            short = fed[bcells]
+            if short.any():
+                sel = bcells[short]
+                wi = np.broadcast_to((deficit[sel] / ndof)[:, None], (sel.size, ndof))       # per dof
+                M[sel] += np.einsum("cq,cqi,cqj->cij", wi, Adof[sel], Adof[sel])
+                R[sel] += np.einsum("cq,cqi,cqk->cik", wi, Adof[sel], filled[short])
+        # with the columns scaled, the eigenvalue ratio of the moment matrix is a
+        # conditioning number: 1e-6 rejects a cell whose arrivals sit on a line
+        ev = np.linalg.eigvalsh(M)
+        fit_ok = ev[:, 0] > 1.0e-6 * np.maximum(ev[:, -1], 1.0e-300)
+        beta = np.zeros_like(R)
+        beta[fit_ok] = np.linalg.solve(M[fit_ok], R[fit_ok])
+        fitted = np.einsum("cqi,cik->cqk", Adof, beta).reshape(ncell * ndof, self.num_components)
+        rows_ok = np.repeat(fit_ok, ndof)
+        for k in range(self.num_components):
+            column = np.array(self.psi_star[0].data[:, k])
+            column[rows_ok] = fitted[rows_ok, k]
+            self.psi_star[0].data[:, k] = column
+
+    def initialise_history(self):
+        """Start from the current field: its values at the launch points, and
+        their fit, so ``bdf()`` is zero on the first step. A history already
+        placed by :meth:`commit_flux_to_history` is the start, and is kept."""
+        self.characteristics.initialise_levels(self._n_v)
+        if self._history_committed:
+            self._history_initialised = True
+            return
+        self._launch_values = self._evaluate_at_launch(self._psi_fn)
+        self._fit_arrivals(self._launch, self._launch_values, cell=self._launch_cell)
+        self._history_initialised = True
+
+    def update_pre_solve(self, dt, evalf=False, verbose=False, store_result=True, **_ignored):
+        """Carry the launch values forward one step and fit the arrivals.
+
+        ``store_result=False`` says the launch values were placed by
+        :meth:`commit_flux_to_history` (the viscoelastic case); otherwise the
+        tracked field is read at the launch points first.
+        """
+        self._dt = dt = self._nondim_timestep(dt)
+        if self._geometry_stamp() != self._launch_geometry:
+            raise NotImplementedError(
+                "ForwardSemiLagrangian: the launch set, cell measures and boundary faces were "
+                "built for the mesh as it was, and the mesh has moved or been re-meshed since; "
+                "this flavour does not follow a changing mesh")
+        if not self._history_initialised:
+            self.initialise_history()
+        _update_bdf_values(self._bdf_coeffs, self.effective_order, self._dt, self._dt_history)
+        _update_am_values(self._am_coeffs, self.effective_order, self.theta)
+        trace = self.characteristics
+        if self._owns_characteristics:
+            trace.begin_step(dt)
+        if store_result:
+            self._launch_values = self._evaluate_at_launch(self._psi_fn)
+        # forward along the same characteristic the backward flavours trace, with
+        # the step reversed: start velocity v^n, mid-time velocity at n+1/2. The
+        # end point is not restored to the domain: a point that leaves has left.
+        key = (_basis_key_of(self.psi_star[0]), "launch")
+        X = trace.departure_points(key, self._launch, (("first", 0, -float(dt)),),
+                                   evalf=evalf, clamp_final=False)
+        self._fit_arrivals(np.asarray(X), self._launch_values, inflow=self._inflow_cells(trace, evalf))
+        if self._owns_characteristics:
+            trace.finish_step()
+
+    def update(self, dt, evalf=False, verbose=False, **kwargs):
+        self.update_pre_solve(dt, evalf=evalf, verbose=verbose, **kwargs)
+
+    def update_post_solve(self, dt, evalf=False, verbose=False, **_ignored):
+        self._dt = dt = self._nondim_timestep(dt)
+        self._dt_history[0] = dt
+        if self._n_solves_completed < self.order:
+            self._n_solves_completed += 1
+
+    def commit_flux_to_history(self, flux, verbose=False):
+        """Read the new flux at the launch points, and leave its fit in the
+        slot until the next carry, as the other flavours do."""
+        self._launch_values = self._evaluate_at_launch(flux)
+        self._fit_arrivals(self._launch, self._launch_values, cell=self._launch_cell)
+        self._history_committed = True

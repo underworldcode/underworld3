@@ -55,6 +55,45 @@ features:
         - tests/test_0751_subtraction_chain_units.py
         - tests/test_0752_units_scale_factor_preservation.py
         - tests/test_0754_arithmetic_closure_complete.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0770_mesh_move_in_a_units_model_parallel.py
+        - tests/parallel/test_0992_semi_lagrangian_record_units_parallel.py
+        - tests/test_0012_snapshot_units_coords.py
+        - tests/test_0032_adjoint_peel_keeps_dimensional_leaves.py
+        - tests/test_0033_adjoint_gradients_in_a_units_model.py
+        - tests/test_0034_transcript_adjoint_in_a_units_model.py
+        - tests/test_0114_swarm_save_coordinate_units.py
+        - tests/test_0116_swarm_proxy_units.py
+        - tests/test_0117_swarm_array_assignment_units.py
+        - tests/test_0505_projection_smoothing_length.py
+        - tests/test_0620_mesh_units_interface.py
+        - tests/test_0622_coordinate_units_label.py
+        - tests/test_0741_expression_arithmetic_units.py
+        - tests/test_0742_module_fixture_units_isolation.py
+        - tests/test_0743_reset_default_model_clears_scaling.py
+        - tests/test_0750_unit_aware_interface_contract.py
+        - tests/test_0753_evaluate_nondimensional_scaling.py
+        - tests/test_0756_meshvar_quantity_arithmetic.py
+        - tests/test_0757_uwquantity_offset_units.py
+        - tests/test_0758_unit_aware_cross.py
+        - tests/test_0759_nested_expression_units_cost.py
+        - tests/test_0759_unit_conversion_composite_expressions.py
+        - tests/test_0760_evaluate_units_contract.py
+        - tests/test_0770_mesh_move_in_a_units_model.py
+        - tests/test_0774_boundary_condition_quantities_in_a_units_model.py
+        - tests/test_0775_unreferenced_dimension_scales.py
+        - tests/test_0802_unit_aware_arrays.py
+        - tests/test_0810_uwquantity_comparison_operators.py
+        - tests/test_0812_poisson_with_units.py
+        - tests/test_0818_stokes_nd.py
+        - tests/test_0819_units_nondim_regressions.py
+        - tests/test_0850_units_propagation.py
+        - tests/test_0851_units_come_from_the_expression_atoms.py
+        - tests/test_1056_units_slcn_traceback.py
+        - tests/test_1059_yield_stress_min_units.py
+        - tests/test_1064_stress_history_units.py
+        - tests/test_1070_free_surface_in_a_units_model.py
+        - tests/test_1153_timestep_estimates_and_setters.py
       markers: "tier_a or tier_b"
     docs:
       - docs/developer/design/UNITS_SIMPLIFIED_DESIGN_2025-11.md
@@ -89,6 +128,63 @@ features:
       paths:
         - tests/test_0750_meshing_follow_metric.py
         - tests/test_0830_mesh_adapt_variable_transfer.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/ptest_0763_mesh_adapt_transfer.py
+        - tests/parallel/ptest_0843_edge_split_parallel.py
+        - tests/parallel/ptest_0844_reconnect_parallel.py
+        - tests/parallel/ptest_0845_relax_pinned_band_parallel.py
+        - tests/parallel/test_0001_sphere_refinement_folds_parallel.py
+        - tests/parallel/test_0690_refined_checkpoint_reload_parallel.py
+        - tests/parallel/test_0766_mover_refreshes_mesh_vector_parallel.py
+        - tests/parallel/test_0769_remap_symmetric_tensor_parallel.py
+        - tests/parallel/test_0783_remesh_empty_rank_transfer.py
+        - tests/parallel/test_0873_adapt_collective_stop_mpi.py
+        - tests/parallel/test_0874_nested_transfer_verdict_parallel.py
+        - tests/parallel/test_0975_metric_on_an_empty_rank_parallel.py
+        - tests/parallel/test_1082_mmpde_mover_empty_rank_parallel.py
+        - tests/parallel/test_1122_adapt_node_budget_global_parallel.py
+        - tests/parallel/test_1132_metric_density_shared_nodes_parallel.py
+        - tests/parallel/test_1152_fac_zone_survives_a_mover_parallel.py
+        - tests/parallel/test_1172_moved_refined_mesh_solves_on_moved_geometry_parallel.py
+        - tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
+        - tests/parallel/test_1189_adapt_nvb_rank_without_cells_parallel.py
+        - tests/parallel/test_1189_refinement_release_agrees_across_ranks_parallel.py
+        - tests/parallel/test_1190_spherical_internal_refinement_snap_parallel.py
+        - tests/test_0001_sphere_refinement_folds.py
+        - tests/test_0449_nested_transfer_3d_rows.py
+        - tests/test_0751_mmpde_graded_area_floor.py
+        - tests/test_0752_mesh_shape_relaxation.py
+        - tests/test_0762_fault_metric_tensor.py
+        - tests/test_0764_node_redistribution.py
+        - tests/test_0765_mmpde_descent_does_not_stall.py
+        - tests/test_0766_mover_refreshes_mesh_vector.py
+        - tests/test_0767_swarm_after_a_mover.py
+        - tests/test_0769_remap_symmetric_tensor.py
+        - tests/test_0834_adapt_legacy_call_guard.py
+        - tests/test_0835_sbr_adapt_on_top.py
+        - tests/test_0836_nvb_graded_adapt.py
+        - tests/test_0837_nvb_native_transform.py
+        - tests/test_0838_nvb_graded_native.py
+        - tests/test_0839_nvb_parallel_adapt.py
+        - tests/test_0840_nvb_3d_serial_adapt.py
+        - tests/test_0841_nvb_tet_transform.py
+        - tests/test_0842_nvb_3d_parallel_adapt.py
+        - tests/test_0843_edge_split_adapt.py
+        - tests/test_0844_reconnect_repair.py
+        - tests/test_0845_relax_pinned_band.py
+        - tests/test_0867_place_sheet_adapted_3d.py
+        - tests/test_0874_repair_drops_parent_maps.py
+        - tests/test_0949_refinement_says_which_walls_are_left_off.py
+        - tests/test_1082_mmpde_mover_empty_rank_matches_serial.py
+        - tests/test_1086_mmpde_seam_matches_serial.py
+        - tests/test_1102_refine_child_transfer_exact.py
+        - tests/test_1151_first_solve_after_a_mesh_move.py
+        - tests/test_1167_gradient_density_same_at_any_rank_count.py
+        - tests/test_1172_moved_refined_mesh_solves_on_moved_geometry.py
+        - tests/test_1178_nvb_point_queue.py
+        - tests/test_1190_spherical_internal_refinement_snap.py
+        - tests/test_1282_generators_take_their_refinement.py
+        - tests/test_snes_vector_asymmetric_jacobian.py
       markers: "tier_a or tier_b"
 
   - key: fmg
@@ -105,6 +201,46 @@ features:
     validation:
       paths:
         - tests/test_101*.py
+        - tests/test_1020_fmg_single_field_lockout.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0078_rebuild_memory_rotated_fmg_parallel.py
+        - tests/parallel/test_0821_stokes_p3_velocity_fmg_parallel.py
+        - tests/parallel/test_0874_agreed_custom_mg_build_parallel.py
+        - tests/parallel/test_0885_custom_mg_builder_stats_parallel.py
+        - tests/parallel/test_1089_fault_split_multigrid_parallel.py
+        - tests/parallel/test_1090_mg_live_configuration_parallel.py
+        - tests/parallel/test_1095_custom_mg_split_finest_parallel.py
+        - tests/parallel/test_1101_custom_mg_dependent_columns_parallel.py
+        - tests/parallel/test_1103_custom_mg_empty_rank_parallel.py
+        - tests/parallel/test_1106_fac_cover_partition_parallel.py
+        - tests/parallel/test_1108_custom_mg_builder_failure_collective_parallel.py
+        - tests/parallel/test_1111_custom_mg_cut_of_a_moved_child_parallel.py
+        - tests/parallel/test_1112_rotated_fmg_coarse_shifted_lu_parallel.py
+        - tests/parallel/test_1114_mg_coarse_gamg_parallel.py
+        - tests/parallel/test_1133_fac_patch_summary_parallel.py
+        - tests/parallel/test_1134_fac_cover_gate_split_parallel.py
+        - tests/parallel/test_1135_fac_zone_split_structural_parallel.py
+        - tests/parallel/test_1139_fac_zone_blocks_any_rank_count_parallel.py
+        - tests/parallel/test_1149_custom_mg_reinstall_frees_parallel.py
+        - tests/parallel/test_1152_fac_zone_survives_a_mover_parallel.py
+        - tests/parallel/test_1176_custom_mg_transfer_after_a_move_parallel.py
+        - tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
+        - tests/test_0004_checkpoint_fmg_hierarchy.py
+        - tests/test_0206_automatic_penalty_pairing.py
+        - tests/test_0559_coarse_replay_notes_shared_control_points.py
+        - tests/test_0753_nested_mg_prolongation.py
+        - tests/test_1021_mg_option_bundle.py
+        - tests/test_1022_composed_ribbon_fmg.py
+        - tests/test_1022_pc_fallback_observability.py
+        - tests/test_1111_rotated_fmg_coarse_shifted_lu.py
+        - tests/test_1113_rotated_fmg_one_coarse_factorisation.py
+        - tests/test_1134_fac_cover_gate_structure.py
+        - tests/test_1145_stokes_adjoint_keeps_custom_mg.py
+        - tests/test_1146_custom_mg_after_deform.py
+        - tests/test_1149_custom_mg_hierarchy_lifecycle.py
+        - tests/test_1173_addon_record_after_a_move.py
+        - tests/test_1176_custom_mg_transfer_after_a_move.py
+        - tests/test_1240_coarse_levels_move_with_the_finest.py
       select: "multigrid or fmg or preconditioner"
       markers: "tier_a or tier_b"
 
@@ -141,6 +277,57 @@ features:
         - tests/test_1018_rotated_freeslip.py
         - tests/test_1018_rotated_nodal_normal.py
         - tests/test_0062_rotated_constraint_exclusivity.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0078_rebuild_memory_rotated_fmg_parallel.py
+        - tests/parallel/test_0941_rotated_normal_summed_on_pinned_components_parallel.py
+        - tests/parallel/test_1084_rotated_datum_collectives.py
+        - tests/parallel/test_1086_boundary_slip_classification_parallel.py
+        - tests/parallel/test_1086_rotated_fault_transfer_rows.py
+        - tests/parallel/test_1088_rotated_interface_operator_parallel.py
+        - tests/parallel/test_1103_facet_slip_against_serial_parallel.py
+        - tests/parallel/test_1112_rotated_fmg_coarse_shifted_lu_parallel.py
+        - tests/parallel/test_1116_rotated_solve_raises_on_failure_parallel.py
+        - tests/parallel/test_1131_rotated_nullspace_from_mesh_parallel.py
+        - tests/parallel/test_1135_internal_boundary_normal_on_a_seam_parallel.py
+        - tests/parallel/test_1140_rotated_analytic_normal_wall_nodes_parallel.py
+        - tests/parallel/test_1142_rotated_exact_mode_projected_pc_parallel.py
+        - tests/parallel/test_1144_rotated_rebuild_memory_parallel.py
+        - tests/parallel/test_1156_rotated_lu_pressure_pin_parallel.py
+        - tests/parallel/test_1168_rotated_given_normal_warning_parallel.py
+        - tests/parallel/test_1186_pressure_lift_collective_refusal.py
+        - tests/parallel/test_1193_facet_restore_corner_normal_parallel.py
+        - tests/test_0022_rotated_adjoint.py
+        - tests/test_0032_adjoint_nitsche_boundary_terms.py
+        - tests/test_0056_projected_normals_deform.py
+        - tests/test_0207_rotated_subsolve_cap_detection.py
+        - tests/test_0855_slip_surfaces.py
+        - tests/test_0883_rotated_datum_lift_reference.py
+        - tests/test_0884_rotated_gauge_before_first_residual.py
+        - tests/test_1060_nitsche_freeslip.py
+        - tests/test_1061_constrained_freeslip.py
+        - tests/test_1063_constrained_freeslip_exact_annulus.py
+        - tests/test_1065_nitsche_local_h.py
+        - tests/test_1065_rotation_gauge_freeslip.py
+        - tests/test_1066_rotated_meets_essential.py
+        - tests/test_1069_pressure_gauge_is_recorded.py
+        - tests/test_1085_build_rotation_setup.py
+        - tests/test_1103_facet_slip_matches_serial.py
+        - tests/test_1111_rotated_fmg_coarse_shifted_lu.py
+        - tests/test_1113_rotated_fmg_one_coarse_factorisation.py
+        - tests/test_1115_rotated_solve_raises_on_failure.py
+        - tests/test_1131_rotated_nullspace_from_mesh.py
+        - tests/test_1136_rotated_loop_honours_snes_max_it.py
+        - tests/test_1141_rotated_traction_constrained_node.py
+        - tests/test_1142_rotated_exact_mode_projected_pc.py
+        - tests/test_1143_rotated_loop_user_snes_tolerances.py
+        - tests/test_1157_rotated_warm_resolve_at_roundoff.py
+        - tests/test_1158_rotated_cache_watches_new_coefficients.py
+        - tests/test_1162_natural_bc_tangent_unwraps_its_expressions.py
+        - tests/test_1188_boundary_terms_on_rotated_faces.py
+        - tests/test_1193_facet_restore_corner_normal.py
+        - tests/test_1290_rotated_normal_refuses_a_field.py
+        - tests/test_1295_rotated_datum_net_flux_refused.py
+        - tests/test_1297_rotated_gamg_fallback_names_its_floor.py
       markers: "tier_a or tier_b"
 
   - key: navier-stokes-supg
@@ -155,6 +342,14 @@ features:
         - tests/test_1056_navier_stokes_supg_api.py
         - tests/test_1055_advdiff_supg_api.py
         - tests/test_1057_ddt_transport_plugin.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0781_empty_rank_mesh_sequence.py
+        - tests/parallel/test_1077_advdiff_supg_parallel.py
+        - tests/parallel/test_1078_navier_stokes_supg_parallel.py
+        - tests/test_1054_advdiff_monotone_mode_kwarg.py
+        - tests/test_1056_navier_stokes_surface_mesh_sizing.py
+        - tests/test_1100_advdiff_supg_rotating_gaussian.py
+        - tests/test_1101_advdiff_swarm_rotating_gaussian.py
       markers: "tier_a or tier_b"
 
   - key: data-access-array-contract
@@ -185,6 +380,36 @@ features:
         - tests/test_0007_snapshot_inmemory.py
         - tests/test_0003_save_load.py
         - tests/parallel/test_0757_swarm_read_timestep_mpi.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/ptest_0762_read_timestep_swarm_routed.py
+        - tests/parallel/ptest_0864_split_checkpoint_parallel.py
+        - tests/parallel/test_0005_xdmf_viz_topology_mpi.py
+        - tests/parallel/test_0020_snapshot_disk_swarm_values_parallel.py
+        - tests/parallel/test_0079_snapshot_after_a_dropped_mesh_parallel.py
+        - tests/parallel/test_0690_refined_checkpoint_reload_parallel.py
+        - tests/parallel/test_0974_swarm_sidecar_refused_everywhere_parallel.py
+        - tests/parallel/test_1107_mesh_load_after_a_solve_on_an_empty_rank_parallel.py
+        - tests/parallel/test_1155_snapshot_refusal_agrees_across_ranks_parallel.py
+        - tests/test_0004_checkpoint_fmg_hierarchy.py
+        - tests/test_0005_xdmf_compat.py
+        - tests/test_0005_xdmf_dg1.py
+        - tests/test_0005_xdmf_long_paths.py
+        - tests/test_0005_xdmf_manifold_and_checkpoint.py
+        - tests/test_0005_xdmf_physical_units.py
+        - tests/test_0008_snapshot_realsolver.py
+        - tests/test_0012_snapshot_units_coords.py
+        - tests/test_0020_restore_continuation.py
+        - tests/test_0020_snapshot_disk_swarm_values.py
+        - tests/test_0114_swarm_save_coordinate_units.py
+        - tests/test_0690_refined_checkpoint_cross_np.py
+        - tests/test_0768_manifold_read_timestep.py
+        - tests/test_0780_memprobe.py
+        - tests/test_0864_split_checkpoint_roundtrip.py
+        - tests/test_1063_stress_history_restart.py
+        - tests/test_1074_diffusion_restart.py
+        - tests/test_1079_diffusion_disk_restart.py
+        - tests/test_1154_a_deleted_solver_is_freed.py
+        - tests/test_1285_swarm_petsc_save_checkpoint.py
       markers: "tier_a or tier_b"
 
   - key: analytic-solutions
@@ -196,10 +421,19 @@ features:
       Zhong2008 shell response) used to verify solver convergence rates.
     validation:
       paths:
+        - tests/test_1019_analytic_transcription.py
+        - tests/test_1020_analytic_inclusion.py
+        - tests/test_1021_analytic_solkx.py
+        - tests/test_1022_analytic_soldb.py
+        - tests/test_1023_analytic_solkz.py
+        - tests/test_1024_analytic_conformance.py
         - tests/test_1025_analytic_transport.py
         - tests/test_1026_analytic_richards.py
+        - tests/test_1027_analytic_optional.py
+        - tests/test_1028_analytic_parameter_sweep.py
         - tests/test_1029_analytic_faulted_medium.py
-        - tests/test_1019_analytic_transcription.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/test_1032_analytic_kramer_spherical.py
       markers: "tier_a or tier_b"
 
   - key: materials-system
@@ -235,35 +469,50 @@ features:
     summary: >
       Viscous, viscoplastic, viscoelastic-plastic, diffusion and Darcy
       relationships plugged into the SNES solvers. Transverse isotropy is a
-      separate entry: it carries an unresolved accuracy drift.
+      separate entry.
     validation:
       paths:
         - tests/test_1059_yield_anchor.py
         - tests/test_1055_yield_smoother.py
         - tests/test_1057_yield_homotopy_solve.py
         - tests/test_1051_VE_shear_box.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0780_ve_stokes_first_solve_mpi.py
+        - tests/test_0070_ve_stress_history_on_particles.py
+        - tests/test_0104_expression_parameter_guards.py
+        - tests/test_1004b_darcy_sign_regression.py
+        - tests/test_1053_ve_etd_variable_maxwell_time.py
+        - tests/test_1054_multimaterial_viscoelastic.py
+        - tests/test_1059_yield_stress_min_units.py
+        - tests/test_1060_generic_flux_model_update.py
+        - tests/test_1068_picard_warmup_is_a_frozen_tangent_step.py
+        - tests/test_1071_plastic_rate_strengthening.py
+        - tests/test_1076_thin_sheet_viscoelastic.py
+        - tests/test_1080_objective_step.py
+        - tests/test_1082_flux_jacobian_closure.py
+        - tests/test_1094_maxwell_step_load_history_flavours.py
+        - tests/test_1162_natural_bc_tangent_unwraps_its_expressions.py
       markers: "tier_a or tier_b"
 
   - key: transverse-isotropy
     title: "Transverse-Isotropic Rheology"
     owner: "@lmoresi"
     claim: preview
-    # Held at preview by one unresolved accuracy drift, NOT by immaturity: the
-    # TI path improved substantially this quarter (#493 uu_G3 transposed tangent
-    # and un-frozen Picard, #535 yield-limited weak-plane viscosity, #475
-    # yield_anchor). tests/parallel/test_1063_constrained_freeslip_parallel.py
-    # [ti] moves the mean-stripped topography from 37.078 to 37.753 (+1.8%,
-    # against a 1% tolerance) on an identical mesh, identically at 2 and 4
-    # ranks. It is rank-independent, so not a partition effect. That test
-    # carries no tier marker and so is invisible to this gate.
+    # v3.2.0 held this at preview for a 1.8% drift in
+    # tests/parallel/test_1063_constrained_freeslip_parallel.py [ti]. #1259 traced
+    # it to stale test anchors (recorded before #617 changed topography() to the
+    # full traction), not to the TI model, and #826 is fixed in development.
+    # v3.3.0: the owner should restate why TI stays at preview, or raise the claim.
     summary: >
       Anisotropic viscosity with a director, including transverse-isotropic VEP
-      reporting the yield-limited weak-plane viscosity. Present and much
-      improved this release; one accuracy drift remains unexplained.
+      reporting the yield-limited weak-plane viscosity.
     validation:
       paths:
         - tests/test_1052_VEP_stability_regression.py
         - tests/test_1066_stokes_jacobian_layout.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/test_0021_adjoint_misfit_through_gradient.py
+        - tests/test_1185_ti_director_is_a_column.py
       markers: "tier_a or tier_b"
     docs:
       - docs/advanced/vep-transverse-isotropy-faults.md
@@ -283,6 +532,84 @@ features:
         - tests/test_0859_fault_network_junction_glue.py
         - tests/test_0863_fault_network_3d_width.py
         - tests/test_0855_place_thin_volume.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/ptest_0844_line_cut_parallel.py
+        - tests/parallel/ptest_0845_fault_split_parallel.py
+        # ptest_0851 and ptest_0863 left out: written for mpirun -np 2, and they
+        # fail in the gate's single serial process. CI runs 0851 at np 2; 0863 is
+        # too slow for CI (scripts/check_test_coverage.py).
+        - tests/parallel/ptest_0852_place_split_contact.py
+        - tests/parallel/ptest_0853_place_lines_parallel.py
+        - tests/parallel/ptest_0854_place_sheet_parallel.py
+        - tests/parallel/ptest_0855_place_thin_volume_parallel.py
+        - tests/parallel/ptest_0856_remove_embedded_parallel.py
+        - tests/parallel/ptest_0857_gather_regions_parallel.py
+        - tests/parallel/ptest_0859_fault_network_parallel.py
+        - tests/parallel/ptest_0864_seam_ligament_parallel.py
+        - tests/parallel/ptest_0865_seam_split_parallel.py
+        - tests/parallel/ptest_1094_thin_sheet_parallel.py
+        - tests/parallel/test_0078_rebuild_memory_parallel.py
+        - tests/parallel/test_0874_fault_mg_collective_failures_parallel.py
+        - tests/parallel/test_0874_provenance_and_parent_collective_parallel.py
+        - tests/parallel/test_0940_essential_condition_on_a_fault_with_a_law_parallel.py
+        - tests/parallel/test_1086_rotated_fault_transfer_rows.py
+        - tests/parallel/test_1089_fault_split_multigrid_parallel.py
+        - tests/parallel/test_1095_custom_mg_split_finest_parallel.py
+        - tests/parallel/test_1096_addon_partition_parallel.py
+        - tests/parallel/test_1097_outcropping_ribbon_partitioned_parallel.py
+        - tests/parallel/test_1097_place_sheet_partitioned_addon_parallel.py
+        - tests/parallel/test_1099_band_placement_partitioned_parallel.py
+        - tests/parallel/test_1103_split_fault_slip_parallel.py
+        - tests/parallel/test_1120_split_transfer_fault_copies_parallel.py
+        - tests/parallel/test_1132_addon_partition_static_mark_parallel.py
+        - tests/parallel/test_1133_fac_patch_summary_parallel.py
+        - tests/parallel/test_1135_fac_zone_split_structural_parallel.py
+        - tests/parallel/test_1147_fac_structural_blocks_per_fault_parallel.py
+        - tests/parallel/test_1173_addon_record_after_a_move_parallel.py
+        - tests/parallel/test_1174_second_add_fault_3d_parallel.py
+        - tests/test_0077_model_registry_does_not_pin.py
+        - tests/test_0132_helper_variables_per_owner.py
+        - tests/test_0494_two_lines_complete_chains.py
+        - tests/test_0559_coarse_replay_notes_shared_control_points.py
+        - tests/test_0595_cut_spares_internal_boundaries.py
+        - tests/test_0762_fault_metric_tensor.py
+        - tests/test_0844_line_cut.py
+        - tests/test_0845_fault_split.py
+        - tests/test_0846_fault_contact.py
+        - tests/test_0847_fault_api.py
+        - tests/test_0848_fault_split_3d.py
+        - tests/test_0849_plot_default_colormap.py
+        - tests/test_0850_fault_network_toolkit.py
+        - tests/test_0851_fault_network_3d.py
+        - tests/test_0853_place_surface.py
+        - tests/test_0854_place_sheet.py
+        - tests/test_0856_remove_embedded.py
+        - tests/test_0857_network_mesher.py
+        - tests/test_0860_outcrop_general_boundary_3d.py
+        - tests/test_0861_daylighting_kinematics.py
+        - tests/test_0862_conforming_sheet_3d.py
+        - tests/test_0864_split_checkpoint_roundtrip.py
+        - tests/test_0866_fault_pair_sign_at_a_junction.py
+        - tests/test_0867_place_sheet_adapted_3d.py
+        - tests/test_0940_essential_condition_on_a_fault_with_a_law.py
+        - tests/test_1022_composed_ribbon_fmg.py
+        - tests/test_1077_quiet_unsetup_fieldsplit.py
+        - tests/test_1077_thin_sheet_faults.py
+        - tests/test_1079_thin_sheet_sphere_faults.py
+        - tests/test_1087_fault_split_multigrid.py
+        - tests/test_1090_ladder_cap_rung_at_the_wall.py
+        - tests/test_1091_place_outcrop_curved_wall.py
+        - tests/test_1096_addon_cut_child_tail.py
+        - tests/test_1097_band_partition_holds_the_placement.py
+        - tests/test_1107_stress_history_fault_guard.py
+        - tests/test_1109_eulerian_split_advection_tensor.py
+        - tests/test_1120_split_transfer_fault_copies.py
+        - tests/test_1164_swarm_registration_and_slcn_default_bodyforce.py
+        - tests/test_1173_addon_record_after_a_move.py
+        - tests/test_1174_a_second_add_fault_keeps_the_first.py
+        - tests/test_1177_network_strand_past_the_wall.py
+        - tests/test_1184_general_pressure_split.py
+        - tests/test_1185_tetrahedral_pressure_split.py
       markers: "tier_a or tier_b"
 
   - key: transport-histories
@@ -297,6 +624,31 @@ features:
       paths:
         - tests/test_0857_lagrangian_ddt_advecting_history.py
         - tests/test_1052_ddt_set_initial_history.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0992_semi_lagrangian_record_units_parallel.py
+        - tests/parallel/test_1062_forward_stress_history_mpi.py
+        - tests/parallel/test_1236_slcn_step_on_an_empty_rank_parallel.py
+        - tests/parallel/test_1244_semi_lagrangian_static_field_parallel.py
+        - tests/test_0066_integration_point_slcn.py
+        - tests/test_0070_ve_stress_history_on_particles.py
+        - tests/test_0075_lagrangian_history_inflow_value.py
+        - tests/test_0610_navier_stokes_slcn_projection.py
+        - tests/test_0855_oldframe_sl_traceback.py
+        - tests/test_1053_ddt_theta.py
+        - tests/test_1056_units_slcn_traceback.py
+        - tests/test_1059_stress_transport.py
+        - tests/test_1063_stress_history_restart.py
+        - tests/test_1064_stress_history_units.py
+        - tests/test_1065_log_conformation.py
+        - tests/test_1094_maxwell_step_load_history_flavours.py
+        - tests/test_1106_stress_history_moves_with_the_flow.py
+        - tests/test_1107_stress_history_fault_guard.py
+        - tests/test_1109_eulerian_split_advection_tensor.py
+        - tests/test_1159_thin_sheet_solve_takes_picard.py
+        - tests/test_1165_tensor_history_swarm_read_and_component_clamp.py
+        - tests/test_1244_semi_lagrangian_static_field.py
+        - tests/test_1247_navier_stokes_slcn_stress_history_contract.py
+        - tests/test_1284_semi_lagrangian_column_velocity.py
       markers: "tier_a or tier_b"
 
   - key: integration-point-variables
@@ -318,6 +670,9 @@ features:
       paths:
         - tests/test_0065_integration_point_variable.py
         - tests/test_0067_integration_point_proxy.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_1222_integration_point_variable_on_an_empty_rank_parallel.py
+        - tests/test_0064_quadrature_point_fe.py
       markers: "tier_a or tier_b"
     docs:
       - docs/developer/subsystems/integration-point-variables.md
@@ -335,6 +690,43 @@ features:
         - tests/test_0757_evaluate_all_combinations.py
         - tests/test_0760_evaluate_monotone.py
         - tests/test_0102_kdtree_linear_rbf.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0682_clamp_by_containing_cell_parallel.py
+        - tests/parallel/test_0760_swarm_cache_migration.py
+        - tests/parallel/test_0775_deform_kdtree_parallel.py
+        - tests/parallel/test_0776_linear_rbf_proxy_parallel.py
+        - tests/parallel/test_0785_evaluated_values_reach_storage_parallel.py
+        - tests/parallel/test_0786_global_evaluate_outside_domain_parallel.py
+        - tests/parallel/test_0960_global_evaluate_agrees_on_failure_parallel.py
+        - tests/parallel/test_0999_derivative_just_outside_parallel.py
+        - tests/parallel/test_1075_evaluate_rank_locality.py
+        - tests/parallel/test_1076_global_evaluate_empty_rank.py
+        - tests/parallel/test_1093_migration_reaches_containing_rank.py
+        - tests/parallel/test_1107_interpolation_rank_owning_nothing_parallel.py
+        - tests/parallel/test_1123_exact_locator_parallel.py
+        - tests/parallel/test_1178_global_evaluate_seam_ownership_parallel.py
+        - tests/parallel/test_1213_points_in_domain_exact_parallel.py
+        - tests/parallel/test_1249_global_evaluate_non_finite_points_parallel.py
+        - tests/parallel/test_1260_add_particles_one_owner_per_point_parallel.py
+        - tests/test_0056_projected_normals_deform.py
+        - tests/test_0057_deformed_domain_membership.py
+        - tests/test_0071_index_swarm_proxy_location.py
+        - tests/test_0112_swarm_add_particles.py
+        - tests/test_0503_evaluate.py
+        - tests/test_0506_tensor_evaluate.py
+        - tests/test_0507_rbf_derivative_component.py
+        - tests/test_0511_evaluate_exact_near_edges_and_vertices.py
+        - tests/test_0580_dmfield_evaluate.py
+        - tests/test_0730_evaluate_numpy_arrays.py
+        - tests/test_0753_evaluate_nondimensional_scaling.py
+        - tests/test_0755_evaluate_single_coordinate.py
+        - tests/test_0756_coordinate_symbol_evaluation.py
+        - tests/test_0760_evaluate_units_contract.py
+        - tests/test_0769_remap_symmetric_tensor.py
+        - tests/test_0784_global_evaluate_component_slots.py
+        - tests/test_0791_remap_var_set_rank_local_failure.py
+        - tests/test_0825_deform_mesh_cache_invalidation.py
+        - tests/test_1123_exact_locator_simplex.py
       markers: "tier_a or tier_b"
 
   - key: solver-control-and-reporting
@@ -349,6 +741,30 @@ features:
         - tests/test_1058_solve_report.py
         - tests/test_1016_snes_update_callbacks.py
         - tests/test_0205_subsolve_cap_detection.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_0778_hang_watchdog_mpi.py
+        - tests/parallel/test_1081_cold_start_verdict_is_rank_uniform.py
+        - tests/parallel/test_1149_custom_mg_reinstall_frees_parallel.py
+        - tests/parallel/test_1169_solver_reset_scopes_parallel.py
+        - tests/test_0017_solve_outcome_transcript.py
+        - tests/test_0028_convergence_reference.py
+        - tests/test_0031_continuation_stages_on_solve_report.py
+        - tests/test_0053_hang_watchdog.py
+        - tests/test_0054_hang_report.py
+        - tests/test_0059_canonical_callback_guard.py
+        - tests/test_0061_ufunc_out_callback.py
+        - tests/test_0063_mpi_hang_supervisor.py
+        - tests/test_0079_options_database_does_not_grow.py
+        - tests/test_0201_solver_has_solution_warmstart.py
+        - tests/test_0203_solver_wallclock_guard.py
+        - tests/test_0204_owned_option_latch.py
+        - tests/test_1023_saddle_tolerance_ownership.py
+        - tests/test_1067_newton_cold_start.py
+        - tests/test_1143_rotated_loop_user_snes_tolerances.py
+        - tests/test_1148_changing_timestep_keeps_the_snes.py
+        - tests/test_1160_a_capped_sub_solve_says_so.py
+        - tests/test_1161_a_diverged_solve_warns.py
+        - tests/test_1163_options_changed_after_a_solve_take_effect.py
       markers: "tier_a or tier_b"
 
   - key: boundary-flux-recovery
@@ -363,6 +779,9 @@ features:
       paths:
         - tests/test_1019_boundary_flux.py
         - tests/parallel/test_1065_boundary_flux_parallel.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/test_1020_boundary_flux_integral.py
+        - tests/test_1183_cylindrical_pressure_extraction.py
       markers: "tier_a or tier_b"
 
   - key: free-surface
@@ -371,13 +790,17 @@ features:
     claim: preview
     summary: >
       Surface height relaxes toward the stress-derived equilibrium topography
-      using an L-stable exponential integrator that cannot overshoot; now
-      dimension-general and running on a 3-D spherical shell.
+      using an L-stable exponential integrator that cannot overshoot;
+      dimension-general, including a 3-D spherical shell; runs in a units model
+      and on a rank that holds no cells.
     validation:
       paths:
         - tests/test_1070_free_surface_plume.py
         - tests/test_1072_free_surface_spherical.py
         - tests/test_1071_slcn_moving_mesh.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/parallel/test_1074_free_surface_on_an_empty_rank_parallel.py
+        - tests/test_1074_free_surface_config_drift.py
       markers: "tier_a or tier_b"
 
   - key: geoid-postprocessing
@@ -391,4 +814,92 @@ features:
       paths:
         - tests/test_1070_postprocessing_geoid.py
         - tests/parallel/test_1071_spherical_shell_geoid_parallel.py
+        # Added for v3.3.0: tests written since 30 Sep, assigned by API use (1 Dec).
+        - tests/test_1033_spherical_gravity_kernels.py
+      markers: "tier_a or tier_b"
+
+  # ---------------------------------------------------------------------------
+  # Added for v3.3.0: capabilities on main that no entry covered. Claimed
+  # experimental although they have tier_a/b tests (TRL 4 would be preview):
+  # held back on purpose until they have been tested more widely.
+  # ---------------------------------------------------------------------------
+
+  - key: adjoint
+    title: "Adjoint Gradients"
+    owner: "@lmoresi"
+    claim: experimental
+    summary: >
+      Discrete adjoint of a solve (solver.adjoint_solve), reverse-mode gradients over a
+      recorded run (uw.adjoint.TranscriptAdjoint), misfit duals, and PETSc TAO
+      minimisation (uw.adjoint.minimise).
+    validation:
+      paths:
+        - tests/parallel/test_0035_adjoint_datum_sensitivity_parallel.py
+        - tests/parallel/test_0787_field_dual_through_dirichlet_datum_parallel.py
+        - tests/test_0018_adjoint_support_record.py
+        - tests/test_0019_adjoint_solve.py
+        - tests/test_0020_transcript_adjoint.py
+        - tests/test_0021_adjoint_misfit_through_gradient.py
+        - tests/test_0022_adjoint_operator_from_kernels.py
+        - tests/test_0022_rotated_adjoint.py
+        - tests/test_0023_solver_gradient_and_adjoint_introspection.py
+        - tests/test_0024_adjoint_boundary_misfit_and_boundary_sensitivity.py
+        - tests/test_0025_tao_driver.py
+        - tests/test_0026_adjoint_dirichlet_datum_sensitivity.py
+        - tests/test_0027_adjoint_solve_guards.py
+        - tests/test_0029_adjoint_field_in_dirichlet_datum.py
+        - tests/test_0032_adjoint_nitsche_boundary_terms.py
+        - tests/test_0032_adjoint_peel_keeps_dimensional_leaves.py
+        - tests/test_0033_adjoint_continuity_and_constraint_terms.py
+        - tests/test_0033_adjoint_gradients_in_a_units_model.py
+        - tests/test_0034_transcript_adjoint_in_a_units_model.py
+        - tests/test_1145_stokes_adjoint_keeps_custom_mg.py
+      markers: "tier_a or tier_b"
+
+  - key: sub-meshes
+    title: "Region and Surface Sub-meshes"
+    owner: "@lmoresi"
+    claim: experimental
+    # In the code since v3.1.0, never announced. No user page: only the API-reference
+    # docstrings, a developer design note (submesh-solver-architecture.md) and the
+    # prototypes in docs/examples/submesh_investigation. The base for surface-process coupling.
+    summary: >
+      Region (Mesh.extract_region) and surface (Mesh.extract_surface) sub-meshes that
+      share node positions with the parent, with data transfer between sub-mesh and parent
+      in parallel.
+    validation:
+      paths:
+        - tests/parallel/test_0770_submesh_extract_mpi.py
+        - tests/parallel/test_0773_surface_smoother_mpi.py
+        - tests/parallel/test_0779_submesh_cell_size_starved_rank.py
+        - tests/parallel/test_1085_submesh_boundary_names.py
+        - tests/parallel/test_1087_submesh_prolongation_ownership.py
+        - tests/test_0771_extract_region.py
+        - tests/test_0772_surface_extract.py
+        - tests/test_0773_surface_smoother.py
+        - tests/test_0858_submesh_injection_odd_ranks.py
+      markers: "tier_a or tier_b"
+
+  - key: thin-sheet
+    title: "Thin-Sheet Solver"
+    owner: "@lmoresi"
+    claim: experimental
+    summary: >
+      Thin viscous and Maxwell viscoelastic sheets in plane stress (uw.systems.ThinSheet),
+      on flat meshes and on the surface of a sphere, with split-node faults.
+    validation:
+      paths:
+        - tests/parallel/ptest_1094_thin_sheet_parallel.py
+        - tests/test_1075_thin_sheet.py
+        - tests/test_1076_thin_sheet_viscoelastic.py
+        - tests/test_1077_thin_sheet_faults.py
+        - tests/test_1078_thin_sheet_sphere.py
+        - tests/test_1079_thin_sheet_sphere_faults.py
+        - tests/test_1080_objective_step.py
+        - tests/test_1081_objective_step_sphere.py
+        - tests/test_1083_thin_thick_alignment.py
+        - tests/test_1084_quadratic_stress_sphere.py
+        - tests/test_1092_thin_sheet_prescribed_normal.py
+        - tests/test_1093_thin_sheet_review_followups.py
+        - tests/test_1159_thin_sheet_solve_takes_picard.py
       markers: "tier_a or tier_b"

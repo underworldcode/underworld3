@@ -402,6 +402,58 @@ def test_eulerian_ddt_roundtrip():
     assert ddt.state.psi_star_var_names == state_pre.psi_star_var_names
 
 
+def test_symbolic_history_copy_preserves_atoms_and_separates_containers():
+    import copy
+    import sympy
+    import underworld3 as uw
+    from underworld3.systems.ddt import DDtSymbolicState
+
+    coefficient = uw.function.expression("snapshot_coefficient", 2.0)
+    original = DDtSymbolicState(
+        dt_history=[0.1, None], psi_star=[sympy.Matrix([[coefficient]])]
+    )
+    captured = copy.deepcopy(original)
+
+    assert captured.psi_star[0][0] is coefficient
+    assert captured.psi_star is not original.psi_star
+    assert captured.psi_star[0] is not original.psi_star[0]
+    captured.psi_star[0][0] = 0
+    captured.dt_history[0] = 0.2
+    assert original.psi_star[0][0] is coefficient
+    assert original.dt_history == [0.1, None]
+
+
+def test_symbolic_flux_history_remains_valid_after_solver_restore():
+    """Deep-copying symbolic history must preserve live UWexpression atoms."""
+    import numpy as np
+    import underworld3 as uw
+
+    uw.reset_default_model()
+    model = uw.get_default_model()
+    mesh = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.3
+    )
+    temperature = uw.discretisation.MeshVariable(
+        "T_symbolic_restore", mesh, 1, degree=1
+    )
+    temperature.array[:, 0, 0] = temperature.coords[:, 0]
+
+    diffusion = uw.systems.Diffusion(
+        mesh, u_Field=temperature, order=2, theta=1.0
+    )
+    diffusion.constitutive_model = uw.constitutive_models.DiffusionModel
+    diffusion.constitutive_model.Parameters.diffusivity = 0.05
+    for _ in range(3):
+        diffusion.solve(timestep=0.01, zero_init_guess=False)
+
+    snapshot = model.save_state()
+    model.load_state(snapshot)
+    diffusion.solve(timestep=0.01, zero_init_guess=False)
+
+    assert np.all(np.isfinite(temperature.array))
+
+
+
 def test_semilagrangian_ddt_roundtrip():
     import underworld3 as uw
     from underworld3.systems.ddt import DDtSemiLagrangianState
@@ -767,3 +819,115 @@ def test_continuation_bit_identical_across_stash_and_recover():
     _assert_bit_identical(ctrl, stash, "stash-and-recover")
 
 
+
+
+# --------------------------------------------------------------------------- #
+#  Expressions: parameters must rewind with the fields
+# --------------------------------------------------------------------------- #
+# A snapshot captured meshes, swarms and registered state-bearers. A parameter
+# is none of those, so it was not captured at all: restore returned the FIELDS
+# of the captured step and left every `uw.expression` wherever the run had since
+# moved it. A replayed step then solved a different problem from the one the
+# transcript recorded, with no error raised — and ramping a parameter between
+# steps (`kappa.sym = ...`) is the ordinary way to write such a run.
+
+
+def test_expression_contents_are_restored_with_the_fields():
+    """The contract. Scribble on a field AND a parameter; both come back.
+
+    The field half already held; it is asserted alongside so a regression that
+    breaks both cannot pass by breaking them symmetrically.
+    """
+    import sympy
+
+    uw, model, mesh = _fresh_model_and_mesh()
+    T = uw.discretisation.MeshVariable("T_expr_snap", mesh, 1, degree=2)
+    kappa = uw.expression(r"\kappa", 1.0, "diffusivity")
+
+    T.array[...] = 3.0
+    snap = model.save_state()
+
+    kappa.sym = sympy.Float(7.0)
+    T.array[...] = -42.0
+
+    model.load_state(snap)
+
+    assert float(kappa.sym) == pytest.approx(1.0), (
+        f"the parameter did not rewind with the field; kappa is {kappa.sym}")
+    assert np.allclose(np.asarray(T.array[...]), 3.0)
+
+
+def test_a_symbolic_expression_value_is_restored_not_just_a_number():
+    """A parameter's contents can be an expression, not only a float.
+
+    Restoring must put the whole symbolic value back. Stored by reference
+    rather than deep-copied, because `_sym` can carry mesh-variable symbols and
+    cloning that graph would detach the restored parameter from the live mesh —
+    so this also checks the reference has not gone stale.
+    """
+    import sympy
+
+    uw, model, mesh = _fresh_model_and_mesh()
+    x, y = mesh.X
+    eta = uw.expression(r"\eta", sympy.sympify(1), "viscosity")
+
+    eta.sym = 2 + x * y
+    captured = eta.sym
+    snap = model.save_state()
+
+    eta.sym = sympy.Float(99.0)
+    model.load_state(snap)
+
+    assert eta.sym == captured
+    assert eta.sym.free_symbols == captured.free_symbols, (
+        "the restored value lost its coordinate symbols — it was cloned rather "
+        "than referenced")
+
+
+def test_an_expression_created_after_the_snapshot_is_left_alone():
+    """A snapshot has no opinion about something that did not exist when it was
+    taken. Leaving it is right; raising would break the ordinary case of a run
+    that builds a new parameter after a restore point."""
+    uw, model, mesh = _fresh_model_and_mesh()
+    snap = model.save_state()
+
+    latecomer = uw.expression(r"\alpha", 5.0, "made after the snapshot")
+    model.load_state(snap)
+
+    assert float(latecomer.sym) == pytest.approx(5.0)
+
+
+def test_capture_reads_the_persistent_container_registry():
+    """Capture is driven by the registry that defines what an expression IS —
+    ``_expr_names``, the by-name container store — so anything a user can reach
+    later by name is captured, and the ephemeral derivative/template expressions
+    are not."""
+    from underworld3.function.expressions import UWexpression, live_expressions
+
+    uw, model, mesh = _fresh_model_and_mesh()
+    mine = uw.expression(r"\beta", 2.0, "made here")
+
+    assert any(e is mine for e in live_expressions())
+
+    snap = model.save_state()
+    captured = {key for key, _sym, _wrapped in snap.expressions}
+    assert f"{type(mine).__name__}_{mine.instance_number}" in captured
+
+    # ephemerals are held in their own weak registry and deliberately skipped
+    ephemeral_names = {k[0] for k in list(UWexpression._ephemeral_expr_names)}
+    persistent_names = set(UWexpression._expr_names)
+    assert not (ephemeral_names & persistent_names & {r"\beta"})
+
+
+def test_a_reused_name_is_one_container_and_is_captured_once():
+    """Identity is the NAME: asking for the same name returns the same object,
+    which is what lets a formula written early keep seeing later edits. Capture
+    must therefore record it once, not once per construction site."""
+    uw, model, mesh = _fresh_model_and_mesh()
+    first = uw.expression(r"\gamma_{shared}", 1.0, "first use")
+    second = uw.expression(r"\gamma_{shared}", 2.0, "second use")
+    assert first is second
+
+    snap = model.save_state()
+    key = f"{type(first).__name__}_{first.instance_number}"
+    assert [k for k, _s, _w in snap.expressions].count(key) == 1

@@ -36,9 +36,11 @@ import warnings
 
 import numpy as np
 import sympy
+from dataclasses import dataclass
 from typing import Callable, Optional, Union
 
 import underworld3 as uw
+from underworld3.checkpoint.state import SolverStepState
 import underworld3.timing as timing
 from underworld3.systems import SNES_Scalar
 from underworld3.utilities._api_tools import Template
@@ -63,6 +65,15 @@ def _check_supplied_manager(DuDt, order, theta):
     if theta is not None and hasattr(DuDt, "theta") and float(DuDt.theta) != float(theta):
         raise ValueError(
             f"DuDt supplied has theta={DuDt.theta} but theta={theta} was asked for.")
+
+
+@dataclass
+class AdvectionDiffusionStepState(SolverStepState):
+    """:class:`SolverStepState` plus the step length a solve without
+    ``timestep`` reuses and the field's rate of change ``estimate_dt`` reads."""
+
+    last_timestep: Optional[float] = None
+    last_change_rate: Optional[float] = None
 
 
 class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
@@ -230,6 +241,11 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
     option is overridable through ``petsc_options``.
     """
 
+    _solver_terms = (
+        ("f", "volumetric source term"),
+        ("V_fn", "advecting velocity"),
+    )
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -376,6 +392,10 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
             for key in self._SCHWARZ_OPTIONS:
                 opts.delValue(key)
             self._push_managed_option("ksp_type", "gmres")
+            # the Schwarz route's restart 200 is gone with its keys; the multigrid
+            # route takes the solvers' default (see SolverBaseClass), not PETSc's 30
+            from underworld3.cython.generic_solvers import _DEFAULT_KRYLOV_RESTART
+            self._push_managed_option("ksp_gmres_restart", _DEFAULT_KRYLOV_RESTART)
             for key, value in multigrid_options.gamg_bundle().settings.items():
                 self._push_managed_option(key, value)
         else:
@@ -406,18 +426,6 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
         SNES_Scalar.preconditioner.fset(self, value)
         self._set_linear_solver(multigrid=self._preconditioner != "auto")
 
-    def _object_viewer(self):
-        from IPython.display import Latex, display
-
-        super()._object_viewer()
-        scheme = {("am", 1): f"Adams-Moulton order 1, theta = {self._theta}",
-                  ("bdf", 1): "backward Euler"}.get(
-            (self.integrator, self.order),
-            f"{self.integrator.upper()} order {self.order}")
-        display(Latex(r"$\quad\mathrm{u} = $ " + self.u.sym._repr_latex_()))
-        display(Latex(r"$\quad\mathbf{v} = $ " + self.V_fn._repr_latex_()))
-        display(Latex(r"$\quad\Delta t = $ " + self.delta_t._repr_latex_()))
-        display(Latex(rf"$\quad$ time scheme: {scheme}"))
 
     # ------------------------------------------------------------------
     # Scheme description
@@ -483,7 +491,8 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
     @V_fn.setter
     def V_fn(self, value):
-        self.DuDt.V_fn = _as_row_vector(value, self.mesh.dim)
+        # one velocity component per EMBEDDING dimension (three on a surface mesh)
+        self.DuDt.V_fn = _as_row_vector(value, self.mesh.cdim)
         self.is_setup = False
 
     @property
@@ -526,8 +535,9 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
     # ------------------------------------------------------------------
 
     def _diffusive_flux(self):
-        r"""``(1, dim)`` flux :math:`\sum_k w_k\,\nabla\phi^{(k)}\cdot\kappa` from the constitutive tensor."""
-        dim = self.mesh.dim
+        r"""``(1, cdim)`` flux :math:`\sum_k w_k\,\nabla\phi^{(k)}\cdot\kappa` from the constitutive tensor."""
+        # the gradient has one component per EMBEDDING dimension
+        dim = self.mesh.cdim
         c = self.constitutive_model.c
         total = sympy.zeros(1, dim)
         for w, phi in zip(self.DuDt.spatial_weights(), self.DuDt.states()):
@@ -569,6 +579,21 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
     # ------------------------------------------------------------------
     # Timestep and solve
     # ------------------------------------------------------------------
+
+    @property
+    def state(self):
+        """:class:`AdvectionDiffusionStepState`: what the last solve left that
+        steers the next one (see :attr:`SolverBaseClass.state`)."""
+        return AdvectionDiffusionStepState(
+            has_solution=bool(self._has_solution),
+            last_timestep=self._last_timestep,
+            last_change_rate=self._last_change_rate)
+
+    @state.setter
+    def state(self, s):
+        SNES_Scalar.state.fset(self, s)
+        self._last_timestep = s.last_timestep
+        self._last_change_rate = s.last_change_rate
 
     @timing.routine_timer_decorator
     def estimate_dt(self, fraction: float = 0.02, basis: str = "accuracy",
@@ -630,7 +655,9 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
             raise ValueError(f"basis must be 'accuracy' or 'resolution', not {basis!r}.")
 
         comm = uw.mpi.comm
-        values = np.asarray(self.u.array).reshape(-1)
+        # model units, like the gradient and the change rate it is divided by:
+        # ``u.array`` is dimensional on a variable with units (#891)
+        values = np.asarray(self.u.data).reshape(-1)
         lo = comm.allreduce(float(values.min()) if values.size else np.inf, op=MPI.MIN)
         hi = comm.allreduce(float(values.max()) if values.size else -np.inf, op=MPI.MAX)
         field_range = hi - lo
@@ -649,17 +676,23 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
         The gradient is the Clement recovery at the vertices (no point
         location, so it is safe on a mesh carrying many variables) and the
-        velocity is evaluated at the same points.
+        velocity is evaluated at the same points: the coordinate DM's local
+        nodes, which is the layout the recovery returns, in model units. In a
+        model with reference scales ``mesh.X.coords`` is dimensional, and the
+        velocity was read millions of lengths outside the mesh (#891). A
+        velocity with units is non-dimensionalised, as the gradient already is.
         """
         from mpi4py import MPI
         from underworld3.function.gradient_evaluation import compute_clement_gradient_at_nodes
 
-        coords = np.asarray(self.mesh.X.coords)
+        coords = self.mesh.dm.getCoordinatesLocal().array.reshape(-1, self.mesh.cdim)
         n = coords.shape[0]
         if n:
             grad = np.asarray(compute_clement_gradient_at_nodes(self.u), dtype=float).reshape(n, -1)
             vel = uw.function.evaluate(self.V_fn, coords)
-            vel = np.asarray(getattr(vel, "magnitude", vel), dtype=float).reshape(n, -1)
+            if getattr(vel, "units", None) is not None:
+                vel = uw.non_dimensionalise(vel)
+            vel = np.asarray(vel, dtype=float).reshape(n, -1)
             local = float(np.abs((vel[:, :grad.shape[1]] * grad).sum(axis=1)).max())
         else:
             local = 0.0

@@ -64,11 +64,12 @@ def UnstructuredSimplexBox(
         Target mesh element size. Controls mesh density; smaller
         values produce finer meshes with more elements.
     degree : int, default=1
-        Polynomial degree of finite element basis functions.
-        Use ``degree=1`` for linear elements, ``degree=2`` for quadratic.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration. Should typically
-        be at least ``2 * degree`` for accuracy.
+        be at least twice the degree of the highest-order variable.
     regular : bool, default=False
         If True, use transfinite meshing for a more structured layout.
         Currently only works for 2D meshes.
@@ -134,7 +135,6 @@ def UnstructuredSimplexBox(
     ...     minCoords=(0.0, 0.0, 0.0),
     ...     maxCoords=(2.0, 1.0, 1.0),
     ...     cellSize=0.05,
-    ...     degree=2
     ... )
 
     Access boundary labels for boundary conditions:
@@ -153,6 +153,8 @@ def UnstructuredSimplexBox(
     but currently only works for 2D meshes.
 
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     class boundaries_2D(Enum):
         Bottom = 11
@@ -315,8 +317,11 @@ def UnstructuredSimplexBox(
         gmsh.finalize()
 
     def box_return_coords_to_bounds(coords):
-
-        epsilon = 1.0e-3
+        # Onto the boundary, as StructuredQuadBox does: a continuous map. An
+        # inset (it was 1e-3 inside) moves a point that is a round-off outside
+        # by the inset and leaves one a round-off inside where it is, so a
+        # trace-back foot on a free-slip wall, where v.n is round-off, landed
+        # either side of a 1e-3 jump.
 
         x00s = coords[:, 0] < minCoords[0]
         x01s = coords[:, 0] > maxCoords[0]
@@ -327,14 +332,14 @@ def UnstructuredSimplexBox(
             x20s = coords[:, 2] < minCoords[2]
             x21s = coords[:, 2] > maxCoords[2]
 
-        coords[x00s, 0] = minCoords[0] + epsilon
-        coords[x01s, 0] = maxCoords[0] - epsilon
-        coords[x10s, 1] = minCoords[1] + epsilon
-        coords[x11s, 1] = maxCoords[1] - epsilon
+        coords[x00s, 0] = minCoords[0]
+        coords[x01s, 0] = maxCoords[0]
+        coords[x10s, 1] = minCoords[1]
+        coords[x11s, 1] = maxCoords[1]
 
         if dim == 3:
-            coords[x20s, 2] = minCoords[2] + epsilon
-            coords[x21s, 2] = maxCoords[2] - epsilon
+            coords[x20s, 2] = minCoords[2]
+            coords[x21s, 2] = maxCoords[2]
 
         return coords
 
@@ -411,7 +416,9 @@ def BoxInternalBoundary(
         If False, create a structured quadrilateral/hexahedral mesh.
         If True, create an unstructured triangular/tetrahedral mesh.
     degree : int, default=1
-        Polynomial degree of finite element basis functions.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -483,6 +490,8 @@ def BoxInternalBoundary(
     - Applying different material properties in each layer
 
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     class boundaries_2D(Enum):
         Bottom = 11
@@ -890,21 +899,12 @@ def BoxInternalBoundary(
             gmsh.finalize()
 
     def box_return_coords_to_bounds(coords):
-        x00s = coords[:, 0] < minCoords[0]
-        x01s = coords[:, 0] > maxCoords[0]
-        x10s = coords[:, 1] < minCoords[1]
-        x11s = coords[:, 1] > maxCoords[1]
-
-        coords[x00s, :] = minCoords[0]
-        coords[x01s, :] = maxCoords[0]
-        coords[x10s, :] = minCoords[1]
-        coords[x11s, :] = maxCoords[1]
-
-        if dim == 3:
-            x20s = coords[:, 1] < minCoords[2]
-            x21s = coords[:, 1] > maxCoords[2]
-            coords[x20s, :] = minCoords[2]
-            coords[x21s, :] = maxCoords[2]
+        # Onto the wall the point left by, that coordinate only (as
+        # StructuredQuadBox): every coordinate used to be set to the bound, and
+        # the z bounds were tested against the y column.
+        for axis in range(dim):
+            coords[coords[:, axis] < minCoords[axis], axis] = minCoords[axis]
+            coords[coords[:, axis] > maxCoords[axis], axis] = maxCoords[axis]
 
         return coords
 
@@ -918,7 +918,7 @@ def BoxInternalBoundary(
         useMultipleTags=True,
         useRegions=False,  # BoxInternalBoundary uses _dm_unstack_bcs instead
         markVertices=True,
-        refinement=0.0,
+        refinement=refinement,
         refinement_callback=None,
         return_coords_to_bounds=box_return_coords_to_bounds,
         units=units,
@@ -1025,6 +1025,10 @@ def BoxInternalPatch(
         Distance from the patch at which the size reaches ``cellSize``
         (default ``8 * patch_cellSize``). Only used with
         ``patch_cellSize``.
+    degree : int, default=1
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
 
     Example
     -------
@@ -1035,6 +1039,8 @@ def BoxInternalPatch(
     ...                                    patch_name="FltA")
     >>> child = uw.utilities.fault_split.split_fault(mesh, "FltA")
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     class boundaries_3D(Enum):
         Bottom = 11
@@ -1295,9 +1301,9 @@ def StructuredQuadBox(
         Maximum corner coordinates. Defaults to ``(1.0, 1.0)`` for 2D
         or ``(1.0, 1.0, 1.0)`` for 3D. Supports UWQuantity objects.
     degree : int, default=1
-        Polynomial degree of finite element basis functions.
-        Use ``degree=1`` for bilinear/trilinear elements,
-        ``degree=2`` for biquadratic/triquadratic.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -1370,6 +1376,9 @@ def StructuredQuadBox(
     2-tuple creates a 2D mesh, 3-tuple creates a 3D mesh.
 
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
     if minCoords == None:
         minCoords = len(elementRes) * (0.0,)
     if maxCoords == None:

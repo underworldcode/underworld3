@@ -209,6 +209,7 @@ import underworld3.model
 import underworld3.parameters
 import underworld3.materials
 import underworld3.checkpoint
+import underworld3.level_set
 
 # After underworld3.function: the analytic suite still sources SolCx from it.
 import underworld3.analytic
@@ -218,8 +219,21 @@ from .model import (
     create_model,
     get_default_model,
     reset_default_model,
+    read_transcript,
     ThermalConvectionConfig,
     create_thermal_convection_model,
+)
+from . import adjoint
+from .utilities.describe import render, view
+from .utilities.capabilities import capabilities
+from .utilities.transcript_query import Transcript
+from .utilities.transcript_report import (
+    transcript_diagram,
+    transcript_flowchart,
+    transcript_table,
+    transcript_figure,
+    transcript_key,
+    transcript_adjoint_segments,
 )
 from .parameters import ParameterRegistry, ParameterType
 from .materials import (
@@ -414,6 +428,46 @@ def use_nondimensional_scaling(enabled=True):
     _USE_NONDIMENSIONAL_SCALING = bool(enabled)
 
 
+def use_jit_route(route):
+    """
+    Set the JIT route solvers compile their kernels with, for this process.
+
+    Parameters
+    ----------
+    route : {"graph", "expanded"} or None
+        ``"graph"`` (the default) compiles each named quantity of a law once, as
+        one C temporary, and forms the Newton tangent through it by the chain rule.
+        ``"expanded"`` is the JIT before #823 tier 2: every named quantity is
+        expanded into one expression, differentiated and printed whole. ``None``
+        returns to the ``UW_JIT_ROUTE`` environment variable (default ``"graph"``).
+
+    Notes
+    -----
+    A solver's own ``jit_route`` overrides this. A solver already set up keeps its
+    kernels until it is rebuilt. The two routes agree to round-off; if a model
+    misbehaves on one and not the other, the JIT is at fault.
+
+    Examples
+    --------
+    >>> uw.use_jit_route("expanded")      # every solver built after this
+    >>> stokes.jit_route = "expanded"     # or one solver, rebuilt at its next solve
+
+    See Also
+    --------
+    jit_route : The route in use
+    """
+    from underworld3.utilities._jitextension import use_jit_route as _use
+
+    _use(route)
+
+
+def jit_route():
+    """The process's JIT route, ``"graph"`` or ``"expanded"`` (see ``use_jit_route``)."""
+    from underworld3.utilities._jitextension import resolve_jit_route
+
+    return resolve_jit_route()
+
+
 def is_nondimensional_scaling_active():
     """
     Check if non-dimensional scaling is currently enabled.
@@ -582,39 +636,43 @@ scaled_symbols = (
 
 def unwrap(fn, keep_constants=True, return_self=True, apply_scaling=False):
     """
-    Unwrap expressions with optional automatic scaling.
+    Expand every named expression in ``fn`` into plain SymPy (#824).
+
+    Every nested ``uw.expression`` is expanded, and every constant is replaced
+    by a number, in both forms; the parameter names are older than this
+    behaviour and do not describe it.
 
     Parameters:
     -----------
     fn : expression
-        The expression to unwrap
+        The expression to unwrap.
     keep_constants : bool, default=True
-        Whether to keep constants in the unwrapped expression
+        Which numbers the constants become. ``True``: the display form, each
+        constant's value in its own units (a viscosity of 1e22 Pa s gives
+        1e22). ``False``: the solver's form, each constant's value in model
+        units (1e22 Pa s against a 1e21 Pa s reference gives 10). Constants
+        are replaced either way. To keep them as symbols use
+        ``uw.function.expressions.unwrap_expression(fn,
+        mode="symbolic_keep_constants")``, which stops at every named
+        expression with no field or coordinate in it.
     return_self : bool, default=True
-        Whether to return self if no unwrapping is needed
+        ``False`` selects the solver's form, as ``keep_constants=False`` does.
     apply_scaling : bool, default=False
-        Whether to automatically apply scale factors to variables with units
+        Has no effect on the result; kept so existing calls run. The model
+        units form is ``keep_constants=False``.
 
     Example:
-        model = uw.Model()
-        model.set_reference_quantities(mantle_temperature=1500*uw.scaling.units.K)
-
-        temperature = uw.discretisation.MeshVariable("T", mesh, 1, units="K")
-        expr = uw.function.expression("heat", 2 * temperature.sym, "heat equation")
-
-        # Normal unwrap
-        result = uw.unwrap(expr)
-
-        # Unwrap with automatic scaling
-        scaled_result = uw.unwrap(expr, apply_scaling=True)
+        eta = uw.expression(r"\eta_0", uw.quantity(1e22, "Pa*s"), "viscosity")
+        uw.unwrap(eta * v.sym[0])                         # 1e22 * v
+        uw.unwrap(eta * v.sym[0], keep_constants=False)   # 10 * v, with a 1e21 Pa s reference
     """
     from .function.expressions import unwrap as _unwrap
 
     if apply_scaling:
         with _apply_scaling():
-            return _unwrap(fn, keep_constants, return_self)
+            return _unwrap(fn, keep_constants=keep_constants, return_self=return_self)
     else:
-        return _unwrap(fn, keep_constants, return_self)
+        return _unwrap(fn, keep_constants=keep_constants, return_self=return_self)
 
 
 # Enhanced variables with units and mathematical operations (internal use only)

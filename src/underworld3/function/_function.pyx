@@ -182,12 +182,20 @@ class UnderworldFunction(sympy.Function):
         else: # other types can manage their own component names
             fname = name
 
-        # Create function class with _uw_id for disambiguation (2025-12)
-        # When meshes have instance_number > 1, include it in _uw_id
-        # This makes f1(x,y) from mesh1 distinct from f1(x,y) from mesh2
-        # even if they have the same display name, solving the "funny whitespace" problem
+        # The function is the variable's: its identity is the mesh and the
+        # variable's own name on it, which is unique there. The display name
+        # alone is not: two variables can show the same symbol (two swarms'
+        # proxies of a variable called "phase", a varsymbol given twice), and
+        # a function identified by it would be one function for both, so an
+        # expression in one would evaluate the other (#1118 review).
         mesh = meshvar.mesh
-        uw_id = mesh.instance_number if mesh.instance_number > 1 else None
+        uw_id = (mesh.instance_number, meshvar.clean_name)
+        # A mesh-variable value (and its derivative) is a real, finite number at every
+        # point. An undefined function is complex to SymPy by default, so every power
+        # with a symbolic exponent made it work out real and imaginary parts before
+        # combining powers (#823). Differentiate WITH RESPECT TO these through
+        # diff_wrt_field: sympy.diff swaps them for an assumption-free Dummy.
+        options.setdefault("real", True)
         ourcls = sympy.core.function.UndefinedFunction(fname,*args, bases=(UnderworldAppliedFunction,), _uw_id=uw_id, **options)
         # Grab weakref to meshvar.
         import weakref
@@ -213,6 +221,101 @@ class UnderworldFunction(sympy.Function):
             ourcls._diff.append(diffcls)
 
         return ourcls
+
+
+def diff_wrt_field(expr, wrt):
+    r"""Partial derivative :math:`\partial f / \partial u` of ``expr`` with respect
+    to a field value or a field gradient component ``wrt``.
+
+    Use this, not ``sympy.diff``, to differentiate with respect to a mesh variable
+    (writing a Newton tangent or a ``flux_jacobian``). Field values are declared
+    real, so SymPy writes :math:`\sqrt{g^2}` as :math:`|g|`. ``sympy.diff``
+    differentiates with respect to anything that is not a Symbol by swapping it for
+    a stand-in ``Dummy`` with no assumptions, differentiating and substituting back,
+    so the field is complex while it is differentiated: :math:`|u - c|` gives
+    :math:`\mathrm{sign}(u - c)\,\partial u/\partial u` with the last factor left
+    unevaluated, which cannot be compiled. Here the stand-in carries the field's
+    realness; otherwise it is the same swap.
+
+    ``wrt`` that is a Symbol (a coordinate, a parameter) goes to ``sympy.diff``
+    unchanged. So does an ``expr`` holding an unevaluated ``Derivative``, which the
+    swap would hide from the variable it differentiates by; the
+    :math:`\partial u/\partial u` that SymPy then leaves beside a ``sign`` is set
+    to 1.
+
+    Parameters
+    ----------
+    expr : sympy.Expr or sympy.Matrix
+        The expression to differentiate.
+    wrt : sympy.Expr
+        A mesh-variable value such as ``T.sym[0]``, a gradient component such as
+        ``T.sym[0].diff(mesh.N.x)``, or any SymPy variable.
+
+    Returns
+    -------
+    sympy.Expr or sympy.Matrix
+        The derivative, the same shape as ``expr``.
+
+    Examples
+    --------
+    >>> mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
+    >>> T = uw.discretisation.MeshVariable("T", mesh, 1, degree=1)
+    >>> c = sympy.Symbol("c", real=True)
+    >>> uw.function.diff_wrt_field(sympy.Abs(T.sym[0] - c), T.sym[0])
+    sign(-c + T(N.x, N.y))
+    """
+    if not isinstance(expr, (sympy.Basic, sympy.MatrixBase)):
+        expr = sympy.sympify(expr)
+    from underworld3.utilities._jitextension import _holds_instance
+
+    if not isinstance(wrt, sympy.core.function.AppliedUndef):
+        return sympy.diff(expr, wrt)
+    if _holds_instance(expr, sympy.Derivative):
+        # SymPy's own path, so the held Derivative still sees what it differentiates
+        # by; the d(u)/d(u) it then leaves next to an Abs or sign of u is 1
+        return sympy.diff(expr, wrt).xreplace(
+            {sympy.Derivative(wrt, wrt, evaluate=False): sympy.S.One})
+    stand_in = sympy.Dummy("xi", real=True) if wrt.is_real else sympy.Dummy("xi")
+    return sympy.diff(expr.xreplace({wrt: stand_in}), stand_in).subs(stand_in, wrt)
+
+
+def derive_by_array_wrt_field(expr, dx):
+    r"""``sympy.derive_by_array(expr, dx)`` through :func:`diff_wrt_field`: every
+    derivative of ``expr`` with respect to every entry of ``dx``, keeping the
+    fields' realness.
+
+    Parameters
+    ----------
+    expr : sympy.Expr, sympy.Matrix, sympy.Array or list
+        The expression or array of expressions to differentiate.
+    dx : sympy.Matrix, sympy.Array or list
+        The variables: field values, gradient components (``solver.Unknowns.L``)
+        or SymPy symbols.
+
+    Returns
+    -------
+    sympy.Array
+        Entry ``[i..., j...]`` is
+        :math:`\partial\, \mathrm{expr}[j...] / \partial\, dx[i...]`, the layout
+        of ``sympy.derive_by_array``; its shape is ``dx.shape + expr.shape``.
+
+    Examples
+    --------
+    >>> F1 = sympy.Array(stokes.F1.sym)
+    >>> G = uw.function.derive_by_array_wrt_field(F1, stokes.Unknowns.L)
+    """
+    from sympy.tensor.array import ImmutableDenseNDimArray, NDimArray
+    from sympy.tensor.array.arrayop import Flatten
+
+    dx = ImmutableDenseNDimArray(dx)
+    if isinstance(expr, (list, tuple, sympy.MatrixBase, NDimArray)):
+        expr = (expr.as_immutable() if isinstance(expr, NDimArray)
+                else ImmutableDenseNDimArray(expr))
+        return type(expr)([[diff_wrt_field(y, x) for y in Flatten(expr)]
+                           for x in Flatten(dx)], dx.shape + expr.shape)
+    expr = sympy.sympify(expr)
+    return ImmutableDenseNDimArray([diff_wrt_field(expr, x) for x in Flatten(dx)],
+                                   dx.shape)
 
 
 # =============================================================================
@@ -271,6 +374,9 @@ def _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys=None, m
     import random
     from sympy import lambdify
     from sympy.vector import CoordSys3D
+    from underworld3.utilities._jitextension import _without_dirac_deltas
+
+    expr = _without_dirac_deltas(expr, "evaluate")
 
     # 1. Replace mesh variables with random symbol placeholders
     varfns_symbols = {}
@@ -357,6 +463,145 @@ def _global_fallback_indices(return_value, return_mask):
     return np.where(return_mask[:, 0, 0] | nonfinite)[0]
 
 
+def _agreed_on_every_rank(call):
+    """Run a rank-local step of ``global_evaluate_nd`` and agree on its failure.
+
+    The steps around it are collective (the swarm migrations, the Allreduces of
+    the containment round). A raise on one rank alone left the others waiting in
+    the next of them (#960). Every rank now learns of a failure here and raises,
+    the failing rank its own error, the others a RuntimeError naming it.
+    """
+    from mpi4py import MPI
+    error = None
+    result = None
+    try:
+        result = call()
+    except Exception as exc:
+        error = exc
+    if uw.mpi.size > 1:
+        failed = uw.mpi.comm.allreduce(error is not None, op=MPI.LOR)
+    else:
+        failed = error is not None
+    if failed:
+        if error is not None:
+            raise error
+        raise RuntimeError(
+            "global_evaluate: the local evaluation failed on another rank; "
+            "every rank stops here (#960)")
+    return result
+
+
+# Absolute floor on the rank-box widening in _hand_points_to_containing_rank:
+# above the cell-wall containment test's rounding slab (a few times 1e-14).
+_CELL_WALL_SLAB_FLOOR = 1.0e-12
+
+
+def _local_cell_box(mesh):
+    """The bounding box of this rank's cells, from their vertex coordinates, as
+    ``(lo, hi)``; an empty rank's box is inverted (``lo > hi``) and holds
+    nothing. Mesh coordinates are of degree 1 (#978), so a cell lies inside the
+    box of its vertices. Rank-local."""
+    cdim = mesh.cdim
+    cStart, cEnd = mesh.dm.getHeightStratum(0)
+    if cEnd == cStart:
+        return np.full(cdim, np.inf), np.full(cdim, -np.inf)
+    vertices = np.asarray(mesh.dm.getCoordinatesLocal().array).reshape(-1, cdim)
+    return vertices.min(axis=0), vertices.max(axis=0)
+
+
+def _hand_points_to_containing_rank(evaluation_swarm, mesh):
+    """Move each evaluation point to a rank whose cell contains it (#1178).
+
+    The swarm's migration lets a rank keep a point that none of its cells
+    contains but that lies within the evaluation face tolerance of one of
+    them. Near a partition seam the neighbour rank's cell contains that point,
+    and evaluating it in the keeping rank's cell is off by about |grad f| times
+    its distance from that cell. Here each point a rank holds without
+    containing it is sent to the ranks whose cells' bounding box holds it, each
+    of those tests it for exact containment
+    (:meth:`Mesh._contained_in_local_cells`), and the point goes to the lowest
+    rank that contains it. A point no rank contains (on or just outside the
+    domain boundary) stays where the migration put it, under the face
+    tolerance.
+
+    Only the ranks whose box holds a point are asked about it, so the work per
+    rank follows the points near its own cells, not the global count. That is
+    exact: a rank whose cell contains a point has the point inside that cell's
+    box, so inside the rank's box (its own cells; on a 2-manifold, whose
+    containment test also takes the navigation overlap, the owning rank's
+    box). The boxes are widened by a small fraction of the domain's extent,
+    with an absolute floor, so by more than the containment test's rounding
+    allowance at every scale, and a point a cell accepts to rounding is asked
+    about too; the widening only adds ranks to ask, and the answer is still
+    each rank's own exact test.
+
+    Collective: every rank reaches the box gather, the two all-to-all
+    exchanges, the reductions and the migration, which are guarded only by
+    reduced counts.
+    """
+    from mpi4py import MPI
+
+    comm = uw.mpi.comm
+    if comm.size == 1:
+        return
+    cdim = mesh.cdim
+    coords = np.array(evaluation_swarm.dm.getField("DMSwarmPIC_coor")).reshape(-1, cdim)
+    evaluation_swarm.dm.restoreField("DMSwarmPIC_coor")
+    uncontained = np.flatnonzero(~mesh._contained_in_local_cells(coords))
+    if comm.allreduce(int(uncontained.shape[0]), op=MPI.SUM) == 0:
+        return
+
+    lo, hi = _local_cell_box(mesh)
+    boxes = np.empty((comm.size, 2, cdim))
+    comm.Allgather(np.ascontiguousarray(np.stack([lo, hi])), boxes)
+    held = np.isfinite(boxes[:, 0, 0])
+    extent = (boxes[held, 1].max(axis=0) - boxes[held, 0].min(axis=0)).max()
+    # The widening must exceed the containment test's rounding allowance at
+    # every scale. On simplices that allowance is relative to the cell, well
+    # inside 1e-8 of the extent. The cell-wall test (quads, hexes,
+    # 2-manifolds) accepts points a few times 1e-14 outside in absolute
+    # terms (3e-14 accepted, 1e-13 rejected, measured), which 1e-8 of the
+    # extent falls below on a domain under about 5e-6 across; the floor of
+    # 1e-12 is ten times the largest distance it accepts. Widening only adds
+    # ranks to ask.
+    widen = max(1.0e-8 * extent, _CELL_WALL_SLAB_FLOOR)
+    lo_all, hi_all = boxes[:, 0] - widen, boxes[:, 1] + widen
+
+    # The ranks each point is sent to: those whose box holds it, other than
+    # this one (its own test already said no).
+    points = coords[uncontained]
+    inside = np.all((points[:, None, :] >= lo_all[None]) & (points[:, None, :] <= hi_all[None]),
+                    axis=2)
+    inside[:, comm.rank] = False
+    rank_of, point_of = np.nonzero(inside.T)  # pairs ordered by destination rank
+    send_counts = np.bincount(rank_of, minlength=comm.size).astype(np.int64)
+    recv_counts = np.empty_like(send_counts)
+    comm.Alltoall(send_counts, recv_counts)
+
+    send = np.ascontiguousarray(points[point_of], dtype=np.float64)
+    received = np.empty((int(recv_counts.sum()), cdim), dtype=np.float64)
+    comm.Alltoallv([send, (send_counts * cdim, None), MPI.DOUBLE],
+                   [received, (recv_counts * cdim, None), MPI.DOUBLE])
+    claims = np.ascontiguousarray(mesh._contained_in_local_cells(received), dtype=np.int32)
+    answers = np.empty(rank_of.shape[0], dtype=np.int32)
+    comm.Alltoallv([claims, (recv_counts, None), MPI.INT],
+                   [answers, (send_counts, None), MPI.INT])
+
+    # The lowest rank that contains each point; comm.size where none does.
+    destination = np.full(points.shape[0], comm.size, dtype=np.int64)
+    claimed = answers.astype(bool)
+    np.minimum.at(destination, point_of[claimed], rank_of[claimed])
+    moving = destination < comm.size
+    if comm.allreduce(int(moving.sum()), op=MPI.SUM) == 0:
+        return
+    ranks = evaluation_swarm.dm.getField("DMSwarm_rank").reshape(-1)
+    ranks[...] = comm.rank
+    ranks[uncontained[moving]] = destination[moving]
+    evaluation_swarm.dm.restoreField("DMSwarm_rank")
+    evaluation_swarm.dm.migrate(remove_sent_points=True)
+    evaluation_swarm._invalidate_canonical_data()
+
+
 def global_evaluate_nd(   expr,
                 coords=None,
                 coord_sys=None,
@@ -370,6 +615,7 @@ def global_evaluate_nd(   expr,
                 force_l2=False,
                 smoothing=1e-6,
                 local_fallback=True,
+                limit=None,
             ):
 
     """
@@ -418,6 +664,11 @@ def global_evaluate_nd(   expr,
     other_arguments: dict
         Dictionary of other arguments necessary to evaluate function.
         Not yet implemented.
+    limit: callable, optional
+        Passed to :func:`evaluate_nd` in every pass, so a bound that needs the
+        cell a point was interpolated in (the monotone clamp, #682) is applied
+        on the rank that evaluated the point, where that cell and its
+        closure's DOFs are local. Rank-local; it adds no collective.
 
     """
 
@@ -428,6 +679,22 @@ def global_evaluate_nd(   expr,
     coords_array = np.array(coords, dtype=np.float64, copy=False).view(np.ndarray)
 
     mesh, varfns, derivfns = uw.function.expressions.mesh_vars_in_expression(expr)
+
+    # Derivatives are resolved ONCE, on every rank, into a projected work variable
+    # before the points are split, as evaluate_nd does serially. Otherwise the
+    # out-of-domain fallback below evaluates the original expression by RBF
+    # (Clement recovery) where serial projects: a derivative at a point just
+    # outside read differently at each rank count, and a matrix-valued one raised
+    # (#999). The decision rests on the expression and the flags, the same on
+    # every rank, and the projection is collective, as this function is.
+    if mesh is not None and derivfns and not rbf and not evalf:
+        # An integration-point source has no gradient of its own: fit it per cell
+        # first, as evaluate_nd does, then project.
+        expr, derivfns = _integration_point_sources_to_cell_fit(expr, mesh, derivfns)
+    if mesh is not None and derivfns and not rbf and not evalf:
+        work_var = _project_to_work_variable(expr, mesh, smoothing)
+        expr = work_var.sym
+        mesh, varfns, derivfns = uw.function.expressions.mesh_vars_in_expression(expr)
 
     if mesh is None: #  or uw.mpi.size==1:
         return evaluate_nd(
@@ -443,6 +710,7 @@ def global_evaluate_nd(   expr,
             check_extrapolated=check_extrapolated,
             force_l2=force_l2,
             smoothing=smoothing,
+            limit=limit,
         )
 
     # If in parallel, define a swarm, migrate, evaluate, migrate back
@@ -513,14 +781,24 @@ def global_evaluate_nd(   expr,
     n_input_points = coords_array.shape[0]
 
     evaluation_swarm.migrate(remove_sent_points=True, delete_lost_points=False)
+    _hand_points_to_containing_rank(evaluation_swarm, mesh)
     local_coords = evaluation_swarm._particle_coordinates.array[...].reshape(-1,evaluation_swarm.cdim)
     # Forward `simplify`: without it the local evaluator's default (True) ran
     # sympy.simplify on every call for any expression holding a mesh variable
     # (14 of 25 s in a semi-Lagrangian step with a tanh velocity, 2026-09-08).
-    values, extrapolated = evaluate_nd(expr, local_coords, rbf=rbf, evalf=evalf, verbose=verbose, check_extrapolated=True, simplify=simplify,)
+    values, extrapolated = _agreed_on_every_rank(lambda: evaluate_nd(
+        expr, local_coords, rbf=rbf, evalf=evalf, verbose=verbose,
+        check_extrapolated=True, simplify=simplify, limit=limit,))
 
     if local_coords.shape[0] > 0:
-        data_container.array[...] = values[...]
+        # Into storage by _data_layout, which keeps a MATRIX by column: the read
+        # below goes through the same layout. The array view's write went by row,
+        # so a non-symmetric result came back transposed.
+        stored = np.empty((values.shape[0], data_container.num_components))
+        for i in range(expr_shape[0]):
+            for j in range(expr_shape[1]):
+                stored[:, data_container._data_layout(i, j)] = values[:, i, j]
+        data_container.data[...] = stored
         is_extrapolated.array[:,0,0] = extrapolated[:]
 
     # set rank to old values and migrate back
@@ -620,9 +898,9 @@ def global_evaluate_nd(   expr,
 
             # This rank's local rbf extrapolation of the global set. NON-collective
             # value path — see DEADLOCK SAFETY above (must be rbf=True, never FE).
-            ext_vals, ext_flag = evaluate_nd(
+            ext_vals, ext_flag = _agreed_on_every_rank(lambda: evaluate_nd(
                 expr, all_ext, rbf=True, evalf=False, verbose=False, simplify=simplify,
-                check_extrapolated=True,)
+                check_extrapolated=True, limit=limit,))
             ext_vals = np.ascontiguousarray(
                 np.asarray(ext_vals, dtype=np.float64).reshape((n_ext_total,) + expr_shape))
             ext_flag = np.asarray(ext_flag).reshape(n_ext_total).astype(np.int32)
@@ -837,7 +1115,7 @@ def _integration_point_sources_to_cell_fit(expr, mesh, derivfns):
             setattr(mesh, cache_key, work)
             setattr(mesh, cache_key + "_projector", CellPolynomialProjector(work))
         projector = getattr(mesh, cache_key + "_projector")
-        if projector.mesh_version != mesh._mesh_version:
+        if projector.geometry_version != mesh._geometry_version:
             projector = CellPolynomialProjector(work)
             setattr(mesh, cache_key + "_projector", projector)
         # The rule has exactly as many points per cell as a fit of this degree
@@ -897,6 +1175,9 @@ def _clement_to_work_variable(expr, mesh, derivfns):
     import underworld3 as uw
     import sympy
     from underworld3.function.gradient_evaluation import compute_clement_gradient_at_nodes
+    from underworld3.utilities._jitextension import _without_dirac_deltas
+
+    expr = _without_dirac_deltas(expr, "evaluate")
 
     # Get work variable (scalar, P1)
     if not hasattr(mesh, '_clement_work_scalar'):
@@ -1008,7 +1289,8 @@ def evaluate_nd(   expr,
                 data_layout=None,
                 check_extrapolated=False,
                 force_l2=False,
-                smoothing=1e-6):
+                smoothing=1e-6,
+                limit=None):
     """
     Internal: Evaluate expression at coordinates (Cython implementation).
 
@@ -1040,6 +1322,12 @@ def evaluate_nd(   expr,
     other_arguments: dict
         Dictionary of other arguments necessary to evaluate function.
         Not yet implemented.
+    limit: callable, optional
+        ``limit(values, cells)`` returns ``values`` bounded, given for each
+        point the cell its value was interpolated in (``-1`` for a point no
+        cell owns, whose value comes from the bounded RBF rung). Applied here,
+        on the rank that evaluated the points, before any data_layout
+        packing. Used by the monotone clamp (#682).
     """
 
     # NOTE: Coordinates should be non-dimensional [0-1] at this point
@@ -1049,6 +1337,8 @@ def evaluate_nd(   expr,
     coords_array = np.array(coords, dtype=np.float64, copy=False).view(np.ndarray)
 
     dim = coords_array.shape[1]
+    # The cell each value was interpolated in, for `limit`; -1 = no cell (RBF).
+    evaluated_cells = np.full(coords_array.shape[0], -1, dtype=np.int64)
     mesh, varfns, derivfns = uw.function.fn_mesh_vars_in_expression(expr)
 
     # coercion - make everything at least a 1x1 matrix for consistent evaluation results
@@ -1072,6 +1362,18 @@ def evaluate_nd(   expr,
             raise RuntimeError(
                 "Derivative expressions cannot be evaluated with evalf=True. "
                 "Use rbf=True for quick mode, or default for accurate evaluation."
+            )
+
+        if rbf and not force_l2 and expr.shape != (1, 1):
+            # The decision rests on the expression and the flags alone, the same
+            # on every rank: a rank-local raise further on (global_evaluate indexes
+            # the result per component) left a rank without points waiting in the
+            # swarm's migration.
+            raise NotImplementedError(
+                "A matrix-valued expression with derivatives cannot be evaluated "
+                "with rbf=True (mode='fast'): the Clement recovery holds one scalar "
+                "work variable. Use the default mode, which projects, or evaluate "
+                "each component on its own. See #1004."
             )
 
         if rbf and not force_l2:
@@ -1134,14 +1436,17 @@ def evaluate_nd(   expr,
         # so petsc_interpolate does not look those points up again (#551
         # item 2).
         in_or_not, cell_hints = mesh._classify_points_in_domain(
-            coords_array, strict_validation=False)
+            coords_array, strict_validation=False, exact_location=True)
         evaluation_interior = petsc_interpolate( expr,
                                     coords_array[in_or_not],
                                     coord_sys,
                                     mesh,
                                     simplify=simplify,
                                     verbose=verbose,
-                                    cell_hints=cell_hints[in_or_not], )
+                                    cell_hints=cell_hints[in_or_not],
+                                    return_cells=True, )
+        evaluation_interior, interior_cells = evaluation_interior
+        evaluated_cells[in_or_not] = interior_cells
 
         evaluation_interior = np.atleast_1d(evaluation_interior) # handle case where there is only 1 interior point
 
@@ -1165,6 +1470,9 @@ def evaluate_nd(   expr,
         evaluation[in_or_not,...] = evaluation_interior
         evaluation[~in_or_not,...] = evaluation_exterior
         # evaluation = evaluation.squeeze() # consistent behavior with mesh is None and only 1 coord input
+
+    if limit is not None:
+        evaluation = limit(evaluation, evaluated_cells)
 
     ## We should change this so both evaluation routines return an array that has
     ## shape == (N,i,j) where N is the number of points and where (i,j) is the shape of the evaluation type
@@ -1206,7 +1514,8 @@ def petsc_interpolate(   expr,
                 other_arguments=None,
                 simplify=False,
                 verbose=False,
-                cell_hints=None, ):
+                cell_hints=None,
+                return_cells=False, ):
     """
     Evaluate a given expression at a list of coordinates.
 
@@ -1233,6 +1542,11 @@ def petsc_interpolate(   expr,
         twice. Hints must have been located against ``mesh``; hints for any
         other mesh in the expression are ignored and that mesh locates its
         own.
+    return_cells: bool, optional
+        Also return, per coordinate, the cell of ``mesh`` the value was
+        interpolated in (the evaluator's own answer: the hint it was given or
+        the cell DMLocatePoints found), ``-1`` where no cell owns the point and
+        the value came from the RBF rung. Returns ``(values, cells)``.
 
     Notes
     -----
@@ -1267,7 +1581,10 @@ def petsc_interpolate(   expr,
     if uw.function.fn_is_constant_expr(expr):
 
         constant_value = uw.function.expressions.unwrap(expr, keep_constants=False)
-        return np.multiply.outer(np.ones(coords.shape[0]), np.array(constant_value, dtype=float))
+        constant_result = np.multiply.outer(np.ones(coords.shape[0]), np.array(constant_value, dtype=float))
+        if return_cells:
+            return constant_result, np.full(coords.shape[0], -1, dtype=np.int64)
+        return constant_result
 
 
     if (not coords is None) and not isinstance( coords, np.ndarray ):
@@ -1342,6 +1659,8 @@ def petsc_interpolate(   expr,
     # Any cell hints the caller supplied were located against THIS mesh; an
     # expression spanning two meshes must locate the second one itself.
     hinted_mesh = mesh
+    # The cells the evaluator used on that mesh, for return_cells.
+    evaluated_cells = {}
 
     def interpolate_vars_on_mesh( varfns, np.ndarray coords ):
         """
@@ -1557,6 +1876,14 @@ def petsc_interpolate(   expr,
                 var_start = var_start_index[var]
                 outarray[:, var_start:var_start + var.num_components] = \
                     var._nearest_point_values(coords, ip_cells)
+        if mesh is hinted_mesh:
+            located = getattr(cached_info, "located_cells", None)
+            if located is None:
+                located = np.full(coords.shape[0], -1, dtype=np.int64)
+            located = np.array(located, dtype=np.int64, copy=True)
+            if unlocated is not None:
+                located[np.asarray(unlocated, dtype=bool)] = -1
+            evaluated_cells["cells"] = located
         # === END CACHING ===
 
         # Create map between array slices and variable functions
@@ -1592,7 +1919,13 @@ def petsc_interpolate(   expr,
     #   - gradient_evaluation.compute_clement_gradient_at_nodes(var)
 
     # Symbol substitution, lambdify, and evaluate (shared with rbf_evaluate)
-    return _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys, mesh)
+    values = _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys, mesh)
+    if return_cells:
+        cells_used = evaluated_cells.get("cells")
+        if cells_used is None:
+            cells_used = np.full(coords.shape[0], -1, dtype=np.int64)
+        return values, cells_used
+    return values
 
 # Go ahead and substitute for the timed version.
 # Note that we don't use the @decorator sugar here so that
@@ -1706,6 +2039,11 @@ def rbf_evaluate(  expr,
     interpolated_results = {}
     for varfn in varfns:
         parent, component = uw.discretisation.meshVariable_lookup_by_symbol(mesh, varfn)
+        # The lookup gives the position in the symbol, which is not the stored
+        # column for a MATRIX; the function records its stored column. A scalar's
+        # records none.
+        if varfn.func.component is not None:
+            component = varfn.func.component
         values = parent.rbf_interpolate(coords, nnn=mesh.dim+1)[:, component]
         interpolated_results[varfn] = values
         if verbose:

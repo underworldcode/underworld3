@@ -4,7 +4,350 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ---
 
+## 2026 Q4 (October – December)
+
+### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
+
+Two API breaks, both following the units ruling of 2026-11-13: in a model with
+reference quantities an ambiguous number is refused rather than guessed at.
+
+- **Parameters.** A finite nonzero bare number assigned to a parameter that declares
+  a dimension (a viscosity, a diffusivity, a stress) is refused at the setter; the
+  message shows the `uw.quantity(value, "<units>")` form. A dimensional parameter
+  left at its bare-number default (the viscosity's 1) is refused when a solve or an
+  `evaluate` first reads it. Zero and infinity, numbers inside expressions, and
+  models without reference quantities are unchanged. Scripts that set
+  `Parameters.shear_viscosity_0 = 1.0` in a units model now give units; a value
+  meant as one model unit is `uw.dimensionalise(1.0, target_dimensionality=...)`
+  (the test suite's `model_units` helper). (#1182)
+- **`mesh.deform`.** A plain array is refused in a units model, whatever its values:
+  it could be metres or model units, and the size-based guess that decided it
+  before failed when the length scale is near 1. Pass coordinates with units
+  (`mesh.X.coords` plus a displacement with units) or model coordinates marked
+  `units="dimensionless"`. Coordinates marked dimensionless are taken as model
+  coordinates whatever their size: the mark is the caller's statement, and no
+  size check second-guesses it. (#1081)
+- **`SwarmVariable.array`.** Assignment goes through the view, as for a
+  `MeshVariable`: a unit-aware value is converted, and a plain array in a units
+  model is refused as ambiguous. It used to be stored as non-dimensional, 1000
+  times too large for a 1000 K reference. (#993)
+
+### adapt's node_budget is one budget for the whole mesh (November 2026, #1122)
+
+`Mesh.adapt(..., node_budget=N)` caps the cells marked in each refinement pass at
+N, highest metric first. Each rank applied the cap to its own cells, so P ranks
+marked up to N x P cells per pass, and which cells they were depended on the
+partition: the refined mesh, and the multigrid levels built from it, changed with
+the rank count. The cap is now taken over the whole mesh, and cells of equal
+metric are ordered by centroid (smallest x, then y, then z), so the adapted mesh
+is the same at any rank count. In serial only the choice among cells of equal
+metric changes, which argsort made before: on a guide-surface fixture with
+`node_budget=50` the last edge_split level goes from 2956 to 2690 cells, and nvb
+and sbr are unchanged. Iteration counts recorded on such a budgeted mesh may
+move. Without a budget nothing changes.
+
+### The monotone clamp bounds a value by the cell it was interpolated in (November 2026, #682, #994)
+
+`evaluate` and `global_evaluate` with `monotone="clamp"` (or `True`) used to clip each
+value into the range of the `dim + 1` source DOFs nearest the point, from a kd-tree over
+the asking rank's own nodes. Those nodes need not enclose the point, so a P1 field
+linear in x and y was clipped at 5 of 400 interior points in serial (by up to 1.7e-2).
+In parallel they are the wrong rank's nodes for a point another rank owns: 48 and 74 of
+400 points were wrong at np 2, by up to 0.61. On a rank with fewer than `dim + 1` DOFs
+the query failed on that rank alone. The bound is now the per-component range of the
+source variable's DOFs in the closure of the cell the evaluator interpolated the value
+in, P2 and higher edge, face and cell DOFs included, applied on the rank that evaluated
+the point. The cell is the evaluator's own (`DMInterpolationEvaluate_UW` takes its
+closure), so nothing is located twice. A point no cell owns keeps its inverse-distance
+value, which is bounded already. The bound does not depend on the partition for a
+point inside a cell; a point exactly on a face cells share takes the bound of the cell
+the evaluating rank found, until the locator settles such ties by the mesh. Clamped
+results change wherever the clamp acted: the
+semi-Lagrangian `monotone_mode="clamp"`, which the free-surface solver's composition
+transport sets, and `REMESH_MONOTONE=clamp` (off by default).
+`UW_MONOTONE_CLAMP_BOUND=nearest` restores the earlier bound. `"pick"` is unchanged.
+
+### A Stokes solve completes on a mesh with a rank that holds no cells (November 2026, #962)
+
+A Stokes or constrained solve assembles two matrices, the Jacobian and the one its
+preconditioner is built from. PETSc assembles both in one pass, and on a rank with
+no cells that pass leaves early and skips an assembly of the Jacobian that every
+other rank makes: the solve stopped in MPI or hung. A small mesh on many ranks
+and a region extracted from a parent can both leave a rank without cells. The
+solvers now hand PETSc one matrix and one set of kernels to a call, which every
+rank assembles alike; on one rank both matrices are bit for bit the ones PETSc's
+single pass gives. The refusal that stood in front of the defect is removed. A
+constrained solve and a multigrid hierarchy with such a rank have no test yet.
+
+This is a workaround for a defect in PETSc (3.25.0 to 3.26.1 and `main`), and it
+reads tables PETSc keeps private, so the build now stops on any PETSc outside
+3.25.x and every stated requirement says 3.25.x: the pixi environments,
+`pyproject.toml`, `setup.cfg`, the conda recipe, `uw doctor`, the custom PETSc
+build script and the install page. The workaround goes when PETSc assembles alike
+on every rank.
+
+### An adapted mesh keeps the same multigrid levels at any rank count (November 2026, #865)
+
+`Mesh.adapt` keeps one refinement generation per halving of the cell size as a
+multigrid level. It sized a generation by the smallest of the ranks' own
+5th-percentile cell diameters, which moved with how the cells were dealt out: the
+same adapted mesh kept two add-on levels at 1 to 6 ranks and one at 7 and 8. The
+size is now the 5th percentile over the whole mesh, found without gathering the
+cells. Serial hierarchies are unchanged. In parallel the levels are the serial
+ones wherever the refinement gives the serial generations (with `repair=True` or
+a `node_budget` it does not), so an iteration count recorded in parallel on an
+adapted mesh can move.
+
+### The Nitsche condition's continuity-row term is assembled (November 2026, #1072)
+
+`add_nitsche_bc` on a Stokes solver builds two wall terms, one for the momentum rows
+and one for the continuity rows. PETSc integrates a boundary term only for the field
+its boundary entry is registered with, and the condition was registered with the
+velocity field alone, so the continuity-row term was never assembled. Its sign was
+also opposite to the one the `+q div(u)` continuity residual needs. The assembled
+pressure-velocity block was then not minus the transpose of the velocity-pressure
+block, and a closed box with Nitsche on some walls had a system with no solution: the
+solve ended in a failed line search at whatever residual it had reached. A solve
+could also report convergence on a small step with a wrong pressure: the SolCx
+benchmark with Nitsche free slip on its top wall did so at 16 and 32 cells across,
+with a stress error of order ten or more.
+
+Each Nitsche condition now registers a second boundary entry on the pressure field,
+the continuity-row residual and its Jacobian are wired to that entry, and the term is
+`-(n.d)(u.d - g)`. On a manufactured free-slip solution in a box, at cell sizes 1/8,
+1/16 and 1/32, the Nitsche velocity and pressure errors are within 4 % of the
+essential condition's and each solve takes one Newton step. Before, the pressure
+error was 2.7 to 4.4 times the essential one and no solve converged. The flow through
+the wall is the same to 1 %: 1.4e-3, 1.9e-4 and 2.4e-5 of the largest velocity at the
+three cell sizes.
+
+Every Stokes answer with a Nitsche condition whose direction is not tangential
+changes, including solves that converged before: on an annulus with a no-slip inner
+wall and Nitsche free slip on the outer wall, the difference from the rotated
+free-slip answer goes from 1.60e-3 to 1.23e-3 at 8 cells across and from 2.33e-4 to
+1.87e-4 at 16.
+
+### The fault-band patch factors in quotient minimum degree (November 2026, #895)
+
+The FAC patch smoother solves a fault band's block by LU, and under PETSc's default
+ordering the fill of that long, narrow block followed its row numbering: 8.1e9 to
+2.35e10 flops for the same block, varying with the rank count. Quotient minimum degree
+cuts the fill 25 to 58 times and makes it nearly the same at any rank count. The block's
+triangular solves, which every smoother application pays, run 3.5 to 6 times faster,
+and the add-on matrix's fault-network solves 2.3 to 4 times faster, with the same
+iterations and slip.
+### One convergence reference for every solver (November 2026, #911, #985, #924)
+
+PETSc measures a nonlinear solve relative to the residual of the guess it starts
+from, so a warm start near the answer was asked for a fraction of an already small
+residual and kept iterating; and each linear solve inside Newton was asked for a
+fraction of its own right-hand side, which on the last step of a tight solve is below
+round-off (test_0022's rotated solve ran its last increment into a 300-iteration cap,
+18 to 52 minutes on CI). Every solve now measures one reference and two targets, on
+the native and the rotated routes alike
+(`docs/developer/design/CONVERGENCE_REFERENCE_POLICY_2026-11.md`):
+
+- The nonlinear target is `max(rtol * max(||F(x0)||, R), atol)` (the rotated loop adds
+  its `atol`), where `R` is what the equation declares: `||F(0)||` for a stationary equation, so a warm start is held to
+  the cold start's target; zero for a solve with memory (a time step through a DDt,
+  a viscoelastic step) or a weakly imposed nonzero datum (Nitsche or a penalty), which
+  are measured against their own first residual as before. Under the `max` a time
+  loop was 20 to 70 times less accurate, and a warm re-solve of a Nitsche-driven lid
+  up to 1300 times.
+- Each linear solve stops at a tenth of the nonlinear target, and always cuts its own
+  residual at least tenfold (inexact Newton). A linear rtol the user, or the library,
+  set explicitly is left alone, and Eisenstat-Walker still sets the rtol on the
+  saddle-point route.
+- The rotated loop honours a user-set `snes_rtol`, `snes_atol` and `snes_stol` (#924).
+
+test_0022 takes 13.6 s on wombat against 758 s. Answers are now as accurate as the
+tolerance asks, and no more: a linear solve no longer gets a second, exact Newton
+step for free. `evaluate()` of an expression with derivatives goes through a
+projection asked for `snes_rtol = 1e-6`, and returns values to that, where it was
+often near round-off before.
+
+### Rotated free slip takes its rotation modes from the mesh (November 2026, #906)
+
+A spherical shell with rotated free slip on both walls and the default normal
+returned an answer with an arbitrary rigid rotation in it. The rotated route
+built the Cartesian rotations and kept only those that passed a 1e-8 test
+against the discrete constraints. On a faceted sphere the facet-averaged normal
+is not radial at the nodes, so every rotation failed the test by 0.0075 to
+0.0164 (a 0.5 shell built on macOS), and none was removed. On a 0.3 shell built on
+macOS the answer carried a rotation of rate 4.66 in a v_rms of 3.93, against 1.81
+under the analytic radial normal.
+
+The modes now come from `mesh.nullspace_rotations`, which the mesh factories
+fill and the standard Stokes path already read. A declared mode has its
+constrained rows zeroed, so v·n = 0 stays exact, and it is still tested against
+the assembled operator, so a no-slip wall rejects it. It skips the constraint
+test only where faceting is the only reason it could fail it: every rotated wall
+takes the default normal, the modes rotate about one centre, and each wall's
+vertices are equidistant from it to 1e-9 relative. A free surface that has
+deformed fails that check; the mode then takes the constraint test like an
+undeclared one, and the solve warns. A rotation that is only near-null there is
+kept, not removed as a gauge, because the deformation may not eliminate the null
+space; a model that wants it gone projects it out after the solve. On the macOS 0.3 shell the rotation left has
+rate 1.1e-15 and v_rms is 1.807, against 1.806 under the analytic normal.
+Meshes adapted, cut, split, placed into or moved by the add-on partition inherit
+the declaration, and the setter refuses a field that is not a rigid rotation.
+A mesh that declares nothing keeps the old detection. The modes are built from
+non-dimensional coordinates, which also fixes a units-model solve (#877).
+
+### Refining a spherical mesh no longer folds cells (November 2026, #946, #903)
+
+gmsh meshes a sphere in its (longitude, latitude) parameter plane. Near a pole it can
+join four wall nodes along the long diagonal of their quadrilateral, which creases
+the wall toward the centre. On a shell's inner wall the pocket under such a crease
+is meshed as one cell with all four vertices on the sphere. Regular refinement only
+subdivides it, but the refinement callback then snaps the midpoint of the creased
+edge outward past the unsnapped midpoint of the other diagonal, and the children
+fold. A 0.5-cell shell folded 3 cells on macOS and 5 on Linux. On the Linux mesh,
+every velocity multigrid solve of a rotated free-slip Stokes problem ran to its
+iteration cap. A macOS mesh with the same fold, built from another gmsh seed, did
+the same with an LU or an SVD coarse solve and with either wall normal.
+
+- Every gmsh generator with spherical walls now flips creased wall edges before the
+  volume mesh, so each wall patch is triangulated as its convex hull. The
+  generators are SphericalShell, SphericalShellInternalBoundary, SegmentofSphere,
+  CubedSphere, the segmented shell and ball, and RegionalSphericalBox. The flips
+  are pure Python on rank 0, about 1 s per 12,000 surface triangles.
+- The mesh hierarchy applies any refinement callback through a guard. A vertex
+  whose move turns a triangle or tetrahedron inside out goes back where refinement
+  placed it, and one warning gives the total. The guard covers meshes that do not
+  come from gmsh. It costs about 1 s on a 0.4-0.9 million cell mesh, at
+  construction.
+- In parallel, the copies of a vertex are reconciled before the check, the moved copy
+  winning. A callback moves only the vertices of the labelled facets a rank holds, so
+  before this a refined wall vertex could end off its wall depending on the rank count,
+  and at np 8 cells could invert where every rank saw its own copy untangled.
+- A crease on a curve between two wall patches is not flipped, so meshes built of
+  patches still hold vertices back at refinement, with a warning (#949). Measured by
+  vertices held at refinement 1 and 2:
+  - CubedSphere(simplex=True), numElements 3: 3 and 47; numElements 2: 0 and 24.
+  - SegmentedSphericalShell (cellSize 0.5, 3 segments): 2 and 61.
+  - RegionalSphericalBox (±70°, 3×3×2): 4 and 32.
+  Held vertices stay up to 4% of the radius off the wall (22% on that regional box).
+- The segmented shell and ball tagged their volume with Upper's value, so the
+  Upper label took interior vertices and the callback dragged them onto the
+  sphere. The volume is now 99999, as elsewhere.
+- A label missing from a DM now yields no points, where it yielded vertex 0, in
+  both copies of the lookup. A refined ball (radiusInner=0) had moved that vertex
+  to the origin and then divided by its zero radius (#903).
+
+Most spherical meshes change, by the flips, and recorded answers on them move with
+them. test_1111's shell is re-recorded on its new mesh: the shifted LU and a dense
+SVD coarse solve agree on it to every printed digit.
+
+### The multigrid coarse solve: one rule on every route (November 2026, #901)
+
+The rotated free-slip route solved its coarse level with a dense SVD whenever
+the problem left rigid rotations free, on the grounds that the Galerkin coarse
+operator inherits them and a plain LU meets a zero pivot (#306). The SVD is
+O(n^3) and was run on every rank: one factorisation of a 614-cell spherical
+shell bottom level took 64 s at np 1 and 102 s at np 4, against 7 s for the
+whole Stokes solve with LU at np 4, so adding ranks made the solve slower and
+capped the rollback campaign at np 16. The route also set its coarse level up
+twice per solve.
+
+Measured, the coarse operators of every real hierarchy were near-singular, not
+singular: lambda_min/lambda_max 2.0e-5 to 2.4e-8 on the annulus and 2.8e-4 on the
+shell, and plain redundant LU gave the SVD's answer and iteration counts on every
+fixture. Only a constructed case, the fine mesh used as its own coarse level, is
+singular (test_1111). Louis ruled on 2026-11-05 that there is no SVD path: every route
+factors the coarse level with the shared redundant LU and a nonzero factor
+shift, which acts only on a pivot below PETSc's zero-pivot tolerance, and a null space is fixed on the
+fine operator, never by the coarse solve. GAMG remains available as the coarse
+solve, when asked for, for a bottom level too large to gather.
+
+The shift is in the shared option bundle, so the native and standard custom-P
+routes now carry `NONZERO` at every rank count, as the rotated route does. Before,
+they ran PETSc's own default shift (`INBLOCKS`) at np > 1, which the bundle's
+`redundant` type keeps, and no shift at np 1, where that type replaces PETSc's
+shifted `PCLU`. On a coarse level whose pivots stay clear of zero it changes
+nothing: native and standard custom-P FMG give bitwise-identical
+velocity and pressure at the same iterations with and without it. The bundle's
+`coarse="svd"` variant is removed, not deprecated: `geometric_mg_bundle(coarse="svd")`
+raises a `ValueError` that names the default. A script that sets the PETSc
+option `mg_coarse_pc_type svd` itself is unaffected; on the standard path the
+user's key is respected as before (test_1021).
+
+### CI test batches sharded across parallel jobs (October 2026, #730)
+
+The test workflow ran as a single job whose wall-clock tracked the total cost
+of the suite. Measured on 2026-10-28, that was 91 minutes of tests in 16 serial
+batches plus the MPI phase, giving 96-minute jobs against a 120-minute cap, and
+PR #689 was cancelled at 2h00m52s having recorded no failures. The cap was
+deciding outcomes rather than bounding runaway runs.
+
+The serial batches now run as a four-way shard matrix. Each batch is assigned
+to a shard by hand from the measured per-batch times, because the batches
+differ by two orders of magnitude in cost and a round-robin assignment would
+group the three expensive ones together. The assignment and its measurements
+live in `scripts/test.sh` beside the batch definitions, and `--shard K/N`
+selects one; omitting it runs everything, which is what a local full run wants.
+
+Measured on the first sharded run (40638600008): shards of 23.6, 28.3, 17.3 and
+22.6 minutes including install and build, for a wall-clock of 28.7 minutes
+against 96 before. The estimates from the per-batch times did not transfer
+linearly -- shard 1 carried the 33-minute band and finished in 23.6, while
+shard 2 was estimated at 19 minutes of tests and became the long pole at 28.3.
+A batch costs less in a job that runs only its own batches than it did in
+sequence, by more than the assignment assumed. The split is worth revisiting,
+but on more than one sample: runner variance on a shared runner is of the same
+order as the imbalance that remains.
+
+Two parts of the workflow needed moving rather than copying. The tier C
+characterisation report, which costs about 42 minutes, became its own job: as a
+step on a matrix job it would have run once per shard to produce one report.
+The MPI phase belongs to a single shard for the same reason, and because it is
+the only part of the suite holding several ranks at once. A new aggregate check
+named `test` reports the combined result, so a single conclusion still answers
+whether the suite passed.
+
+Each shard rebuilds Underworld3 rather than downloading a shared artefact. The
+shards run concurrently, so the repeated build costs wall-clock once, and the
+repository is public, so the extra runner minutes are free. Sharing the
+artefact would add a transfer round trip and a second definition of what
+"built" means.
+
+`scripts/check_test_coverage.py` reads the batch globs out of `scripts/test.sh`
+to prove every test file is reachable, and it now recognises the sharded call
+site as well. Without that it reported all 355 files as unreachable, which is
+the right direction for the check to fail in.
+
+The remaining cost is concentrated rather than spread. The `test_106*` /
+`test_107*` band takes 33 minutes, and 48% of its 149 tests finish in the first
+two. Because the distribution is `--dist loadfile`, a file is atomic on a
+worker and the band cannot finish before its slowest file does, so splitting it
+further needs the per-file measurements and is left open on #730.
+
+---
+
 ## 2026 Q3 (July – September)
+
+### Legacy Diffusion Restart Consistency (September 2026, #708)
+
+`Diffusion` now initializes symbolic flux history before compiling its
+first residual. Previously the initial kernel embedded zero history slots;
+subsequent coefficient updates could not restore the missing symbolic terms.
+A snapshot restore rebuilt the kernel with populated slots and therefore
+changed the operator despite restoring all fields exactly. Initializing the
+slots before compilation makes cold and rebuilt operators agree. This also
+corrects affected uninterrupted legacy Diffusion trajectories; it does not
+change the composed `AdvDiffusion` or SLCN implementation. Small serial/MPI
+tests cover startup and established histories, orders 1-3 and varying steps.
+
+The general hazard is a symbolic slot compiled while it holds zero:
+simplification can remove it permanently from the kernel (for example,
+`x**0` folds to one), so later ramping cannot recover the omitted term.
+
+PR #708 review follow-up adds a fresh-process disk regression. Disk snapshots
+still skip live symbolic matrices; their replay limitation is tracked as a
+strict expected failure, not claimed fixed by the in-memory correction.
+Saving any unsupported state field now emits a warning naming the field.
+Symbolic snapshot docstrings explicitly document shared live atom references
+and their lack of isolation from subsequent mutation or disk portability.
 
 ### The Multiplier Was Not the Whole Traction (August 2026)
 

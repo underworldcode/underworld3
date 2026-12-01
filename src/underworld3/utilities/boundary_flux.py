@@ -112,10 +112,10 @@ def _boundary_stratum_is(dm, mesh, boundary):
     if not match:
         raise ValueError(
             f"Unknown boundary {boundary!r}; known: {[b.name for b in mesh.boundaries]}")
-    label = dm.getLabel("UW_Boundaries")
-    if label is None:
+    # getLabel does not return None for a label the DM does not hold (#1163).
+    if not dm.hasLabel("UW_Boundaries"):
         return None
-    return label.getStratumIS(match[0])
+    return dm.getLabel("UW_Boundaries").getStratumIS(match[0])
 
 
 def _point_coord(dm, dim, cvec, csec, v0, v1, q):
@@ -154,7 +154,12 @@ def _trace_interior_coords(solver, degree):
         mesh.dim, cdim, mesh.isSimplex, mesh.qdegree, prefix, PETSc.COMM_SELF)
     dmnew.setField(0, fe)
     dmnew.createDS()
-    mat_interp, vec_scale = dmold.createInterpolation(dmnew)
+    # UW3's copy of PETSc's nested interpolator: PETSc's own cannot be
+    # assembled on a rank that holds cells but owns none of their nodes (#902)
+    from underworld3.cython.petsc_discretisation import (
+        petsc_dm_create_interpolation_within_plex,
+    )
+    mat_interp = petsc_dm_create_interpolation_within_plex(dmold, dmnew)
     coords_new_g = dmnew.getGlobalVec()
     coords_new_l = dmnew.getLocalVec()
     mat_interp.mult(solver.dm.getCoordinates(), coords_new_g)
@@ -171,8 +176,6 @@ def _trace_interior_coords(solver, degree):
     dmnew.restoreGlobalVec(coords_new_g)
     dmnew.restoreLocalVec(coords_new_l)
     mat_interp.destroy()
-    if vec_scale is not None:
-        vec_scale.destroy()
     fe.destroy()
     dmnew.destroy()
     return out
@@ -266,7 +269,7 @@ def _node_normals(solver, boundary, normal, nodes, dm, dim, cvec, csec, v0, v1):
     # node on a partition seam would get a partial stencil — the #564 defect. It is
     # unreachable today (the only caller guards it with `if normal is not None`), which
     # is why it is not carrying its own cross-rank reduction: wire one in from
-    # `rotated_bc._sum_facet_normals_across_ranks` before making this branch live.
+    # `rotated_bc._sum_node_vectors_across_ranks` before making this branch live.
     sym_fn = const = None
     if normal is not None:
         try:
@@ -783,6 +786,57 @@ def boundary_flux(solver, boundary, mass="auto", remove_mean=False, normal=None)
     return xs, (np.column_stack(cols) if nodes else np.zeros((0, ncomp)))
 
 
+def boundary_flux_integral(solver, boundary):
+    r"""Return the integrated scalar flux through ``boundary``.
+
+    For a scalar solver, summing the consistent nodal reactions on the queried
+    boundary gives :math:`\int_\Gamma F\cdot\hat n\,d\Gamma` directly because
+    the boundary basis is a partition of unity. The raw reactions are partial
+    on partition-cut nodes, so the final sum is collective across ranks.
+
+    This path is intended for integral diagnostics such as Nusselt numbers. It
+    avoids pointwise boundary-mass recovery and a temporary MeshVariable. Use
+    :meth:`boundary_flux` or :meth:`boundary_flux_field` when nodal values are
+    required.
+
+    Call collectively after solving a continuous scalar problem with an
+    essential boundary condition on the queried boundary. The sign is the
+    raw CBF residual sign, identical to ``boundary_flux``; no mean is removed
+    and no area normalization is applied. For a mean flux divide by the
+    boundary area. At intersections of driven boundaries a nodal reaction
+    includes both contributions, so this is not a facet-separated flux there.
+    """
+    dm = solver.dm
+    if dm.getLocalSection().getFieldComponents(0) != 1:
+        raise ValueError(
+            "boundary_flux_integral requires a scalar solver field; use "
+            "boundary_flux(..., normal=...) for vector traction."
+        )
+    nodes, lsec, _csec, _cvec, _v0, _v1, _edge_nodes = _boundary_field_nodes(
+        solver, boundary, field_id=0
+    )
+    # A rank may share a boundary node without holding a labelled facet.
+    # Propagate membership through the point SF before summing raw reactions.
+    boundary_points = np.zeros(dm.getChart()[1], dtype=np.int32)
+    for point, _slot, _coordinate in nodes:
+        boundary_points[point] = 1
+    if dm.comm.size > 1:
+        sf = dm.getPointSF()
+        roots = boundary_points.copy()
+        sf.reduceBegin(MPI.INT32_T, boundary_points, roots, MPI.MAX)
+        sf.reduceEnd(MPI.INT32_T, boundary_points, roots, MPI.MAX)
+        sf.bcastBegin(MPI.INT32_T, roots, boundary_points, MPI.MAX)
+        sf.bcastEnd(MPI.INT32_T, roots, boundary_points, MPI.MAX)
+        np.maximum(boundary_points, roots, out=boundary_points)
+    ra = np.asarray(solver._assemble_volume_reaction()).ravel()
+    local_integral = sum(
+        float(np.sum(ra[lsec.getFieldOffset(point, 0):
+                        lsec.getFieldOffset(point, 0) + lsec.getFieldDof(point, 0)]))
+        for point in np.flatnonzero(boundary_points)
+    )
+    return float(dm.comm.tompi4py().allreduce(local_integral, op=MPI.SUM))
+
+
 def write_boundary_scalar_field(solver, field, value_by_key, dim):
     """Write ``value_by_key`` (coordinate-key → scalar) onto a scalar MeshVariable
     ``field`` at the matching nodes; interior nodes untouched. Returns ``field``.
@@ -792,7 +846,9 @@ def write_boundary_scalar_field(solver, field, value_by_key, dim):
     rank (a rank may own none of the boundary), so per-node writes would desync the
     callback's collective and deadlock. Shared by the boundary-flux and rotated-free-slip
     (dynamic topography) field hand-offs."""
-    fc = np.asarray(field.coords)
+    # Model units, the frame the recovery's keys are in: field.coords is in metres
+    # in a units model, so no key matched and the topography came back zero (#998).
+    fc = np.asarray(field.coords_nd)
     newdata = np.asarray(field.data).copy()
     for i in range(fc.shape[0]):
         v = value_by_key.get(_key(fc[i], dim))

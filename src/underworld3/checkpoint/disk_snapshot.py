@@ -40,12 +40,14 @@ import datetime
 import json
 import os
 import warnings
-from contextlib import contextmanager
 from typing import Any, Optional
 
 import numpy as np
 
 import underworld3 as uw
+from underworld3.utilities._io import _short_io_path
+
+from .snapshot import _agreed_problem, _solvers_of
 
 
 DISK_SNAPSHOT_SCHEMA_VERSION = 1
@@ -58,6 +60,10 @@ _GROUP_METADATA = "metadata"
 _GROUP_MESHES = "meshes"
 _GROUP_SWARMS = "swarms"
 _GROUP_PYTHON_STATE = "python_state"
+# What each solver carries from one solve to the next (SolverStepState), keyed
+# by solver name. A group of its own: solvers are not registered state-bearers,
+# and some are built on first use.
+_GROUP_SOLVER_STATES = "solver_states"
 
 _TOP_LEVEL_GROUPS = (
     _GROUP_METADATA,
@@ -67,7 +73,7 @@ _TOP_LEVEL_GROUPS = (
 )
 
 
-def _collect_metadata(model) -> dict:
+def _collect_metadata(model, meshes) -> dict:
     """Build the metadata dict that gets written into ``/metadata`` attrs.
 
     Stable, h5-friendly types only: strings, ints, floats, lists of
@@ -79,7 +85,6 @@ def _collect_metadata(model) -> dict:
     )
 
     # Mesh-derived info (gracefully absent if no mesh registered).
-    meshes = list(model._meshes.values())
     first_mesh = meshes[0] if meshes else None
     mesh_names = [m.name for m in meshes]
     if first_mesh is not None:
@@ -169,6 +174,13 @@ def write_snapshot_skeleton(model, path: str) -> str:
     respectively. Writing is rank-0-only at this phase since no
     collective PETSc operations are involved yet.
     """
+    return _write_skeleton(model, path, model._live_meshes())
+
+
+def _write_skeleton(model, path, meshes):
+    """:func:`write_snapshot_skeleton` for the meshes ``meshes``, listed by the
+    caller on every rank (the collection behind the list is never made on
+    rank 0 alone)."""
     import h5py
 
     with uw.selective_ranks(0) as should_execute:
@@ -176,7 +188,7 @@ def write_snapshot_skeleton(model, path: str) -> str:
             uw.mpi.barrier()
             return path
 
-        metadata = _collect_metadata(model)
+        metadata = _collect_metadata(model, meshes)
 
         with h5py.File(path, "w") as f:
             md_group = f.create_group(_GROUP_METADATA)
@@ -263,22 +275,6 @@ def _bulk_dir_for(wrapper_path: str) -> str:
     return base + ".bulk"
 
 
-@contextmanager
-def _short_io_path(path: str):
-    """Expose ``path`` to native I/O as a basename from its parent directory.
-
-    Some parallel PETSc/HDF5 stacks fail on valid absolute paths well below
-    ``PATH_MAX``. Snapshot artifacts retain their normal locations, while the
-    native reader or writer receives only the final path component.
-    """
-    absolute_path = os.path.abspath(path)
-    previous_directory = os.getcwd()
-    os.chdir(os.path.dirname(absolute_path))
-    try:
-        yield os.path.basename(absolute_path)
-    finally:
-        os.chdir(previous_directory)
-
 
 def _sanitise(name: str) -> str:
     """Sanitise a mesh / variable name for use as a filename component.
@@ -307,8 +303,12 @@ def write_snapshot(model, path: str) -> str:
     """
     import h5py
 
+    # Every rank lists the meshes after one collection, so every rank makes
+    # the same collective writes below (see Model._live_meshes).
+    meshes = model._live_meshes()
+
     # Phase-1 layer: metadata + skeleton groups.
-    write_snapshot_skeleton(model, path)
+    _write_skeleton(model, path, meshes)
     bulk_dir = _bulk_dir_for(path)
 
     # rank-0 creates the bulk directory; collective ops below need it
@@ -324,7 +324,7 @@ def write_snapshot(model, path: str) -> str:
     # bulk directory. write_checkpoint is collective (PETSc HDF5
     # viewer), so all ranks must participate.
     mesh_records: list[dict] = []
-    for mesh_index, mesh in enumerate(list(model._meshes.values())):
+    for mesh_index, mesh in enumerate(meshes):
         # Loaded meshes commonly use their complete source path as ``name``.
         # Embedding that path in every PETSc-HDF5 bulk filename can exceed
         # practical MPI-I/O pathname limits even when the wrapper path itself
@@ -404,6 +404,13 @@ def write_snapshot(model, path: str) -> str:
                         continue   # idempotent if write_snapshot called twice
                     bg = ps_group.create_group(key)
                     _write_state_bearer_to_group(bg, obj)
+
+                # Phase 3c: solver step state.
+                solver_group = f.require_group(_GROUP_SOLVER_STATES)
+                for solver in _solvers_of(meshes):
+                    if solver.name not in solver_group:
+                        _write_state_bearer_to_group(
+                            solver_group.create_group(solver.name), solver)
 
     # Phase 3b + 6: swarms — per-rank sidecar files in the bulk dir,
     # referenced from /swarms/{swarm_safe}/ via a sidecar_pattern attr.
@@ -502,20 +509,63 @@ def read_snapshot(model, path: str) -> None:
         )
 
     # Build {original_name -> registered Mesh} for lookup
-    meshes_by_name = {m.name: m for m in model._meshes.values()}
+    meshes = model._live_meshes()
+    meshes_by_name = {m.name: m for m in meshes}
 
+    bearers_by_key = {
+        f"{type(o).__name__}_{o.instance_number}": o
+        for o in list(model._state_bearers)
+    }
     with h5py.File(path, "r") as f:
+        # The meshes, variables and history managers the file names are looked up
+        # before any variable is read, and the verdict is agreed across the ranks:
+        # an object collected on some ranks but still referenced on others made those
+        # ranks load (a collective read) and the others raise, and the job hung
+        # (#1041).
+        problem = None
+        for mesh_safe, g in f[_GROUP_MESHES].items():
+            mesh_name = str(g.attrs.get("name", mesh_safe))
+            mesh = meshes_by_name.get(mesh_name)
+            if mesh is None:
+                problem = (
+                    f"snapshot at {path} contains mesh {mesh_name!r} which "
+                    f"is not registered on this model "
+                    f"(registered: {sorted(meshes_by_name.keys())}). Nothing was loaded")
+                break
+            current = {v.clean_name for v in mesh.vars.values()}
+            absent = [str(vg.attrs["name"]) for vg in g["variables"].values()
+                      if str(vg.attrs["name"]) not in current]
+            if absent:
+                problem = (f"snapshot variable {absent[0]!r} not registered on "
+                           f"mesh {mesh_name!r}. Nothing was loaded")
+                break
+        if problem is None and _GROUP_PYTHON_STATE in f:
+            missing = [key for key in f[_GROUP_PYTHON_STATE].keys()
+                       if key not in bearers_by_key]
+            if missing:
+                problem = (
+                    f"snapshot at {path} contains state-bearer {missing[0]!r} "
+                    f"that is not registered on this model: the object "
+                    f"it was written from (a history manager, often a "
+                    f"solver's DuDt) has been collected, or was never "
+                    f"built here. Build the same solvers, and keep them, "
+                    f"before loading. Nothing was loaded")
+        # The swarm sidecars are per rank, so a bad one is seen by one rank
+        # only: they are read and checked here, with everything else, before
+        # anything is restored, and the verdict is agreed (#974).
+        swarm_payloads = {}
+        if problem is None and _GROUP_SWARMS in f:
+            problem, swarm_payloads = _checked_swarm_sidecars(
+                f[_GROUP_SWARMS], model, path, bulk_dir)
+        problem = _agreed_problem(problem)
+        if problem is not None:
+            raise ValueError(problem)
+
         meshes_group = f[_GROUP_MESHES]
         for mesh_safe in meshes_group.keys():
             g = meshes_group[mesh_safe]
             mesh_name = str(g.attrs.get("name", mesh_safe))
-            mesh = meshes_by_name.get(mesh_name)
-            if mesh is None:
-                raise ValueError(
-                    f"snapshot at {path} contains mesh {mesh_name!r} which "
-                    f"is not registered on this model "
-                    f"(registered: {sorted(meshes_by_name.keys())})"
-                )
+            mesh = meshes_by_name[mesh_name]       # present: checked above
 
             current_vars = {v.clean_name: v for v in mesh.vars.values()}
             vars_g = g["variables"]
@@ -523,12 +573,7 @@ def read_snapshot(model, path: str) -> None:
                 v_attrs = vars_g[var_safe].attrs
                 var_name = str(v_attrs["name"])
                 external_file = str(v_attrs["external_file"])
-                var = current_vars.get(var_name)
-                if var is None:
-                    raise ValueError(
-                        f"snapshot variable {var_name!r} not registered on "
-                        f"mesh {mesh_name!r}"
-                    )
+                var = current_vars[var_name]       # present: checked above
                 with _short_io_path(
                     os.path.join(bulk_dir, external_file)
                 ) as short_external_file:
@@ -538,55 +583,32 @@ def read_snapshot(model, path: str) -> None:
                         same_layout=True,
                     )
 
-        # Phase 3a: restore state-bearer dataclasses.
+        # Phase 3a: restore state-bearer dataclasses (all present: checked above).
         if _GROUP_PYTHON_STATE in f:
             ps_group = f[_GROUP_PYTHON_STATE]
-            bearers_by_key = {
-                f"{type(o).__name__}_{o.instance_number}": o
-                for o in list(model._state_bearers)
-            }
             for key in ps_group.keys():
-                obj = bearers_by_key.get(key)
-                if obj is None:
-                    raise ValueError(
-                        f"snapshot at {path} contains state-bearer {key!r} "
-                        f"that is not registered on this model"
-                    )
-                _read_state_bearer_into(ps_group[key], obj)
+                _read_state_bearer_into(ps_group[key], bearers_by_key[key])
 
-        # Phase 3b + 6: restore swarms from per-rank sidecars.
-        if _GROUP_SWARMS in f:
-            sw_group = f[_GROUP_SWARMS]
-            if "mpi_size_at_write" in sw_group.attrs:
-                write_size = int(sw_group.attrs["mpi_size_at_write"])
-                if write_size != int(uw.mpi.size):
-                    raise ValueError(
-                        f"snapshot at {path} was written on {write_size} "
-                        f"MPI rank(s); this run is on {uw.mpi.size}. "
-                        f"Cross-rank-count restore is not supported by the "
-                        f"snapshot mechanism — use mesh.write_timestep for "
-                        f"that case."
-                    )
+        # Phase 3c: solver step state. A solver the file does not describe
+        # (built since, or a file written before solver states were kept) goes
+        # back to the state of one that has never solved, as in a new run.
+        stored = f[_GROUP_SOLVER_STATES] if _GROUP_SOLVER_STATES in f else {}
+        for solver in _solvers_of(meshes):
+            if solver.name in stored:
+                _read_state_bearer_into(stored[solver.name], solver)
+            else:
+                solver.state = type(solver.state)()
+        # A swarm's mid-time advection trace is not in the file: back to its
+        # state before any step, as in a new run.
+        for swarm in list(model._swarms.values()):
+            trace = getattr(swarm, "_characteristics", None)
+            if trace is not None:
+                trace._restore_step_state(None)
 
-            swarms_by_safe = {
-                _swarm_safe_name(s): s for s in list(model._swarms.values())
-            }
-            rank = int(uw.mpi.rank)
-            size = int(uw.mpi.size)
-            for swarm_safe in sw_group.keys():
-                g = sw_group[swarm_safe]
-                swarm = swarms_by_safe.get(swarm_safe)
-                if swarm is None:
-                    raise ValueError(
-                        f"snapshot at {path} contains swarm {swarm_safe!r} "
-                        f"that is not registered on this model"
-                    )
-                # Resolve the per-rank sidecar name from the pattern.
-                pattern = str(g.attrs["sidecar_pattern"])
-                sidecar_name = pattern.format(rank=rank, size=size)
-                _read_swarm_from_sidecar(
-                    swarm, os.path.join(bulk_dir, sidecar_name)
-                )
+        # Phase 3b + 6: restore swarms from the per-rank sidecars read and
+        # agreed above.
+        for swarm, payload in swarm_payloads.values():
+            _apply_swarm_sidecar(swarm, payload)
 
 
 # ----- Phase 3b: swarm sidecars --------------------------------------------
@@ -679,10 +701,56 @@ def _write_swarm_to_sidecar(swarm, sidecar_path: str) -> dict:
     }
 
 
-def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
-    """Restore swarm state from a sidecar file. Mirrors
-    :meth:`Swarm.apply_snapshot_payload` exactly — clear local
-    particles, re-add at saved coords, write var data back."""
+def _checked_swarm_sidecars(sw_group, model, path, bulk_dir):
+    """Read and check every swarm's sidecar for this rank: ``(problem,
+    payloads)``, ``problem`` an error message or None and ``payloads``
+    ``{safe name: (swarm, payload)}``. Rank-local; the caller agrees the
+    verdict before anything is restored (#974)."""
+    if "mpi_size_at_write" in sw_group.attrs:
+        write_size = int(sw_group.attrs["mpi_size_at_write"])
+        if write_size != int(uw.mpi.size):
+            return (f"snapshot at {path} was written on {write_size} "
+                    f"MPI rank(s); this run is on {uw.mpi.size}. "
+                    f"Cross-rank-count restore is not supported by the "
+                    f"snapshot mechanism — use mesh.write_timestep for "
+                    f"that case."), {}
+    swarms_by_safe = {_swarm_safe_name(s): s for s in list(model._swarms.values())}
+    payloads = {}
+    for swarm_safe in sw_group.keys():
+        swarm = swarms_by_safe.get(swarm_safe)
+        if swarm is None:
+            return (f"snapshot at {path} contains swarm {swarm_safe!r} "
+                    f"that is not registered on this model"), {}
+        try:
+            pattern = str(sw_group[swarm_safe].attrs["sidecar_pattern"])
+            sidecar = os.path.join(bulk_dir, pattern.format(rank=int(uw.mpi.rank),
+                                                             size=int(uw.mpi.size)))
+        except Exception as err:   # sanctioned: reported into the collective verdict
+            return (f"rank {uw.mpi.rank}: swarm {swarm_safe!r} has no readable "
+                    f"sidecar pattern ({type(err).__name__}: {err}). Nothing was "
+                    f"loaded"), {}
+        problem, payload = _read_swarm_sidecar_checked(swarm, sidecar)
+        if problem is not None:
+            return f"rank {uw.mpi.rank}: {problem}. Nothing was loaded", {}
+        payloads[swarm_safe] = (swarm, payload)
+    return None, payloads
+
+
+def _read_swarm_sidecar_checked(swarm, sidecar_path: str):
+    """One swarm's sidecar for this rank, read and checked against the target
+    swarm before anything is changed: ``(problem, payload)``, ``payload``
+    ``(saved_coords, {variable: data})``. Rank-local, and it cannot raise:
+    whatever goes wrong reading or checking this rank's sidecar is reported
+    as this rank's problem, into the agreement that follows (#974). A raise
+    here would leave the other ranks waiting in it."""
+    try:
+        return _read_and_check_swarm_sidecar(swarm, sidecar_path)
+    except Exception as err:   # sanctioned: reported into the collective verdict
+        return (f"sidecar at {sidecar_path} could not be read: "
+                f"{type(err).__name__}: {err}"), None
+
+
+def _read_and_check_swarm_sidecar(swarm, sidecar_path: str):
     import h5py
 
     with h5py.File(sidecar_path, "r") as f:
@@ -693,26 +761,62 @@ def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
         var_data: dict[str, np.ndarray] = {}
         if "variables" in f:
             for name in f["variables"].keys():
-                var_data[name] = np.asarray(f["variables"][name][...])
+                node = f["variables"][name]
+                if not isinstance(node, h5py.Dataset):
+                    return (f"sidecar at {sidecar_path}: variable {name!r} is not "
+                            f"a dataset"), None
+                var_data[name] = np.asarray(node[...])
 
     if captured_size != uw.mpi.size:
-        raise ValueError(
-            f"sidecar at {sidecar_path}: was written on "
-            f"{captured_size} MPI rank(s); this run is on {uw.mpi.size}. "
-            f"Cross-rank-count snapshot restore is out of scope — restart "
-            f"on the same rank count or use mesh.write_timestep for the "
-            f"flexible-restart path."
-        )
+        return (f"sidecar at {sidecar_path}: was written on "
+                f"{captured_size} MPI rank(s); this run is on {uw.mpi.size}. "
+                f"Cross-rank-count snapshot restore is out of scope — restart "
+                f"on the same rank count or use mesh.write_timestep for the "
+                f"flexible-restart path."), None
     if captured_rank != uw.mpi.rank:
-        raise ValueError(
-            f"sidecar at {sidecar_path}: written by rank {captured_rank}; "
-            f"this is rank {uw.mpi.rank}. Wrong per-rank sidecar opened."
-        )
+        return (f"sidecar at {sidecar_path}: written by rank {captured_rank}; "
+                f"this is rank {uw.mpi.rank}. Wrong per-rank sidecar opened."), None
     if captured_mesh_name and captured_mesh_name != swarm.mesh.name:
-        raise ValueError(
-            f"sidecar at {sidecar_path}: parent mesh was "
-            f"{captured_mesh_name!r}, target swarm is on {swarm.mesh.name!r}"
-        )
+        return (f"sidecar at {sidecar_path}: parent mesh was "
+                f"{captured_mesh_name!r}, target swarm is on {swarm.mesh.name!r}"), None
+    if saved_coords.ndim != 2 or saved_coords.shape[1] != swarm.dim:
+        return (f"sidecar at {sidecar_path}: coordinates have shape "
+                f"{saved_coords.shape}; this swarm's particles have {swarm.dim} "
+                f"coordinates"), None
+
+    # The same variable set both ways: the writer saves every variable but
+    # PETSc's own (DMSwarm*), so each of those must be in the sidecar.
+    current_vars = {v.clean_name: v for v in swarm._vars.values()
+                    if not v.name.startswith("DMSwarm")}
+    missing = sorted(set(current_vars) - set(var_data))
+    if missing:
+        return (f"sidecar at {sidecar_path} lacks swarm variable "
+                f"{missing[0]!r}; restore requires the same variable set"), None
+
+    # The shape each variable will have once the saved particles are re-added:
+    # the saved count, by the variable's own component shape.
+    n_saved = int(saved_coords.shape[0])
+    for var_name, saved in var_data.items():
+        var = current_vars.get(var_name)
+        if var is None:
+            return (f"sidecar variable {var_name!r} is not present on the "
+                    f"target swarm; restore requires the same variable set"), None
+        current = np.asarray(var.data)
+        if not np.can_cast(saved.dtype, current.dtype, casting="same_kind"):
+            return (f"swarm variable {var_name!r}: sidecar dtype {saved.dtype} "
+                    f"cannot be written into {current.dtype}"), None
+        expected = (n_saved,) + tuple(current.shape[1:])
+        if tuple(saved.shape) != expected:
+            return (f"swarm variable {var_name!r} shape mismatch on restore: "
+                    f"sidecar {saved.shape} vs current {expected}"), None
+    return None, (saved_coords, var_data)
+
+
+def _apply_swarm_sidecar(swarm, payload) -> None:
+    """Restore swarm state from a checked sidecar payload. Mirrors
+    :meth:`Swarm.apply_snapshot_payload` exactly — clear local
+    particles, re-add at saved coords, write var data back."""
+    saved_coords, var_data = payload
 
     # Clear local population. removePoint is O(1) per call (last point),
     # so this is O(N) total — same approach as Swarm.apply_snapshot_payload.
@@ -741,23 +845,15 @@ def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
     # Restore counted as a population change (matches in-memory path).
     swarm._population_generation += 1
 
-    # Write per-variable captured data back into the freshly-rebuilt
-    # swarm.
+    # Write per-variable captured data back into the freshly-rebuilt swarm
+    # (checked against it before anything was changed).
     current_vars = {v.clean_name: v for v in swarm._vars.values()}
     for var_name, saved in var_data.items():
-        var = current_vars.get(var_name)
-        if var is None:
-            raise ValueError(
-                f"sidecar variable {var_name!r} is not present on the "
-                f"target swarm; restore requires the same variable set"
-            )
-        current = np.asarray(var.data)
-        if current.shape != saved.shape:
-            raise ValueError(
-                f"swarm variable {var_name!r} shape mismatch on restore: "
-                f"sidecar {saved.shape} vs current {current.shape}"
-            )
-        current[...] = saved
+        # Write THROUGH the canonical array so the PETSc pack callback fires
+        # (as Swarm.apply_snapshot_payload does, #313): writing into the
+        # detached view above left the DMSwarm field at its post-realloc
+        # values, which the cells proxy and the next cache invalidation read.
+        current_vars[var_name].data[...] = saved
 
 
 # ----- Phase 3a: state-bearer (Snapshottable) serialisation ----------------
@@ -770,7 +866,8 @@ def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
 #
 # Serialisation is *generic over dataclass fields* — no per-class
 # special code. Handled value types: None, bool, int, float, str,
-# numpy.ndarray, list (JSON-encoded), dict (recursive subgroup). Other
+# numpy.ndarray, list (JSON-encoded), dict (recursive subgroup),
+# dimensional quantities (magnitude + unit string). Other
 # types (notably sympy expressions in DDtSymbolicState.psi_star) are
 # marked with `<field>_skipped` and not round-tripped — documented as
 # a v1.x limitation; consumers either use a non-Symbolic DDt flavor
@@ -788,6 +885,40 @@ def _is_h5_attr_scalar(value: Any) -> bool:
     ) or isinstance(value, (bool, str))
 
 
+_MAGNITUDE_SUFFIX = "__magnitude"
+_UNITS_SUFFIX = "__units"
+
+
+def _is_quantity(value: Any) -> bool:
+    """A dimensional value, duck-typed.
+
+    ``uw.quantity`` returns a ``UWQuantity``, which is NOT a
+    ``pint.Quantity`` subclass, so an isinstance test against either would
+    miss one of them. Both carry ``magnitude`` and ``units``.
+    """
+    return hasattr(value, "magnitude") and hasattr(value, "units")
+
+
+def _write_quantity(h5group, name: str, value: Any) -> None:
+    """Store a dimensional value as magnitude + unit string.
+
+    The magnitude goes through the ordinary dispatch (attr for a scalar,
+    dataset for an array), so an array-valued quantity round-trips too.
+    """
+    h5group.attrs[name + _UNITS_SUFFIX] = str(value.units)
+    _serialise_field(h5group, name + _MAGNITUDE_SUFFIX, np.asarray(value.magnitude).item()
+                     if np.ndim(value.magnitude) == 0 else np.asarray(value.magnitude))
+
+
+def _read_quantity(h5group, name: str) -> Any:
+    """Inverse of :func:`_write_quantity`."""
+    units = h5group.attrs[name + _UNITS_SUFFIX]
+    if isinstance(units, bytes):
+        units = units.decode()
+    magnitude = _deserialise_field(h5group, name + _MAGNITUDE_SUFFIX, None)
+    return uw.quantity(magnitude, str(units))
+
+
 def _serialise_field(h5group, name: str, value: Any) -> None:
     """Write a Python value into an HDF5 group as attr/dataset/subgroup.
 
@@ -797,6 +928,7 @@ def _serialise_field(h5group, name: str, value: Any) -> None:
       - attr `<name>__json` for JSON-encodable lists / nested simple structures
       - dataset `<name>` for numpy arrays
       - subgroup `<name>` for dict values, recursing
+      - attrs `<name>__magnitude` + `<name>__units` for dimensional values
       - attr `<name>__skipped` = '<type>' for anything else
     """
     if value is None:
@@ -807,6 +939,9 @@ def _serialise_field(h5group, name: str, value: Any) -> None:
         return
     if isinstance(value, str):
         h5group.attrs[name] = value
+        return
+    if _is_quantity(value):
+        _write_quantity(h5group, name, value)
         return
     if isinstance(value, np.ndarray):
         if name in h5group:
@@ -829,9 +964,21 @@ def _serialise_field(h5group, name: str, value: Any) -> None:
                 f"unserialisable list (len={len(value)}, "
                 f"first-type={type(value[0]).__name__ if value else 'empty'})"
             )
+            warnings.warn(
+                f"Snapshot skipped state field {h5group.name}/{name}: "
+                f"{h5group.attrs[name + '__skipped']}. "
+                "Disk restart may not reproduce continuation.",
+                RuntimeWarning, stacklevel=2,
+            )
             return
     h5group.attrs[name + "__skipped"] = (
         f"unserialisable type {type(value).__name__}"
+    )
+    warnings.warn(
+        f"Snapshot skipped state field {h5group.name}/{name}: "
+        f"{h5group.attrs[name + '__skipped']}. "
+        "Disk restart may not reproduce continuation.",
+        RuntimeWarning, stacklevel=2,
     )
 
 
@@ -860,6 +1007,21 @@ def _group_to_dict(h5group) -> dict:
             out[k] = _group_to_dict(item)
         else:
             out[k] = np.asarray(item[...])
+
+    # Fold `<name>__magnitude` + `<name>__units` back into one dimensional
+    # value. Done as a post-pass because the two halves may arrive from
+    # different loops above (a scalar magnitude is an attr, an array
+    # magnitude a dataset).
+    for units_key in [k for k in out if k.endswith(_UNITS_SUFFIX)]:
+        base = units_key[: -len(_UNITS_SUFFIX)]
+        magnitude_key = base + _MAGNITUDE_SUFFIX
+        if magnitude_key not in out:
+            continue
+        units = out.pop(units_key)
+        magnitude = out.pop(magnitude_key)
+        if isinstance(units, bytes):
+            units = units.decode()
+        out[base] = uw.quantity(magnitude, str(units))
     return out
 
 
@@ -885,6 +1047,9 @@ def _deserialise_field(h5group, name: str, fallback: Any) -> Any:
 
     if (name + "__json") in h5group.attrs:
         return json.loads(h5group.attrs[name + "__json"])
+
+    if (name + _UNITS_SUFFIX) in h5group.attrs:
+        return _read_quantity(h5group, name)
 
     if (name + "__skipped") in h5group.attrs:
         # Skipped at write time — keep the current value rather than

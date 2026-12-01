@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import enum
 import os
+import sys
 import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
@@ -53,20 +54,14 @@ __all__ = [
 ]
 
 
-# Monotone-limiting mode for the REMAP transfer, read ONCE at import time
-# from the ``REMESH_MONOTONE`` environment variable. On a freshly-adapted
-# mesh the NEW boundary DOFs sit a sagitta OUTSIDE the OLD boundary cell
-# (arc vs chord), so the old P2/P3 field, FE-evaluated there, overshoots
-# wildly — in parallel the migrate lands those points in a containing cell
-# on another rank and the overshoot is delivered as a "valid" (un-flagged)
-# value. That is the parallel free-slip v.n "leak": a corrupt boundary T/V
-# remap, NOT a BC bug. The default ``"clamp"`` bounds each resampled value
-# to its k-NN source-nodal range; it is bit-identical to plain FE in smooth
-# regions and parallel-safe (rank-local) — the same limiter as the
-# SemiLagrangian trace-back fix. Set REMESH_MONOTONE to "off" (or "0",
-# "none", "false", "") to disable, or to any other mode accepted by
-# ``uw.function.global_evaluate(..., monotone=...)`` (e.g. "pick").
-REMESH_MONOTONE = os.environ.get("REMESH_MONOTONE", "clamp")
+# Optional limiter on the REMAP transfer, read once at import time from the
+# ``REMESH_MONOTONE`` environment variable, for diagnostics. Off by default. A target
+# outside the old mesh, such as a wall node that slid along a convex boundary, takes
+# the location fallback in ``global_evaluate`` instead of the FE basis. "clamp" bounds
+# each value to the range of the source DOFs in the closure of the cell it was
+# interpolated in, on the rank that holds the cell (#682). Any mode
+# ``global_evaluate(..., monotone=...)`` accepts.
+REMESH_MONOTONE = os.environ.get("REMESH_MONOTONE", "off")
 if REMESH_MONOTONE.lower() in ("", "0", "off", "none", "false"):
     REMESH_MONOTONE = False
 
@@ -116,7 +111,8 @@ class RemeshContext:
     """State passed to operator ``on_remesh`` hooks.
 
     Carries the geometric data an operator (typically a ``DuDt``) needs
-    to update its own history coherently — old/new coordinates, total
+    to update its own history coherently — old/new coordinates (model
+    coordinates, the DM's frame, also in a units model), total
     displacement across the mover sweep, ``dt``, and a scratch slot
     where an ALE-style operator stashes ``v_mesh`` for the next solve
     to consume. The framework has already handled the generic
@@ -314,11 +310,13 @@ def remesh_with_field_transfer(
     7. Marks REINIT vars stale (Phase 1: not strictly required because
        the only REINIT-stamped vars today are recomputed on first
        access; placeholder for future eager invalidation).
+    8. Marks the mesh vector stale, so kernels and integrals read the
+       values just written.
 
     Returns ``True`` if the mesh actually moved (``do_move`` reported
     geometry change); ``False`` if it short-circuited (caller can skip
     transfer too). Detection: compares ``mesh.X.coords`` before and
-    after ``do_move``.
+    after ``do_move``, and any rank that moved counts for all.
 
     Parallel: ``global_evaluate`` resolves off-rank target points
     correctly, so the transfer is partition-agnostic — the rank that
@@ -341,18 +339,32 @@ def remesh_with_field_transfer(
         # only the outer call's return value carries that information.
         do_move()
         return True
+    # A failure list left by an earlier call that never reached its raise must
+    # not raise on this one (H4's review of #960). Only the outer call clears it:
+    # a nested call returns above and leaves the outer call's list alone.
+    mesh._remesh_failed_transfer = None
     mesh._in_remesh_transfer = True
     # Per-adapt scratch dict surfaced to the closure so an adapt op
     # can publish flags (e.g. ``ale_opt_out``) before the operator
     # hooks fire. Drained into ctx.scratch after do_move returns.
     mesh._remesh_pending_scratch = {}
     try:
-        return _remesh_with_field_transfer_impl(
+        moved = _remesh_with_field_transfer_impl(
             mesh, do_move, dt=dt,
             extra_zero=extra_zero, verbose=verbose)
     finally:
         mesh._in_remesh_transfer = False
         mesh._remesh_pending_scratch = None
+    # Every mover commits here, mesh.deform among them, and a FAC patch built on
+    # the old geometry is stale (#1017). Not in _deform_mesh, which also runs for
+    # the trial moves inside ephemeral_coords.
+    if moved:
+        mesh._move_version = getattr(mesh, "_move_version", 0) + 1
+    failed = getattr(mesh, "_remesh_failed_transfer", None)
+    mesh._remesh_failed_transfer = None
+    if failed:
+        raise _remap_failure(failed)
+    return moved
 
 
 def _remesh_with_field_transfer_impl(
@@ -365,7 +377,9 @@ def _remesh_with_field_transfer_impl(
     reinit_vars = buckets["reinit"]
     managed_vars = buckets["managed"]
 
-    old_X = np.asarray(mesh.X.coords).copy()
+    # In the frame _deform_mesh writes: mesh.X.coords is physical in a units model,
+    # and the DM holds model coordinates.
+    old_X = np.asarray(mesh._coords).reshape(-1, mesh.cdim).copy()
     old_data = _snapshot_var_data(remap_vars)
     # Snapshot managed vars too — needed when a hook opts out of ALE
     # for this adapt and falls back to REMAP (see RemeshContext docs).
@@ -375,15 +389,24 @@ def _remesh_with_field_transfer_impl(
     # is untouched by _deform_mesh, so REMAP snapshots stay valid.
     do_move()
 
-    new_X = np.asarray(mesh.X.coords).copy()
-    if np.array_equal(new_X, old_X):
+    new_X = np.asarray(mesh._coords).reshape(-1, mesh.cdim).copy()
+    # Decided over all ranks: a rank whose own nodes stayed put (pinned, empty,
+    # or outside a local deformation) must still enter the collective transfer
+    # below with the ranks whose nodes moved.
+    moved = uw.mpi.comm.allreduce(not np.array_equal(new_X, old_X), op=uw.MPI.LOR)
+    if not moved:
         # Mover short-circuited (skip threshold, no metric change, ...).
         # No transfer to do, no hooks to fire — caller treats this as a
         # no-op adapt.
         return False
 
     # The one-shot REMAP dance for the generic per-variable pass.
-    remap_var_set(mesh, remap_vars, old_X, new_X, old_data, verbose=verbose)
+    failed = remap_var_set(mesh, remap_vars, old_X, new_X, old_data, verbose=verbose,
+                           raise_on_failure=False)
+    # Hooks that remap their own variables add theirs here (the dispatcher below
+    # does not let a hook's exception through), and the caller raises once the
+    # move is complete (#960).
+    mesh._remesh_failed_transfer = list(failed)
 
     # Operator hooks (Phase 2 ALE etc.). Currently fired even when
     # remap_vars is empty so a CARRY-only DDt still gets its v_mesh.
@@ -426,6 +449,16 @@ def _remesh_with_field_transfer_impl(
         for var in extra_zero:
             _write_var_data(var, 0.0)
 
+    # _write_var_data writes through a plain view of var.data, which does not
+    # mark the mesh vector stale, and the remap's own evaluations have just
+    # refreshed that vector from the values before the write. Kernels and
+    # integrals read the mesh vector, so without this they see the old field
+    # on the moved nodes. Every rank reaches this line (the move test above is
+    # collective), which update_lvec needs because it is collective.
+    mesh._stale_lvec = True
+
+    # A failed transfer is reported by the caller, once the move is otherwise
+    # complete, its version counted included (#960).
     return True
 
 
@@ -456,7 +489,7 @@ def _iter_active_hooks(mesh):
         yield cb
 
 
-def remap_var_set(mesh, vars_, old_X, new_X, old_data, *, verbose=False):
+def remap_var_set(mesh, vars_, old_X, new_X, old_data, *, verbose=False, raise_on_failure=True):
     """One-shot REMAP dance for a set of variables.
 
     Used by the generic per-variable pass in
@@ -476,17 +509,39 @@ def remap_var_set(mesh, vars_, old_X, new_X, old_data, *, verbose=False):
 
     The set may be empty (no-op). Operations are MPI-collective; every
     rank must call with the same set.
+
+    A variable whose transfer fails on any rank keeps its pre-move values on
+    every rank, and the others are still transferred. Then, with
+    ``raise_on_failure`` (the default), a ``RuntimeError`` naming the failed
+    variables is raised on every rank alike. Without it, their names are
+    returned, so a caller can finish its own steps first and raise then.
     """
     if not vars_:
-        return
+        return []
+    from underworld3.discretisation.discretisation_mesh_variables import _evaluated_in_storage_layout
+
     # Capture target DOF coords on the NEW mesh first (we are sitting
     # on new_X right now). var.coords reads from the live mesh state.
     new_dof_coords = {}
     for var in vars_:
         try:
-            new_dof_coords[var] = np.asarray(var.coords).copy()
+            new_dof_coords[var] = np.asarray(var.coords_nd).copy()
         except Exception:
             new_dof_coords[var] = None
+
+    # A variable whose new DOF coordinates could not be read on SOME rank is
+    # skipped on EVERY rank. Skipped on one rank only, that rank would leave
+    # out the collective evaluation the others enter, and the next variable's
+    # evaluation would pair with this one's (#960). Decided once, before any
+    # collective of the evaluation starts; the callers pass a list, so the
+    # order of ``vars_`` is the same on every rank.
+    missing = np.array([new_dof_coords[var] is None for var in vars_], dtype=np.int32)
+    uw.mpi.comm.Allreduce(uw.MPI.IN_PLACE, missing, op=uw.MPI.MAX)
+    skipped = {var for var, gone in zip(vars_, missing) if gone}
+    if skipped and verbose:
+        uw.pprint(
+            f"  remap_var_set: skipping on every rank (coordinates unavailable "
+            f"on some rank): {[getattr(v, 'name', v) for v in vars_ if v in skipped]}")
 
     # Deform back to the old coords, restore data so global_evaluate
     # sees the old field, evaluate at each var's new DOF coords,
@@ -496,33 +551,83 @@ def remap_var_set(mesh, vars_, old_X, new_X, old_data, *, verbose=False):
         _write_var_data(var, data)
 
     resampled = {}
+    failed = []
     for var in vars_:
-        target = new_dof_coords.get(var, None)
-        if target is None or target.size == 0:
+        if var in skipped:
             continue
+        # A rank with no DOFs of this variable still enters the collective below.
+        target = new_dof_coords[var]
+        # global_evaluate resolves off-rank targets via swarm migration.
+        # REMESH_MONOTONE (module constant, see its comment) is off by default.
+        error = None
         try:
-            # global_evaluate resolves off-rank targets via swarm migration.
-            # REMESH_MONOTONE (module constant, see its comment) bounds the
-            # boundary-overshoot failure mode of the plain FE evaluation.
-            try:
-                val = uw.function.global_evaluate(
-                    var.sym, target, monotone=REMESH_MONOTONE)
-            except (ValueError, NotImplementedError):
-                # monotone needs a single-MeshVariable expr; composite /
-                # unsupported vars fall back to plain FE (still transferred).
-                val = uw.function.global_evaluate(var.sym, target)
+            # Whether the limiter applies is decided from the expression alone,
+            # which is the same on every rank; an error inside the evaluation is
+            # a failure, agreed below, never a reason to evaluate again on one
+            # rank alone.
+            # The new nodes can lie more than a cell outside the old geometry:
+            # a library resampling, not a user query, so no far-point refusal.
+            from underworld3.function.functions_unit_system import _internal_resampling
+            with _internal_resampling():
+                if _limiter_applies(var.sym):
+                    val = uw.function.global_evaluate(var.sym, target, monotone=REMESH_MONOTONE)
+                else:
+                    val = uw.function.global_evaluate(var.sym, target)
+            # Laid out by _data_layout, which a flat reshape is not for a MATRIX
+            # or a symmetric tensor. var.data holds non-dimensional values, and
+            # the helper reduces a dimensional evaluation to them.
+            val = _evaluated_in_storage_layout(var, val)
         except Exception as exc:
-            if verbose:
-                uw.pprint(
-                    f"  remap_var_set: skipping "
-                    f"{getattr(var, 'name', var)!r} ({exc})")
-            continue
-        resampled[var] = np.asarray(val).reshape(
-            np.asarray(var.data).shape)
+            error = exc
+            print(f"[rank {uw.mpi.rank}] remap_var_set: {getattr(var, 'name', var)!r} "
+                  f"failed on this rank: {exc!r}", file=sys.stderr, flush=True)
+        # The ranks agree on the outcome before the next variable (#960). It used
+        # to be skipped on the rank that raised only, so the next variable's
+        # collectives were matched against this one's and the ranks hung. A
+        # failure after the evaluation's collectives (a rank-local limiter, as in
+        # #994) now fails the variable on every rank. A raise BEFORE them, on one
+        # rank, still leaves the other ranks waiting inside global_evaluate;
+        # agreeing on that is global_evaluate's to do.
+        bad = np.array([error is not None], dtype=np.int32)
+        uw.mpi.comm.Allreduce(uw.MPI.IN_PLACE, bad, op=uw.MPI.MAX)
+        if bad[0]:
+            failed.append(getattr(var, "name", var))
+        else:
+            resampled[var] = val
 
     mesh._deform_mesh(new_X)
     for var, val in resampled.items():
         _write_var_data(var, val)
+
+    # The move and the other variables are complete on every rank; the failed
+    # variables kept their old values. Raised on every rank alike.
+    if failed and raise_on_failure:
+        raise _remap_failure(failed)
+    return failed
+
+
+def _limiter_applies(expr):
+    """Whether ``REMESH_MONOTONE`` can bound ``expr``: the limiter needs an
+    expression that is one MeshVariable (or a component of one), and its "pick"
+    mode is serial only. Decided from the expression and the rank count alone,
+    so every rank answers alike (#960)."""
+    if not REMESH_MONOTONE:
+        return False
+    if REMESH_MONOTONE == "pick" and uw.mpi.size > 1:
+        return False
+    from underworld3.function.expressions import extract_meshes
+
+    meshes = extract_meshes(expr)
+    if len(meshes) != 1:
+        return False
+    return uw.discretisation.meshVariable_lookup_by_symbol(next(iter(meshes)), expr) is not None
+
+
+def _remap_failure(failed):
+    return RuntimeError(
+        f"remap_var_set: the field transfer failed for {failed} on at least one "
+        f"rank (see that rank's message above); those variables keep their "
+        f"values from before the move, on every rank (#960).")
 
 
 

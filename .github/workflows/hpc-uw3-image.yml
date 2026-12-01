@@ -9,21 +9,10 @@ name: "GHCR: HPC Underworld3 images"
 # images match each HPC system's OS and MPI ABI.
 
 on:
+  # Images are built for releases only (v* tags), or by hand. Building on
+  # every push to main/development cost dozens of builds a day (Louis, 2026-11-25).
   push:
-    branches:
-      - main
-      - development
     tags: ['v*']
-    paths:
-      - 'docs/developer/hpc_containers/underworld3.hpc'
-      - '.github/workflows/hpc-uw3-image.yml'
-      - 'pixi.toml'
-      - 'pyproject.toml'
-      - 'setup.py'
-      - 'src/**'
-  # Releases are the guaranteed path for a tagged image: the `tags:` filter above
-  # is combined with `paths:`, so a tag whose diff touches nothing in that list
-  # would not build on its own.
   release:
     types: [published]
   workflow_dispatch:

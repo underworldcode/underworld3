@@ -29,6 +29,7 @@ from typing import Optional, Tuple
 from enum import Enum
 
 import tempfile
+import weakref
 import numpy as np
 from petsc4py import PETSc
 
@@ -46,6 +47,27 @@ expression = lambda *x, **X: underworld3.function.expressions.UWexpression(
 # =============================================================================
 
 from sympy.vector.scalar import BaseScalar
+
+
+# Coordinates are real and finite. sympy.vector does not say so (BaseScalar.is_real is
+# None), so every unwrapped kernel, which holds the plain BaseScalars of mesh.N, was
+# complex as far as SymPy's simplification knew (#823). Stated on the class, so it
+# covers mesh.N, mesh.Gamma and every UWCoordinate, and, because it is the class,
+# every sympy.vector coordinate system created after underworld3 is imported (a
+# BaseScalar whose realness was asked before the import keeps its cached None).
+def _coordinate_is_real_and_finite(self):
+    return True
+
+
+BaseScalar._eval_is_real = _coordinate_is_real_and_finite
+BaseScalar._eval_is_extended_real = _coordinate_is_real_and_finite
+BaseScalar._eval_is_finite = _coordinate_is_real_and_finite
+# SymPy collects a class's _eval_is_* handlers into _prop_handler when the class is
+# CREATED, so a handler added afterwards is never consulted: register it there too.
+# _prop_handler is SymPy-private; test_0022 fails if a SymPy release changes it.
+BaseScalar._prop_handler["real"] = _coordinate_is_real_and_finite
+BaseScalar._prop_handler["extended_real"] = _coordinate_is_real_and_finite
+BaseScalar._prop_handler["finite"] = _coordinate_is_real_and_finite
 
 
 class UWCoordinate(BaseScalar):
@@ -91,8 +113,11 @@ class UWCoordinate(BaseScalar):
         return obj
 
     def __init__(self, index, system, pretty_str=None, latex_str=None, mesh=None, axis_index=None):
-        # Store UW3-specific attributes
-        self._mesh = mesh
+        # Store UW3-specific attributes. The mesh owns its coordinates, so the
+        # coordinate holds it weakly: a coordinate symbol outlives its mesh in
+        # sympy's function caches, and a strong link there pinned the mesh,
+        # its DM hierarchy and its solvers for the rest of the process.
+        self._mesh_ref = weakref.ref(mesh) if mesh is not None else None
         self._axis_index = axis_index if axis_index is not None else index
         self._coord_name = pretty_str or f"x_{index}"
 
@@ -185,14 +210,14 @@ class UWCoordinate(BaseScalar):
         numpy.ndarray
             Coordinate values for this axis at all mesh nodes
         """
-        if self._mesh is None:
+        if self.mesh is None:
             raise ValueError("UWCoordinate not attached to a mesh")
-        return self._mesh.X.coords[:, self._axis_index]
+        return self.mesh.X.coords[:, self._axis_index]
 
     @property
     def mesh(self):
-        """Parent mesh."""
-        return self._mesh
+        """Parent mesh (``None`` once the mesh has been freed)."""
+        return self._mesh_ref() if self._mesh_ref is not None else None
 
     @property
     def axis(self):
@@ -499,6 +524,11 @@ class GeographicCoordinateAccessor:
     approximately 10-11 arcminutes, which matters for regional models.
     """
 
+    @property
+    def mesh(self):
+        """The mesh, read through the coordinate system (held weakly there)."""
+        return self.cs.mesh
+
     def __init__(self, coordinate_system):
         """
         Initialize geographic coordinate accessor.
@@ -509,7 +539,6 @@ class GeographicCoordinateAccessor:
             The coordinate system object with GEOGRAPHIC type
         """
         self.cs = coordinate_system
-        self.mesh = coordinate_system.mesh
 
         # Cache for coordinate arrays
         self._lon_cache = None
@@ -954,6 +983,11 @@ class SphericalCoordinateAccessor:
     use a GEOGRAPHIC mesh with ``mesh.X.geo`` instead.
     """
 
+    @property
+    def mesh(self):
+        """The mesh, read through the coordinate system (held weakly there)."""
+        return self.cs.mesh
+
     def __init__(self, coordinate_system):
         """
         Initialize spherical/polar coordinate accessor.
@@ -964,7 +998,6 @@ class SphericalCoordinateAccessor:
             The coordinate system object with SPHERICAL or CYLINDRICAL2D type
         """
         self.cs = coordinate_system
-        self.mesh = coordinate_system.mesh
         # 2 for polar (cdim=2 mesh), 3 for spherical (cdim=3 mesh —
         # either a 3-D volume mesh or a 2-manifold in 3-space).
         # Always branch on cdim, not dim: spherical coords are a
@@ -1349,6 +1382,11 @@ class CoordinateSystem:
 
     """
 
+    @property
+    def mesh(self):
+        """The mesh this system belongs to (``None`` once it has been freed)."""
+        return self._mesh_ref()
+
     def __init__(
         self,
         mesh,
@@ -1362,7 +1400,9 @@ class CoordinateSystem:
                 "This object is not meant to be reconstructed by SymPy."
             )
 
-        self.mesh = mesh
+        # Held weakly: the mesh owns its coordinate system, and the system's
+        # symbols live on in sympy's caches after the mesh is dropped.
+        self._mesh_ref = weakref.ref(mesh)
         self.coordinate_type = system
 
         # are the mesh coordinates XYZ or have they been replaced by
@@ -1921,29 +1961,33 @@ class CoordinateSystem:
     @property
     def units(self):
         """
-        Physical units of the coordinate system.
+        Physical units of the coordinates returned by ``.coords``.
 
-        Returns the units for coordinates accessed via ``.coords``. This is
-        derived from the mesh's reference quantities and indicates the physical
-        scale of the coordinate data.
+        ``.coords`` holds SI metres, from the length scale, whatever unit the
+        reference length was given in, so this is ``meter`` in a model with
+        reference quantities and None otherwise. It used to return
+        ``mesh.units`` (kilometres for a reference length in km), which
+        mislabelled the coordinates by a factor of 1000 (#979).
 
         Returns
         -------
-        str or None
-            Unit string (e.g., 'kilometer', 'meter'), or None if no reference
-            quantities are set.
+        pint.Unit or None
 
         Examples
         --------
-        >>> print(mesh.X.units)  # 'kilometer'
-        >>> coords = mesh.X.coords  # Coordinates in kilometers
+        >>> print(mesh.X.units)  # 'meter'
+        >>> coords = mesh.X.coords  # Coordinates in metres
 
         See Also
         --------
         coords : Coordinate data array.
-        mesh.units : Same as mesh.X.units.
+        mesh.units : The unit output is written in (XDMF, plots), e.g. km.
         """
-        return self.mesh.units
+        if self.mesh.units is None:
+            return None
+        import underworld3 as uw
+
+        return uw.units("meter").units
 
     @property
     def with_units(self):
@@ -2123,7 +2167,7 @@ class CoordinateSystem:
         >>> x_values = mesh.X.coords[:, 0]
 
         >>> # Coordinate units (if set)
-        >>> units = mesh.X.units  # e.g., 'kilometer'
+        >>> units = mesh.X.units  # 'meter' in a units model
 
         See Also
         --------

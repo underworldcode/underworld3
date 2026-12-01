@@ -46,6 +46,13 @@ def dm_force_coordinate_field(dm):
     coordinate DM.  Must be called after createCoordinateSpace and after
     boundary labels have been added to mesh.dm.
 
+    Two effects, both on ``dm``'s coordinate DM and the field over it: the
+    coordinate ``DMField`` is created now, on every rank that calls this (a
+    lazily created one appeared only on ranks holding cells, and each creation
+    takes a tag from the communicator, #1271, #975); and every label of the
+    coordinate DM but ``depth`` and ``celltype`` is removed. ``dm``'s own
+    labels are untouched.
+
     Issue #96: DMClone (inside createCoordinateSpace) copies ALL labels from
     mesh.dm to the coordinate DM.  When DMPlexComputeBdIntegral later lazily
     recreates the coordinate field, DMCompleteBCLabels_Internal fails with
@@ -94,16 +101,12 @@ class Integral:
         super().__init__()
 
     @timing.routine_timer_decorator
-    def evaluate(self, verbose=False):
-        """
-        Evaluate the integral and return the result with units (if applicable).
+    def _integrate(self, verbose=False):
+        """The integral, as PETSc computed it: in the model's own frame, with no units.
 
-        Returns
-        -------
-        float or UWQuantity
-            The integral value. If the integrand has units AND the mesh coordinates
-            have units, returns a UWQuantity with proper dimensional analysis
-            (integrand_units * volume_units). Otherwise returns a plain float.
+        :meth:`evaluate` labels and re-scales this number. A caller working in
+        the solver's frame (the adjoint, whose state and duals live there)
+        needs the number itself.
         """
         if len(self.mesh.vars)==0:
             raise RuntimeError("The mesh requires at least a single variable for integration to function correctly.\n"
@@ -158,6 +161,20 @@ class Integral:
         # We're making an assumption here that PetscScalar is same as double.
         # Need to check where this may not be the case.
         cdef double vald = <double> val_array[0]
+        return vald
+
+    def evaluate(self, verbose=False):
+        """
+        Evaluate the integral and return the result with units (if applicable).
+
+        Returns
+        -------
+        float or UWQuantity
+            The integral value. If the integrand has units AND the mesh coordinates
+            have units, returns a UWQuantity with proper dimensional analysis
+            (integrand_units * volume_units). Otherwise returns a plain float.
+        """
+        vald = self._integrate(verbose)
 
         # Unit propagation: compute result units from integrand and mesh volume
         # Result units = integrand_units * (coordinate_units)^dim
@@ -427,17 +444,12 @@ class BdIntegral:
         super().__init__()
 
     @timing.routine_timer_decorator
-    def evaluate(self, verbose=False):
-        """
-        Evaluate the boundary integral and return the result.
+    def _integrate(self, verbose=False):
+        """The boundary integral, as PETSc computed it: in the model's own frame, with no units.
 
-        Returns
-        -------
-        float or UWQuantity
-            The boundary integral value. If the integrand has units AND the
-            mesh coordinates have units, returns a UWQuantity with proper
-            dimensional analysis (integrand_units * coord_units^(dim-1)).
-            Otherwise returns a plain float.
+        :meth:`evaluate` labels and re-scales this number. A caller working in
+        the solver's frame (the adjoint, whose state and duals live there)
+        needs the number itself.
         """
         if len(self.mesh.vars) == 0:
             raise RuntimeError(
@@ -512,6 +524,21 @@ class BdIntegral:
         mesh.dm.restoreGlobalVec(a_global)
 
         cdef double vald = <double> result
+        return vald
+
+    def evaluate(self, verbose=False):
+        """
+        Evaluate the boundary integral and return the result.
+
+        Returns
+        -------
+        float or UWQuantity
+            The boundary integral value. If the integrand has units AND the
+            mesh coordinates have units, returns a UWQuantity with proper
+            dimensional analysis (integrand_units * coord_units^(dim-1)).
+            Otherwise returns a plain float.
+        """
+        vald = self._integrate(verbose)
 
         # Unit propagation: result_units = integrand_units * coord_units^(dim-1)
         # Boundary integral is over a codimension-1 manifold.

@@ -39,6 +39,7 @@ from underworld3.utilities._api_tools import uw_object
 from underworld3.utilities.mathematical_mixin import MathematicalMixin
 
 import underworld3.timing as timing
+from underworld3.discretisation.discretisation_mesh_variables import _mark_made_by, _owned_name
 
 comm = uw.mpi.comm
 
@@ -74,6 +75,35 @@ class _ReadOnlyCoordinateSnapshot(np.ndarray):
 
     def __setitem__(self, key, value):
         raise ValueError(self._GUIDANCE)
+
+
+def _candidate_ranks(boxes, centroids, coords, n):
+    """The first ``n`` ranks a point is offered to, ``(m, n)``, -1 past the end
+    of its list. Rank-local: the same for a point on whichever rank holds it.
+
+    A point's list is the ranks whose inflated domain box
+    (``Mesh._get_domain_boxes``) contains it, nearest domain centroid first:
+    the only ranks whose domain can contain it. A point in no box (outside the
+    mesh by more than a cell) is offered to its nearest centroid only, where it
+    is left, as before. A rank with no cells has an empty box and no finite
+    centroid, so it is never offered a point."""
+    lo, hi = boxes
+    coords = np.asarray(coords, dtype=float).reshape(-1, lo.shape[1])
+    out = np.full((len(coords), n), -1, dtype=np.int64)
+    for s in range(0, len(coords), 4096):
+        X = coords[s:s + 4096]
+        inside = np.all((X[:, None, :] >= lo[None]) & (X[:, None, :] <= hi[None]), axis=2)
+        d = np.linalg.norm(X[:, None, :] - centroids[None], axis=2)
+        nearest = np.argmin(d, axis=1)
+        d = np.where(inside, d, np.inf)
+        order = np.argsort(d, axis=1, kind="stable")[:, :n]
+        ok = np.isfinite(np.take_along_axis(d, order, axis=1))
+        block = np.where(ok, order, -1)
+        none = ~inside.any(axis=1)
+        block[none] = -1
+        block[none, 0] = nearest[none]
+        out[s:s + 4096] = block
+    return out
 
 
 def _coordinate_row_keys(coords):
@@ -1226,7 +1256,8 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         if array_data.size == 0:
             return array_data.reshape(array_data.shape[0], self.num_components)
 
-        if array_data.ndim < 3 or array_data.shape[1] * array_data.shape[2] == self.num_components:
+        # A single row or column has one order. Anything else follows the layout.
+        if array_data.ndim < 3 or 1 in array_data.shape[1:]:
             return array_data.reshape(array_data.shape[0], -1)
 
         packed = np.empty(
@@ -1313,6 +1344,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._meshVar = None
 
         if self._proxy:
+            proxy_name = _owned_name(
+                self.swarm.mesh, "proxy_" + self.clean_name,
+                lambda k: f"proxy_{k}_{self.clean_name}", self)
+
             # REINIT policy: a swarm proxy is re-projected from the
             # *particles* on next access, so a mesh adapt should NOT
             # interpolate the old proxy values onto the new node
@@ -1325,7 +1360,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 # Particles -> integration points directly: the assembler reads
                 # the stored values at the rule with no basis interpolation.
                 self._meshVar = uw.discretisation.IntegrationPointVariable(
-                    "proxy_" + self.clean_name,
+                    proxy_name,
                     self.swarm.mesh,
                     self.shape,
                     self._vtype,
@@ -1337,7 +1372,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 # Particles -> a polynomial per cell (least squares); read by
                 # the assembler through the ordinary discontinuous basis.
                 self._meshVar = uw.discretisation.MeshVariable(
-                    "proxy_" + self.clean_name,
+                    proxy_name,
                     self.swarm.mesh,
                     self.shape,
                     self._vtype,
@@ -1350,7 +1385,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 self._cell_projector = None
             else:
                 self._meshVar = uw.discretisation.MeshVariable(
-                    "proxy_" + self.clean_name,
+                    proxy_name,
                     self.swarm.mesh,
                     self.shape,
                     self._vtype,
@@ -1365,11 +1400,24 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                     # (issue #439). Stored data stays non-dimensional either way.
                     units=self._units,
                 )
+            _mark_made_by(self._meshVar, self)
             # The remesh helper calls this on REINIT vars after an
-            # adapt. Bound here so the closure captures ``self`` (the
-            # SwarmVariable) rather than the proxy MeshVariable.
-            self._meshVar._remesh_reinit_callback = (
-                lambda _self=self: setattr(_self, "_proxy_stale", True))
+            # adapt. It holds the SwarmVariable weakly: the proxy's mesh
+            # owns the proxy, and a strong capture made that mesh keep the
+            # variable, its swarm's next mesh, and that mesh's solvers.
+            variable_ref = weakref.ref(self)
+
+            def _mark_proxy_stale():
+                variable = variable_ref()
+                if variable is not None:
+                    variable._proxy_stale = True
+
+            # On the base variable, which is what mesh.vars holds and the remesh
+            # pass reads (#866); on the wrapper too, for anything holding that.
+            self._meshVar._remesh_reinit_callback = _mark_proxy_stale
+            base = getattr(self._meshVar, "_base_var", None)
+            if base is not None:
+                base._remesh_reinit_callback = _mark_proxy_stale
 
     def _update(self):
         """
@@ -1477,7 +1525,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             if (
                 projector is None
                 or projector.var is not meshVar
-                or projector.mesh_version != self.swarm.mesh._mesh_version
+                or projector.geometry_version != self.swarm.mesh._geometry_version
             ):
                 projector = CellPolynomialProjector(meshVar)
                 self._cell_projector = projector
@@ -1842,28 +1890,22 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         else:
             return result
 
-    def _object_viewer(self):
-        """This will substitute specific information about this object"""
-        from IPython.display import Latex, Markdown, display
-        from textwrap import dedent
-
-        # feedback on this instance
-        #
-        display(
-            Markdown(
-                f"""**SwarmVariable:**
-  > symbol:  ${self.symbol}$\n
-  > shape:   ${self.shape}$\n
-  > proxy:   ${self._proxy}$\n
-  > proxy_location:  `{self._proxy_location}`\n
-  > proxy_degree:  ${self._proxy_degree}$\n
-  > proxy_continuous:  `{self._proxy_continuous}`\n
-  > type:    `{self.vtype.name}`"""
-            ),
-        )
-
-        display(self.data),
-        return
+    def describe(self, depth=4):
+        """What this swarm variable is, as data: its symbol, shape, type and
+        how it is proxied onto the mesh."""
+        from underworld3.utilities.describe import record
+        facts = {
+            "symbol": str(getattr(self, "symbol", "")),
+            "shape": str(getattr(self, "shape", "")),
+            "type": getattr(getattr(self, "vtype", None), "name", None),
+            "proxy": bool(getattr(self, "_proxy", False)),
+            "proxy location": str(getattr(self, "_proxy_location", "")),
+            "proxy degree": getattr(self, "_proxy_degree", None),
+            "proxy continuous": bool(getattr(self, "_proxy_continuous", True)),
+        }
+        return record("swarm_variable", getattr(self, "name", None),
+                      f"{facts['type'] or 'particle field'}, proxied at {facts['proxy location'] or 'nodes'}",
+                      facts=facts)
 
     def _resolve_stencil(self, nnn, order, n_particles):
         """Stencil size and reproduction order this rank can actually support.
@@ -2070,17 +2112,22 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
     @array.setter
     def array(self, array_value):
         """
-        Set variable data through canonical data property with format conversion.
-        """
-        if self._is_simple_variable():
-            # Simple case: reshape array format (N,a,b) to canonical format (N,components)
-            canonical_data = array_value.reshape(array_value.shape[0], -1)
-        else:
-            # Complex case: use pack operations for tensor layout conversion
-            canonical_data = self._pack_array_to_data_format(array_value)
+        Set variable data through the view's write path, as MeshVariable does.
 
-        # Assign to canonical data property (triggers PETSc sync)
-        self.data[:] = canonical_data
+        The view's ``__setitem__`` converts units and packs tensor layouts.
+        Writing the magnitude straight into ``.data`` stored a dimensional
+        number as non-dimensional (#993).
+        """
+        view = self.array
+        shape = tuple(np.shape(view))
+        given = tuple(np.shape(array_value))
+        if (hasattr(array_value, "reshape") and given != shape and given[:1] == shape[:1]
+                and tuple(d for d in given[1:] if d != 1) == tuple(d for d in shape[1:] if d != 1)):
+            # Shapes that differ only by axes of length one, (N, 2, 1) for a
+            # vector viewed as (N, 1, 2) say, hold the entries in the same order;
+            # the old setter accepted them, so this one does too.
+            array_value = array_value.reshape(shape)
+        view[...] = array_value
 
     @property
     def sym(self):
@@ -2611,7 +2658,12 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             )
         else:
             kdt = uw.kdtree.KDTree(landed_X)
-            self.array[:, 0, :] = kdt.rbf_interpolator_local(
+            # The file holds the storage layout (``save`` writes ``self.data``),
+            # one column per stored component, so it goes back into the storage
+            # layout: the raw inverse of the write. ``self.array[:, 0, :]`` is
+            # that layout only for scalars and vectors; a tensor's array is
+            # (N, dim, dim) and a symmetric one stores fewer columns (#984).
+            self.data[...] = kdt.rbf_interpolator_local(
                 self.swarm._particle_coordinates.data, landed_D, nnn=1
             )
 
@@ -2758,7 +2810,11 @@ class IndexSwarmVariable(SwarmVariable):
         self._meshLevelSetVars = [None] * self.indices
 
         for i in range(indices):
-            lname = name + R"^{[" + str(i) + R"]}"
+            # "_<k>_" keeps its trailing separator through cleaning, so the
+            # numbered names of different indices cannot coincide.
+            lname = _owned_name(
+                self.swarm.mesh, name + R"^{[" + str(i) + R"]}",
+                lambda k, i=i: f"{name}_{k}_" + R"^{[" + str(i) + R"]}", self)
             if proxy_location == "integration_points":
                 self._meshLevelSetVars[i] = uw.discretisation.IntegrationPointVariable(
                     lname, self.swarm.mesh,
@@ -2773,6 +2829,7 @@ class IndexSwarmVariable(SwarmVariable):
                     lname, self.swarm.mesh, num_components=1,
                     degree=proxy_degree, continuous=proxy_continuous,
                 )
+            _mark_made_by(self._meshLevelSetVars[i], self)
             self._MaskArray[0, i] = self._meshLevelSetVars[i].sym[0, 0]
 
         # Initialize lazy evaluation state
@@ -3059,7 +3116,7 @@ class IndexSwarmVariable(SwarmVariable):
         # "cells": one fit for every index at once (the level sets share a basis)
         projector = self._cell_projector
         if (projector is None or projector.var is not self._meshLevelSetVars[0]
-                or projector.mesh_version != self.swarm.mesh._mesh_version):
+                or projector.geometry_version != self.swarm.mesh._geometry_version):
             projector = CellPolynomialProjector(self._meshLevelSetVars[0])
             self._cell_projector = projector
         old = np.column_stack([np.asarray(v.data[:, 0]) for v in self._meshLevelSetVars])
@@ -3315,6 +3372,31 @@ class Swarm(Stateful, uw_object):
 
     instances = 0
 
+    def describe(self, depth=4):
+        """What this swarm is, as data: its particle count and its mesh, with
+        its variables as children."""
+        from underworld3.utilities.describe import record
+        facts = {"mesh": getattr(getattr(self, "mesh", None), "name", None)}
+        try:
+            facts["particles on this rank"] = int(self.local_size)
+        except Exception:
+            pass
+        children = []
+        if depth > 0:
+            try:
+                variables = list(self.vars.values())
+            except Exception:
+                variables = []
+            for var in variables:
+                if hasattr(var, "describe"):
+                    try:
+                        children.append(var.describe(depth=depth - 1))
+                    except Exception:
+                        continue
+        summary = "particle swarm" + (f", {facts['particles on this rank']} particles on this rank"
+                                      if "particles on this rank" in facts else "")
+        return record("swarm", getattr(self, "name", None), summary, facts=facts, children=children)
+
     @timing.routine_timer_decorator
     def __init__(self, mesh, recycle_rate=0, verbose=False, clip_to_mesh=True):
         # Particle recycling (streak swarms) was excised in 2026-07: the
@@ -3332,8 +3414,6 @@ class Swarm(Stateful, uw_object):
         self.verbose = verbose
         self._clip_to_mesh = clip_to_mesh
 
-        # Store reference to model instead of direct mesh reference
-        # This enables dynamic mesh handover while maintaining access to mesh services
         import underworld3 as uw
 
         model = uw.get_default_model()
@@ -3341,15 +3421,18 @@ class Swarm(Stateful, uw_object):
         # Register mesh with model if not already present
         model._register_mesh(mesh)
 
-        # Store reference to this swarm's specific mesh for proxy operations
-        self._mesh_id = id(mesh)
+        # The swarm holds its mesh. Found by id in the model's weak registry,
+        # a mesh nobody else held was freed under the swarm at the next
+        # collection, and an unrelated later mesh at a reused address could
+        # answer for it.
+        self._mesh = mesh
 
         self._model_ref = weakref.ref(model)
         self.dim = mesh.dim
         self.cdim = mesh.cdim
 
-        # Mesh version tracking for coordinate change detection
-        self._mesh_version = mesh._mesh_version
+        # The mesh geometry the particles were last binned on
+        self._mesh_geometry_version = mesh._geometry_version
 
         # Informational counter incremented at every particle-population
         # mutation site (populate, migrate, add_particles_*, advection
@@ -3431,7 +3514,7 @@ class Swarm(Stateful, uw_object):
         # stencil and shared by every proxied variable of this swarm. Entries
         # carry the kd-tree they were built from, so they self-invalidate.
         self._proxy_interpolation_cache = {}
-        self._proxy_cache_mesh_version = None
+        self._proxy_cache_geometry_version = None
         self._migration_disabled = False
 
         # Deterministic (SPMD-consistent) creation index — used to order
@@ -3597,14 +3680,26 @@ class Swarm(Stateful, uw_object):
         if global_count == 0:
             return
 
-        # A mesh coordinate change (deform / adaptation) strands particles
-        # in cells that moved; nothing re-bins them since the read-trigger
-        # on swarm.points was retired (#379 item 1 — a collective on READ
-        # was itself a parallel hazard). Solve entry is the collective
-        # point that notices the mesh version changed.
-        if getattr(self, "_mesh_version", None) != self.mesh._mesh_version:
+        # A mesh coordinate change (deform, adaptation, a mover, a snapshot
+        # restore) strands particles in cells that moved; nothing re-bins them
+        # since the read-trigger on swarm.points was retired (#379 item 1: a
+        # collective on READ was itself a parallel hazard). Solve entry is the
+        # collective point that notices the mesh geometry changed.
+        #
+        # Not while the coordinates are being changed: the field transfer of a
+        # move evaluates on the pre-move nodes, and ephemeral_coords evaluates
+        # on a trial geometry. Re-binning onto those would cost a migration for
+        # nothing and would delete particles that lie outside them. Both
+        # scopes are entered on every rank together. After an ephemeral
+        # excursion the geometry is the committed one again under a new
+        # version, which costs one migration at the next solve.
+        mesh = self.mesh
+        changing = (getattr(mesh, "_in_remesh_transfer", False)
+                    or getattr(mesh, "_coord_mutation_depth", 0) > 0)
+        if (not changing
+                and getattr(self, "_mesh_geometry_version", None) != mesh._geometry_version):
             self._needs_migration = True
-            self._mesh_version = self.mesh._mesh_version
+            self._mesh_geometry_version = mesh._geometry_version
 
         if not self._deferred_migration_suspended:
             needs_migration = bool(self._needs_migration)
@@ -3658,17 +3753,20 @@ class Swarm(Stateful, uw_object):
         # handled where it can be detected structurally rather than by a flag
         # someone has to remember to set:
         #
-        #   mesh geometry  -- a deform or adapt bumps _mesh_version. The whole
+        #   mesh geometry  -- any change of the node coordinates (a deform, an
+        #                     adaptation, a mover, a snapshot restore, and the
+        #                     transient ones of a field transfer or
+        #                     ephemeral_coords) bumps mesh._geometry_version. The whole
         #                     cache is dropped, because every entry was built
         #                     against the old node positions. Keying on the
         #                     version instead would keep the dead entries
         #                     forever, one set per mesh generation.
         #   particle motion -- migrate() replaces the kd-tree, so an entry that
         #                     does not carry the current tree is stale.
-        version = self.mesh._mesh_version
-        if self._proxy_cache_mesh_version != version:
+        version = self.mesh._geometry_version
+        if self._proxy_cache_geometry_version != version:
             self._proxy_interpolation_cache.clear()
-            self._proxy_cache_mesh_version = version
+            self._proxy_cache_geometry_version = version
 
         kdtree = self._get_kdtree()
         key = (meshVar.degree, meshVar.continuous, nnn, p, order)
@@ -3757,10 +3855,7 @@ class Swarm(Stateful, uw_object):
     @property
     def mesh(self):
         """The mesh this swarm operates on"""
-        model = self._model_ref()
-        if model is None:
-            raise RuntimeError("Model has been garbage collected")
-        return model.get_mesh(self._mesh_id)
+        return self._mesh
 
     @mesh.setter
     def mesh(self, new_mesh):
@@ -3784,7 +3879,7 @@ class Swarm(Stateful, uw_object):
         # Register new mesh with model
         model._register_mesh(new_mesh)
 
-        if id(new_mesh) == self._mesh_id:
+        if new_mesh is self._mesh:
             # Check if swarm is already compatible with target mesh
             if self.dim == new_mesh.dim and self.cdim == new_mesh.cdim:
                 # Dimensions match, check if proxy variables need updating
@@ -3824,7 +3919,7 @@ class Swarm(Stateful, uw_object):
         model._update_mesh_for_swarm(self, new_mesh)
 
         # Update swarm's mesh reference
-        self._mesh_id = id(new_mesh)
+        self._mesh = new_mesh
 
         # Update swarm's cached dimensions
         self.dim = new_mesh.dim
@@ -3834,8 +3929,7 @@ class Swarm(Stateful, uw_object):
         for var in self._vars.values():
             var._create_proxy_variable()  # Safe for all variables (proxied or not)
 
-        # Update mesh version tracking
-        self._mesh_version = new_mesh._mesh_version
+        self._mesh_geometry_version = new_mesh._geometry_version
 
     @property
     def local_size(self):
@@ -4366,21 +4460,29 @@ class Swarm(Stateful, uw_object):
         # Migrate particles between processes (if there are more than one of them)
 
         if uw.mpi.size > 1:
+            # Each unclaimed point is offered, round by round, to the ranks
+            # whose inflated domain box contains it, nearest centroid first
+            # (_candidate_ranks), and stays where it is when its list is
+            # exhausted. No "no progress" exit: a point inside the mesh near a
+            # seam is first offered to its own rank, which claims nothing, and
+            # an exit there stranded it (#1093). The per-point list bounds the
+            # cost instead: a point outside the mesh, near a wall or in a hole,
+            # takes as many rounds as boxes hold it (one or two), and one in no
+            # box takes one, to its nearest domain. No point is ever sent to a
+            # rank with no cells. The rounds stop when no point has a candidate
+            # left, or at the cap.
+            boxes = self.mesh._get_domain_boxes()          # collective, every rank
+            centroids = self.mesh._get_domain_centroids()  # collective, every rank
+            seeking = not_my_points
             for it in range(0, min(max_its, uw.mpi.size)):
 
-                # Send unclaimed points to next processor in line
-
-                swarm_rank_array = self.dm.getField("DMSwarm_rank")
+                swarm_rank_array = self.dm.getField("DMSwarm_rank").reshape(-1)
                 swarm_coord_array = self.dm.getField("DMSwarmPIC_coor").reshape(-1, self.cdim)
 
-                if not_my_points.shape[0] > 0:
-                    dist, rank = mesh_domain_kdtree.query(
-                        swarm_coord_array[not_my_points], k=it + 1, sqr_dists=False
-                    )
-
-                    swarm_rank_array.reshape(-1)[not_my_points] = rank.reshape(
-                        -1, it + 1
-                    )[:, it].flatten()
+                if seeking.shape[0] > 0:
+                    dest = _candidate_ranks(boxes, centroids,
+                                            swarm_coord_array[seeking], it + 1)[:, it]
+                    swarm_rank_array[seeking] = np.where(dest >= 0, dest, uw.mpi.rank)
 
                 self.dm.restoreField("DMSwarm_rank")
                 self.dm.restoreField("DMSwarmPIC_coor")
@@ -4427,36 +4529,19 @@ class Swarm(Stateful, uw_object):
                         [claimed_keys, keys_now[newly_claimed]]
                     )
 
-                self.dm.restoreField("DMSwarmPIC_coor")
-
-                num_points_in_domain = np.count_nonzero(in_or_not == True)
-                num_points_not_in_domain = np.count_nonzero(in_or_not == False)
                 not_my_points = np.where(in_or_not == False)[0]
-
-                unclaimed_points_last_iteration = global_unclaimed_points
-                claimed_points_last_iteration = global_claimed_points
+                # the unclaimed points with a candidate left for the next round
+                if not_my_points.size and it + 1 < min(max_its, uw.mpi.size):
+                    nxt = _candidate_ranks(boxes, centroids,
+                                           swarm_coord_array[not_my_points], it + 2)[:, it + 1]
+                    seeking = not_my_points[nxt >= 0]
+                else:
+                    seeking = not_my_points[:0]
+                self.dm.restoreField("DMSwarmPIC_coor")
 
                 uw.mpi.barrier()
 
-                global_unclaimed_points = int(
-                    uw.utilities.gather_data(
-                        num_points_not_in_domain,
-                        bcast=True,
-                        dtype=int,
-                    ).sum()
-                )
-
-                global_claimed_points = int(
-                    uw.utilities.gather_data(num_points_in_domain, bcast=True, dtype=int).sum()
-                )
-
-                if global_unclaimed_points == 0:
-                    break
-
-                if (
-                    global_unclaimed_points == unclaimed_points_last_iteration
-                    and global_claimed_points == claimed_points_last_iteration
-                ):
+                if uw.mpi.comm.allreduce(int(seeking.size)) == 0:
                     break
 
         # Missing points for deletion if required
@@ -4547,7 +4632,9 @@ class Swarm(Stateful, uw_object):
                 )
             )
 
-        valid = self.mesh.points_in_domain(coordinatesArray, strict_validation=True)
+        # A point on a partition seam is claimed by every rank on the seam; it
+        # goes to the lowest of them, so it is added once.
+        valid = self.mesh._points_owned_here(coordinatesArray, strict_validation=True)
         valid_coordinates = coordinatesArray[valid]
         npoints = len(valid_coordinates)
         swarm_size = self.dm.getLocalSize()
@@ -4994,7 +5081,14 @@ class Swarm(Stateful, uw_object):
     ):
         """
 
-        Use PETSc to save the swarm and attached data to a .pbin and xdmf file.
+        Save the swarm and its variables to h5 files with an XDMF file,
+        ``{outputPath}{swarmName}_{index:05d}.xmf``, that points at them.
+
+        The data is written by :meth:`write_timestep`, with ``swarmName`` as
+        both its file name and swarm name, so
+        ``read_timestep(swarmName, swarmName, index, outputPath)`` restores
+        it. (PETSc's ``DMSwarm.viewXDMF``, which wrote a ``.pbin``, needs an
+        active cell DM from PETSc 3.25, and these swarms have none.)
 
         Parameters
         ----------
@@ -5005,9 +5099,16 @@ class Swarm(Stateful, uw_object):
         outputPath :
             Path to save the data. If left empty it will save the data in the current working directory.
         """
+        import shutil
 
-        x_swarm_fname = f"{outputPath}{swarmName}_{index:05d}.xmf"
-        self.dm.viewXDMF(x_swarm_fname)
+        swarm_vars = [var for name, var in self._vars.items() if not name.startswith("DMSwarm")]
+        self.write_timestep(swarmName, swarmName, index, swarmVars=swarm_vars,
+                            outputPath=outputPath)
+        if uw.mpi.rank == 0:
+            written = os.path.join(outputPath, swarmName) + f".{swarmName}.{index:05d}.xdmf"
+            # the h5 files it names are in the same directory
+            shutil.copyfile(written, f"{outputPath}{swarmName}_{index:05d}.xmf")
+        uw.mpi.barrier()
 
     @timing.routine_timer_decorator
     def write_timestep(
@@ -5205,12 +5306,16 @@ class Swarm(Stateful, uw_object):
                 continue
             var_arrays[var.clean_name] = np.asarray(var.data).copy()
 
+        trace = getattr(self, "_characteristics", None)
         return {
             "name": self._snapshot_stable_name(),
             "mesh_name": self.mesh.name,
             "population_generation": int(self._population_generation),
             "coords": coords,
             "vars": var_arrays,
+            # the mid-time advection's trace: which velocity level is valid
+            # and the length of the step it belongs to
+            "characteristics": trace._step_state() if trace is not None else None,
         }
 
     def apply_snapshot_payload(self, payload: dict) -> None:
@@ -5329,6 +5434,12 @@ class Swarm(Stateful, uw_object):
             # of advection) silently replaced the restored values with
             # that garbage (exposed by the SWARM-01 invalidation fix).
             var.data[...] = saved
+
+        # The mid-time advection's trace: a trace built since the capture (or a
+        # payload without one) goes back to its state before any step.
+        trace = getattr(self, "_characteristics", None)
+        if trace is not None:
+            trace._restore_step_state(payload.get("characteristics"))
 
     def access(self, *writeable_vars: SwarmVariable):
         """
@@ -5465,7 +5576,9 @@ class Swarm(Stateful, uw_object):
 
         Returns
         -------
-        (added, removed) : the counts on this rank.
+        (added, removed) : the counts on this rank. New particles follow the
+            existing ones in storage order, so the last ``added`` rows of every
+            variable are the ones just created.
         """
         mesh = self.mesh
         dim = self.cdim
@@ -5512,12 +5625,22 @@ class Swarm(Stateful, uw_object):
                 surplus = int(npc[c] - max_per_cell)
                 drop.extend(idx[np.argsort(nearest_all[idx])[:surplus]].tolist())
             if drop:
+                # PETSc removes a point by copying the LAST point into its
+                # slot (DMSwarmDataBucketRemovePointAtIndex), so the survivors
+                # are reordered in storage. The reconstruction below reads
+                # values in storage order, and the tree it is built on must
+                # share it: the same moves are replayed on the local copies
+                # (#784). Descending order, so a moved point is never one
+                # still to be removed.
+                last = X.shape[0]
                 for index in sorted(drop, reverse=True):
                     self.dm.removePointAtIndex(int(index))
+                    last -= 1
+                    if index != last:
+                        X[index] = X[last]
+                        cells[index] = cells[last]
+                X, cells = X[:last], cells[:last]
                 removed = len(drop)
-                keep = np.ones(X.shape[0], dtype=bool)
-                keep[drop] = False
-                X, cells = X[keep], cells[keep]
                 npc = np.bincount(cells[cells >= 0], minlength=ncells)
                 self._invalidate_canonical_data()
 
@@ -5678,7 +5801,9 @@ class Swarm(Stateful, uw_object):
             ``uw.function.global_evaluate``. Default ``False``.
         midtime_velocity : bool, optional
             Take the mid-point velocity of the RK2 step at the mid TIME,
-            :math:`\tfrac32 v^n - \tfrac12 v^{n-1}`, from a
+            :math:`v^n + \tfrac{r}{2}(v^n - v^{n-1})` with :math:`r` the ratio
+            of this step to the last (:math:`\tfrac32 v^n - \tfrac12 v^{n-1}`
+            for equal steps), from a
             :class:`~underworld3.systems.ddt.CharacteristicTrace` the swarm
             owns (the previous velocity is cached by evaluation at the nodes
             at the end of each call). Second order in an unsteady flow; a
@@ -5705,6 +5830,12 @@ class Swarm(Stateful, uw_object):
         import underworld3 as uw
 
         delta_t_model = uw.scaling.non_dimensionalise(delta_t)
+        # The particle arithmetic is in model units: a velocity read by
+        # global_evaluate comes back dimensional in a units model and is reduced.
+        from underworld3.systems.ddt import _to_nondim_ndarray
+
+        def _nondim_velocity(value):
+            return np.asarray(_to_nondim_ndarray(value))[:, 0, :]
 
         dt_limit = self.estimate_dt(V_fn)
 
@@ -5718,6 +5849,11 @@ class Swarm(Stateful, uw_object):
 
         for hook in list(getattr(self, "_pre_advection_hooks", ())):
             hook()
+
+        # The particle count before the move. advection() is collective, so
+        # the reduction is safe here; the count after the migrate at the end
+        # is what decides whether this step kept the particle set fixed.
+        n_before = uw.mpi.comm.allreduce(max(self.local_size, 0), op=uw.MPI.SUM)
 
         # X0 holds the particle location at the start of advection
         # This is needed because the particles may be migrated off-proc
@@ -5783,7 +5919,7 @@ class Swarm(Stateful, uw_object):
             owns_trace = True
         v_mid_matrix = V_fn_matrix
         if trace is not None and substeps == 1:
-            v_mid_matrix = trace.midtime_expr()
+            v_mid_matrix = trace.midtime_expr(delta_t_model)
 
         self._deferred_migration_suspended = True
 
@@ -5809,9 +5945,9 @@ class Swarm(Stateful, uw_object):
                 # rank-local evaluation silently extrapolates wrong values
                 # for it (SWARM-16 / BF-16).
 
-                v_at_Vpts[...] = uw.function.global_evaluate(
+                v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(
                     V_fn_matrix, self._particle_coordinates.data
-                )[:, 0, :]
+                ))
 
                 mid_pt_coords = (
                     self._particle_coordinates.data[...]
@@ -5826,7 +5962,7 @@ class Swarm(Stateful, uw_object):
                 # (since the mid-points might have moved off-proc)
                 #
 
-                v_at_Vpts[...] = uw.function.global_evaluate(v_mid_matrix, mid_pt_coords)[:, 0, :]
+                v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(v_mid_matrix, mid_pt_coords))
 
                 new_coords = X0.array[:, 0, :] + delta_t_model * v_at_Vpts / substeps
 
@@ -5846,7 +5982,7 @@ class Swarm(Stateful, uw_object):
                     print(f"1. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
 
                 v_at_Vpts = np.zeros_like(coords)
-                v_at_Vpts[...] = uw.function.global_evaluate(V_fn_matrix, coords[...])[:, 0, :]
+                v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(V_fn_matrix, coords[...]))
 
                 if self.verbose:
                     print(f"2. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
@@ -5864,7 +6000,7 @@ class Swarm(Stateful, uw_object):
         ## End of substepping loop
         self._deferred_migration_suspended = False
         if owns_trace:
-            trace.finish_step()          # the velocity used this step becomes v^{n-1}
+            trace.finish_step(delta_t_model)   # the velocity used this step becomes v^{n-1}
 
         # Re-route particles to their owning ranks and remove any that
         # have genuinely left the domain. Use the default max_its so that
@@ -5879,6 +6015,7 @@ class Swarm(Stateful, uw_object):
         if self.population_control is not None:
             self.repopulate(**self.population_control)
 
+        self._note_advection(delta_t_model, substeps, order, n_before)
         return
 
     def _characteristics_for(self, V_fn):
@@ -5891,6 +6028,51 @@ class Swarm(Stateful, uw_object):
             tr = CharacteristicTrace(self.mesh, V_fn, midtime_velocity=True)
             self._characteristics = tr
         return tr
+
+    def _adjoint_support(self, n_before, n_after):
+        """Whether this advection admits a discrete adjoint.
+
+        The Runge-Kutta step in position is an explicit ODE step and is
+        differentiable; migration is a permutation. What is not is a change
+        in the NUMBER of particles — a particle removed on leaving the domain
+        changes the dimension of the state, and there is no linear map to
+        transpose. So the rule is one line: the step is adjointable exactly
+        when the particle set is fixed across it. That is checkable, and this
+        checks it.
+        """
+        if n_after != n_before:
+            return (False,
+                    f"the particle set changed: {n_before} -> {n_after} "
+                    f"({n_before - n_after:+d} removed on leaving the domain, "
+                    f"or repopulated); the state changed dimension")
+        return (True,
+                "explicit Runge-Kutta step in position on a fixed particle set; "
+                "migration is a permutation")
+
+    def _note_advection(self, dt, substeps, order, n_before):
+        """Tell the model's open step that this swarm moved.
+
+        Recorded with the particle count before and after, because that count
+        is the adjoint verdict — and because a swarm that quietly lost forty
+        particles to the boundary is the kind of thing a run should say.
+        A no-op outside a ``model.step`` block.
+        """
+        try:
+            n_after = uw.mpi.comm.allreduce(max(self.local_size, 0), op=uw.MPI.SUM)
+            supported, why = self._adjoint_support(n_before, n_after)
+            uw.get_default_model()._record_step_event(
+                "swarm_advect", f"{type(self).__name__}#{self.instance_number}",
+                part=f"{type(self).__name__}#{self.instance_number}",
+                dt=float(dt), substeps=int(substeps), order=int(order),
+                n_before=int(n_before), n_after=int(n_after),
+                adjoint={"supported": bool(supported), "reason": why},
+            )
+        except Exception:
+            # Charter S4 — sanctioned: the same rule as the history shift in
+            # systems/ddt.py. Noting that a swarm advected is a RECORD of work
+            # already done; failing to write it (no open model.step, no default
+            # model) must not undo the advection itself.
+            pass
 
     @timing.routine_timer_decorator
     def estimate_dt(self, V_fn):
@@ -5908,7 +6090,7 @@ class Swarm(Stateful, uw_object):
         vel = uw.function.evaluate(V_fn, self._particle_coordinates.data, evalf=True)
 
         # If vel is unit-aware (UnitAwareArray), nondimensionalise it to get
-        # consistent nondimensional values that match mesh._radii
+        # consistent nondimensional values that match mesh._cell_radii
         # Note: .magnitude returns physical units, which would be wrong here
         if hasattr(vel, "units") and vel.units is not None:
             vel = uw.non_dimensionalise(vel)
