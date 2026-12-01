@@ -1302,6 +1302,9 @@ def evaluate(
        parallel call that extrapolates any point now emits a
        ``RuntimeWarning`` naming the count.
 
+       On a rank that holds no cells there is nothing to extrapolate from:
+       its points are returned as NaN, not as a value (and still warned).
+
     Parameters
     ----------
     expr : sympy expression or UWexpression
