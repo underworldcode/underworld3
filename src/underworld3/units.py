@@ -628,18 +628,30 @@ def _reduces_to_si(expression):
 
 def _si_units_of(units):
     """The SI base units of a quantity in ``units`` (kelvin for a temperature,
-    on an offset scale or a difference); the units unchanged if they are not
-    pint units or are dimensionless."""
+    on an offset scale or a difference; dimensionless for percent, whose value
+    reduces by its factor); the units unchanged if they are not pint units."""
     try:
         q = 1 * units
     except TypeError:
-        return units
-    if q.dimensionless:
         return units
     try:
         return q.to_base_units().units
     except Exception:
         return units
+
+
+def _evaluated_units(expression):
+    """The units of what ``evaluate`` gives for ``expression``: ``get_units``,
+    except a bare quantity in a model without reference quantities, whose value
+    evaluates to its SI number, so it is labelled with its SI units (1 km
+    evaluates to 1000 m). ``get_units`` of the quantity keeps its declared
+    units, the units of its own numbers."""
+    units = get_units(expression)
+    from underworld3.function.quantities import UWQuantity
+    if (isinstance(expression, UWQuantity) and units is not None
+            and not _has_reference_scales(_uw_default_model())):
+        return _si_units_of(units)
+    return units
 
 
 def get_units(expression, simplify: bool = False) -> Optional[Any]:

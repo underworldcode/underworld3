@@ -934,13 +934,41 @@ def _source_term_dimension(solver):
     if not uw.units.Quantity(1, str(field_units))._is_multiplicative:
         return None             # an offset unit (degC, degF)
     flux_units = uw.get_units(model.flux)
-    if flux_units is None:
+    gradient_units = uw.get_units(field.sym[0].diff(solver.mesh.X[0]))
+    if flux_units is None or gradient_units is None:
         return None
-    length = uw.units("m").dimensionality
-    flux_dim = uw.units(str(flux_units)).dimensionality
-    if flux_dim == uw.units(str(field_units)).dimensionality / length:
+    # The coefficient is the flux over the gradient, both read the same way: in a
+    # model without reference quantities the coordinates carry no units, so the
+    # gradient reads as the field's units, with no 1/m. The source is
+    # the coefficient times the field's units over a length squared, a
+    # coordinate counting as metres as in the rest of such a model.
+    coefficient = (uw.units(str(flux_units)).dimensionality
+                   / uw.units(str(gradient_units)).dimensionality)
+    if coefficient == uw.units("").dimensionality:
         return None             # a coefficient without units: not compared
-    return flux_dim / length
+    length = uw.units("m").dimensionality
+    return coefficient * uw.units(str(field_units)).dimensionality / length**2
+
+
+def _a_named_constant(value):
+    """Whether a named expression reduces to a constant (no field, coordinate or
+    other symbol)."""
+    reduced = sympy.sympify(uw.function.expressions.unwrap(value))
+    return not getattr(reduced, "free_symbols", None)
+
+
+def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
+    """Raise if ``dimensionality`` is not that of ``solver``'s flux divergence,
+    where that is known (:func:`_source_term_dimension`)."""
+    expected = _source_term_dimension(solver)
+    if expected is not None and dimensionality != expected:
+        flux_units = uw.get_units(solver.constitutive_model.flux)
+        raise ValueError(
+            f"The source term {value} has the dimension {dimensionality}; "
+            f"this solver's source term is the divergence of its flux, "
+            f"{expected} (the flux reads {flux_units}, from the constitutive "
+            f"model's parameters). Give the source in units of that dimension, "
+            f"or check the parameters' units if the flux's are not what you meant.")
 
 
 def _source_term_in_model_units(value, solver=None):
@@ -952,24 +980,30 @@ def _source_term_in_model_units(value, solver=None):
 
     A source term's dimension is not its field's: Poisson.f in K/s on a K field
     was divided by the field's temperature scale only, so the time scale was
-    ignored (UNFILED 53, 76). A quantity whose dimension is not that of the
-    flux's divergence (:func:`_source_term_dimension`) is refused; where that
-    dimension is unknown, it is not compared."""
+    ignored (UNFILED 53, 76). A quantity, or a named expression with units,
+    whose dimension is not that of the flux's divergence
+    (:func:`_source_term_dimension`) is refused; where that dimension is
+    unknown, or the named expression holds a field or coordinate, it is not
+    compared. A named expression is returned unchanged."""
     value = uw.function.quantities.from_raw_pint(value)
+    if isinstance(value, uw.function.expressions.UWexpression):
+        # A named source is converted on the expression path; its units are
+        # checked here all the same, where it is a constant. A quantity times a
+        # field reads without the field's units, so one that holds a field is
+        # not compared.
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        if units is not None and solver is not None:
+            dimensionality = uw.units(str(units)).dimensionality
+            if dimensionality != uw.units("").dimensionality:
+                _refuse_a_source_of_another_dimension(value, dimensionality, solver)
+        return value
     if (isinstance(value, uw.function.quantities.UWQuantity)
             and getattr(value, "_pint_qty", None) is not None):
         qty = value._pint_qty
         if qty.dimensionless:
             return float(qty.to("dimensionless").magnitude)
-        expected = _source_term_dimension(solver) if solver is not None else None
-        if expected is not None and qty.dimensionality != expected:
-            flux_units = uw.get_units(solver.constitutive_model.flux)
-            raise ValueError(
-                f"The source term {value} has the dimension {qty.dimensionality}; "
-                f"this solver's source term is the divergence of its flux, "
-                f"{expected} (the flux reads {flux_units}, from the constitutive "
-                f"model's parameters). Give the source in units of that dimension, "
-                f"or check the parameters' units if the flux's are not what you meant.")
+        if solver is not None:
+            _refuse_a_source_of_another_dimension(value, qty.dimensionality, solver)
         if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
             # SI: the units system's one reduction for a model whose numbers are SI
             from underworld3.units import _si_base_magnitude
@@ -4034,6 +4068,18 @@ class SNES_Projection(_SmoothingLengthMixin, SNES_Scalar):
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
 
+    # A projection is a linear solve, warm-started by default once it has a
+    # solution, and the library re-solves its projections every step of a time loop
+    # (stress histories' commit, flux and forcing projections, semi-Lagrangian
+    # histories, the free surface's velocity, Darcy's velocity). Under the
+    # stationary reference its target is rtol * ||F(0)||, the whole field, so a step
+    # whose change stays inside that target takes no iteration and the projection
+    # keeps the previous step's answer; a history that stores it then drifts (the
+    # forward stress history: 6.4e-4 to 8.0e-3, from step 161 on). Measured against
+    # its own first residual, a warm projection reduces the step's change by rtol,
+    # a cold one is unchanged, and an unchanged field converges in one iteration.
+    _convergence_reference_rule = "increment"
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -4321,6 +4367,9 @@ class SNES_Vector_Projection(_SmoothingLengthMixin, SNES_Vector):
         ("uw_function", "the function being projected onto the mesh variable"),
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
+
+    # Measured against its own first residual, as SNES_Projection explains.
+    _convergence_reference_rule = "increment"
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4677,6 +4726,9 @@ class SNES_MultiComponent_Projection(_SmoothingLengthMixin, SNES_MultiComponent)
         ("uw_function", "the function being projected onto the mesh variable"),
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
+
+    # Measured against its own first residual, as SNES_Projection explains.
+    _convergence_reference_rule = "increment"
 
     @timing.routine_timer_decorator
     def __init__(
@@ -5917,7 +5969,19 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         # little benefit from specific choices here other than
         # discontinuous flux variables amplifying instabilities.
 
-        self.Unknowns.DFDt = uw.systems.ddt.SemiLagrangian(
+        # The flux history is built on first use (_ensure_flux_history): at a
+        # viscoelastic model's order when one is assigned, else at the solver's.
+        # Built here at the solver's order, a model of another order would replace
+        # it and leave its variables on the mesh.
+        self.Unknowns.DFDt = None
+
+        ## Add in the history terms provided ...
+
+        return
+
+    def _flux_history(self, order):
+        """The flux history: a nodal semi-Lagrangian one of the given order."""
+        return uw.systems.ddt.SemiLagrangian(
             self.mesh,
             sympy.Matrix.zeros(self.mesh.dim, self.mesh.dim),
             self.u.sym,
@@ -5927,12 +5991,52 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
             varsymbol=rf"{{ F[ {self.u.symbol} ] }}",
             verbose=self.verbose,
             bcs=None,
-            order=self._order,
+            order=order,
         )
 
-        ## Add in the history terms provided ...
+    def _ensure_flux_history(self, order=None):
+        """The flux history, built at ``order`` (the solver's by default) if it
+        does not exist yet."""
+        if self.Unknowns.DFDt is None:
+            self.Unknowns.DFDt = self._flux_history(self._order if order is None else order)
+        return self.Unknowns.DFDt
 
-        return
+    @property
+    def constitutive_model(self):
+        """The constitutive model (see :attr:`SNES_Stokes_SaddlePt.constitutive_model`)."""
+        return SNES_Stokes_SaddlePt.constitutive_model.fget(self)
+
+    @constitutive_model.setter
+    def constitutive_model(self, model_or_class):
+        # A model with a stress history keeps the order it asks for, and the
+        # history is built at that order (UNFILED 39). The solver's own order is
+        # its momentum history's; the base setter would otherwise overwrite the
+        # model's order with it, so a BDF-2 model ran at the solver's order.
+        wants = None
+        if (isinstance(model_or_class, uw.constitutive_models.Constitutive_Model)
+                and getattr(model_or_class, "requires_stress_history", False)):
+            wants = int(model_or_class.order)
+            self._ensure_flux_history(wants)
+            if self.Unknowns.DFDt.order != wants:
+                if self.Unknowns.DFDt._history_initialised:
+                    raise ValueError(
+                        f"NavierStokesSLCN: the stress history is order "
+                        f"{self.Unknowns.DFDt.order} and has been used, so a model of "
+                        f"order {wants} cannot be given to this solver now; build the "
+                        f"solver with the model in place, or a new solver.")
+                # an unused history built earlier (the solver's DFDt was read
+                # before the model came): its variables stay on the mesh
+                self.Unknowns.DFDt = self._flux_history(wants)
+                if hasattr(self, "_characteristics"):
+                    del self._characteristics
+        self._ensure_flux_history()
+        saved = self._order
+        if wants is not None:
+            self._order = wants
+        try:
+            SNES_Stokes_SaddlePt.constitutive_model.fset(self, model_or_class)
+        finally:
+            self._order = saved
 
     @property
     def F0(self):
@@ -5954,7 +6058,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         """Pointwise stress flux term (viscous + pressure)."""
         dim = self.mesh.dim
 
-        DFDt = self.Unknowns.DFDt
+        DFDt = self._ensure_flux_history()
 
         if DFDt is not None:
             # We can flag to only do this if the constitutive model has been updated
@@ -5963,10 +6067,20 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
                     "SNES_NavierStokes reads its history as a flux (Adams-Moulton), so it cannot "
                     "decode a log-conformation history; use uw.systems.NavierStokes")
             DFDt.psi_fn = getattr(self._constitutive_model, 'history_flux', self._constitutive_model.flux).T
+            # A viscoelastic model integrates its stress in time itself (its BDF or
+            # exponential update reads the stress history), so the momentum flux is
+            # that stress, as in Stokes. An Adams-Moulton average of the stress
+            # levels on top is a second integration in time, unstable at order 2
+            # (UNFILED 39). A viscous flux has no history of its own, and the
+            # average is the time integration.
+            if getattr(self._constitutive_model, "requires_stress_history", False):
+                flux = self._constitutive_model.flux.T
+            else:
+                flux = DFDt.adams_moulton_flux()
 
             F1 = expression(
                 r"\mathbf{F}_1\left( \mathbf{u} \right)",
-                DFDt.adams_moulton_flux()
+                flux
                 - sympy.eye(self.mesh.dim) * (self.p.sym[0])
                 + self.penalty * self.div_u * sympy.eye(dim),
                 "NStokes pointwise flux term: F_1(u)",
@@ -6104,7 +6218,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @property
     def DFDt(self):
         """Time derivative operator for stress flux."""
-        return self.Unknowns.DFDt
+        return self._ensure_flux_history()
 
     @property
     def constraints(self):
