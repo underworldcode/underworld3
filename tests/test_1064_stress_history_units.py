@@ -87,6 +87,8 @@ def test_units_model_history_is_the_nondimensional_history(transport, order):
 
 
 @pytest.mark.parametrize("transport", ["semi_lagrangian", "forward"])
+# 260 s on its own; past the release gate's 300 s default inside the gate's long run.
+@pytest.mark.timeout(900)
 def test_units_model_log_conformation_history(transport):
     """The log-conformation record is dimensionless: the same in both runs; the
     stress the model reads from it, G (exp(psi) - I), is in Pa."""

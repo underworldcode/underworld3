@@ -107,6 +107,8 @@ def test_fault_reaction_is_the_membrane_resultant():
 
 
 @pytest.mark.level_3
+# 940 s on its own, three times the release gate's 300 s default.
+@pytest.mark.timeout(1800)
 def test_maxwell_transfer_function_under_a_tide():
     """A Maxwell membrane under the degree-2 eccentricity tide: the stress trace
     on the cos pattern has amplitude (24/11) mu A * wt / sqrt(1 + wt^2) and lags
