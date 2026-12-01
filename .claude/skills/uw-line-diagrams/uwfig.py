@@ -27,23 +27,42 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, Rectangle, Polygon
 
 __all__ = [
-    "INK", "MESH", "VELOCITY", "FORCE", "ENERGY", "DIMENSION", "TINT_FLUID", "TINT_SOLID",
+    "THEME", "PAPER", "INK", "MESH", "VELOCITY", "FORCE", "ENERGY", "DIMENSION", "TINT_FLUID", "TINT_SOLID",
     "LINE", "ARROW", "line_style", "arrow_style",
     "figure", "mesh_triangles", "draw_mesh", "boundary", "circle_body", "wall",
     "arrow", "flow_profile", "inflow_profile", "uniform_arrows", "dimension", "axes_glyph", "label", "leader", "save",
 ]
 
+# --------------------------------------------------------------------------- themes
+# A figure for a web page is drawn twice from one script:
+#     python fig.py                      -> stem.svg ...       (light)
+#     UWFIG_THEME=dark python fig.py     -> stem-dark.svg ...  (blueprint)
+# and the page shows the -dark files only in dark mode. Only colours change between the
+# themes; weights, dashes and arrow heads do not, so the grayscale rule holds in both. The
+# blueprint ground is a washed-out blue rather than black, and the physical colours keep
+# their hues, made pale enough to read on it. Articles and print use the light theme.
+# The same palettes are in uwfig.typ (``--input theme=dark``).
+THEMES = {
+    "light": dict(PAPER="#ffffff", INK="#1f2a33", MESH="#9aa3aa", VELOCITY="#1b6f6a",
+                  FORCE="#a1522a", ENERGY="#6b3d8f", TINT_FLUID="#eef3f6", TINT_SOLID="#e4e0da"),
+    "dark":  dict(PAPER="#2d5277", INK="#f1f5f9", MESH="#8fa9c3", VELOCITY="#8fe6e0",
+                  FORCE="#f6b98f", ENERGY="#d4b5f5", TINT_FLUID="#38618a", TINT_SOLID="#234466"),
+}
+THEME = os.environ.get("UWFIG_THEME", "light")
+_T = THEMES[THEME]
+
 # --------------------------------------------------------------------------- colour tokens
 # Colour is a SECONDARY channel: every role is also fixed by weight and dash pattern, and
 # each arrow class has its own head and weight, so a grayscale print keeps the meaning.
-INK = "#1f2a33"          # walls, bodies, text, dimensions
-MESH = "#9aa3aa"         # mesh edges: light, never heavier than 0.35 pt
-VELOCITY = "#1b6f6a"     # motion: velocity vectors, inflow/outflow profiles, streamlines
-FORCE = "#a1522a"        # forces, pressure, tractions, applied stress
-ENERGY = "#6b3d8f"       # heat, work, energy flux
+PAPER = _T["PAPER"]            # the ground
+INK = _T["INK"]                # walls, bodies, text, dimensions
+MESH = _T["MESH"]              # mesh edges: light, never heavier than 0.35 pt
+VELOCITY = _T["VELOCITY"]      # motion: velocity vectors, inflow/outflow profiles, streamlines
+FORCE = _T["FORCE"]            # forces, pressure, tractions, applied stress
+ENERGY = _T["ENERGY"]          # heat, work, energy flux
 DIMENSION = INK
-TINT_FLUID = "#eef3f6"   # optional flat tint for a fluid region
-TINT_SOLID = "#e4e0da"   # optional flat tint for a solid region (with hatching)
+TINT_FLUID = _T["TINT_FLUID"]  # optional flat tint for a fluid region
+TINT_SOLID = _T["TINT_SOLID"]  # optional flat tint for a solid region (with hatching)
 
 # --------------------------------------------------------------------------- line roles
 # weights in points AT FINAL SIZE (90 mm single column / 183 mm double column); three
@@ -94,6 +113,12 @@ matplotlib.rcParams.update({
     "svg.fonttype": "none",
     "savefig.bbox": "tight",
     "savefig.pad_inches": 0.02,
+    # the ground and the text follow the theme
+    "figure.facecolor": PAPER,
+    "savefig.facecolor": PAPER,
+    "axes.facecolor": PAPER,
+    "text.color": INK,
+    "hatch.color": INK,
 })
 
 MM = 1 / 25.4
@@ -228,7 +253,7 @@ def axes_glyph(ax, origin, length: float, labels=("$x$", "$y$")):
 # --------------------------------------------------------------------------- text
 def label(ax, x, y, text, ha="center", va="center", rot=0, color=INK, fontsize=8, box=True, **kw):
     """A direct label on the drawing. Symbols in mathtext (``$u$``); no caption material."""
-    bbox = dict(boxstyle="round,pad=0.25", fc="white", ec="none", alpha=0.85) if box else None
+    bbox = dict(boxstyle="round,pad=0.25", fc=PAPER, ec="none", alpha=0.85) if box else None
     ax.text(x, y, text, ha=ha, va=va, rotation=rot, color=color, fontsize=fontsize, bbox=bbox, **kw)
 
 
@@ -241,7 +266,12 @@ def leader(ax, text_xy, target_xy, text: str = "", ha="left", color=INK):
 
 # --------------------------------------------------------------------------- output
 def save(fig, stem: str, formats=("pdf", "svg", "png"), dpi: int = 300, close: bool = True):
-    """Write the figure as vector (PDF, SVG) plus a PNG at ``dpi``. ``stem`` has no extension."""
+    """Write the figure as vector (PDF, SVG) plus a PNG at ``dpi``. ``stem`` has no extension.
+
+    In the dark theme the files are ``stem-dark.*``, so both themes can sit side by side.
+    """
+    if THEME != "light":
+        stem = f"{stem}-{THEME}"
     os.makedirs(os.path.dirname(os.path.abspath(stem)), exist_ok=True)
     for ext in formats:
         fig.savefig(f"{stem}.{ext}", dpi=dpi if ext == "png" else None)
