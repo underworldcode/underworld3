@@ -492,7 +492,9 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # the PRs that bring them.
   batch 4 tests/test_111*py
   batch 4 tests/test_112*py
-  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py
+  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py \
+    --deselect=test_1131_rotated_shell_warm_start_matches_fresh.py \
+    --deselect=test_1131_rotated_gauge_correction_conditioning.py
   # The shell warm-start test's cell 0.2 case (level 3, about 17 min serial) stays off
   # this path; its cells 0.4 and 0.3 (about 2.5 min) run here.
   batch 3 tests/test_1131*py \
