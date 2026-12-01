@@ -12,11 +12,18 @@ gradient then misses the forward answer's dependence on the parameter through th
 directions: measured 3e-5 relative on this case, against a finite-difference spread
 of 2.4e-6 between its two step sizes.
 
+Both rotated routes are checked: the iterative one and the direct-LU one, each
+against finite differences through its own forward solve. Before row 33 the iterative
+route was already consistent (its forward and adjoint both took the modes as the
+gauge: 6.2e-6), while the direct-LU route was not (1.4e-3): its forward removed the
+gauge along the modes and its adjoint, with no null space, solved the unbordered
+transpose.
+
 The baseline is the central finite difference of the same objective through the same
 forward solve (every solve cold, at tolerance 1e-10), at step 1e-4; the step-size
 error is measured beside it.
 
-Serial; about five minutes.
+Serial; about six minutes for both routes.
 """
 
 import numpy as np
@@ -32,15 +39,17 @@ ETA = 0.2
 STEP = 1.0e-4
 
 
-@pytest.fixture(scope="module")
-def shell_gradient():
+@pytest.fixture(scope="module", params=["iterative", "direct-LU"])
+def shell_gradient(request):
+    route = request.param
+    tag = "i" if route == "iterative" else "l"
     mesh = uw.meshing.SphericalShell(radiusOuter=1.0, radiusInner=0.5, cellSize=0.3,
                                      qdegree=3)
     X = mesh.X
     r = sympy.sqrt(X[0] ** 2 + X[1] ** 2 + X[2] ** 2)
-    v = uw.discretisation.MeshVariable("V0022s", mesh, 3, degree=2)
-    p = uw.discretisation.MeshVariable("P0022s", mesh, 1, degree=1)
-    v_obs = uw.discretisation.MeshVariable("Vo0022s", mesh, 3, degree=2)
+    v = uw.discretisation.MeshVariable(f"V0022s{tag}", mesh, 3, degree=2)
+    p = uw.discretisation.MeshVariable(f"P0022s{tag}", mesh, 1, degree=1)
+    v_obs = uw.discretisation.MeshVariable(f"Vo0022s{tag}", mesh, 3, degree=2)
     eta_1 = uw.expression(r"\eta_1", ETA, "viscosity gradient parameter")
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
@@ -52,6 +61,7 @@ def shell_gradient():
     stokes.add_rotated_freeslip_bc(0, "Upper")
     stokes.petsc_use_pressure_nullspace = True
     stokes.tolerance = 1.0e-10
+    stokes._rotated_use_lu = route == "direct-LU"
 
     def solve_at(value):
         eta_1.sym = sympy.Float(value)
@@ -70,8 +80,8 @@ def shell_gradient():
     gauge = stokes._rotated_freeslip_info["rotation_gauge"]
     dual = misfit_duals(misfit, [v])[v]
     dual.array[...] = -np.asarray(dual.array)
-    mu = uw.discretisation.MeshVariable("mu0022s", mesh, 3, degree=2)
-    lam = uw.discretisation.MeshVariable("lam0022s", mesh, 1, degree=1)
+    mu = uw.discretisation.MeshVariable(f"mu0022s{tag}", mesh, 3, degree=2)
+    lam = uw.discretisation.MeshVariable(f"lam0022s{tag}", mesh, 1, degree=1)
     stokes.adjoint_solve((dual, None), target=(mu, lam))
     adjoint = float(stokes.sensitivity(mu, eta_1))
     fd = (J_at(ETA + STEP) - J_at(ETA - STEP)) / (2 * STEP)
