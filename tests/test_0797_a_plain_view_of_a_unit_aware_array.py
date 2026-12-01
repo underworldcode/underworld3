@@ -81,3 +81,18 @@ def test_an_offset_field_reads_its_array(units, value, scaling):
         assert np.allclose(np.asarray(T.array, dtype=float).reshape(-1), value)
     finally:
         uw.reset_default_model()
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.float32])
+@pytest.mark.parametrize("make", [lambda a: a.view(None, np.ndarray),
+                                  lambda a: a.view(type=np.ndarray)],
+                         ids=["none-dtype-then-type", "type-keyword"])
+def test_a_type_alone_keeps_the_dtype(dtype, make):
+    """A type given alone (a None dtype, then the type) keeps the array's dtype:
+    an explicit dtype=None reads as float64 in numpy, and reinterpreted an int64
+    array's bytes (or raised on float32)."""
+    a = UnitAwareArray(np.array([1, 2, 3], dtype=dtype), units="m")
+    v = make(a)
+    assert type(v) is np.ndarray
+    assert v.dtype == dtype
+    assert v.tolist() == [1, 2, 3]
