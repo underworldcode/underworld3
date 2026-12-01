@@ -256,7 +256,11 @@ def _written_back(view, key, part):
         return part
 
     def write_back(array, change_info=None):
-        if numpy.shares_memory(array.view(type=numpy.ndarray), part.view(type=numpy.ndarray)):
+        # The write-back is collective (it packs to PETSc): a rank whose part
+        # of the slice is empty shares no memory with it, but must take part,
+        # or the others wait for it.
+        if part.size == 0 or numpy.shares_memory(array.view(type=numpy.ndarray),
+                                                 part.view(type=numpy.ndarray)):
             view[key] = part
 
     part.set_callback(write_back)
