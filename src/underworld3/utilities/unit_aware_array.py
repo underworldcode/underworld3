@@ -16,6 +16,7 @@ Key Features:
    global_norm, global_size, global_rms)
 """
 
+import builtins as _builtins
 import numpy as np
 from typing import Optional, Union, Any, Dict, List
 from .nd_array_callback import NDArray_With_Callback
@@ -1290,8 +1291,32 @@ class UnitAwareArray(NDArray_With_Callback):
         return converted_array
 
     def view(self, dtype=None, type=None):
-        """Return a view of the array with preserved units."""
+        """A view of the array: with its units, except a plain view.
+
+        As numpy's: ``a.view(np.ndarray)`` (a type given in the dtype place) is a
+        view of that type, a plain array without units, as callers that hand the
+        values to pint expect. Wrapping it back kept the units, and pint's offset
+        conversion (kelvin to degC) then subtracted 273.15 from a unit-checked
+        array and was refused: ``T.array`` on a degC field raised with scaling
+        on (UNFILED 97).
+
+        A view of another ndarray subclass drops the units too:
+        ``a.view(np.matrix)`` and ``a.view(NDArray_With_Callback)`` come back as
+        the parent's callback array, without units. ``a.view(None, np.ndarray)``
+        (a type alone, given by keyword or after a None dtype) keeps the
+        array's dtype."""
         view_array = super().view(dtype, type)
+        if (type is None and _builtins.isinstance(dtype, _builtins.type)
+                and issubclass(dtype, np.ndarray) and dtype is not UnitAwareArray):
+            # a.view(np.ndarray): numpy reads a type in the dtype place as the
+            # type of the view; it is plain, and is not wrapped back. numpy's
+            # own call is kept: an explicit dtype=None reads as float64 and
+            # would reinterpret the data (the parent's view passes a type alone
+            # for that reason). A view as np.matrix comes back as the parent's
+            # callback array, without units: no caller asks for one.
+            # The parent class wraps it again (its callback array), so the plain
+            # view is taken here, without a copy.
+            return np.asarray(view_array) if dtype is np.ndarray else view_array
 
         if type is None or type is UnitAwareArray:
             if isinstance(view_array, UnitAwareArray):

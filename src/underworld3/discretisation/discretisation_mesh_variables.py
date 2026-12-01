@@ -282,6 +282,70 @@ def _point_map_verdict(saved_order, source_file):
         return None
     return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
 
+
+def _si_array_in(values, var_units):
+    """``values``, SI numbers of a variable declared in ``var_units``, as a
+    UnitAwareArray in those units (a variable with units works in SI without
+    reference quantities; UNFILED 104)."""
+    from ..scaling import units as ureg
+    from ..utilities.unit_aware_array import UnitAwareArray
+    if isinstance(var_units, str):
+        var_units = ureg(var_units).units
+    si = (1 * var_units).to_base_units().units
+    return UnitAwareArray(values, units=si).to(var_units)
+
+
+def _si_magnitude_of(value, var_units):
+    """The SI magnitude of a quantity or unit-aware array assigned to a variable
+    with units ``var_units`` in a model without reference quantities (1 km is
+    stored as 1000). It is converted to the variable's units first, so a value
+    of another dimension is refused (pint's DimensionalityError), as with
+    reference quantities."""
+    import numpy as np
+    from ..scaling import units as ureg
+    pint_qty = getattr(value, "_pint_qty", None)
+    if pint_qty is None and hasattr(value, "units") and hasattr(value, "magnitude"):
+        pint_qty = ureg.Quantity(np.asarray(value), str(value.units))
+    if pint_qty is None:
+        if hasattr(value, "value"):
+            return value.value
+        if hasattr(value, "magnitude"):
+            return value.magnitude
+        return value
+    return pint_qty.to(str(var_units)).to_base_units().magnitude
+
+
+def _as_assigned(value, variable):
+    """A value assigned to ``variable.array``, ready for the units pipeline.
+
+    - A variable's array view (``w.array[...] = v.array``) is its numbers as
+      displayed, with their units, so it is converted by them: 2 km copies as
+      2 km, not as 2 of the stored SI numbers. A view with units is refused
+      by a variable without units.
+    - Without reference quantities, a plain number written to a variable with
+      units is in the variable's declared units, as ``.array`` shows them (3
+      written to a km variable reads back 3 km), and is stored as its SI value
+      (UNFILED 104)."""
+    import underworld3 as uw
+    units = getattr(variable, "units", None)
+    if hasattr(value, "_get_array_data") and hasattr(value, "parent"):
+        source_units = getattr(value.parent, "units", None)
+        if source_units and not units:
+            raise ValueError(
+                f"Cannot copy '{value.parent.name}.array', in {source_units}, into "
+                f"'{variable.name}', which has no units: there is no telling what "
+                f"its values would mean. Give '{variable.name}' units, or assign "
+                f"the numbers you mean, e.g. "
+                f"'{value.parent.name}.array.to(...).magnitude'.")
+        value = value._get_array_data()
+    if (units and not uw.get_default_model().has_units()
+            and not (hasattr(value, "magnitude") or hasattr(value, "value"))):
+        from ..scaling import units as ureg
+        value = ureg.Quantity(numpy.asarray(value, dtype=float),
+                              str(units)).to_base_units().magnitude
+    return value
+
+
 class _BaseMeshVariable(Stateful, uw_object):
     """
     The MeshVariable class generates a variable supported by a finite element mesh and the
@@ -2844,6 +2908,12 @@ class _BaseMeshVariable(Stateful, uw_object):
 
         - **Reading**: Returns values in physical units
         - **Writing**: Accepts physical units, converts to non-dimensional for storage
+        - **Copying**: ``w.array[...] = v.array`` converts ``v``'s values by
+          their units into ``w``'s
+        - **Without reference quantities** (strict units off), the variable
+          works in SI: ``.array`` shows its SI values in the declared unit, and
+          a plain number written to it is in the declared unit, what you see
+          is what you write (3 written to a km variable is stored as 3000 m)
 
         Returns
         -------
@@ -2948,6 +3018,12 @@ class _BaseMeshVariable(Stateful, uw_object):
                     else:
                         # ND scaling not active - data is already dimensional
                         return UnitAwareArray(reshaped, units=var_units)
+                elif has_units:
+                    # Without reference quantities a variable with units works in
+                    # SI: its numbers are SI values. Shown in its declared units,
+                    # as with references, so .units and .to() agree with them
+                    # (UNFILED 104: .to() said it had no units).
+                    return _si_array_in(reshaped, self.parent.units)
                 else:
                     # No units - return plain array
                     return reshaped
@@ -2981,6 +3057,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # This prevents subtle bugs where users assign dimensional values thinking
                 # they'll be stored as-is, but they get re-dimensionalized on read.
 
+                value = _as_assigned(value, self.parent)
                 has_unit_info = hasattr(value, 'magnitude') or hasattr(value, 'value')
                 model = uw.get_default_model()
                 var_has_units = hasattr(self.parent, 'units') and self.parent.units is not None
@@ -3072,6 +3149,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                             else:
                                 # No scaling - use dimensional value
                                 value = dimensional_value
+                    elif hasattr(self.parent, 'units') and self.parent.units:
+                        # Without reference quantities the variable works in SI:
+                        # a quantity is stored as its SI value (1 km as 1000)
+                        value = _si_magnitude_of(value, self.parent.units)
                     else:
                         # No units mode - just extract value/magnitude
                         if hasattr(value, 'value'):
@@ -3290,6 +3371,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                     else:
                         # ND scaling not active - data is already dimensional
                         return UnitAwareArray(unpacked, units=var_units)
+                elif has_units:
+                    # Without reference quantities the variable works in SI (see
+                    # SimpleMeshArrayView; UNFILED 104)
+                    return _si_array_in(unpacked, self.parent.units)
                 else:
                     # No units - return plain array
                     return unpacked
@@ -3318,6 +3403,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # - Use .array for unit-aware assignment (requires UnitAwareArray)
                 # - Use .data for non-dimensional assignment (plain arrays OK)
 
+                value = _as_assigned(value, self.parent)
                 has_unit_info = hasattr(value, 'magnitude') or hasattr(value, 'value')
                 model = uw.get_default_model()
                 var_has_units = hasattr(self.parent, 'units') and self.parent.units is not None
@@ -3399,6 +3485,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                                     value = nd_value
                             else:
                                 value = dimensional_value
+                    elif hasattr(self.parent, 'units') and self.parent.units:
+                        # Without reference quantities the variable works in SI:
+                        # a quantity is stored as its SI value (1 km as 1000)
+                        value = _si_magnitude_of(value, self.parent.units)
                     else:
                         # No units mode - just extract value/magnitude
                         if hasattr(value, 'value'):
