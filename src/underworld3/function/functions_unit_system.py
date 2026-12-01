@@ -92,7 +92,7 @@ def _evaluate_impl(
 
     from ._function import evaluate_nd as _evaluate_nd
     from .unit_conversion import has_units
-    from underworld3.units import get_units
+    from underworld3.units import get_units, _evaluated_units
     from .expressions import unwrap_for_evaluate  # NEW: Use evaluate-specific unwrapper
     from .quantities import quantity, UWQuantity
     from ..utilities.unit_aware_array import UnitAwareArray
@@ -187,7 +187,7 @@ def _evaluate_impl(
 
         # Step 3: Re-dimensionalize and wrap with units
         # GATEWAY PRINCIPLE: evaluate() ALWAYS returns dimensional values when units are known
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             if expr_already_dimensional:
                 # Expression was built from UWQuantity arithmetic - values are ALREADY dimensional
@@ -325,7 +325,7 @@ def _evaluate_impl(
 
     if result_dimensionality is not None:
         # We have unit information - re-dimensionalize and wrap the result
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
                 # Re-dimensionalize: ND value → dimensional value
@@ -437,7 +437,7 @@ def _global_evaluate_impl(
     _validate_coords_not_sequence(coords)
 
     from ._function import global_evaluate_nd as _global_evaluate_nd
-    from ..units import get_units
+    from ..units import get_units, _evaluated_units
     from .quantities import quantity, UWQuantity
     from ..utilities.unit_aware_array import UnitAwareArray
     from .pure_sympy_evaluator import is_pure_sympy_expression, evaluate_pure_sympy
@@ -494,7 +494,7 @@ def _global_evaluate_impl(
         if uw.is_nondimensional_scaling_active():
             return raw_result
 
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is None:
             return raw_result
 
@@ -574,7 +574,7 @@ def _global_evaluate_impl(
 
     if result_dimensionality is not None:
         # We have unit information - re-dimensionalize and wrap the result
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
                 # Re-dimensionalize: ND value → dimensional value
@@ -585,7 +585,7 @@ def _global_evaluate_impl(
                 pass
 
     # Fallback: Try to get units from expression and wrap
-    result_units = get_units(expr)
+    result_units = _evaluated_units(expr)
 
     if result_units is None:
         # No units - return as-is
