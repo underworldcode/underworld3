@@ -36,7 +36,10 @@ def model(request):
     lambda: _e("c2_ge", 3.0) * 2,
     lambda: _e("L_ge", q(2, "km")),
     lambda: _e("v_ge", q(5, "cm/yr")) * _e("t_ge", q(2, "Myr")),
-], ids=["named-number", "named-number-times-2", "named-km", "velocity-times-time"])
+    lambda: _e("outer_ge", _e("inner_ge", q(2, "km"))),
+    lambda: q(2, "km"),
+], ids=["named-number", "named-number-times-2", "named-km", "velocity-times-time",
+        "named-in-named-km", "bare-quantity"])
 def test_global_evaluate_matches_evaluate(model, make):
     if uw.get_default_model().has_units():
         mesh = uw.meshing.StructuredQuadBox(
