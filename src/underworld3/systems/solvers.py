@@ -1013,6 +1013,161 @@ def _source_term_in_model_units(value, solver=None):
     return value
 
 
+def _per_length_coefficient(solver, value, name, symbol):
+    """A storage-like coefficient (TransientDarcy's specific storage, Richards'
+    moisture capacity), which has the dimension 1/length (UNFILED 96).
+
+    - A quantity (``uw.quantity`` or raw pint) of 1/length, given directly or in
+      a named expression, is held in a named expression, so ``unwrap`` converts
+      it as it converts a constitutive parameter, in every units mode. Another
+      dimension is refused.
+    - In a model with reference quantities, on a field with units, a bare
+      nonzero number is refused: 1 of what? (the 2026-11-14 ruling). That
+      includes numpy numbers and a named expression holding one. Zero means the
+      same in any units.
+    - Anything else (a number without references, an expression of fields) is
+      taken as it is."""
+    import numbers
+    import pint
+    from underworld3.function.expressions import UWexpression
+    if isinstance(value, pint.Quantity) and not isinstance(value, uw.function.quantities.UWQuantity):
+        value = uw.quantity(value.magnitude, str(value.units))     # raw pint
+    inner = value
+    while isinstance(inner, UWexpression):                        # look inside
+        inner = inner.sym
+    if isinstance(inner, pint.Quantity) and not isinstance(inner, uw.function.quantities.UWQuantity):
+        inner = uw.quantity(inner.magnitude, str(inner.units))
+    if isinstance(inner, uw.function.quantities.UWQuantity) and inner._pint_qty is not None:
+        magnitude = inner._pint_qty.magnitude
+        if np.ndim(magnitude) != 0:
+            raise ValueError(
+                f"{name} {inner} is not a single value. A {name} is one real value per "
+                f"unit length, e.g. uw.quantity(1e-4, '1/m').")
+        if np.iscomplexobj(magnitude):
+            raise ValueError(
+                f"{name} {inner} is not a real number. A {name} is a real value per unit "
+                f"length, e.g. uw.quantity(1e-4, '1/m').")
+        per_length = (1 / uw.units("m")).dimensionality
+        if inner._pint_qty.dimensionality != per_length:
+            raise ValueError(
+                f"{name} {inner} has the dimension {inner._pint_qty.dimensionality}; "
+                f"a {name} is per unit length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
+        return value if isinstance(value, UWexpression) else expression(symbol, value, name)
+    field = getattr(getattr(solver, "Unknowns", None), "u", None)
+    plain = (isinstance(inner, numbers.Number) and not isinstance(inner, bool)) or (
+        isinstance(inner, sympy.Basic) and inner.is_number)
+    if not plain and isinstance(inner, sympy.Basic):
+        # An expression is checked term by term: the terms of a sum and the
+        # value branches of a Piecewise (a head-dependent capacity such as
+        # gardner_C), through named expressions. Read whole, a Piecewise's
+        # units are lost and a sum's are its first term's (S + 1 passed).
+        has_units = False
+        for term in _per_length_terms(inner):
+            if _holds_a_dimensional_quantity(term):
+                units = uw.get_units(term)
+                if units is None:
+                    continue
+                dimensionality = (1 * units).dimensionality
+                if (1 * units).dimensionless:
+                    # a quantity whose units cancel (a storage times a coordinate)
+                    raise ValueError(
+                        f"{name} {value} has a term {term} of dimension "
+                        f"dimensionless; a {name} is per unit length (1/[length]). "
+                        f"Inside an expression give it as a named quantity, e.g. "
+                        f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
+                if dimensionality != (1 / uw.units("m")).dimensionality:
+                    raise ValueError(
+                        f"{name} {value} has a term {term} of dimension "
+                        f"{dimensionality}; a {name} is per unit length (1/[length]). "
+                        f"Inside an expression give it as a named quantity, e.g. "
+                        f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
+                has_units = True
+                continue
+            reduced = sympy.sympify(uw.unwrap(term, keep_constants=False))
+            if not reduced.is_number:
+                continue                    # a term of fields and plain numbers
+            if not reduced.is_extended_real:
+                raise ValueError(
+                    f"{name} {value} has a term {term} that is not a "
+                    f"real number. A {name} is a real value per unit length; inside an "
+                    f"expression give it as a named quantity, e.g. "
+                    f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
+            if (float(reduced) != 0.0 and uw.get_default_model().has_units()
+                    and getattr(field, "units", None) is not None):
+                raise ValueError(
+                    f"{name} {value} has a plain number {float(reduced):g} in it: in a "
+                    f"model with reference quantities that is ambiguous (1 of what?). Inside "
+                    f"an expression (a retention curve's Ss, say) give it as a named "
+                    f"quantity, e.g. uw.expression('Ss', uw.quantity({float(reduced):g}, '1/m')).")
+        if has_units:
+            return value if isinstance(value, UWexpression) else expression(symbol, value, name)
+        reduced = sympy.sympify(uw.unwrap(inner, keep_constants=False))
+        if reduced.is_number:
+            inner, plain = reduced, True
+    if plain and not (isinstance(inner, numbers.Real) or (
+            isinstance(inner, sympy.Basic) and inner.is_extended_real)):
+        raise ValueError(
+            f"{name} {inner} is not a real number. A {name} is a real value per unit "
+            f"length, e.g. uw.quantity(1e-4, '1/m').")
+    if (plain and float(inner) != 0.0 and uw.get_default_model().has_units()
+            and getattr(field, "units", None) is not None):
+        raise ValueError(
+            f"{name} {inner}: a plain number in a model with reference quantities is "
+            f"ambiguous (1 of what?). Give it units, e.g. uw.quantity({float(inner):g}, '1/m').")
+    return value if isinstance(value, UWexpression) else sympy.sympify(value)
+
+
+def _holds_a_dimensional_quantity(expression):
+    """Whether an expression holds a quantity with units, directly or through
+    named expressions."""
+    from underworld3.function.expressions import UWexpression
+    UWQuantity = uw.function.quantities.UWQuantity
+    seen, pending = set(), [expression]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, UWQuantity):
+            qty = getattr(item, "_pint_qty", None)
+            if qty is not None and not qty.dimensionless:
+                return True
+            continue
+        named = set(item.atoms(UWexpression)) if hasattr(item, "atoms") else set()
+        if isinstance(item, UWexpression):
+            named.add(item)
+        for e in named:
+            if id(e) not in seen:
+                seen.add(id(e))
+                pending.append(e.sym)
+    return False
+
+
+def _per_length_terms(expression):
+    """The terms of a storage-like coefficient to check one by one: the terms
+    of a sum and the value branches of a Piecewise (a zero branch states
+    nothing and is skipped), through named expressions that hold an
+    expression (a named quantity is one term)."""
+    from underworld3.function.expressions import UWexpression
+    if isinstance(expression, UWexpression) and not isinstance(
+            expression.sym, uw.function.quantities.UWQuantity):
+        return _per_length_terms(expression.sym)
+    if isinstance(expression, sympy.Add):
+        return [t for a in expression.args for t in _per_length_terms(a)]
+    if isinstance(expression, sympy.Piecewise):
+        return [t for value, _condition in expression.args
+                if not (getattr(value, "is_zero", False))
+                for t in _per_length_terms(value)]
+    return [expression]
+
+
+def _default_per_length_coefficient(solver, name, symbol):
+    """1/m, held with its units in a model with reference quantities on a field
+    with units, so it means the same storage in every units mode; a plain 1
+    otherwise, as before (UNFILED 96)."""
+    field = getattr(getattr(solver, "Unknowns", None), "u", None)
+    if uw.get_default_model().has_units() and getattr(field, "units", None) is not None:
+        return expression(symbol, uw.quantity(1, "1/m"), f"{name} (default, 1/m)")
+    return sympy.sympify(1)
+
+
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     r"""Poisson equation solver.
 
@@ -1469,8 +1624,10 @@ class SNES_TransientDarcy(SNES_Darcy):
 
     Attributes
     ----------
-    storage : sympy.Expr
-        Specific storage :math:`S_s` (default 1).
+    storage : sympy.Expr or quantity
+        Specific storage :math:`S_s`, per unit length (1/m). Default: 1/m, held
+        with its units, in a model with reference quantities on a field with
+        units; a plain 1 (read in SI, 1/m) otherwise.
     delta_t : UWexpression
         Current timestep.
 
@@ -1497,7 +1654,7 @@ class SNES_TransientDarcy(SNES_Darcy):
 
         self.theta = theta
         self._delta_t = expression(R"\Delta t", 0, "Physically motivated timestep")
-        self._storage = sympy.sympify(1)
+        self._storage = _default_per_length_coefficient(self, "specific storage", r"S_s")
         self._needs_function_rewire = True
 
         if DuDt is None:
@@ -1539,7 +1696,7 @@ class SNES_TransientDarcy(SNES_Darcy):
     @storage.setter
     def storage(self, value):
         self._needs_function_rewire = True
-        self._storage = sympy.sympify(value)
+        self._storage = _per_length_coefficient(self, value, "specific storage", r"S_s")
 
     @property
     def delta_t(self):
@@ -1743,9 +1900,11 @@ class SNES_Richards(SNES_TransientDarcy):
         When set, the storage term uses
         :math:`(\theta(\psi^{n+1}) - \theta(\psi^n)) / \Delta t`.
         Takes precedence over ``capacity`` if both are set.
-    capacity : sympy.Expr
-        Specific moisture capacity :math:`C(\psi)` for the head-based form.
-        Used only when ``water_content`` is None.
+    capacity : sympy.Expr or quantity
+        Specific moisture capacity :math:`C(\psi)` for the head-based form, per
+        unit length (1/m). Default: 1/m, held with its units, in a model with
+        reference quantities on a field with units; a plain 1 otherwise. Used
+        only when ``water_content`` is None.
     psi : MeshVariable
         Alias for ``self.u`` (pressure head).
 
@@ -1794,7 +1953,7 @@ class SNES_Richards(SNES_TransientDarcy):
         super().__init__(
             mesh, psi_Field, v_Field, order, theta, degree, verbose, DuDt, DFDt
         )
-        self._capacity = sympy.sympify(1)
+        self._capacity = _default_per_length_coefficient(self, "moisture capacity", r"C_\psi")
         self._water_content = None  # None → head-based form; set → mixed form
 
     @property
@@ -1830,7 +1989,7 @@ class SNES_Richards(SNES_TransientDarcy):
     @capacity.setter
     def capacity(self, value):
         self._needs_function_rewire = True
-        self._capacity = sympy.sympify(value)
+        self._capacity = _per_length_coefficient(self, value, "moisture capacity", r"C_\psi")
 
     @property
     def psi(self):
