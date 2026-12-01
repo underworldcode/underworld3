@@ -5579,10 +5579,10 @@ class SolverBaseClass(uw_object):
         # is: 5 mm/yr against a 10 mm/yr reference is 0.5. Its SI magnitude
         # (1.6e-10 m/s) read as a model value was 3e9 off (#1238). Without
         # reference quantities, or in a dimension the model has no reference
-        # for, the model works in SI, and the SI magnitude is the value. Entries converted here are in their final form and are not
-        # rescaled below.
+        # for, the model works in SI, and the SI magnitude is the value.
         units_model = uw.get_default_model().has_units()
-        in_model_units = set()
+        components_given = components is not None   # the deprecated components= form
+        from_quantity = set()       # entries given as quantities: not plain numbers
         n_values = len(conds) if isinstance(conds, (tuple, list)) else 1
 
         def quantity_value(q, index):
@@ -5590,6 +5590,7 @@ class SolverBaseClass(uw_object):
             if isinstance(q, pint.Quantity):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
+            from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
                 # a field with units its dimension must be the field's. 1 MPa on
@@ -5604,12 +5605,19 @@ class SolverBaseClass(uw_object):
                     field_dim = uw.units(str(field_units)).dimensionality
                     if si.dimensionality != field_dim:
                         where = (f" component {index}" if n_values > 1 else "")
+                        # the field's dimension after its units, unless they read
+                        # alike ("dimensionless, dimensionless")
+                        field_is = (f"{field_units}" if str(field_dim) == str(field_units)
+                                    else f"{field_units}, {field_dim}")
                         raise ValueError(
                             f"essential (Dirichlet) condition on '{label}'{where}: the "
                             f"value {q} has the dimension {si.dimensionality}, and the "
-                            f"field '{getattr(field, 'name', field)}' is in {field_units}, "
-                            f"{field_dim}. Give the value in the field's units.")
-            if not units_model:
+                            f"field '{getattr(field, 'name', field)}' is in {field_is}. "
+                            f"Give the value in the field's units.")
+            if not units_model or not uw.is_nondimensional_scaling_active():
+                # without reference quantities, or with the model's scaling
+                # switched off (uw.use_nondimensional_scaling(False)), fields run
+                # unscaled, in SI, and the SI magnitude is the model value
                 return si.magnitude
             try:
                 uw.get_default_model().get_scale_for_dimensionality(si.dimensionality)
@@ -5620,7 +5628,6 @@ class SolverBaseClass(uw_object):
                 # magnitude is the model value, as before.
                 return si.magnitude
             nd = uw.non_dimensionalise(q)
-            in_model_units.add(index)
             return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
 
         def is_quantity(x):
@@ -5650,6 +5657,10 @@ class SolverBaseClass(uw_object):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
             conds = (conds.value,)
+        elif isinstance(conds, sympy.Basic) and not isinstance(conds, sympy.MatrixBase):
+            # a lone value given as an expression (a uw.expression, or sin(x)):
+            # one entry, as a lone number is (UNFILED 33c)
+            conds = (conds,)
         elif hasattr(conds, 'magnitude') and hasattr(conds, 'units'):
             raise ValueError(f"Unknown quantity type: {type(conds)}")
         elif isinstance(conds, sympy.Matrix):
@@ -5767,57 +5778,94 @@ class SolverBaseClass(uw_object):
                 f"entry per field component, None for the free ones{example}, "
                 f"rather than a short value with components=.")
 
-        # ======================================================================
-        # Apply non-dimensional scaling to BC values if ND is enabled
-        # IMPORTANT: Only scale numeric values (floats, UWQuantity), NOT symbolic
-        # expressions. Symbolic expressions (like Gamma_N, v_soln.sym) go through
-        # the standard unwrap() pipeline during JIT compilation.
-        # ======================================================================
-        if uw.is_nondimensional_scaling_active():
-            # Get the field variable for this f_id
-            field_var = None
-            if f_id == 0:
-                field_var = self.Unknowns.u
-            elif f_id == 1 and hasattr(self.Unknowns, 'p'):
-                field_var = self.Unknowns.p
-            else:
-                # For other field IDs, try to get from Unknowns (future-proofing)
-                pass
-
-            # If we have a field variable with a scaling coefficient, scale numeric BCs
-            if field_var is not None and hasattr(field_var, 'scaling_coefficient'):
-                scale = field_var.scaling_coefficient
-                if scale != 1.0 and scale != 0.0:
-                    # Scale ONLY numeric values: dimensional → ND by dividing by scale
-                    # This converts e.g. T=1000K to T*=1000/1000=1.0 (ND)
-                    # Symbolic expressions are left unchanged - they go through unwrap()
-                    def is_numeric_only(val):
-                        """Check if value is a pure number (no symbols)."""
-                        if val == sympy.oo or val == -sympy.oo:
-                            return False  # Don't scale infinity
-                        if isinstance(val, (int, float)):
-                            return True
-                        if isinstance(val, sympy.Basic):
-                            # Check if it has any free symbols (i.e., is it symbolic?)
-                            # Pure numbers like sympy.Float(1.0) have no free_symbols
-                            return len(val.free_symbols) == 0
-                        return False
-
-                    scaled_conds = []
-                    for index, val in enumerate(conds):
-                        if index in in_model_units:
-                            # a quantity, already non-dimensionalised above
-                            scaled_conds.append(val)
-                        elif val == sympy.oo or val == -sympy.oo:
-                            # Don't scale infinity (unconstrained components)
-                            scaled_conds.append(val)
-                        elif is_numeric_only(val):
-                            # Scale only pure numeric values
-                            scaled_conds.append(val / scale)
-                        else:
-                            # Symbolic expression - leave unchanged, will go through unwrap()
-                            scaled_conds.append(val)
-                    conds = scaled_conds
+        # A nonzero plain number on a field with units, in a model with
+        # reference quantities, is ambiguous (metres or model lengths?) and is
+        # refused, as a bare number for a dimensional parameter is (ruling,
+        # 2026-11-14, extended to boundary values). Zero means the same in any
+        # units, and a field without units keeps its plain numbers. The older
+        # path that divided plain numbers by the field's scaling coefficient is
+        # gone with it: on a field with units it no longer receives one, and on
+        # a field without units its coefficient is 1.
+        from underworld3.function import functions_unit_system as _fus
+        field = (self.Unknowns.u if f_id == 0
+                 else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+        field_units = getattr(field, "units", None)
+        n_field = getattr(field, "num_components", 1) or 1
+        kind = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        if (not components_given and n_field > 1 and len(conds) < n_field
+                and not _fus._internal_resampling_depth):
+            # Fewer values than the field has components set only the first ones,
+            # silently (a lone 0.0, or (0.0,), on a velocity fixed x only). This
+            # holds in every model, with or without units.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} value(s) for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} components. "
+                f"Give one entry per component, None for a free one, e.g. "
+                f"({', '.join(['value'] + ['None'] * (n_field - 1))}).")
+        if (not components_given and field is not None and len(conds) > n_field
+                and not _fus._internal_resampling_depth):
+            # More values than components: the extra ones were dropped, silently.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} values for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} "
+                f"component{'s' if n_field > 1 else ''}. Give one entry per component.")
+        # A plain zero means the same in any units, except as a value of a field
+        # in an offset unit (degC, degF), where 0 is not 0 K; a zero flux is zero
+        # in any units.
+        offset_unit = False
+        if c_type == 'dirichlet' and field_units is not None:
+            try:
+                1 * uw.units(str(field_units))
+            except Exception:
+                offset_unit = True      # degC, degF
+        if (units_model and field_units is not None
+                and not _fus._internal_resampling_depth):
+            # The symbolic check below holds on any field with units, a
+            # dimensionless one included (an expression in K is refused there, as
+            # a bare quantity in K is); the plain-number refusal only on a field
+            # whose units have a dimension.
+            field_dim = uw.units(str(field_units)).dimensionality
+            field_dimensional = bool(dict(field_dim))
+            entries = list(conds)
+            for index, val in enumerate(entries):
+                if index in from_quantity or val in (sympy.oo, -sympy.oo):
+                    continue
+                where = f" component {index}" if len(entries) > 1 else ""
+                if isinstance(val, np.ndarray) and val.ndim == 0:
+                    val = val.item()        # a 0-d array is its number
+                if ((isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real)
+                        or (isinstance(val, (float, np.floating)) and val != val)):
+                    # a complex value, zoo, or nan (sympy's or a float's)
+                    raise ValueError(f"{kind} condition on '{label}'{where}: the value "
+                                     f"{val} is not a real number.")
+                # A symbolic value (a field, a coordinate, an expression) is checked
+                # for dimension when it has one, in a lone value and in a tuple alike:
+                # an essential value of another dimension than the field's is refused
+                # (1 - y on a K field). One with no units, or dimensionless, is taken.
+                if (c_type == 'dirichlet' and isinstance(val, sympy.Basic)
+                        and not val.is_number):
+                    given = uw.get_units(val)
+                    if given is not None and bool(dict(uw.units(str(given)).dimensionality)) \
+                            and uw.units(str(given)).dimensionality != field_dim:
+                        raise ValueError(
+                            f"{kind} condition on '{label}'{where}: the value {val} is in "
+                            f"{given}, and the field '{getattr(field, 'name', field)}' is in "
+                            f"{field_units}. Give the value in the field's units.")
+                    continue
+                # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
+                plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+                    isinstance(val, sympy.Basic) and val.is_number)
+                if plain and field_dimensional and (float(val) != 0.0 or offset_unit):
+                    shown = (f"uw.quantity({float(val):g}, \"{field_units}\")"
+                             if c_type == 'dirichlet'
+                             else f"uw.quantity({float(val):g}, <the flux's units>)")
+                    raise ValueError(
+                        f"{kind} condition on '{label}'{where}: the plain number "
+                        f"{float(val):g} on the field '{getattr(field, 'name', field)}', "
+                        f"which is in {field_units}, in a model with reference quantities, "
+                        f"is ambiguous: {float(val):g} of what? Give it units, e.g. "
+                        f"{shown}. Zero needs none, except as a value of a field in an "
+                        "offset unit such as degC, where 0 is not 0 K.")
 
         sympy_fn = sympy.Matrix(conds).as_immutable()
 
@@ -5906,6 +5954,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components.
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -6010,6 +6063,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components (partial Dirichlet conditions).
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
