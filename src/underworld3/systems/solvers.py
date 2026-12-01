@@ -1038,6 +1038,15 @@ def _per_length_coefficient(solver, value, name, symbol):
     if isinstance(inner, pint.Quantity) and not isinstance(inner, uw.function.quantities.UWQuantity):
         inner = uw.quantity(inner.magnitude, str(inner.units))
     if isinstance(inner, uw.function.quantities.UWQuantity) and inner._pint_qty is not None:
+        magnitude = inner._pint_qty.magnitude
+        if np.ndim(magnitude) != 0:
+            raise ValueError(
+                f"{name} {inner} is not a single value. A {name} is one real value per "
+                f"unit length, e.g. uw.quantity(1e-4, '1/m').")
+        if np.iscomplexobj(magnitude):
+            raise ValueError(
+                f"{name} {inner} is not a real number. A {name} is a real value per unit "
+                f"length, e.g. uw.quantity(1e-4, '1/m').")
         per_length = (1 / uw.units("m")).dimensionality
         if inner._pint_qty.dimensionality != per_length:
             raise ValueError(
@@ -1048,23 +1057,45 @@ def _per_length_coefficient(solver, value, name, symbol):
     plain = (isinstance(inner, numbers.Number) and not isinstance(inner, bool)) or (
         isinstance(inner, sympy.Basic) and inner.is_number)
     if not plain and isinstance(inner, sympy.Basic):
-        # an expression of named values (2*S, S*2.0, S + 1): with units, its
-        # dimension is checked; without, a constant is a plain number
-        units = uw.get_units(inner)
-        if units is not None and (1 * units).dimensionless and any(
-                getattr(getattr(a, "_sym", None), "_pint_qty", None) is not None
-                and not a._sym._pint_qty.dimensionless
-                for a in inner.atoms(UWexpression)):
-            # a quantity whose units cancel (a storage times a coordinate): it is
-            # not per unit length
-            raise ValueError(
-                f"{name} {inner} has the dimension dimensionless; a {name} is per unit "
-                f"length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
-        if units is not None and not (1 * units).dimensionless:   # a plain number has none
-            if (1 * units).dimensionality != (1 / uw.units("m")).dimensionality:
+        # An expression is checked term by term: the terms of a sum and the
+        # value branches of a Piecewise (a head-dependent capacity such as
+        # gardner_C), through named expressions. Read whole, a Piecewise's
+        # units are lost and a sum's are its first term's (S + 1 passed).
+        has_units = False
+        for term in _per_length_terms(inner):
+            if _holds_a_dimensional_quantity(term):
+                units = uw.get_units(term)
+                if units is None:
+                    continue
+                dimensionality = (1 * units).dimensionality
+                if (1 * units).dimensionless:
+                    # a quantity whose units cancel (a storage times a coordinate)
+                    raise ValueError(
+                        f"{name} {value} has a term {term} of dimension "
+                        f"dimensionless; a {name} is per unit length (1/[length]), "
+                        f"e.g. uw.quantity(1e-4, '1/m').")
+                if dimensionality != (1 / uw.units("m")).dimensionality:
+                    raise ValueError(
+                        f"{name} {value} has a term {term} of dimension "
+                        f"{dimensionality}; a {name} is per unit length (1/[length]), "
+                        f"e.g. uw.quantity(1e-4, '1/m').")
+                has_units = True
+                continue
+            reduced = sympy.sympify(uw.unwrap(term, keep_constants=False))
+            if not reduced.is_number:
+                continue                    # a term of fields and plain numbers
+            if not reduced.is_extended_real:
                 raise ValueError(
-                    f"{name} {inner} has the dimension {(1 * units).dimensionality}; a "
-                    f"{name} is per unit length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
+                    f"{name} {value} has a term {term} that is not a "
+                    f"real number. A {name} is a real value per unit length, "
+                    f"e.g. uw.quantity(1e-4, '1/m').")
+            if (float(reduced) != 0.0 and uw.get_default_model().has_units()
+                    and getattr(field, "units", None) is not None):
+                raise ValueError(
+                    f"{name} {value} has a plain number {float(reduced):g} in it: in a "
+                    f"model with reference quantities that is ambiguous (1 of what?). Give it "
+                    f"units, e.g. uw.quantity({float(reduced):g}, '1/m').")
+        if has_units:
             return value if isinstance(value, UWexpression) else expression(symbol, value, name)
         reduced = sympy.sympify(uw.unwrap(inner, keep_constants=False))
         if reduced.is_number:
@@ -1080,6 +1111,47 @@ def _per_length_coefficient(solver, value, name, symbol):
             f"{name} {inner}: a plain number in a model with reference quantities is "
             f"ambiguous (1 of what?). Give it units, e.g. uw.quantity({float(inner):g}, '1/m').")
     return value if isinstance(value, UWexpression) else sympy.sympify(value)
+
+
+def _holds_a_dimensional_quantity(expression):
+    """Whether an expression holds a quantity with units, directly or through
+    named expressions."""
+    from underworld3.function.expressions import UWexpression
+    UWQuantity = uw.function.quantities.UWQuantity
+    seen, pending = set(), [expression]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, UWQuantity):
+            qty = getattr(item, "_pint_qty", None)
+            if qty is not None and not qty.dimensionless:
+                return True
+            continue
+        named = set(item.atoms(UWexpression)) if hasattr(item, "atoms") else set()
+        if isinstance(item, UWexpression):
+            named.add(item)
+        for e in named:
+            if id(e) not in seen:
+                seen.add(id(e))
+                pending.append(e.sym)
+    return False
+
+
+def _per_length_terms(expression):
+    """The terms of a storage-like coefficient to check one by one: the terms
+    of a sum and the value branches of a Piecewise (a zero branch states
+    nothing and is skipped), through named expressions that hold an
+    expression (a named quantity is one term)."""
+    from underworld3.function.expressions import UWexpression
+    if isinstance(expression, UWexpression) and not isinstance(
+            expression.sym, uw.function.quantities.UWQuantity):
+        return _per_length_terms(expression.sym)
+    if isinstance(expression, sympy.Add):
+        return [t for a in expression.args for t in _per_length_terms(a)]
+    if isinstance(expression, sympy.Piecewise):
+        return [t for value, _condition in expression.args
+                if not (getattr(value, "is_zero", False))
+                for t in _per_length_terms(value)]
+    return [expression]
 
 
 def _default_per_length_coefficient(solver, name, symbol):

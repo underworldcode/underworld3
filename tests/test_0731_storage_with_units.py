@@ -194,3 +194,106 @@ def test_a_storage_times_a_coordinate_is_refused_by_dimension_with_references():
             s.storage = uw.expression("S_x", uw.quantity(1e-4, "1/m"), "s") * x
     finally:
         uw.reset_default_model()
+
+
+def _richards(units):
+    _model(units)
+    if units:
+        mesh = uw.meshing.StructuredQuadBox(
+            elementRes=(2, 2), minCoords=(uw.quantity(0, "m"), uw.quantity(0, "m")),
+            maxCoords=(uw.quantity(1, "m"), uw.quantity(1, "m")))
+    else:
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                            maxCoords=(1.0, 1.0))
+    psi = uw.discretisation.MeshVariable("psi_g", mesh, 1, degree=1,
+                                         units="m" if units else None)
+    return uw.systems.Richards(mesh, psi_Field=psi), psi
+
+
+@pytest.mark.parametrize("units", [False, True, "si-units"],
+                         ids=["si", "references", "si-with-units"])
+@pytest.mark.parametrize("Ss", [0.0, "quantity"], ids=["Ss-zero", "Ss-per-m"])
+def test_a_head_dependent_gardner_capacity_is_taken(units, Ss):
+    """gardner_C is a Piecewise: 0 (or Ss) above the water table, alpha (theta_s -
+    theta_r) exp(alpha psi) below. Its units were read whole, as dimensionless,
+    and the dimensional alpha inside made it look like a quantity whose units
+    cancel, so a valid capacity was refused. Each branch is now checked: 1/m."""
+    from underworld3.utilities.retention_curves import gardner_C
+    strict = uw.is_strict_units_active()
+    try:
+        if units == "si-units":
+            # no reference quantities, a head in metres (strict units off)
+            uw.reset_default_model()
+            uw.use_strict_units(False)
+            mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                                maxCoords=(1.0, 1.0))
+            psi = uw.discretisation.MeshVariable("psi_gs", mesh, 1, degree=1, units="m")
+            r = uw.systems.Richards(mesh, psi_Field=psi)
+        else:
+            r, psi = _richards(units)
+        with_units = bool(units)
+        alpha = uw.expression("alpha_g", uw.quantity(1, "1/m") if with_units else 1.0, "alpha")
+        Ss_value = (uw.expression("Ss_g", uw.quantity(1e-4, "1/m") if with_units else 1e-4, "Ss")
+                    if Ss == "quantity" else 0.0)
+        r.capacity = gardner_C(psi.sym[0], 0.1, 0.4, alpha, Ss=Ss_value)
+    finally:
+        uw.use_strict_units(strict)
+        uw.reset_default_model()
+
+
+def test_a_gardner_capacity_of_another_dimension_is_refused():
+    from underworld3.utilities.retention_curves import gardner_C
+    try:
+        r, psi = _richards(True)
+        wrong = uw.expression("Ss_w", uw.quantity(1e-4, "Pa"), "Ss")
+        with pytest.raises(ValueError, match="per unit length"):
+            r.capacity = gardner_C(psi.sym[0], 0.1, 0.4,
+                                   uw.expression("alpha_w", uw.quantity(1, "1/m"), "a"), Ss=wrong)
+    finally:
+        uw.reset_default_model()
+
+
+def test_a_storage_plus_a_plain_number_is_refused_with_references():
+    """S + 1: the 1 means 1/m without reference quantities but 1/L0 with them.
+    Each term is checked: with references the plain term is ambiguous."""
+    _model(True)
+    try:
+        s, _h = _darcy(True)
+        S = uw.expression("S_p1", uw.quantity(1, "1/m"), "S")
+        with pytest.raises(ValueError, match="ambiguous"):
+            s.storage = S + 1
+        s.storage = S + uw.expression("S_p2", uw.quantity(1, "1/m"), "S2")
+    finally:
+        uw.reset_default_model()
+    _model(False)
+    try:
+        s, _h = _darcy(False)
+        s.storage = uw.expression("S_p3", uw.quantity(1, "1/m"), "S") + 1   # SI: 1 is 1/m
+    finally:
+        uw.reset_default_model()
+
+
+@pytest.mark.parametrize("units", [False, True], ids=["si", "references"])
+@pytest.mark.parametrize("make", [
+    lambda: uw.quantity(2j, "1/m"),
+    lambda: 2j * uw.units("1/m"),
+    lambda: uw.expression("S_cx", uw.quantity(2j, "1/m"), "S"),
+    lambda: uw.quantity(np.array([1.0, 2.0]), "1/m"),
+], ids=["complex", "raw-pint-complex", "named-complex", "array"])
+def test_a_storage_quantity_must_be_a_real_scalar(units, make):
+    _model(units)
+    try:
+        s, _h = _darcy(units)
+        with pytest.raises(ValueError, match="real number|single value"):
+            s.storage = make()
+    finally:
+        uw.reset_default_model()
+
+
+def test_a_capacity_quantity_must_be_a_real_scalar():
+    try:
+        r, _psi = _richards(True)
+        with pytest.raises(ValueError, match="real number"):
+            r.capacity = uw.quantity(2j, "1/m")
+    finally:
+        uw.reset_default_model()
