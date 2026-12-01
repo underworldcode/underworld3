@@ -625,8 +625,9 @@ def unwrap_for_evaluate(expr, scaling_active=None):
     no_references = not _has_reference_scales(model)
 
     def unscaled(quantity_or_expression):
-        held = getattr(quantity_or_expression, "sym", quantity_or_expression) \
-            if isinstance(quantity_or_expression, UWexpression) else quantity_or_expression
+        held = quantity_or_expression
+        while isinstance(held, UWexpression):     # through every named wrapper
+            held = held.sym
         if no_references and getattr(held, "_pint_qty", None) is not None:
             return _si_base_magnitude(held)
         return quantity_or_expression.value

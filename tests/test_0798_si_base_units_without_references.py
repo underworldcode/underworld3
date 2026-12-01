@@ -303,3 +303,29 @@ def test_every_probe_pairs_its_value_and_units():
         declared = str(held._pint_qty.units)
         assert joined.to(declared)._pint_qty.magnitude == pytest.approx(
             held._pint_qty.magnitude), name
+
+
+def _joined(result):
+    return uw.quantity(float(np.asarray(result).ravel()[0]), str(result.units))
+
+
+@pytest.mark.parametrize("make, declared, expected", [
+    (lambda x: _expr("outer_nest", _expr("inner_nest", q(1, "km"))) * x, "km", 0.5),
+    (lambda x: _expr("outer3_nest", _expr("mid_nest", _expr("in3_nest", q(1, "km")))) * x,
+     "km", 0.5),
+    (lambda x: q(1, "km"), "km", 1.0),
+    (lambda x: _expr("pc_named", q(50, "percent")), "percent", 50.0),
+    (lambda x: _expr("degc_named", q(293.15, "K").to("degC")), "degC", 20.0),
+], ids=["named-in-named-times-x", "three-names-deep-times-x", "bare-quantity",
+        "named-percent", "named-K-as-degC"])
+def test_evaluate_pairs_through_nested_names_bare_quantities_and_scaled_units(
+        make, declared, expected):
+    """evaluate at x = 0.5: the value joined with its label is the hand value.
+    A named quantity inside another name read its own-unit magnitude (0.5 m for
+    0.5 km); a bare quantity gave its SI number with its declared label (1000
+    km); a named percent gave its base number with the percent label (0.5%)."""
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    result = uw.function.evaluate(make(mesh.X[0]), np.array([[0.5, 0.5]]))
+    assert _joined(result).to(declared)._pint_qty.magnitude == pytest.approx(expected)
