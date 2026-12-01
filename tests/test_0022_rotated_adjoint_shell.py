@@ -86,10 +86,11 @@ def test_the_forward_solve_corrects_its_declared_gauge(shell_gradient):
 
 
 def test_the_shell_gradient_matches_finite_differences(shell_gradient):
-    """Measured on this branch: 6e-6 to 9e-6 (development, whose forward and adjoint
-    both take the modes as the gauge, agrees as closely); with the adjoint taking the
-    modes as the null space of the transpose alone, 3e-5. The step-size error of the
-    finite difference itself is checked first, so the bound is not set inside it."""
+    """Measured 2026-12-01: 2.5e-8 at step 1e-4 (development, whose forward and adjoint
+    both take the modes as the gauge: 6.2e-6); with the adjoint taking the modes as
+    the null space of the transpose alone, 3.2e-5. The finite difference's step error
+    (1e-3 against 1e-4) is checked first, measured 2.4e-6, so the bound is not set
+    inside it."""
     adjoint, fd, fd_wide = (shell_gradient[k] for k in ("adjoint", "fd", "fd_wide"))
     step_error = abs(fd_wide / fd - 1)
     assert step_error < 5.0e-6, f"finite-difference step error {step_error:.2e}"

@@ -46,7 +46,17 @@ def _shell_solver(mesh, T, tag, tolerance):
 
 
 def _gathered(var):
-    return np.concatenate(uw.mpi.comm.allgather(np.asarray(var.data)), axis=0)
+    """Every node once, sorted by coordinate, with its coordinates: each rank's local
+    values (ghosts included) gathered with their own coordinates, then one row per
+    distinct node. Pairing a field's gathered values with separately gathered
+    coordinates mismatches them across ranks (it read a rigid-rotation share of 1e-2
+    at np 2 where the field has none)."""
+    vals = np.concatenate(uw.mpi.comm.allgather(np.asarray(var.data)), axis=0)
+    xyz = np.concatenate(uw.mpi.comm.allgather(np.asarray(var.coords)), axis=0)
+    key = np.round(xyz, 12)
+    _, first = np.unique(key, axis=0, return_index=True)
+    order = np.lexsort(key[first].T[::-1])
+    return vals[first][order], xyz[first][order]
 
 
 @pytest.mark.parametrize("cell", [0.3, 0.2])
@@ -63,8 +73,8 @@ def test_a_warm_re_solve_matches_a_fresh_solve(cell):
     assert warm._rotated_freeslip_info["converged"]
     assert fresh._rotated_freeslip_info["converged"]
 
-    vw, pw = _gathered(v), _gathered(p)
-    vF, pF = _gathered(vf), _gathered(pf)
+    (vw, _), (pw, _) = _gathered(v), _gathered(p)
+    (vF, X), (pF, _) = _gathered(vf), _gathered(pf)
     dv = np.linalg.norm(vw - vF) / np.linalg.norm(vF)
     dp = (np.linalg.norm((pw - pw.mean()) - (pF - pF.mean()))
           / np.linalg.norm(pF - pF.mean()))
@@ -73,7 +83,6 @@ def test_a_warm_re_solve_matches_a_fresh_solve(cell):
     assert dp < 1.0e-7, f"warm and fresh pressures differ by {dp:.3e} (relative, modulo the constant)"
 
     # no rigid rotation left in the answer: its share along the exact rotations
-    X = np.concatenate(uw.mpi.comm.allgather(np.asarray(vf.coords)), axis=0)
     B = np.stack([np.cross(np.eye(3)[k], X).ravel() for k in range(3)], 1)
     coef, *_ = np.linalg.lstsq(B, vF.ravel(), rcond=None)
     share = np.linalg.norm(B @ coef) / np.linalg.norm(vF)

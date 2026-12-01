@@ -104,6 +104,13 @@ _PRESSURE_FIELD = 1
 # its relative violation of the rotated v_n = 0 rows, and of the operator, is
 # below this.
 _ROTATION_MODE_TOL = 1e-8
+# Largest condition number of (I - Mᵀ Z), taken against the identity's scale as
+# max(1, σ_max) / σ_min, that the rotation-gauge correction accepts (row 33). Solving
+# it for a amplifies the correction solves' error, held to the loop's target, by up to
+# this factor. Above it the free directions are not resolved from
+# the modes and the correction falls back to the removal along the modes, with a
+# warning. Measured on the shell at cell 0.3: 1.03.
+_GAUGE_CORRECTION_MAX_CONDITION = 1.0e8
 
 
 def _boundary_spec(spec):
@@ -1227,6 +1234,66 @@ def _global_pressure_pin(dm):
     return (row if row == lowest else None), True
 
 
+def _admitted_gauge_modes(solver, Q, normal_rows, gauge, forward=True):
+    """The rigid-rotation modes the constrained problem admits as its gauge, as an
+    orthonormal list (physical frame, owned vectors) with, for each, whether it is
+    inexact: a declared mode the faceted walls satisfy only to a violation, whose
+    constrained rows are zeroed to make it compatible but which is then not a null
+    vector of Â. The exact modes come first, so each inexact one is orthogonalised
+    against them. Records the per-mode decision in ``gauge``. ``forward=False`` (the
+    adjoint) leaves the solver's records and the direct route's warning alone.
+    COLLECTIVE: every rank walks the same mode list, same order."""
+    dm = solver.dm
+    live = []
+    flags, _note = _declared_mode_flags(solver)
+    gauge["declared"] = _rotations_declared(solver.mesh)
+    gauge["exempt"] = flags
+    # the direct-LU route builds no null space, so its verdict on the declared
+    # modes is this one
+    if (forward and gauge["declared"]
+            and getattr(solver, "_rotated_declared_modes_exempt", None) is None):
+        solver._rotated_declared_modes_exempt = list(flags)
+        solver._rotated_declared_tested_walls = _given_normal_walls(solver)
+    declared_dofs = _declared_mode_given_dofs(solver)
+    given_rejected = []
+    for tg, declared in zip(_rigid_rotation_modes(solver), flags):
+        gauge["offered"] += 1
+        if _mode_satisfies_constraints(solver, Q, normal_rows, tg,
+                                       report=gauge["modes"], declared=declared,
+                                       declared_dofs=declared_dofs):
+            inexact = declared and gauge["modes"][-1]["viol"] >= _ROTATION_MODE_TOL
+            if declared:
+                # the constraint-compatible mode: v_n = 0 stays exact when
+                # it is projected out of U (#906)
+                tr = _rotated_compatible(Q, tg, normal_rows)
+                m = tg.duplicate()
+                Q.multTranspose(tr, m)
+                tr.destroy()
+                live.append((m, inexact))
+            else:
+                live.append((tg.copy(), False))  # owned copy — pool vec goes back below
+        elif gauge["modes"][-1]["rejected_by"] == "given_wall":
+            given_rejected.append(gauge["modes"][-1]["given_viol"])
+        dm.restoreGlobalVec(tg)
+    # the iterative route warned when it built its null space; the direct-LU
+    # route builds none, so this verdict is the only one it gets
+    if forward and getattr(solver, "_rotated_use_lu", False):
+        _warn_given_wall_rejections(solver, given_rejected, len(flags))
+    live.sort(key=lambda entry: entry[1])
+    ortho, inexact_flags = [], []
+    for w, inexact in live:
+        for q in ortho:
+            w.axpy(-w.dot(q), q)
+        nrm = w.norm()
+        if nrm > 1e-14:
+            w.scale(1.0 / nrm)
+            ortho.append(w)
+            inexact_flags.append(inexact)
+        else:
+            w.destroy()
+    return ortho, inexact_flags
+
+
 def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
                                solve_constrained=None):
     """Remove the rigid-rotation gauge (if it is a genuine null space of the
@@ -1259,55 +1326,7 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
     gauge = {"offered": 0, "modes": [], "orthonormal": 0, "removed": False,
              "requested": bool(remove_rotation_gauge), "declared": None}
     if remove_rotation_gauge:
-        live = []
-        flags, _note = _declared_mode_flags(solver)
-        gauge["declared"] = _rotations_declared(solver.mesh)
-        gauge["exempt"] = flags
-        # the direct-LU route builds no null space, so its verdict on the declared
-        # modes is this one
-        if gauge["declared"] and getattr(solver, "_rotated_declared_modes_exempt", None) is None:
-            solver._rotated_declared_modes_exempt = list(flags)
-            solver._rotated_declared_tested_walls = _given_normal_walls(solver)
-        declared_dofs = _declared_mode_given_dofs(solver)
-        given_rejected = []
-        for tg, declared in zip(_rigid_rotation_modes(solver), flags):
-            gauge["offered"] += 1
-            if _mode_satisfies_constraints(solver, Q, normal_rows, tg,
-                                           report=gauge["modes"], declared=declared,
-                                           declared_dofs=declared_dofs):
-                # a declared mode the walls satisfy only to a violation: zeroing its
-                # constrained rows makes it compatible, but not a null vector of Â
-                inexact = declared and gauge["modes"][-1]["viol"] >= _ROTATION_MODE_TOL
-                if declared:
-                    # the constraint-compatible mode: v_n = 0 stays exact when
-                    # it is projected out of U (#906)
-                    tr = _rotated_compatible(Q, tg, normal_rows)
-                    m = tg.duplicate()
-                    Q.multTranspose(tr, m)
-                    tr.destroy()
-                    live.append((m, inexact))
-                else:
-                    live.append((tg.copy(), False))  # owned copy — pool vec goes back below
-            elif gauge["modes"][-1]["rejected_by"] == "given_wall":
-                given_rejected.append(gauge["modes"][-1]["given_viol"])
-            dm.restoreGlobalVec(tg)
-        # the iterative route warned when it built its null space; the direct-LU
-        # route builds none, so this verdict is the only one it gets
-        if getattr(solver, "_rotated_use_lu", False):
-            _warn_given_wall_rejections(solver, given_rejected, len(flags))
-        # the exact modes first, so each inexact one is orthogonalised against them
-        live.sort(key=lambda entry: entry[1])
-        ortho, inexact_flags = [], []
-        for w, inexact in live:
-            for q in ortho:
-                w.axpy(-w.dot(q), q)
-            nrm = w.norm()
-            if nrm > 1e-14:
-                w.scale(1.0 / nrm)
-                ortho.append(w)
-                inexact_flags.append(inexact)
-            else:
-                w.destroy()
+        ortho, inexact_flags = _admitted_gauge_modes(solver, Q, normal_rows, gauge)
         gauge["orthonormal"] = len(ortho)
         gauge["along_constrained_modes"] = False
         if any(inexact_flags) and solve_constrained is not None:
@@ -1321,6 +1340,7 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
             gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
                 U, ortho, inexact_flags, Q, normal_rows, solve_constrained)
             gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
+            gauge["correction_condition"] = getattr(solve_constrained, "condition", None)
         if gauge["along_constrained_modes"]:
             removed = True
             for q in ortho:
@@ -1328,9 +1348,21 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
         else:
             if any(inexact_flags):
                 # no constrained solve to hand (an exit before any operator was
-                # built, or a direct solve that cannot take exact modes as well):
-                # the gauge is removed along the modes, as before row 33
+                # built, or a direct solve that cannot take exact modes as well),
+                # or (I - Mᵀ Z) too ill-conditioned to trust: the gauge is removed
+                # along the modes, as before row 33
                 gauge["along_constrained_modes_skipped"] = True
+                condition = getattr(solve_constrained, "condition", None)
+                gauge["correction_condition"] = condition
+                if condition is not None and not condition < _GAUGE_CORRECTION_MAX_CONDITION:
+                    mpi.pprint(
+                        f"[rotated_bc] WARNING: the rotation-gauge correction's system "
+                        f"(I - Mᵀ Z) has condition number {condition:.3e}, above "
+                        f"{_GAUGE_CORRECTION_MAX_CONDITION:.0e}: the directions the "
+                        f"solve leaves free are not resolved from the declared modes, "
+                        f"so the gauge is removed along the modes instead (row 33). "
+                        f"The answer can then depend on the initial guess along "
+                        f"those directions.")
             for q in ortho:
                 U.axpy(-U.dot(q), q)
                 q.destroy()
@@ -1397,6 +1429,18 @@ def _remove_gauge_along_constrained_modes(U, ortho, inexact_flags, Q, normal_row
             Z.append(z)
         G = np.eye(k) - np.array([[ortho_rot[i].dot(Z[j]) for j in range(k)]
                                   for i in range(k)])
+        # The same matrix on every rank (global dots), so the same verdict. Its
+        # natural scale is the identity, so the condition is taken against it:
+        # max(1, σ_max) / σ_min, which also reads a G near zero as ill-conditioned
+        # (the plain σ_max / σ_min does not see its size).
+        sigma = np.linalg.svd(G, compute_uv=False)
+        condition = (float(max(1.0, sigma[0]) / sigma[-1]) if sigma[-1] > 0.0
+                     else float("inf"))
+        solve_constrained.condition = condition
+        if not condition < _GAUGE_CORRECTION_MAX_CONDITION:
+            # (I - Mᵀ Z) near singular: the free directions are not resolved from
+            # the modes, and a would amplify the solves' error by this factor.
+            return False
         a = np.linalg.solve(G, MtU)
         correction_rot = ortho_rot[0].duplicate()
         correction_rot.set(0.0)
@@ -1491,6 +1535,7 @@ def _constrained_mode_solver(solver, ctx, Aop, normal_rows, use_lu, pressure_vec
         return z
 
     solve.stats = []
+    solve.condition = None
     return solve
 
 
@@ -2731,6 +2776,8 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         reason = int(ksp.getConvergedReason())
         _warn_if_ksp_diverged(ksp, kind="rotated adjoint direct-LU")
         _zero_rows_local(muhat, normal_rows)
+        _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, _constrained_mode_solver(
+            solver, {"ksp": ksp}, AhatT, normal_rows, True, None, None))
         ksp.destroy()
     else:
         # The saddle structure survives transposition. UW3 assembles the velocity
@@ -2773,6 +2820,19 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         reason = int(reason)
         if ctx["hard_failure"]:      # the adjoint reports it; it does not raise
             _warn_if_ksp_diverged(ctx["ksp"], kind="rotated adjoint fieldsplit-Schur")
+        else:
+            pressure_vec = None
+            if getattr(solver, "_petsc_use_pressure_nullspace", False) and nsp is not None:
+                pres_is = solver._subdict["pressure"][0]
+                for vec in nsp.getVecs():
+                    sp = vec.getSubVector(pres_is)
+                    is_pressure = sp.norm() > 0.0
+                    vec.restoreSubVector(pres_is, sp)
+                    if is_pressure:
+                        pressure_vec = vec
+            _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, _constrained_mode_solver(
+                solver, ctx, AhatT, normal_rows, False, pressure_vec,
+                float(solver.tolerance) * bhat.norm()))
         _destroy_rotated_ksp_ctx(ctx)
         for name in record:
             if name in before:
@@ -2787,6 +2847,40 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
     bhat.destroy()
     AhatT.destroy()
     return mu, reason
+
+
+def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained):
+    """Give the rotated adjoint the gauge the forward solve took (row 33).
+
+    Where an admitted declared mode is inexact (a faceted shell), the forward answer
+    is the state orthogonal to the modes ``M`` that satisfies the equations the solve
+    keeps: the bordered problem ``Â u + M λ = -b̂``, ``Mᵀ u = 0``. Its adjoint is the
+    bordered transpose, ``Mᵀ μ = 0`` with ``(I - P)(Âᵀ μ - g) = 0``. A solve with ``M``
+    as the null space of ``Âᵀ`` satisfies the second and leaves ``μ`` free along
+    ``Â⁻ᵀ M``; the correction the forward solve uses, on ``Âᵀ``, removes that
+    component (:func:`_remove_gauge_along_constrained_modes`). Measured on a shell at
+    cell 0.3, against a central finite difference at step 1e-4: the gradient was 3.2e-5
+    off without it and 2.5e-8 off with it (the finite difference's own step error, 1e-3
+    against 1e-4, is 2.4e-6). With exact modes only nothing changes. ``muhat`` (rotated frame) is corrected in place; the record is kept on
+    ``solver._rotated_adjoint_gauge_report``. COLLECTIVE."""
+    gauge = {"offered": 0, "modes": [], "declared": None}
+    ortho, inexact_flags = _admitted_gauge_modes(solver, Q, normal_rows, gauge,
+                                                 forward=False)
+    gauge["along_constrained_modes"] = False
+    if any(inexact_flags):
+        mu = muhat.duplicate()
+        Qt.mult(muhat, mu)
+        gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
+            mu, ortho, inexact_flags, Q, normal_rows, solve_constrained)
+        gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
+        gauge["correction_condition"] = getattr(solve_constrained, "condition", None)
+        if gauge["along_constrained_modes"]:
+            Q.mult(mu, muhat)
+            _zero_rows_local(muhat, normal_rows)
+        mu.destroy()
+    for q in ortho:
+        q.destroy()
+    solver._rotated_adjoint_gauge_report = gauge
 
 
 def _build_rotated_custom_Pl(solver, Q, normal_rows):
@@ -2968,9 +3062,6 @@ def _destroy_rotated_ksp_ctx(ctx):
     if ctx.get("cns") is not None:
         ctx["cns"].destroy()
         ctx["cns"] = None
-    for cached_rhs, cached_w in (ctx.pop("constrained_modes", None) or {}).values():
-        cached_rhs.destroy()
-        cached_w.destroy()
 
 
 # A Schur right-hand side within this many machine epsilons of the round-off of its own
