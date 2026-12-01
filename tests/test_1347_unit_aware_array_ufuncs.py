@@ -98,3 +98,47 @@ def test_an_array_without_units_is_left_alone():
     result = np.sqrt(a)
     assert _units(result) is None
     np.testing.assert_allclose(np.asarray(result), [1.0, 2.0])
+
+
+# Arithmetic between arrays (folded in from the same review): a product or a
+# quotient of two arrays with the SAME units took the addition path in
+# _check_unit_compatibility and kept the operand's units: m * m gave m, m / m
+# gave m.
+
+def test_a_product_of_the_same_units_squares_them():
+    a = _ua([1.0, 2.0], "m")
+    result = a * _ua([3.0, 4.0], "m")
+    assert _same(_units(result), "m**2"), _units(result)
+    np.testing.assert_allclose(np.asarray(result), [3.0, 8.0])
+    assert _same(_units(a * a), "m**2"), _units(a * a)
+
+
+def test_a_quotient_of_the_same_units_is_dimensionless():
+    result = _ua([3.0, 8.0], "m") / _ua([1.0, 2.0], "m")
+    units = _units(result)
+    assert units is None or (1 * units).dimensionless, units
+    np.testing.assert_allclose(np.asarray(result), [3.0, 4.0])
+
+
+def test_converted_products_and_quotients_stay_as_they_were():
+    k, m = _ua([1.0, 2.0], "km"), _ua([1.0, 2.0], "m")
+    product = k * m
+    assert _same(_units(product), "km**2"), _units(product)
+    np.testing.assert_allclose(np.asarray(product), [0.001, 0.004])
+    np.testing.assert_allclose(np.asarray(k / m), [1000.0, 1000.0])
+
+
+def test_a_matrix_product_multiplies_the_units():
+    A, B = _ua(np.eye(2) * 2.0, "m"), _ua(np.ones((2, 2)), "s")
+    for result in (A @ B, np.matmul(A, B)):
+        assert isinstance(result, UnitAwareArray), type(result)
+        assert _same(_units(result), "m*s"), _units(result)
+        np.testing.assert_allclose(np.asarray(result), np.full((2, 2), 2.0))
+    assert _same(_units(A @ A), "m**2"), _units(A @ A)
+
+
+def test_a_dot_product_of_two_vectors_keeps_the_units():
+    a, b = _ua([1.0, 2.0], "m"), _ua([3.0, 4.0], "s")
+    result = np.dot(a, b)
+    assert _same(getattr(result, "units", None), "m*s"), result
+    assert float(getattr(result, "magnitude", result)) == pytest.approx(11.0)

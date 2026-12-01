@@ -32,6 +32,7 @@ from ..units import get_units
 
 
 _HANDLED_UFUNCS = frozenset({
+    "matmul",
     "sqrt", "cbrt", "square", "reciprocal", "power",
     "absolute", "fabs", "negative", "positive",
     "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
@@ -365,8 +366,10 @@ class UnitAwareArray(NDArray_With_Callback):
                 )
             return True, other, other_units
 
-        # Both have units - check compatibility
-        if self._units == other_units:
+        # Both have units - check compatibility. The same units are the result
+        # of a sum, not of a product or a quotient: m * m is m**2 and m / m is
+        # dimensionless, which the unit algebra below gives (UNFILED 147).
+        if self._units == other_units and operation not in ("multiply", "divide"):
             return True, other, self._units
 
         # Different units - try conversion if auto_convert enabled
@@ -1413,6 +1416,23 @@ class UnitAwareArray(NDArray_With_Callback):
                            for x in inputs)):
             return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
 
+        if name == "matmul":
+            # a sum of products: the operands' units multiply
+            import underworld3 as uw
+            ureg = uw.scaling.units
+            product = 1 * ureg.dimensionless
+            for x in inputs:
+                if isinstance(x, UnitAwareArray) and x._units is not None:
+                    product = product * (1 * x._units)
+                elif hasattr(x, "units") and hasattr(x, "magnitude"):
+                    product = product * (1 * x.units)
+            plain = super().__array_ufunc__(
+                ufunc, method, *[getattr(x, "magnitude", x) if not isinstance(x, np.ndarray)
+                                 else x for x in inputs], **kwargs)
+            if product.dimensionless:
+                return np.asarray(plain) * float(product.to("dimensionless").magnitude)
+            return self._wrap_result(plain, product.units)
+
         if name in self._UFUNC_POWERS or name == "power":
             base = inputs[0]
             if name == "power":
@@ -1616,6 +1636,10 @@ class UnitAwareArray(NDArray_With_Callback):
                     unit_checking=getattr(a, "_unit_checking", True),
                     auto_convert=getattr(a, "_auto_convert", True),
                 )
+            # a scalar result (two vectors) keeps its units too (UNFILED 147)
+            if result_units is not None and np.ndim(result) == 0:
+                import underworld3 as uw
+                return uw.function.quantity(float(result), result_units)
             return result
 
         @implements(np.concatenate)
