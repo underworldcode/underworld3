@@ -909,6 +909,108 @@ class _StressHistoryMixin:
         return super().tau
 
 
+def _source_term_dimension(solver):
+    """The dimension a source term of ``solver`` must have: that of its flux's
+    divergence, the flux's units over a length. None when it cannot be known, and
+    unknown units are not compared, as elsewhere in the units checks (#1197):
+    - no constitutive model yet, a field without units, or a flux whose units are
+      unknown;
+    - a constitutive coefficient without units (the flux then has the dimension
+      of the field's gradient alone);
+    - a field in an offset unit (degC, degF): the units read from its gradient
+      carry no length, so a correct heating rate would be refused;
+    - Darcy's equation: the units read from its flux do not agree with the
+      declared ones (a permeability in m**2 gives a flux that is not a velocity),
+      so a correct 1/s source would be refused.
+
+    It is read when ``f`` is assigned: a source set before the constitutive model
+    or its coefficients is not compared."""
+    model = getattr(solver, "constitutive_model", None)
+    unknowns = getattr(solver, "Unknowns", None)
+    field = getattr(unknowns, "u", None) if unknowns is not None else None
+    field_units = getattr(field, "units", None)
+    if model is None or field_units is None or isinstance(solver, SNES_Darcy):
+        return None
+    if not uw.units.Quantity(1, str(field_units))._is_multiplicative:
+        return None             # an offset unit (degC, degF)
+    flux_units = uw.get_units(model.flux)
+    gradient_units = uw.get_units(field.sym[0].diff(solver.mesh.X[0]))
+    if flux_units is None or gradient_units is None:
+        return None
+    # The coefficient is the flux over the gradient, both read the same way: in a
+    # model without reference quantities the coordinates carry no units, so the
+    # gradient reads as the field's units, with no 1/m. The source is
+    # the coefficient times the field's units over a length squared, a
+    # coordinate counting as metres as in the rest of such a model.
+    coefficient = (uw.units(str(flux_units)).dimensionality
+                   / uw.units(str(gradient_units)).dimensionality)
+    if coefficient == uw.units("").dimensionality:
+        return None             # a coefficient without units: not compared
+    length = uw.units("m").dimensionality
+    return coefficient * uw.units(str(field_units)).dimensionality / length**2
+
+
+def _a_named_constant(value):
+    """Whether a named expression reduces to a constant (no field, coordinate or
+    other symbol)."""
+    reduced = sympy.sympify(uw.function.expressions.unwrap(value))
+    return not getattr(reduced, "free_symbols", None)
+
+
+def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
+    """Raise if ``dimensionality`` is not that of ``solver``'s flux divergence,
+    where that is known (:func:`_source_term_dimension`)."""
+    expected = _source_term_dimension(solver)
+    if expected is not None and dimensionality != expected:
+        flux_units = uw.get_units(solver.constitutive_model.flux)
+        raise ValueError(
+            f"The source term {value} has the dimension {dimensionality}; "
+            f"this solver's source term is the divergence of its flux, "
+            f"{expected} (the flux reads {flux_units}, from the constitutive "
+            f"model's parameters). Give the source in units of that dimension, "
+            f"or check the parameters' units if the flux's are not what you meant.")
+
+
+def _source_term_in_model_units(value, solver=None):
+    """A source term given as a quantity (uw.quantity or raw pint), as the
+    number the solver uses: non-dimensionalised by its own dimension in a model
+    with reference quantities and scaling on, and its SI magnitude otherwise
+    (fields then run in SI). A dimensionless quantity is its number. Anything
+    else is returned unchanged.
+
+    A source term's dimension is not its field's: Poisson.f in K/s on a K field
+    was divided by the field's temperature scale only, so the time scale was
+    ignored (UNFILED 53, 76). A quantity, or a named expression with units,
+    whose dimension is not that of the flux's divergence
+    (:func:`_source_term_dimension`) is refused; where that dimension is
+    unknown, or the named expression holds a field or coordinate, it is not
+    compared. A named expression is returned unchanged."""
+    value = uw.function.quantities.from_raw_pint(value)
+    if isinstance(value, uw.function.expressions.UWexpression):
+        # A named source is converted on the expression path; its units are
+        # checked here all the same, where it is a constant. A quantity times a
+        # field reads without the field's units, so one that holds a field is
+        # not compared.
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        if units is not None and solver is not None:
+            dimensionality = uw.units(str(units)).dimensionality
+            if dimensionality != uw.units("").dimensionality:
+                _refuse_a_source_of_another_dimension(value, dimensionality, solver)
+        return value
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None):
+        qty = value._pint_qty
+        if qty.dimensionless:
+            return float(qty.to("dimensionless").magnitude)
+        if solver is not None:
+            _refuse_a_source_of_another_dimension(value, qty.dimensionality, solver)
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+    return value
+
+
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     r"""Poisson equation solver.
 
@@ -1048,33 +1150,19 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the source term (handles units and scaling)."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
 
-        # Handle UWQuantity with units - enforce "units everywhere" principle.
-        # The `.value`/`.units` duck-test also matches a UWexpression, which is
-        # a SYMBOLIC atom, not a plain quantity — unwrapping one here baked a
-        # live-rampable constants[] atom to a C literal at assignment time
-        # (`poisson.f = mesh.t` became a constant zero). UWQuantity and pint
-        # Quantity are not sympy objects; UWexpression is, so that separates them.
-        if (hasattr(value, "value") and hasattr(value, "units")
-                and not isinstance(value, sympy.Basic)):
-            # Extract the plain value
-            plain_value = float(value.value)
-
-            # If ND scaling is active, scale the constant
-            if uw.is_nondimensional_scaling_active():
-                # The source term should have same dimensionality as the unknown field
-                # Access via self.Unknowns.u (Poisson) or self.Unknowns.DuDt.u (Stokes)
-                u = None
-                if hasattr(self, "Unknowns") and hasattr(self.Unknowns, "u"):
-                    u = self.Unknowns.u
-
-                if u is not None and hasattr(u, "scaling_coefficient"):
-                    scale = u.scaling_coefficient
-                    if scale != 1.0 and scale != 0.0:
-                        plain_value = plain_value / scale
-
-            self._f = sympy.Matrix((plain_value,))
+        # A quantity is converted by its own dimension (UNFILED 53, 76). A
+        # dimensionless one is its number, and meets the plain-number rule below.
+        converted = _source_term_in_model_units(value, self)
+        if (converted is not value and isinstance(converted, float)
+                and isinstance(value, uw.function.quantities.UWQuantity)
+                and value._pint_qty is not None and value._pint_qty.dimensionless):
+            value = converted
+        if converted is not value and not isinstance(value, (int, float)):
+            self._f = sympy.Matrix((converted,))
 
         # Also accept plain SymPy expressions (for variables, etc.)
         elif hasattr(value, "atoms"):  # It's a SymPy expression
@@ -1098,7 +1186,8 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
                         f"Units requirement enforced: Model has reference quantities defined.\n"
                         f"Source term 'f' requires units. Use:\n"
                         f"  solver.f = uw.quantity({value}, 'appropriate_units')\n"
-                        f"Example: poisson.f = uw.quantity({value}, 'kelvin')"
+                        f"Example: poisson.f = uw.quantity({value}, 'K/s'), a heating rate "
+                        f"for a diffusivity in m**2/s"
                     )
                 else:
                     # No reference quantities - allow plain numbers
@@ -1257,7 +1346,8 @@ class SNES_Darcy(SNES_Scalar):
     def f(self, value):
         """Set the source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def darcy_flux(self):
@@ -2649,6 +2739,8 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # exist on UWQuantity; _sympy_ raises on a dimensional quantity.)
             converted_value = []
             for item in value:
+                # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+                item = uw.function.quantities.from_raw_pint(item)
                 if isinstance(item, uw.function.quantities.UWQuantity):
                     nd = uw.non_dimensionalise(item)
                     sympified = nd.magnitude if hasattr(nd, "magnitude") else nd
@@ -5000,7 +5092,8 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def V_fn(self):
@@ -5523,7 +5616,8 @@ class SNES_Diffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def delta_t(self):
@@ -5982,7 +6076,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def div_u(self):
