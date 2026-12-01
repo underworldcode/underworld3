@@ -704,6 +704,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1084_rotated_datum_collectives.py || status=1
 
+    # The shell's warm re-solve against a fresh one at two ranks, cell 0.4 only (about
+    # 35 s): a measure that gathers ranks' values is where np > 1 has gone wrong before.
+    $SUPERVISE mpirun -n 2 python -m pytest --with-mpi \
+      tests/test_1131_rotated_shell_warm_start_matches_fresh.py -k "0.4" || status=1
+
     # An internal boundary's facet on a partition seam once took a normal at
     # three ranks and more, never at two (seeds 1 to 12 measured): this file
     # runs at np 3 always (#1135).
