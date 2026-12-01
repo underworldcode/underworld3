@@ -493,11 +493,10 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_111*py
   batch 4 tests/test_112*py
   batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py
+  # The shell warm-start test's cell 0.2 case (level 3, about 17 min serial) stays off
+  # this path; its cells 0.4 and 0.3 (about 2.5 min) run here.
   batch 3 tests/test_1131*py \
-    --deselect=test_1131_rotated_shell_warm_start_matches_fresh.py  # 3-4 min
-  # A shell warm re-solve against a fresh one at two resolutions: about 20 min serial
-  # (measured 2026-12-01, 1218 s), so it has a line of its own on shard 2, the lightest.
-  batch 2 tests/test_1131_rotated_shell_warm_start_matches_fresh.py
+    "--deselect=test_1131_rotated_shell_warm_start_matches_fresh.py::test_a_warm_re_solve_matches_a_fresh_solve[0.2]"  # 6-7 min
   batch 4 tests/test_114*py --deselect=test_1141_rotated_traction_constrained_node.py \
     --deselect=test_1142_rotated_exact_mode_projected_pc.py
   batch 3 tests/test_1141*py

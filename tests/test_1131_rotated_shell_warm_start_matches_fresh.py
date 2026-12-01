@@ -59,7 +59,12 @@ def _gathered(var):
     return vals[first][order], xyz[first][order]
 
 
-@pytest.mark.parametrize("cell", [0.3, 0.2])
+# Cells 0.4 and 0.3 are two different meshes on which a warm re-solve and a fresh one
+# disagreed by 2.9e-2 and 1.8e-2 (velocity) before row 33, and agree to 7e-9 and 3.5e-9
+# after it; the pair takes about 2.5 min serial (measured 2026-12-01). Cell 0.2 (1.1e-2
+# before, 2.8e-9 after) takes about 17 min, so it is level 3 and kept off the default CI
+# path by scripts/test.sh's --deselect.
+@pytest.mark.parametrize("cell", [0.4, 0.3, pytest.param(0.2, marks=pytest.mark.level_3)])
 def test_a_warm_re_solve_matches_a_fresh_solve(cell):
     mesh = uw.meshing.SphericalShell(radiusOuter=1.0, radiusInner=0.5, cellSize=cell,
                                      qdegree=3)
