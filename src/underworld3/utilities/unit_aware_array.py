@@ -31,6 +31,26 @@ from ..function.unit_conversion import (
 from ..units import get_units
 
 
+_HANDLED_UFUNCS = frozenset({
+    "sqrt", "cbrt", "square", "reciprocal", "power",
+    "absolute", "fabs", "negative", "positive",
+    "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+    "sin", "cos", "tan", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
+
+
+def _units_to_the_power(units, p, _cache={}):
+    """``units ** p`` as a pint Unit, cached per (units, p): pint's arithmetic
+    dominated the cost of a ufunc on a small array. Raises as pint does for an
+    offset unit (nothing is cached then)."""
+    key = (units, p)
+    result = _cache.get(key)
+    if result is None:
+        result = ((1 * units) ** p).units
+        _cache[key] = result
+    return result
+
+
 class UnitAwareArray(NDArray_With_Callback):
     """A numpy ndarray subclass that combines callback functionality with unit awareness.
 
@@ -1368,6 +1388,83 @@ class UnitAwareArray(NDArray_With_Callback):
         )
 
     # === NUMPY FUNCTION INTEGRATION ===
+
+    # --- elementwise ufuncs (UNFILED 147) ---------------------------------
+    # The base class computes every ufunc on plain views and returns a plain
+    # ndarray, so np.sqrt, square, abs, power and the ** operator dropped the
+    # units. These classes are dispatched here; every other ufunc (the
+    # arithmetic the operators above already handle, comparisons, ...) and
+    # every out= / reduce call goes to the base class unchanged. A plain
+    # ndarray never reaches this method, and an array without units leaves at
+    # the first test.
+    _UFUNC_POWERS = {"sqrt": 0.5, "cbrt": 1.0 / 3.0, "square": 2.0, "reciprocal": -1.0}
+    _UFUNC_SAME_UNITS = frozenset({"absolute", "fabs", "negative", "positive"})
+    _UFUNC_TRANSCENDENTAL = frozenset({
+        "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+        "sin", "cos", "tan", "arcsin", "arccos", "arctan",
+        "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        name = ufunc.__name__
+        # the ufuncs not handled here (the operators' own arithmetic among them)
+        # pay one set lookup
+        if (name not in _HANDLED_UFUNCS or method != "__call__" or out is not None
+                or not any(isinstance(x, UnitAwareArray) and x._units is not None
+                           for x in inputs)):
+            return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+
+        if name in self._UFUNC_POWERS or name == "power":
+            base = inputs[0]
+            if name == "power":
+                exponent = inputs[1]
+                if (isinstance(exponent, UnitAwareArray) and exponent._units is not None
+                        and not (1 * exponent._units).dimensionless):
+                    raise ValueError(
+                        f"a power's exponent must be a plain number, not a quantity "
+                        f"in {exponent._units}")
+                if not (isinstance(base, UnitAwareArray) and base._units is not None):
+                    raise ValueError(
+                        f"a power of a plain number to an exponent with units "
+                        f"({exponent._units}) has no units to give the result")
+                values = np.unique(np.asarray(exponent))
+                if values.size != 1:
+                    raise ValueError(
+                        "a power of an array with units takes one exponent for every "
+                        "entry, so that the result has one unit; this exponent varies")
+                p = float(values[0])
+            else:
+                p = self._UFUNC_POWERS[name]
+            units = base._units
+            try:
+                result_units = _units_to_the_power(units, p)
+            except Exception as err:     # pint: OffsetUnitCalculusError and kin
+                raise ValueError(
+                    f"{name} of an array in {units}, an offset unit, is refused: a "
+                    f"power of an offset temperature has no meaning. Convert to an "
+                    f"absolute unit first (kelvin).") from err
+            plain = super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
+            return base._wrap_result(plain, result_units)
+
+        if name in self._UFUNC_SAME_UNITS:
+            plain = super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
+            return inputs[0]._wrap_result(plain, inputs[0]._units)
+
+        if name in self._UFUNC_TRANSCENDENTAL:
+            converted = []
+            for x in inputs:
+                if isinstance(x, UnitAwareArray) and x._units is not None:
+                    quantity = 1 * x._units
+                    if not quantity.dimensionless:
+                        raise ValueError(
+                            f"{name} takes a dimensionless input; this array is in "
+                            f"{x._units}")
+                    factor = float(quantity.to("dimensionless").magnitude)
+                    converted.append(np.asarray(x) * factor)
+                else:
+                    converted.append(x)
+            return super().__array_ufunc__(ufunc, method, *converted, **kwargs)
+
+        return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
 
     def __array_function__(self, func, types, args, kwargs):
         """
