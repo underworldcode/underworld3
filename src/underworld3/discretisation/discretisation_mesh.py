@@ -11435,6 +11435,9 @@ class Mesh(Stateful, uw_object):
                          f"({len(markers_per_level)} {engine} level(s))")
 
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
+        # With every cell on one rank the DM reads as not distributed and the
+        # constructor would distribute it afresh, unnesting it from its
+        # levels (UNFILED 44): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11442,6 +11445,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
         if _relax_mode == "end":
