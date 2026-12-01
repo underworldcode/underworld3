@@ -389,3 +389,41 @@ def test_a_product_of_two_arrays_without_units_is_a_plain_product():
     a, b = UnitAwareArray(np.array([1.0, 2.0])), UnitAwareArray(np.array([3.0, 4.0]))
     np.testing.assert_allclose(np.asarray(a * b), [3.0, 8.0])
     np.testing.assert_allclose(np.asarray(a + b), [4.0, 6.0])
+
+
+# The arithmetic ufuncs called as functions (np.add, np.multiply, ...) gave a
+# plain array where the operators gave units: they now give what the operator
+# gives.
+
+@pytest.mark.parametrize("func, op", [
+    (np.add, lambda a, b: a + b), (np.subtract, lambda a, b: a - b),
+    (np.multiply, lambda a, b: a * b), (np.divide, lambda a, b: a / b),
+    (np.true_divide, lambda a, b: a / b),
+], ids=["add", "subtract", "multiply", "divide", "true_divide"])
+@pytest.mark.parametrize("pair", ["m-km", "m-s", "m-scalar", "plain-m"])
+def test_an_arithmetic_ufunc_matches_its_operator(func, op, pair):
+    left, right = {
+        "m-km": (_ua([1.0, 2.0], "m"), _ua([1.0, 3.0], "km")),
+        "m-s": (_ua([1.0, 2.0], "m"), _ua([2.0, 4.0], "s")),
+        "m-scalar": (_ua([1.0, 2.0], "m"), 2.0),
+        "plain-m": (np.array([1.0, 2.0]), _ua([2.0, 4.0], "m")),
+    }[pair]
+    try:
+        expected = op(left, right)
+    except ValueError:
+        with pytest.raises(ValueError):
+            func(left, right)
+        return
+    result = func(left, right)
+    e_units, r_units = _units(expected), _units(result)
+    if e_units is None:
+        assert r_units is None or (1 * r_units).dimensionless, r_units
+    else:
+        assert _same(r_units, str(e_units)), (r_units, e_units)
+    np.testing.assert_allclose(np.asarray(result), np.asarray(expected))
+
+
+def test_an_arithmetic_ufunc_converts_like_the_operator():
+    total = np.add(_ua([1.0, 2.0], "m"), _ua([1.0, 1.0], "km"))
+    assert _same(_units(total), "m"), _units(total)
+    np.testing.assert_allclose(np.asarray(total), [1001.0, 1002.0])

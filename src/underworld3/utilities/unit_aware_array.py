@@ -40,9 +40,10 @@ _HANDLED_UFUNCS = frozenset({
     "sin", "cos", "tan", "arcsin", "arccos", "arctan",
     "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
 
-# arithmetic ufuncs handled when they write into out= (a *= b, np.add(a, b,
-# out=a)): the operator that computes them with units
-_INPLACE_ARITHMETIC = {"add": "add", "subtract": "sub", "multiply": "mul",
+# arithmetic ufuncs: np.add(a, b), np.multiply(a, b, out=a), a *= b ... give
+# what the operator gives. The operators compute on plain views, so they do
+# not come back here
+_ARITHMETIC_UFUNCS = {"add": "add", "subtract": "sub", "multiply": "mul",
                        "divide": "truediv", "true_divide": "truediv"}
 
 
@@ -1175,7 +1176,9 @@ class UnitAwareArray(NDArray_With_Callback):
         compatible, converted_other, result_units = self._check_unit_compatibility(other, "add")
 
         if compatible:
-            result = super().__add__(converted_other)
+            result = _plain_binop(np.add, self, converted_other)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
@@ -1188,7 +1191,9 @@ class UnitAwareArray(NDArray_With_Callback):
         compatible, converted_other, result_units = self._check_unit_compatibility(other, "add")
 
         if compatible:
-            result = super().__radd__(converted_other)
+            result = _plain_binop(np.add, converted_other, self)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
@@ -1200,7 +1205,9 @@ class UnitAwareArray(NDArray_With_Callback):
         )
 
         if compatible:
-            result = super().__sub__(converted_other)
+            result = _plain_binop(np.subtract, self, converted_other)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
@@ -1215,7 +1222,9 @@ class UnitAwareArray(NDArray_With_Callback):
         )
 
         if compatible:
-            result = super().__rsub__(converted_other)
+            result = _plain_binop(np.subtract, converted_other, self)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
@@ -1244,7 +1253,9 @@ class UnitAwareArray(NDArray_With_Callback):
             converted_other = other
             result_units = self._units
 
-        result = super().__mul__(converted_other)
+        result = _plain_binop(np.multiply, self, converted_other)
+        if result is NotImplemented:
+            return NotImplemented
         return self._wrap_result(result, result_units)
 
     def __rmul__(self, other):
@@ -1275,7 +1286,9 @@ class UnitAwareArray(NDArray_With_Callback):
             converted_other = other
             result_units = self._units
 
-        result = super().__rmul__(converted_other)
+        result = _plain_binop(np.multiply, converted_other, self)
+        if result is NotImplemented:
+            return NotImplemented
         return self._wrap_result(result, result_units)
 
     def __truediv__(self, other):
@@ -1289,7 +1302,9 @@ class UnitAwareArray(NDArray_With_Callback):
             converted_other = other
             result_units = self._units
 
-        result = super().__truediv__(converted_other)
+        result = _plain_binop(np.true_divide, self, converted_other)
+        if result is NotImplemented:
+            return NotImplemented
         return self._wrap_result(result, result_units)
 
     def __rtruediv__(self, other):
@@ -1298,7 +1313,9 @@ class UnitAwareArray(NDArray_With_Callback):
                 not np.isscalar(other) and _operand_units(other) is not None):
             # a quantity on the left: divide as arrays with units
             return _from_pint(other).__truediv__(self)
-        result = super().__rtruediv__(other)
+        result = _plain_binop(np.true_divide, other, self)
+        if result is NotImplemented:
+            return NotImplemented
         if self._units is None:
             return self._wrap_result(result, None)
         # a plain number or array over this array: the units are inverted
@@ -1471,7 +1488,7 @@ class UnitAwareArray(NDArray_With_Callback):
         # the ufuncs not handled here (the operators' own arithmetic among them)
         # pay one set lookup; the arithmetic is handled only when it writes into
         # out= (the in-place operators), where the target's label must change
-        if name not in _HANDLED_UFUNCS and (out is None or name not in _INPLACE_ARITHMETIC):
+        if name not in _HANDLED_UFUNCS and name not in _ARITHMETIC_UFUNCS:
             return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
         if method != "__call__" or not any(
                 isinstance(x, UnitAwareArray) and x._units is not None for x in inputs):
@@ -1479,6 +1496,13 @@ class UnitAwareArray(NDArray_With_Callback):
 
         if out is not None:
             return self._ufunc_into(ufunc, inputs, out, kwargs)
+
+        if name in _ARITHMETIC_UFUNCS:
+            if kwargs:
+                raise ValueError(
+                    f"np.{name} with {', '.join(kwargs)} is not supported on an array "
+                    f"with units: use the operator, then convert")
+            return _arithmetic(name, inputs)
 
         if name == "matmul":
             # a sum of products: the operands' units multiply. A 0-d result (two
@@ -1574,14 +1598,8 @@ class UnitAwareArray(NDArray_With_Callback):
                 and inputs[0] is outs[0]):
             # a *= 2.0, a /= 2.0: a scaling keeps the units, in place as before
             return super().__array_ufunc__(ufunc, "__call__", *inputs, out=out)
-        if name in _INPLACE_ARITHMETIC:
-            import operator
-            op = _INPLACE_ARITHMETIC[name]
-            left, right = inputs
-            if isinstance(left, UnitAwareArray):
-                result = getattr(operator, op)(left, right)
-            else:
-                result = getattr(right, f"__r{op}__")(left)
+        if name in _ARITHMETIC_UFUNCS:
+            result = _arithmetic(name, inputs)
         else:
             result = self.__array_ufunc__(ufunc, "__call__", *inputs)
         target = outs[0]
@@ -2066,6 +2084,32 @@ def _array_function_table():
 
 
 _ARRAY_FUNCTION_UNITS = _array_function_table()
+
+
+def _plain_binop(ufunc, left, right):
+    """The operators' arithmetic on plain views: it does not come back to
+    __array_ufunc__. An operand that opts out of ufuncs (__array_ufunc__ =
+    None) gets NotImplemented, as the base operator gave it."""
+    for x in (left, right):
+        if getattr(type(x), "__array_ufunc__", True) is None:
+            return NotImplemented
+    return ufunc(_operand_values(left), _operand_values(right))
+
+
+def _arithmetic(name, inputs):
+    """np.add / subtract / multiply / divide of operands with units: the
+    operator's answer (unit checks, conversion, unit algebra)."""
+    import operator
+    op = _ARITHMETIC_UFUNCS[name]
+    left, right = inputs
+    if isinstance(left, UnitAwareArray):
+        result = getattr(operator, op)(left, right)
+    else:
+        result = getattr(right, f"__r{op}__")(left)
+    if result is NotImplemented:
+        raise TypeError(f"np.{name} is not supported between {type(left).__name__} "
+                        f"and {type(right).__name__}")
+    return result
 
 
 def _is_pint_quantity(x):
