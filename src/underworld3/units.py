@@ -605,9 +605,67 @@ def get_dimensionality(expression) -> Optional[Any]:
     return backend.get_dimensionality(quantity)
 
 
+def _uw_default_model():
+    import underworld3 as uw
+    return uw.get_default_model()
+
+
+def _reduces_to_si(expression):
+    """Whether ``expression``'s units are the SI units of the value unwrap and
+    evaluate give it: a SymPy expression (a named expression, or one built from
+    them) in a model without reference quantities. There, unwrap reduces every
+    named quantity to its SI value, and nothing else in an expression carries
+    units of its own (a field with units needs reference quantities, and a
+    coordinate reports none), so the units composed from its atoms are those of
+    the value once each is in SI: a named 1 km times a coordinate x is x km,
+    1000*x m. Objects that hold their own numbers in their declared units (a
+    quantity, a unit-aware array) are not SymPy expressions and keep them."""
+    import sympy
+    if not isinstance(expression, sympy.Basic):
+        return False
+    return not _has_reference_scales(_uw_default_model())
+
+
+def _si_units_of(units):
+    """The SI base units of a quantity in ``units`` (kelvin for a temperature,
+    on an offset scale or a difference; dimensionless for percent, whose value
+    reduces by its factor); the units unchanged if they are not pint units."""
+    try:
+        q = 1 * units
+    except TypeError:
+        return units
+    try:
+        return q.to_base_units().units
+    except Exception:
+        return units
+
+
+def _evaluated_units(expression):
+    """The units of what ``evaluate`` gives for ``expression``: ``get_units``,
+    except a bare quantity in a model without reference quantities, whose value
+    evaluates to its SI number, so it is labelled with its SI units (1 km
+    evaluates to 1000 m). ``get_units`` of the quantity keeps its declared
+    units, the units of its own numbers."""
+    units = get_units(expression)
+    from underworld3.function.quantities import UWQuantity
+    if (isinstance(expression, UWQuantity) and units is not None
+            and not _has_reference_scales(_uw_default_model())):
+        return _si_units_of(units)
+    return units
+
+
 def get_units(expression, simplify: bool = False) -> Optional[Any]:
     """
     Get the units of an expression or quantity.
+
+    Two pairs go together, and only these: ``(q.value, q.units)`` of a quantity
+    or named expression (its declared magnitude and unit), and
+    ``(uw.unwrap(e), uw.get_units(e))`` or ``uw.function.evaluate(e)`` with its
+    units, for an expression. Without reference quantities ``unwrap`` gives an
+    expression's SI value, so ``get_units`` gives its SI units: a named 1 km
+    unwraps to 1000 and is in metres. Do not join a value from one pair with a
+    unit from the other (1000 with km is 1000 km). A bare quantity, and a
+    unit-aware array, keep their declared units, the units of their own numbers.
 
     This is the unified, public API for extracting units from any object type
     (variables, quantities, SymPy expressions, etc.). It replaces the previous
@@ -645,6 +703,15 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
     if not has_units or units is None:
         return None
 
+    # Without reference quantities an expression of quantities reduces to its SI
+    # value (unwrap, evaluate; UNFILED 103), so its units are the SI units of
+    # that value: a named 1 km is 1000 m, 9 delta_degF is 5 K, 1 km times x is
+    # 1000*x m. The declared unit with the SI number (1000 km) was a wrong pair
+    # for anyone joining them (a plot, a later .to). Objects that hold their own
+    # numbers in their declared units (a quantity, a unit-aware array) keep them.
+    if _reduces_to_si(expression):
+        units = _si_units_of(units)
+
     # Optionally simplify mixed units to base SI units
     if simplify:
         try:
@@ -661,6 +728,31 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
 
 # Backward compatibility alias - deprecated, use get_units() instead
 units_of = get_units
+
+
+def _has_reference_scales(model) -> bool:
+    """Whether ``model`` has reference quantities, so quantities have model scales."""
+    return hasattr(model, "_fundamental_scales")
+
+
+def _si_base_magnitude(value):
+    """A quantity's value in SI base units, as a plain number or array: what a
+    quantity stands for in a model with no reference quantities, whose numbers
+    are SI (UNFILED 103). An offset temperature (degC) is stored in kelvin as
+    its absolute temperature, and a ``delta_`` unit reduces to kelvin as a
+    difference, so both follow the offset-temperature rules (UNFILED 69, 74).
+    Accepts a UWQuantity, a raw pint quantity, or a unit-aware array."""
+    import numpy as np
+    pint_qty = getattr(value, "_pint_qty", None)
+    if pint_qty is not None:
+        return pint_qty.to_base_units().magnitude
+    if hasattr(value, "to_base_units"):                   # a raw pint quantity
+        return value.to_base_units().magnitude
+    units = getattr(value, "_units", None)                # a unit-aware array
+    if units is not None:
+        from .scaling import units as ureg
+        return ureg.Quantity(np.asarray(value), units).to_base_units().magnitude
+    return getattr(value, "value", value)
 
 
 def non_dimensionalise(expression, model=None) -> Any:
@@ -727,9 +819,11 @@ def non_dimensionalise(expression, model=None) -> Any:
             return expression.value
 
         # Get appropriate scale from model
-        if not hasattr(model, "_fundamental_scales"):
-            # No reference quantities - return plain value
-            return expression.value
+        if not _has_reference_scales(model):
+            # No reference quantities: the model's numbers are SI, so a quantity
+            # is its SI base value, not its magnitude in its own units (UNFILED 103)
+            return float(_si_base_magnitude(expression)) if np.ndim(expression.value) == 0 \
+                else _si_base_magnitude(expression)
 
         try:
             scale = model.get_scale_for_dimensionality(dimensionality)
@@ -803,9 +897,9 @@ def non_dimensionalise(expression, model=None) -> Any:
                 return expression
 
         # Get scale for this dimensionality
-        if not hasattr(model, "_fundamental_scales"):
-            # No reference quantities - return plain array
-            return np.asarray(expression)
+        if not _has_reference_scales(model):
+            # No reference quantities: SI base values (UNFILED 103)
+            return np.asarray(_si_base_magnitude(expression))
 
         try:
             # Get dimensionality directly from Pint Unit object
@@ -876,8 +970,8 @@ def non_dimensionalise(expression, model=None) -> Any:
                 return expression.magnitude
 
             # Get scale from model
-            if not hasattr(model, "_fundamental_scales"):
-                return expression.magnitude
+            if not _has_reference_scales(model):
+                return expression.to_base_units().magnitude     # SI (UNFILED 103)
 
             try:
                 scale = model.get_scale_for_dimensionality(dimensionality)

@@ -231,7 +231,8 @@ def _as_float(value):
 
     A quantity is scaled by the active model's reference scales (#701: taking
     its magnitude gave the kernels a dimensional timestep); without reference
-    scales the magnitude is what non-dimensionalisation returns.
+    scales it is its SI value (100 kyr is 3.15576e12 s), which is what
+    non-dimensionalisation returns there (UNFILED 103).
     """
     if value is None:
         return None
