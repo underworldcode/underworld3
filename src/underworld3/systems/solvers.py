@@ -1072,13 +1072,15 @@ def _per_length_coefficient(solver, value, name, symbol):
                     # a quantity whose units cancel (a storage times a coordinate)
                     raise ValueError(
                         f"{name} {value} has a term {term} of dimension "
-                        f"dimensionless; a {name} is per unit length (1/[length]), "
-                        f"e.g. uw.quantity(1e-4, '1/m').")
+                        f"dimensionless; a {name} is per unit length (1/[length]). "
+                        f"Inside an expression give it as a named quantity, e.g. "
+                        f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
                 if dimensionality != (1 / uw.units("m")).dimensionality:
                     raise ValueError(
                         f"{name} {value} has a term {term} of dimension "
-                        f"{dimensionality}; a {name} is per unit length (1/[length]), "
-                        f"e.g. uw.quantity(1e-4, '1/m').")
+                        f"{dimensionality}; a {name} is per unit length (1/[length]). "
+                        f"Inside an expression give it as a named quantity, e.g. "
+                        f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
                 has_units = True
                 continue
             reduced = sympy.sympify(uw.unwrap(term, keep_constants=False))
@@ -1087,14 +1089,16 @@ def _per_length_coefficient(solver, value, name, symbol):
             if not reduced.is_extended_real:
                 raise ValueError(
                     f"{name} {value} has a term {term} that is not a "
-                    f"real number. A {name} is a real value per unit length, "
-                    f"e.g. uw.quantity(1e-4, '1/m').")
+                    f"real number. A {name} is a real value per unit length; inside an "
+                    f"expression give it as a named quantity, e.g. "
+                    f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
             if (float(reduced) != 0.0 and uw.get_default_model().has_units()
                     and getattr(field, "units", None) is not None):
                 raise ValueError(
                     f"{name} {value} has a plain number {float(reduced):g} in it: in a "
-                    f"model with reference quantities that is ambiguous (1 of what?). Give it "
-                    f"units, e.g. uw.quantity({float(reduced):g}, '1/m').")
+                    f"model with reference quantities that is ambiguous (1 of what?). Inside "
+                    f"an expression (a retention curve's Ss, say) give it as a named "
+                    f"quantity, e.g. uw.expression('Ss', uw.quantity({float(reduced):g}, '1/m')).")
         if has_units:
             return value if isinstance(value, UWexpression) else expression(symbol, value, name)
         reduced = sympy.sympify(uw.unwrap(inner, keep_constants=False))

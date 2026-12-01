@@ -297,3 +297,35 @@ def test_a_capacity_quantity_must_be_a_real_scalar():
             r.capacity = uw.quantity(2j, "1/m")
     finally:
         uw.reset_default_model()
+
+
+@pytest.mark.parametrize("curve", ["van_genuchten_C", "gardner_C", "haverkamp_C"])
+def test_a_plain_ss_in_a_retention_capacity_points_to_a_named_quantity(curve):
+    """With reference quantities and a head in metres, a plain nonzero Ss inside
+    a retention capacity is refused, and the message says how to give it: a
+    retention function takes a named quantity, not a bare one."""
+    from underworld3.utilities import retention_curves
+    try:
+        r, psi = _richards(True)
+        # Haverkamp's alpha is a length to the power beta (m**2 for beta = 2)
+        alpha_units = "m**2" if curve == "haverkamp_C" else "1/m"
+        alpha = uw.expression(f"alpha_{curve}", uw.quantity(1, alpha_units), "alpha")
+        shape = {"van_genuchten_C": (2.0,), "gardner_C": (), "haverkamp_C": (2.0,)}[curve]
+        make = getattr(retention_curves, curve)
+        with pytest.raises(ValueError, match=r"uw\.expression\('Ss', uw\.quantity\(1e-05, '1/m'\)\)"):
+            r.capacity = make(psi.sym[0], 0.1, 0.4, alpha, *shape, Ss=1e-5)
+        named_Ss = uw.expression(f"Ss_{curve}", uw.quantity(1e-5, "1/m"), "Ss")
+        r.capacity = make(psi.sym[0], 0.1, 0.4, alpha, *shape, Ss=named_Ss)
+    finally:
+        uw.reset_default_model()
+
+
+def test_a_plain_alpha_in_the_unsaturated_branch_is_not_compared():
+    """A plain alpha makes the unsaturated branch a term of a field and plain
+    numbers, which states no units: it is taken, as before."""
+    from underworld3.utilities.retention_curves import gardner_C
+    try:
+        r, psi = _richards(True)
+        r.capacity = gardner_C(psi.sym[0], 0.1, 0.4, 1.0)
+    finally:
+        uw.reset_default_model()
