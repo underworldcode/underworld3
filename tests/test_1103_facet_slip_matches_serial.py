@@ -104,7 +104,9 @@ def _move(case, out):
     centre = (0.3, 0.35, 0.4)[:dim]
     metric = 1.0 + 4.0 * sympy.exp(-sum((X[i] - centre[i]) ** 2 for i in range(dim)) / 0.04)
     sides = ("Top", "Bottom", "Left", "Right") + (("Front", "Back") if dim == 3 else ())
-    mesh.redistribute_nodes(metric, pinned_labels=sides, slip_surfaces=True,
+    # verbose: the mover's rank-0 progress line per outer step, a heartbeat
+    # for the supervisor's 120 s silence window (UNFILED 145)
+    mesh.redistribute_nodes(metric, pinned_labels=sides, slip_surfaces=True, verbose=True,
                             method_kwargs=dict(n_outer=10 if dim == 2 else 5,
                                                metric_eval="sympy"))
     before = uw.mpi.comm.gather(before, root=0)
@@ -120,7 +122,7 @@ def _run(case, ranks, out):
     root = Path(__file__).resolve().parents[1]
     launcher = [] if ranks == 1 else [str(Path(sys.executable).with_name("mpirun")), "-np", str(ranks)]
     command = [sys.executable, str(root / "scripts/mpi_supervisor.py"), "--silence", "120", "--",
-               *launcher, sys.executable, "-m", "mpi4py", str(Path(__file__).resolve()),
+               *launcher, sys.executable, "-u", "-m", "mpi4py", str(Path(__file__).resolve()),
                case, str(out)]
     log = out.with_suffix(".log")
     with log.open("w") as fh:

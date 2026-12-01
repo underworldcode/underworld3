@@ -28,6 +28,7 @@ This clean separation ensures:
 import warnings
 
 import numpy as np
+import sympy
 import underworld3 as uw
 
 
@@ -53,6 +54,16 @@ def _validate_coords_not_sequence(coords):
             "np.asarray(coords, dtype=float) for plain model-unit numbers, "
             "or uw.non_dimensionalise(quantity) per dimensional coordinate."
         )
+
+
+def _already_dimensional(expr, scaling_is_active):
+    """Whether ``expr`` evaluates to dimensional values already, so its result
+    is labelled with its units rather than re-dimensionalised: a named
+    expression with units, with scaling off. evaluate and global_evaluate
+    decide this alike."""
+    from .expressions import UWexpression
+    return (not scaling_is_active and isinstance(expr, UWexpression)
+            and expr.has_units)
 
 
 def _evaluate_impl(
@@ -91,7 +102,7 @@ def _evaluate_impl(
 
     from ._function import evaluate_nd as _evaluate_nd
     from .unit_conversion import has_units
-    from underworld3.units import get_units
+    from underworld3.units import get_units, _evaluated_units
     from .expressions import unwrap_for_evaluate  # NEW: Use evaluate-specific unwrapper
     from .quantities import quantity, UWQuantity
     from ..utilities.unit_aware_array import UnitAwareArray
@@ -151,11 +162,7 @@ def _evaluate_impl(
     # where T_left, T_right are UWQuantity with units 'K'.
     # Without scaling: unwrap returns dimensional values (300 K) - don't re-dim
     # With scaling: unwrap returns ND values (0.3 if T_scale=1000K) - MUST re-dim
-    expr_already_dimensional = (
-        not scaling_is_active
-        and isinstance(expr, UWexpression)
-        and expr.has_units
-    )
+    expr_already_dimensional = _already_dimensional(expr, scaling_is_active)
 
     # Step 2: OPTIMIZE - Check if unwrapped form is pure sympy (no mesh data)
     # If so, use fast lambdified evaluation instead of full RBF machinery
@@ -186,7 +193,7 @@ def _evaluate_impl(
 
         # Step 3: Re-dimensionalize and wrap with units
         # GATEWAY PRINCIPLE: evaluate() ALWAYS returns dimensional values when units are known
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             if expr_already_dimensional:
                 # Expression was built from UWQuantity arithmetic - values are ALREADY dimensional
@@ -324,7 +331,7 @@ def _evaluate_impl(
 
     if result_dimensionality is not None:
         # We have unit information - re-dimensionalize and wrap the result
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
                 # Re-dimensionalize: ND value → dimensional value
@@ -436,7 +443,7 @@ def _global_evaluate_impl(
     _validate_coords_not_sequence(coords)
 
     from ._function import global_evaluate_nd as _global_evaluate_nd
-    from ..units import get_units
+    from ..units import get_units, _evaluated_units
     from .quantities import quantity, UWQuantity
     from ..utilities.unit_aware_array import UnitAwareArray
     from .pure_sympy_evaluator import is_pure_sympy_expression, evaluate_pure_sympy
@@ -493,7 +500,7 @@ def _global_evaluate_impl(
         if uw.is_nondimensional_scaling_active():
             return raw_result
 
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is None:
             return raw_result
 
@@ -542,9 +549,16 @@ def _global_evaluate_impl(
         _refuse_points_far_outside(expr, coords_for_cython, collective=True)
 
     # Call the original Cython implementation with all parameters
-    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly
+    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly.
+    # An expression that reads no mesh data (named constants only) goes as its
+    # reduced form: the Cython path lambdifies it as given, and a named
+    # constant's symbol was not defined there (NameError; UNFILED 105).
+    from .expressions import mesh_vars_in_expression, unwrap
+    expr_for_nd = expr
+    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
+        expr_for_nd = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)[0]
     raw_result = _global_evaluate_nd(
-        expr,  # Use original expression - Cython handles it
+        expr_for_nd,
         coords=coords_for_cython,
         coord_sys=coord_sys,
         other_arguments=other_arguments,
@@ -566,9 +580,17 @@ def _global_evaluate_impl(
 
     if result_dimensionality is not None:
         # We have unit information - re-dimensionalize and wrap the result
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
+                # A named expression with units is already dimensional with
+                # scaling off: it is labelled, as evaluate labels it, rather
+                # than re-dimensionalised (a dimensionless one would come back
+                # unlabelled where evaluate says dimensionless)
+                if _already_dimensional(expr, scaling_is_active):
+                    if np.isscalar(raw_result):
+                        return quantity(float(raw_result), result_units)
+                    return UnitAwareArray(raw_result, units=result_units)
                 # Re-dimensionalize: ND value → dimensional value
                 dimensional_result = uw.dimensionalise(raw_result, target_dimensionality=result_dimensionality)
                 return dimensional_result
@@ -577,7 +599,7 @@ def _global_evaluate_impl(
                 pass
 
     # Fallback: Try to get units from expression and wrap
-    result_units = get_units(expr)
+    result_units = _evaluated_units(expr)
 
     if result_units is None:
         # No units - return as-is
@@ -1172,7 +1194,7 @@ def _refuse_non_finite_points(expr, coords_nd):
     from .expressions import mesh_vars_in_expression, unwrap
 
     # Unwrapped, so a field inside a named expression is seen too.
-    if mesh_vars_in_expression(unwrap(_as_symbolic(expr)))[0] is None:
+    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
         return
     n_bad, n_all = 0, 0
     if coords_nd is not None:
@@ -1220,7 +1242,7 @@ def _refuse_points_far_outside(expr, coords_nd, collective):
         return
     from .expressions import unwrap
     # Unwrapped, so a field inside a named expression is seen too.
-    mesh = mesh_vars_in_expression(unwrap(_as_symbolic(expr)))[0]
+    mesh = mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0]
     if mesh is None:
         return
     nodes = np.asarray(mesh._coords, dtype=np.float64).reshape(-1, mesh.cdim)
@@ -1300,6 +1322,9 @@ def evaluate(
        Use :func:`global_evaluate` for points that may be owned elsewhere. A
        parallel call that extrapolates any point now emits a
        ``RuntimeWarning`` naming the count.
+
+       On a rank that holds no cells there is nothing to extrapolate from:
+       its points are returned as NaN, not as a value (and still warned).
 
     Parameters
     ----------
