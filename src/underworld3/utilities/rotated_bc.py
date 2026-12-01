@@ -105,12 +105,12 @@ _PRESSURE_FIELD = 1
 # below this.
 _ROTATION_MODE_TOL = 1e-8
 # Largest condition number of (I - Mᵀ Z), taken against the identity's scale as
-# max(1, σ_max) / σ_min, that the rotation-gauge correction accepts (row 33). Solving
-# it for a amplifies the correction solves' error, held to the loop's target, by up to
-# this factor. Above it the free directions are not resolved from
-# the modes and the correction falls back to the removal along the modes, with a
-# warning. Measured on the shell at cell 0.3: 1.03.
-_GAUGE_CORRECTION_MAX_CONDITION = 1.0e8
+# max(1, σ_max) / σ_min, that the rotation-gauge correction accepts (row 33). The
+# correction's error is at most this factor times the loop's own target (the
+# correction solves are held to it), so 1e2 costs at most two digits of the solve's
+# tolerance. Above it the gauge is removed along the modes instead, with a warning.
+# Measured on the shell at cell 0.3: 1.03.
+_GAUGE_CORRECTION_MAX_CONDITION = 1.0e2
 
 
 def _boundary_spec(spec):
@@ -1358,7 +1358,8 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
                     mpi.pprint(
                         f"[rotated_bc] WARNING: the rotation-gauge correction's system "
                         f"(I - Mᵀ Z) has condition number {condition:.3e}, above "
-                        f"{_GAUGE_CORRECTION_MAX_CONDITION:.0e}: the directions the "
+                        f"{_GAUGE_CORRECTION_MAX_CONDITION:.0e} (the correction could cost more "
+                        f"than two digits of the solve's tolerance): the directions the "
                         f"solve leaves free are not resolved from the declared modes, "
                         f"so the gauge is removed along the modes instead (row 33). "
                         f"The answer can then depend on the initial guess along "
