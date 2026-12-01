@@ -6,6 +6,15 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### `NavierStokesSLCN` with a viscoelastic model: stable at order 2; old checkpoints do not restart identically (November 2026, #1300)
+
+The momentum flux of a viscoelastic `NavierStokesSLCN` is now the model's stress, as
+in `Stokes`, not an Adams-Moulton average of the stress history, which integrated the
+stress in time a second time and diverged at BDF order 2. The history is built at the
+model's order. Results change at every order, and a viscoelastic `NavierStokesSLCN`
+checkpoint written before this change does not restart identically after it: restart
+such a run on the version that wrote it. Viscous-only runs are unchanged. (#1300)
+
 ### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
 
 Two API breaks, both following the units ruling of 2026-11-13: in a model with
