@@ -76,7 +76,7 @@ model's order. Results change at every order, and a viscoelastic `NavierStokesSL
 checkpoint written before this change does not restart identically after it: restart
 such a run on the version that wrote it. Viscous-only runs are unchanged. (#1300)
 
-### A sum of named quantities follows a later reassignment (November 2026, row 127)
+### A sum of named quantities follows a later reassignment (November 2026, UNFILED 127)
 
 A behaviour change that fixes a stale value. `W = L1 + L2`, with both named
 expressions holding quantities, was folded into a new quantity when it was built,

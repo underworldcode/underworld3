@@ -742,7 +742,7 @@ def live_expressions():
 
 
 def _a_lazy_sum(a, b):
-    """Whether the sum of two held quantities stays symbolic (row 127): both have
+    """Whether the sum of two held quantities stays symbolic (UNFILED 127): both have
     units of one dimension, and it is not a temperature. A temperature sum is
     folded, so the offset-temperature rules refuse what they refuse (a point
     plus a point); quantities of different dimensions are folded, so pint
@@ -1545,7 +1545,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                 if _a_lazy_sum(self._sym, other._sym):
                     # stays a sum of the two named expressions, as a difference
                     # does, so reassigning either later is seen (folded, it kept
-                    # the old value; row 127)
+                    # the old value; UNFILED 127)
                     return Symbol.__add__(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
@@ -1568,7 +1568,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
             if isinstance(self._sym, UWQuantity):
                 if _a_lazy_sum(self._sym, other):
                     # stays a sum, as a difference does, so reassigning the named
-                    # one later is seen (row 127)
+                    # one later is seen (UNFILED 127)
                     return Symbol.__add__(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
