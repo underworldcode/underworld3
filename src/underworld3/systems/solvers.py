@@ -975,10 +975,12 @@ def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
 def _refuse_a_body_force_of_another_dimension(value):
     """Raise if ``value``, a body force or one of its components, has units
     whose dimension is not a force per unit volume ([pressure]/[length]). A
-    quantity of a number and a named constant are compared. A quantity times a
-    field reads without the field's units (rho*alpha*g*T reads per kelvin), so
-    one that holds a field or coordinate is not; nor is a dimensionless one, a
-    plain number or any other expression."""
+    quantity of a number, a named constant and a sum of named quantities are
+    compared. A quantity times a field reads without the field's units
+    (rho*alpha*g*T reads per kelvin), so one that holds a field or coordinate
+    is not; nor is a dimensionless one, a plain number or any other expression.
+    With reference quantities a plain constant is taken in model units, unlike
+    a plain boundary value: a test relies on it."""
     if isinstance(value, uw.function.expressions.UWexpression):
         units = uw.get_units(value) if _a_named_constant(value) else None
         if units is None:
@@ -988,6 +990,13 @@ def _refuse_a_body_force_of_another_dimension(value):
             and getattr(value, "_pint_qty", None) is not None
             and isinstance(value.value, numbers.Number)):
         dimensionality = value._pint_qty.dimensionality
+    elif isinstance(value, uw.function.expressions._LazySum):
+        # a sum of named quantities of one dimension, kept symbolic: compared
+        # by its terms' units, as the folded sum was by its own
+        units = value._sum_units()
+        if units is None:
+            return
+        dimensionality = (1 * units).dimensionality
     else:
         return
     expected = uw.units("Pa/m").dimensionality

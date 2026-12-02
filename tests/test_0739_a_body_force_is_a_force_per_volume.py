@@ -3,9 +3,11 @@ r"""A body force is a force per unit volume.
 ``Stokes.bodyforce`` took a quantity of any dimension: m/s**2 (gravity without
 the density), Pa and N were each non-dimensionalised by their own dimension and
 used, with and without reference quantities. A quantity component, or a named
-expression, of a dimension other than [pressure]/[length] is now refused. A
-dimensionless quantity, a plain number and any other expression are taken as
-before.
+expression, or a sum of named quantities, of a dimension other than
+[pressure]/[length] is now refused. A dimensionless quantity, a plain number and
+any other expression are taken as before; with reference quantities, a plain
+constant is taken in model units (a test relies on that; it is not refused as a
+plain boundary value is).
 """
 import pytest
 import sympy
@@ -84,3 +86,25 @@ def test_a_buoyancy_holding_a_field_is_taken(stokes):
     buoyancy = q(3300, "kg/m**3") * q(3e-5, "1/K") * q(9.8, "m/s**2") * (T - q(500, "K"))
     stokes.bodyforce = [0, buoyancy]
     stokes.bodyforce = (0, uw.expression("F_T", buoyancy, "a buoyancy"))
+
+
+@pytest.mark.parametrize("make", [
+    lambda g1, g2: g1 + g2,
+    lambda g1, g2: -(g1 + g2),
+    lambda g1, g2: 2 * (g1 + g2),
+], ids=["sum", "negated-sum", "scaled-sum"])
+def test_a_lazy_sum_of_another_dimension_is_refused(stokes, make):
+    """A sum of named quantities stays a sum (it is not folded into one
+    quantity), and is compared by its terms' units: gravity alone, in m/s**2,
+    is refused, as the folded sum was."""
+    g1 = uw.expression("g1_bf", q(-9.0, "m/s**2"), "gravity")
+    g2 = uw.expression("g2_bf", q(-0.8, "m/s**2"), "more gravity")
+    with pytest.raises(ValueError, match="force per unit volume"):
+        stokes.bodyforce = (0, make(g1, g2))
+
+
+def test_a_lazy_sum_of_forces_per_volume_is_taken(stokes):
+    f1 = uw.expression("f1_bf", q(-3.0e4, "Pa/m"), "a body force")
+    f2 = uw.expression("f2_bf", q(-1.0e4, "N/m**3"), "another")
+    stokes.bodyforce = (0, f1 + f2)
+    stokes.bodyforce = (0, -(f1 + f2))
