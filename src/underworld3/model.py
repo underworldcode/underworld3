@@ -2178,10 +2178,12 @@ class Model(PintNativeModelMixin, BaseModel):
             and scale derivation. Default: False.
         nondimensional_scaling : bool, optional
             Enable automatic non-dimensionalization for solvers (default: True).
-            When True (recommended), solver operations work in non-dimensional
-            [0-1] space while user-facing values remain in physical units.
-            Set to False for expert mode (dimensional units only, no scaling).
-            Disabling this may cause numerical conditioning issues.
+            Solver operations work in non-dimensional [0-1] space while
+            user-facing values remain in physical units. ``False`` is refused:
+            scaling off with reference quantities is not supported (values were
+            read in SI in some places and in model units in others). To work in
+            dimensional units with no scaling, set no reference quantities: every
+            value is then SI.
         **quantities : dict
             Named reference quantities using Pint units or UWQuantity objects,
             e.g. ``domain_depth=uw.quantity(2900, "km")``.
@@ -2190,6 +2192,8 @@ class Model(PintNativeModelMixin, BaseModel):
         ------
         RuntimeError
             If called after a mesh has been created (units are locked)
+        ValueError
+            If ``nondimensional_scaling=False``
 
         Notes
         -----
@@ -2203,7 +2207,7 @@ class Model(PintNativeModelMixin, BaseModel):
         # Check if units are locked
         self._check_units_locked()
 
-        # Reference quantities need non-dimensional scaling on (decision 7, C)
+        # Reference quantities need non-dimensional scaling on
         if not nondimensional_scaling:
             import underworld3 as uw
             raise ValueError(uw._SCALING_OFF_WITH_REFERENCES)
@@ -6010,8 +6014,8 @@ def reset_default_model():
     ``uw.is_nondimensional_scaling_active()`` is still True although the new
     model has no reference quantities. That is the maintainer's decision (#1001,
     2026-11-13), pinned by ``test_0816::test_flag_state_persistence``. To turn it
-    off, call ``uw.use_nondimensional_scaling(False)``, or set the reference
-    quantities with ``nondimensional_scaling=False``. The test suite's
+    off, call ``uw.use_nondimensional_scaling(False)`` after the reset (it is
+    refused while the model has reference quantities). The test suite's
     ``conftest.py`` resets the flag between tests (#1045).
 
     Returns

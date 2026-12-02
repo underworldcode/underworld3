@@ -1,4 +1,4 @@
-"""Reference quantities need non-dimensional scaling on (decision 7, option C).
+"""Reference quantities need non-dimensional scaling on.
 
 With reference quantities set and scaling switched off, values were read in SI
 in some places and in model units in others, so a value could come back scaled

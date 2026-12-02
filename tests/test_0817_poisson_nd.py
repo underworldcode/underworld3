@@ -2,11 +2,10 @@
 """
 Validation tests for non-dimensional Poisson solver (Phase 3).
 
-Tests that dimensional and non-dimensional Poisson solutions are identical,
-validating that the scaling system works correctly in actual solver context.
-
-Key validation: Solutions computed with uw.use_nondimensional_scaling(True)
-should match dimensional solutions to machine precision.
+Tests that a Poisson problem solved in SI (no reference quantities) and solved
+with reference quantities and non-dimensional scaling on give the same physical
+answer, validating the scaling system in a solver context. (Reference quantities
+with scaling off is refused, so the dimensional baseline is the SI model.)
 """
 
 import os
@@ -35,233 +34,81 @@ def reset_model_state():
     uw.use_nondimensional_scaling(False)
 
 
+def _poisson(mode, length_m, cell_fraction, source=None):
+    """Solve -div(kappa grad T) = f on a square of side ``length_m`` metres, T = 0 K
+    on the left and 1000 K on the right (or 0 K on both with a source), in
+    ``mode``: "SI" (no reference quantities, scaling off) or "references"
+    (reference quantities, scaling on). Returns x / length and T in K at the
+    nodes."""
+    uw.reset_default_model()
+    uw.use_strict_units(False)          # a field with units without references
+    q = uw.quantity
+    if mode == "references":
+        uw.get_default_model().set_reference_quantities(
+            length=q(length_m, "m"), temperature_diff=q(1000, "kelvin"), time=q(1, "s"))
+        uw.use_nondimensional_scaling(True)
+    else:
+        uw.use_nondimensional_scaling(False)
+    if mode == "references":
+        corners = dict(minCoords=(q(0, "m"), q(0, "m")),
+                       maxCoords=(q(length_m, "m"), q(length_m, "m")),
+                       cellSize=q(cell_fraction * length_m, "m"))
+    else:
+        # plain metres: without reference quantities a plain number is SI. (A
+        # quantity here would be reduced by the scales a previous model in the
+        # same process left behind; that is a separate defect.)
+        corners = dict(minCoords=(0.0, 0.0), maxCoords=(length_m, length_m),
+                       cellSize=cell_fraction * length_m)
+    mesh = uw.meshing.UnstructuredSimplexBox(**corners)
+    T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="kelvin")
+    poisson = uw.systems.Poisson(mesh, u_Field=T)
+    poisson.constitutive_model = uw.constitutive_models.DiffusionModel
+    poisson.constitutive_model.Parameters.diffusivity = q(1.0, "m**2/s")
+    hot = q(0.0, "kelvin") if source is not None else q(1000.0, "kelvin")
+    if source is not None:
+        poisson.f = source
+    poisson.add_dirichlet_bc(q(0.0, "kelvin"), "Left")
+    poisson.add_dirichlet_bc(hot, "Right")
+    poisson.solve()
+    coords = T.coords
+    x = coords.to("m").magnitude[:, 0] if hasattr(coords, "to") else np.asarray(coords)[:, 0]
+    values = T.array
+    values = values.to("kelvin").magnitude if hasattr(values, "to") else np.asarray(values)
+    return np.asarray(x) / length_m, np.asarray(values).ravel()
+
+
+# The solver converges to its tolerance, not to round-off: each mode is compared
+# with the exact profile at 5e-5 of its scale (errors seen: up to 1.3e-5). (The two meshes are the same
+# geometry, but not node for node, so the modes are compared through it.)
+_TOL = 5e-5
+
+
+def _same_answer(case):
+    """Solve ``case`` in SI and scaled; returns both (x / length, T in K)."""
+    return case("SI"), case("references")
+
+
 @pytest.mark.parametrize("resolution", [0.25, 0.1])
 def test_poisson_dimensional_vs_nondimensional(resolution):
-    """
-    Test that Poisson equation gives identical results with dimensional
-    and non-dimensional formulations.
-
-    This is the core validation test for Phase 3.
-    """
-    # ========================================================================
-    # SETUP PROBLEM
-    # ========================================================================
-
-    uw.reset_default_model()
-    uw.use_nondimensional_scaling(False)  # Start with dimensional
-
-    model = uw.get_default_model()
-    # A time scale too: the diffusivity needs one to have a value in a units model
-    # (ruling, 2026-11-13); 1 s leaves every model value unchanged.
-    model.set_reference_quantities(
-        length=uw.quantity(1, "kilometer"), temperature_diff=uw.quantity(1000, "kelvin"),
-        time=uw.quantity(1, "s"),
-    )
-
-    # Create mesh (with reference quantities already set)
-    mesh = uw.meshing.UnstructuredSimplexBox(
-        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=resolution
-    )
-
-    # Mesh should have picked up length scale
-    assert mesh.length_scale == pytest.approx(
-        1000.0, rel=1e-10
-    ), f"Mesh should have length_scale=1000m from 1km reference, got {mesh.length_scale}"
-
-    # Create variables with units
-    T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="kelvin")
-
-    # T should have picked up temperature scale
-    assert T.scaling_coefficient == pytest.approx(
-        1000.0, rel=1e-10
-    ), f"T should have scaling_coefficient=1000K, got {T.scaling_coefficient}"
-
-    # ========================================================================
-    # SOLVE DIMENSIONAL (baseline)
-    # ========================================================================
-
-    uw.use_nondimensional_scaling(False)
-
-    poisson_dim = uw.systems.Poisson(mesh, u_Field=T)
-    poisson_dim.constitutive_model = uw.constitutive_models.DiffusionModel
-    poisson_dim.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")  # Dimensionless for this test
-    poisson_dim.f = 0.0  # No source term
-
-    # Boundary conditions (dimensional values in Kelvin)
-    poisson_dim.add_dirichlet_bc(0.0, "Left")
-    poisson_dim.add_dirichlet_bc(1000.0, "Right")
-
-    poisson_dim.solve()
-
-    # Save dimensional solution
-    u_dimensional = np.copy(T.array)
-
-    # ========================================================================
-    # SOLVE NON-DIMENSIONAL (test case)
-    # ========================================================================
-
-    # Enable ND scaling
-    uw.use_nondimensional_scaling(True)
-
-    # Create NEW solver (important - must recompile with ND)
-    poisson_nd = uw.systems.Poisson(mesh, u_Field=T)
-    poisson_nd.constitutive_model = uw.constitutive_models.DiffusionModel
-    poisson_nd.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")
-    poisson_nd.f = 0.0
-
-    # Same BCs (dimensional values - scaling happens internally)
-    poisson_nd.add_dirichlet_bc(0.0, "Left")
-    poisson_nd.add_dirichlet_bc(1000.0, "Right")
-
-    poisson_nd.solve()
-
-    # Get solution (should be in dimensional form due to auto-unscaling)
-    u_nondimensional = np.copy(T.array)
-
-    # ========================================================================
-    # VALIDATION: Solutions should be identical
-    # ========================================================================
-
-    max_diff = np.max(np.abs(u_dimensional - u_nondimensional))
-    rel_diff = max_diff / np.max(np.abs(u_dimensional))
-
-    print(f"\nDimensional vs Non-Dimensional Poisson Comparison (resolution={resolution}):")
-    print(f"  Dimensional solution range: [{u_dimensional.min():.6f}, {u_dimensional.max():.6f}] K")
-    print(
-        f"  Non-dimensional solution range: [{u_nondimensional.min():.6f}, {u_nondimensional.max():.6f}] K"
-    )
-    print(f"  Max absolute difference: {max_diff:.6e} K")
-    print(f"  Max relative difference: {rel_diff:.6e}")
-
-    # Solutions should match to machine precision
-    assert np.allclose(
-        u_dimensional, u_nondimensional, rtol=1e-10, atol=1e-12
-    ), f"Dimensional and ND solutions should match (max_diff={max_diff:.6e}, rel_diff={rel_diff:.6e})"
-
-    # Cleanup
-    uw.use_nondimensional_scaling(False)
+    """A linear profile, 0 K to 1000 K across 1 km, solved in SI and scaled."""
+    for x, T in _same_answer(lambda mode: _poisson(mode, 1000.0, resolution)):
+        assert np.allclose(T, 1000.0 * x, rtol=0, atol=_TOL * 1000.0)
 
 
 def test_poisson_with_source_term():
-    """
-    Test Poisson with non-zero source term.
-
-    Equation: ∇²T = f
-
-    Validates that source terms are scaled correctly.
-    """
-    uw.reset_default_model()
-    uw.use_nondimensional_scaling(False)
-
-    model = uw.get_default_model()
-    # Length and time scales of 1 too, so the diffusivity has a value in this units
-    # model (ruling, 2026-11-13); model values are unchanged.
-    model.set_reference_quantities(temperature_diff=uw.quantity(1000, "kelvin"),
-                                   length=uw.quantity(1, "m"), time=uw.quantity(1, "s"))
-
-    mesh = uw.meshing.UnstructuredSimplexBox(
-        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.2
-    )
-
-    T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="kelvin")
-
-    # ========================================================================
-    # Dimensional solve
-    # ========================================================================
-    uw.use_nondimensional_scaling(False)
-
-    poisson_dim = uw.systems.Poisson(mesh, u_Field=T)
-    poisson_dim.constitutive_model = uw.constitutive_models.DiffusionModel
-    poisson_dim.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")
-    # A heating rate: with a diffusivity in m**2/s the source is in K/s (a
-    # source in K is refused as the wrong dimension)
-    poisson_dim.f = uw.quantity(10.0, "kelvin/s")  # Source term with units
-
-    poisson_dim.add_dirichlet_bc(0.0, "Left")
-    poisson_dim.add_dirichlet_bc(0.0, "Right")
-
-    poisson_dim.solve()
-    u_dim = np.copy(T.array)
-
-    # ========================================================================
-    # Non-dimensional solve
-    # ========================================================================
-    uw.use_nondimensional_scaling(True)
-
-    poisson_nd = uw.systems.Poisson(mesh, u_Field=T)
-    poisson_nd.constitutive_model = uw.constitutive_models.DiffusionModel
-    poisson_nd.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")
-    poisson_nd.f = uw.quantity(10.0, "kelvin/s")  # Same source with units (auto-scaled)
-
-    poisson_nd.add_dirichlet_bc(0.0, "Left")
-    poisson_nd.add_dirichlet_bc(0.0, "Right")
-
-    poisson_nd.solve()
-    u_nd = np.copy(T.array)
-
-    # ========================================================================
-    # Validate
-    # ========================================================================
-    max_diff = np.max(np.abs(u_dim - u_nd))
-
-    print(f"\nPoisson with source term:")
-    print(f"  Max difference: {max_diff:.6e} K")
-
-    assert np.allclose(
-        u_dim, u_nd, rtol=1e-10, atol=1e-12
-    ), f"Solutions with source term should match (max_diff={max_diff:.6e})"
-
-    # Cleanup
-    uw.use_nondimensional_scaling(False)
+    """A heating rate of 10 K/s, T = 0 K at both ends of 1 m, kappa = 1 m**2/s:
+    T = 5 x (1 - x) K, in SI and scaled alike."""
+    for x, T in _same_answer(
+            lambda mode: _poisson(mode, 1.0, 0.2, source=uw.quantity(10.0, "kelvin/s"))):
+        assert np.allclose(T, 5.0 * x * (1.0 - x), rtol=0, atol=_TOL * 1.25)
 
 
 def test_poisson_scaling_improves_conditioning():
-    """
-    Test that non-dimensional scaling produces better-conditioned system.
-
-    This is more of a demonstration than a strict requirement, but
-    non-dimensional systems should have values closer to O(1).
-    """
-    uw.reset_default_model()
-
-    model = uw.get_default_model()
-    # Length and time scales of 1 too, so the diffusivity has a value in this units
-    # model (ruling, 2026-11-13); model values are unchanged.
-    model.set_reference_quantities(temperature_diff=uw.quantity(1000, "kelvin"),
-                                   length=uw.quantity(1, "m"), time=uw.quantity(1, "s"))
-
-    mesh = uw.meshing.UnstructuredSimplexBox(
-        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.2
-    )
-
-    T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="kelvin")
-
-    # ========================================================================
-    # Solve with ND scaling
-    # ========================================================================
-    uw.use_nondimensional_scaling(True)
-
-    poisson = uw.systems.Poisson(mesh, u_Field=T)
-    poisson.constitutive_model = uw.constitutive_models.DiffusionModel
-    poisson.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")
-    poisson.f = 0.0
-
-    poisson.add_dirichlet_bc(0.0, "Left")
-    poisson.add_dirichlet_bc(1000.0, "Right")
-
-    poisson.solve()
-
-    # Solution should be reasonable (linear profile from 0 to 1000)
-    solution_array = np.array(T.array)
-    assert solution_array.min() >= -10.0, "Solution should be >= 0"
-    assert solution_array.max() <= 1010.0, "Solution should be <= 1000"
-
-    # Midpoint should be roughly 500 K
-    midpoint_value = solution_array[len(solution_array) // 2]
-    assert 400 < midpoint_value < 600, f"Midpoint should be ~500K, got {midpoint_value:.1f}K"
-
-    # Cleanup
-    uw.use_nondimensional_scaling(False)
+    """With scaling on, the problem is solved in O(1) numbers and comes back in
+    kelvin: a linear profile from 0 to 1000 K."""
+    x, T = _poisson("references", 1.0, 0.2)
+    assert T.min() >= -10.0 and T.max() <= 1010.0
+    assert np.allclose(T, 1000.0 * x, rtol=0, atol=_TOL * 1000.0)
 
 
 if __name__ == "__main__":

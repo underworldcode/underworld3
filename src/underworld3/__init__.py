@@ -379,7 +379,7 @@ _SCALING_OFF_WITH_REFERENCES = (
 
 def _refuse_scaling_off_with_references(enabled):
     """Refuse switching non-dimensional scaling off while the default model has
-    reference quantities (decision 7, option C)."""
+    reference quantities."""
     if enabled:
         return
     model = get_default_model()
@@ -403,6 +403,15 @@ def use_nondimensional_scaling(enabled=True):
     enabled : bool, default=True
         True to enable non-dimensional scaling, False to disable
 
+    Raises
+    ------
+    ValueError
+        On ``False`` while the default model has reference quantities: scaling
+        off with reference quantities is not supported (values were read in SI
+        in some places and in model units in others, so a value could come back
+        scaled twice). Work with scaling on, or without reference quantities,
+        where every value is SI.
+
     Notes
     -----
     - Scaling coefficients are ALWAYS computed from model.set_reference_quantities()
@@ -411,31 +420,29 @@ def use_nondimensional_scaling(enabled=True):
 
     Examples
     --------
-    Setup problem with reference quantities:
+    A model with reference quantities works with scaling on (switched on by
+    ``set_reference_quantities``):
 
-    >>> model = uw.Model()
+    >>> model = uw.get_default_model()
     >>> model.set_reference_quantities(
     ...     domain_depth=uw.quantity(100, "km"),
     ...     temperature_diff=uw.quantity(1000, "kelvin")
     ... )
-    >>> T = uw.discretisation.MeshVariable('T', mesh, 1, units='kelvin')
+    >>> uw.is_nondimensional_scaling_active()
+    True
+    >>> uw.use_nondimensional_scaling(False)
+    Traceback (most recent call last):
+    ...
+    ValueError: Non-dimensional scaling switched off in a model with reference quantities is not supported: ...
 
-    Solve with dimensional form (default):
+    A model without reference quantities works in SI with scaling off:
 
-    >>> uw.use_nondimensional_scaling(False)  # Default
-    >>> poisson.solve()
-    >>> u_dimensional = T.array.copy()
+    >>> uw.reset_default_model()
+    >>> uw.use_nondimensional_scaling(False)
 
-    Solve with non-dimensional form (for comparison):
-
-    >>> uw.use_nondimensional_scaling(True)
-    >>> poisson.is_setup = False  # Force recompilation with new scaling
-    >>> poisson.solve()
-    >>> u_nondimensional = T.array.copy()
-    >>>
-    >>> # Solutions should be identical
-    >>> import numpy as np
-    >>> assert np.allclose(u_dimensional, u_nondimensional)
+    To compare the two, solve the same problem in each model, SI without
+    reference quantities and scaled with them; the answers agree (see
+    ``tests/test_0817_poisson_nd.py``).
 
     See Also
     --------

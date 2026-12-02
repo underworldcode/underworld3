@@ -232,21 +232,21 @@ def _units_refinement_pair(tag, parent_units="K", child_units="K", shape=1,
 
 
 @pytest.mark.mpi(min_size=2)
-@pytest.mark.parametrize("parent_units, child_units, shape, vtype, scaled", [
-    ("K", "K", 1, uw.VarType.SCALAR, True),
-    ("cm/yr", "cm/yr", 2, uw.VarType.VECTOR, True),
-    ("Pa", "Pa", (2, 3), uw.VarType.MATRIX, True),
-    ("Pa", "Pa", (2, 2), uw.VarType.TENSOR, True),
-    ("Pa", "Pa", (2, 2), uw.VarType.SYM_TENSOR, True),
-    (None, None, 1, uw.VarType.SCALAR, True),
-    (None, None, (2, 3), uw.VarType.MATRIX, True),
-    ("K", None, 1, uw.VarType.SCALAR, False),
-    (None, "K", 1, uw.VarType.SCALAR, False),
+@pytest.mark.parametrize("parent_units, child_units, shape, vtype", [
+    ("K", "K", 1, uw.VarType.SCALAR),
+    ("cm/yr", "cm/yr", 2, uw.VarType.VECTOR),
+    ("Pa", "Pa", (2, 3), uw.VarType.MATRIX),
+    ("Pa", "Pa", (2, 2), uw.VarType.TENSOR),
+    ("Pa", "Pa", (2, 2), uw.VarType.SYM_TENSOR),
+    (None, None, 1, uw.VarType.SCALAR),
+    (None, None, (2, 3), uw.VarType.MATRIX),
+    ("K", None, 1, uw.VarType.SCALAR),
+    (None, "K", 1, uw.VarType.SCALAR),
 ], ids=["both_in_K", "vector", "matrix_2x3", "tensor", "sym_tensor",
         "no_units_scalar", "no_units_matrix",
-        "parent_in_K_unscaled", "child_in_K_unscaled"])
+        "parent_in_K_only", "child_in_K_only"])
 def test_the_parallel_refinement_transfers_are_exact_under_reference_scales(
-        reference_scales, parent_units, child_units, shape, vtype, scaled):
+        reference_scales, parent_units, child_units, shape, vtype):
     """The parallel route used to read dimensional coordinates as non-dimensional
     whenever the model had reference quantities (#991). Measured at np 3 on eddab707:
     with units, a scalar out by 968; with none, a scalar out by 2.5 and a 2 x 3 MATRIX
@@ -254,14 +254,10 @@ def test_the_parallel_refinement_transfers_are_exact_under_reference_scales(
     refused (#1002). #1003 moved both sites to ``coords_nd`` and the storage layout,
     so the transfers are now exact for every shape and both are allowed.
 
-    The one-sided cases switch the scaling flag off, which leaves the reference
-    quantities in place."""
-    previous = uw.is_nondimensional_scaling_active()
-    uw.use_nondimensional_scaling(scaled)
-    try:
-        _check_the_transfers_are_exact(parent_units, child_units, shape, vtype)
-    finally:
-        uw.use_nondimensional_scaling(previous)
+    The one-sided cases (units on one variable only) ran with the scaling flag off
+    when that was allowed with reference quantities; that is refused now, so they
+    run scaled like the rest."""
+    _check_the_transfers_are_exact(parent_units, child_units, shape, vtype)
 
 
 def _check_the_transfers_are_exact(parent_units, child_units, shape, vtype):
@@ -279,23 +275,6 @@ def _check_the_transfers_are_exact(parent_units, child_units, shape, vtype):
     restrict_error = _worst_raw_error(parent_var, 0.25)
 
     assert prolongate_error < 1.0e-9 and restrict_error < 1.0e-9, (prolongate_error, restrict_error)
-
-
-@pytest.mark.mpi(min_size=2)
-def test_the_parallel_refinement_transfers_are_exact_with_reference_quantities_and_scaling_off():
-    """``nondimensional_scaling=False`` leaves the flag off, but the coordinates are
-    still dimensional: at np 3 a scalar without units was out by 2.5 and a 2 x 3
-    MATRIX by 15 (#991). The transfers read ``coords_nd`` now, so they are exact."""
-    scaling_before = uw.is_nondimensional_scaling_active()
-    uw.get_default_model().set_reference_quantities(
-        nondimensional_scaling=False,
-        length=uw.quantity(1000, "km"), time=uw.quantity(1, "Myr"),
-        mass=uw.quantity(1e24, "kg"), temperature=uw.quantity(1000, "K"))
-    try:
-        _check_the_transfers_are_exact(None, None, 1, uw.VarType.SCALAR)
-    finally:
-        uw.reset_default_model()
-        uw.use_nondimensional_scaling(scaling_before)
 
 
 @pytest.mark.mpi(min_size=2)
