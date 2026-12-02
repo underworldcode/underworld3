@@ -1924,9 +1924,12 @@ class _StoredView(UnitAwareArray):
     """A units-aware ``.array`` that IS the stored numbers: no conversion was
     needed to show them (without reference quantities, a field in SI units is
     stored as it is shown). A slice of it is a view, and a write into it lands,
-    rank-local, as numpy's views do (UNFILED 106). A value with units is
-    converted to the array's units first, never stripped: a different dimension
-    is refused, and so is a product or quotient that would change its units."""
+    rank-local, as numpy's views do (UNFILED 106). Through ``__setitem__``,
+    ``+=`` and ``-=`` a value with units is converted to the array's units, and
+    a different dimension is refused; ``*=`` and ``/=`` refuse a value that
+    would change its units. Other write paths (``fill``, ``.flat``, a reshaped
+    view's setitem, ``**=``, a ufunc's ``out=``) write plain numbers as numpy
+    does and do not check units: a known limit, shared with development."""
 
     def _in_my_units(self, value, difference=False):
         from ..scaling import units as ureg
