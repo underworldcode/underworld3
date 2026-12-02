@@ -19,6 +19,12 @@ import numpy as np
 from typing import Union, Optional, Any
 
 
+def _is_unit_aware_array(x):
+    """A UnitAwareArray (imported late: the module imports this one)."""
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    return isinstance(x, UnitAwareArray)
+
+
 class UWQuantity:
     """
     A number with units.
@@ -328,6 +334,11 @@ class UWQuantity:
 
     def __add__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Addition via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (UNFILED 147)
+            return NotImplemented
+
         from .expressions import UWexpression
 
         if isinstance(other, UWQuantity):
@@ -376,6 +387,11 @@ class UWQuantity:
 
     def __sub__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Subtraction via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (UNFILED 147)
+            return NotImplemented
+
         from .expressions import UWexpression
 
         if isinstance(other, UWQuantity):
@@ -449,6 +465,11 @@ class UWQuantity:
 
     def __mul__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Multiplication via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (UNFILED 147)
+            return NotImplemented
+
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
                 result = self._pint_qty * other._pint_qty
@@ -576,6 +597,11 @@ class UWQuantity:
 
     def __truediv__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Division via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (UNFILED 147)
+            return NotImplemented
+
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
                 result = self._pint_qty / other._pint_qty

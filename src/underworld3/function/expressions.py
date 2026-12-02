@@ -741,6 +741,18 @@ def live_expressions():
     return [UWexpression._expr_names[k] for k in sorted(UWexpression._expr_names)]
 
 
+def _a_lazy_sum(a, b):
+    """Whether the sum of two held quantities stays symbolic (UNFILED 127): both have
+    units of one dimension, and it is not a temperature. A temperature sum is
+    folded, so the offset-temperature rules refuse what they refuse (a point
+    plus a point); quantities of different dimensions are folded, so pint
+    refuses them."""
+    qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
+    if qa is None or qb is None or qa.dimensionality != qb.dimensionality:
+        return False
+    return qa.dimensionality != qa._REGISTRY.kelvin.dimensionality
+
+
 def _quantity_as_expression(quantity):
     """Wrap a bare UWQuantity as its own UWexpression atom, so that a sum or
     difference with a symbolic operand keeps it in the tree and unwrap
@@ -750,6 +762,107 @@ def _quantity_as_expression(quantity):
     else:
         latex_name = str(quantity.value)
     return UWexpression(latex_name, quantity, _unique_name_generation=True)
+
+
+def _held_quantity_units(term):
+    """The pint units of a term that holds a quantity: a UWQuantity, a named
+    expression holding one, or a lazy sum of them; None for anything else."""
+    from .quantities import UWQuantity
+    if isinstance(term, _LazySum):
+        return term._sum_units()
+    if isinstance(term, sympy.Mul):
+        # a number times a held quantity (2*L1, -L2) has its units
+        coefficient, rest = term.as_coeff_Mul()
+        if coefficient.is_Number and rest is not term:
+            return _held_quantity_units(rest)
+        return None
+    if isinstance(term, UWexpression):
+        term = term._sym
+    if isinstance(term, UWQuantity) and term._pint_qty is not None:
+        return term._pint_qty.units
+    return None
+
+
+class _LazySum(sympy.Add):
+    """A sum of named quantities of one dimension, kept symbolic so that a later
+    reassignment of a term is seen (UNFILED 127). Folded, the sum was a quantity,
+    and pint refused a term of another dimension added to it; a term added to (or
+    subtracted from) a lazy sum is checked the same way, with pint's message. A
+    term without units is taken, as it was by the folded sum. A number times,
+    over or negating a lazy sum is a lazy sum (SymPy distributes the number into
+    a plain Add). A Matrix does not add to it: TypeError, as for a folded sum."""
+
+    # Above a named expression's 10.0, so ``U + W`` reaches ``W.__radd__``;
+    # below a Matrix's 10.01, which keeps its own dispatch.
+    _op_priority = 10.001
+
+    def _sum_units(self):
+        for term in self.args:
+            units = _held_quantity_units(term)
+            if units is not None:
+                return units
+        return None
+
+    def _checked(self, other):
+        from .quantities import UWQuantity
+        mine, theirs = self._sum_units(), _held_quantity_units(other)
+        if mine is not None and theirs is not None:
+            # pint refuses another dimension: "Cannot convert from ... to ..."
+            (1 * theirs).to(mine)
+        if isinstance(other, UWQuantity):
+            return _quantity_as_expression(other)
+        return other
+
+    def __add__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self, self._checked(other))
+
+    def __radd__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self._checked(other), self)
+
+    def __sub__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self, -self._checked(other))
+
+    def __rsub__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self._checked(other), -self)
+
+    def _scaled(self, factor):
+        # term by term with sympy.Mul, not the terms' own operators, which
+        # would fold a named quantity times a number into a new quantity
+        return _LazySum(*(sympy.Mul(factor, term) for term in self.args))
+
+    @staticmethod
+    def _a_number(other):
+        # Python and NumPy numbers (np.int64, np.float32) and SymPy's, not bool
+        import numbers
+        if isinstance(other, (bool, np.bool_)):
+            return False
+        return isinstance(other, (numbers.Number, np.number, sympy.Number))
+
+    def __mul__(self, other):
+        if self._a_number(other):
+            return self._scaled(sympy.sympify(other))
+        return super().__mul__(other)
+
+    def __rmul__(self, other):
+        if self._a_number(other):
+            return self._scaled(sympy.sympify(other))
+        return super().__rmul__(other)
+
+    def __truediv__(self, other):
+        if self._a_number(other):
+            return self._scaled(1 / sympy.sympify(other))
+        return super().__truediv__(other)
+
+    def __neg__(self):
+        return self._scaled(sympy.S.NegativeOne)
 
 
 # A missing attribute, told apart from one whose value is None.
@@ -1530,6 +1643,11 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if isinstance(other, UWexpression):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity) and isinstance(other._sym, UWQuantity):
+                if _a_lazy_sum(self._sym, other._sym):
+                    # stays a sum of the two named expressions, as a difference
+                    # does, so reassigning either later is seen (folded, it kept
+                    # the old value; UNFILED 127)
+                    return _LazySum(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1549,6 +1667,10 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if isinstance(other, UWQuantity):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity):
+                if _a_lazy_sum(self._sym, other):
+                    # stays a sum, as a difference does, so reassigning the named
+                    # one later is seen (UNFILED 127)
+                    return _LazySum(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(
