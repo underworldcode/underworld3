@@ -2750,7 +2750,7 @@ class _StoredView(UnitAwareArray):
     view's setitem, ``**=``, a ufunc's ``out=``) write plain numbers as numpy
     does and do not check units: a known limit, shared with development."""
 
-    def _in_my_units(self, value, difference=False):
+    def _in_my_units(self, value, difference=False, with_units=False):
         from ..scaling import units as ureg
         qty = getattr(value, "_pint_qty", None)
         if qty is None and getattr(value, "units", None) is not None \
@@ -2766,7 +2766,11 @@ class _StoredView(UnitAwareArray):
             target = f"delta_{target}"
             reason = "not a difference in its units (or a different dimension)"
         try:
-            return np.asarray(qty.to(target).magnitude)
+            converted = np.asarray(qty.to(target).magnitude)
+            # += and -= go through the units dispatch of the in-place
+            # ufuncs (UNFILED 147), which refuses a plain number into an
+            # array with units: hand it the converted value with its units
+            return UnitAwareArray(converted, units=target) if with_units else converted
         except pint.DimensionalityError as error:
             raise ValueError(
                 f"cannot write a value in {qty.units} into an array in "
@@ -2791,10 +2795,10 @@ class _StoredView(UnitAwareArray):
         super().__setitem__(key, self._in_my_units(value))
 
     def __iadd__(self, other):
-        return super().__iadd__(self._in_my_units(other, difference=True))
+        return super().__iadd__(self._in_my_units(other, difference=True, with_units=True))
 
     def __isub__(self, other):
-        return super().__isub__(self._in_my_units(other, difference=True))
+        return super().__isub__(self._in_my_units(other, difference=True, with_units=True))
 
     def __imul__(self, other):
         return super().__imul__(self._dimensionless(other))
