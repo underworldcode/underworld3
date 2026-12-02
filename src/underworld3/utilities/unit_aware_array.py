@@ -2659,8 +2659,26 @@ _WRITE_THROUGH_HINT = (
     "instead, e.g. T.array[:2] = value or T.array[:2] *= 2")
 
 
-def _refuse_a_write_into_a_slice():
-    raise ValueError(_WRITE_THROUGH_HINT)
+_INDEXED_COPY_HINT = (
+    "a slice of a variable's .array by a list, an index array or a mask is a "
+    "copy of its values (numpy's fancy indexing), so a write into it would be "
+    "lost: write through the variable instead, e.g. T.array[[0, 2]] = value or "
+    "T.array[[0, 2]] *= 2, or take .copy() for a scratch array")
+
+
+def _refuse_a_write_into_a_slice(hint=_WRITE_THROUGH_HINT):
+    raise ValueError(hint)
+
+
+def _write_targets(func, args, kwargs):
+    """The arrays a numpy function writes into: out=, and the destination of
+    copyto / put / place / putmask / fill_diagonal (by position or keyword)."""
+    out = kwargs.get("out", None)
+    targets = list(out) if isinstance(out, tuple) else [out]
+    if func in (np.copyto, np.put, np.place, np.putmask, np.fill_diagonal):
+        targets.append(args[0] if args else
+                       kwargs.get("dst", kwargs.get("a", kwargs.get("arr"))))
+    return targets
 
 
 class _ConvertedSlice(UnitAwareArray):
@@ -2668,28 +2686,27 @@ class _ConvertedSlice(UnitAwareArray):
     Writes are refused with a hint; in-place operators return new arrays;
     copies and results are ordinary (writable) UnitAwareArrays."""
 
+    _hint = _WRITE_THROUGH_HINT
+
     def __setitem__(self, key, value):
-        _refuse_a_write_into_a_slice()
+        _refuse_a_write_into_a_slice(self._hint)
 
     def fill(self, value):
-        _refuse_a_write_into_a_slice()
+        _refuse_a_write_into_a_slice(self._hint)
 
     def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
-        if out is not None and any(isinstance(o, _ConvertedSlice) for o in out):
-            _refuse_a_write_into_a_slice()
+        if out is not None:
+            for o in out:
+                if isinstance(o, _ConvertedSlice):
+                    _refuse_a_write_into_a_slice(o._hint)
         if method == "at" and inputs and isinstance(inputs[0], _ConvertedSlice):
-            _refuse_a_write_into_a_slice()
+            _refuse_a_write_into_a_slice(inputs[0]._hint)
         return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
 
     def __array_function__(self, func, types, args, kwargs):
-        out = kwargs.get("out", None)
-        targets = list(out) if isinstance(out, tuple) else [out]
-        if func in (np.copyto, np.put, np.place, np.putmask, np.fill_diagonal):
-            # The destination, given by position or by keyword.
-            targets.append(args[0] if args else
-                           kwargs.get("dst", kwargs.get("a", kwargs.get("arr"))))
-        if any(isinstance(t, _ConvertedSlice) for t in targets):
-            _refuse_a_write_into_a_slice()
+        for t in _write_targets(func, args, kwargs):
+            if isinstance(t, _ConvertedSlice):
+                _refuse_a_write_into_a_slice(t._hint)
         return super().__array_function__(func, types, args, kwargs)
 
     # Views of the slice stay read-only slices, with the hint: numpy's own
@@ -2737,6 +2754,14 @@ class _ConvertedSlice(UnitAwareArray):
 
     def __imatmul__(self, other):
         return self @ other
+
+
+class _IndexedCopy(_ConvertedSlice):
+    """A fancy-index slice (a list, an index array, a mask) of a variable's
+    ``.array`` shown as stored (UNFILED 149): numpy gives a copy, so it is
+    read-only, as a converted slice is, with a hint that says so."""
+
+    _hint = _INDEXED_COPY_HINT
 
 
 class _StoredView(UnitAwareArray):
