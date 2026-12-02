@@ -241,6 +241,24 @@ def _declared_layout(mesh, num_components, vtype):
 
 
 
+def _mark_a_view_write(array, change_context):
+    """A write through a view of the stored numbers (UNFILED 148): mark the
+    variable, rank-local and with no collective. The next canonical point,
+    ``mesh.update_lvec()`` on all ranks, agrees the marks and synchronises
+    each marked variable once, as a direct ``T.array[sel] = x`` does."""
+    var = array.owner
+    if var is not None and change_context.get("data_has_changed", True):
+        var._view_writes_pending = True
+
+
+def _a_stored_view(var, reshaped, units):
+    """A ``_StoredView`` of ``var``'s stored numbers whose writes mark ``var``
+    (a view built from the canonical array's buffer carries none of its
+    callbacks, so a write into it never reached the other ranks' ghosts)."""
+    from ..utilities.unit_aware_array import _StoredView
+    return _StoredView(reshaped, units=units, owner=var, callback=_mark_a_view_write)
+
+
 def _read_only_slice(part):
     """A slice of a units-aware ``.array``: read-only (UNFILED 106). With units
     the slice is a converted copy, not a view of the stored numbers, so
@@ -302,10 +320,11 @@ def _point_map_verdict(saved_order, source_file):
     return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
 
 
-def _si_array_in(values, var_units):
+def _si_array_in(values, var_units, var=None):
     """``values``, SI numbers of a variable declared in ``var_units``, as a
     UnitAwareArray in those units (a variable with units works in SI without
-    reference quantities; UNFILED 104)."""
+    reference quantities; UNFILED 104). Shown as stored, it is a view whose
+    writes mark ``var`` for synchronisation (UNFILED 148)."""
     from ..scaling import units as ureg
     from ..utilities.unit_aware_array import UnitAwareArray, _StoredView
     if isinstance(var_units, str):
@@ -313,6 +332,8 @@ def _si_array_in(values, var_units):
     si = (1 * var_units).to_base_units().units
     if si == var_units:
         # Shown as stored: the stored numbers themselves, a writable view.
+        if var is not None:
+            return _a_stored_view(var, values, var_units)
         return _StoredView(values, units=var_units)
     return UnitAwareArray(values, units=si).to(var_units)
 
@@ -3039,13 +3060,13 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return _StoredView(reshaped, units=var_units)
+                        return _a_stored_view(self.parent, reshaped, var_units)
                 elif has_units:
                     # Without reference quantities a variable with units works in
                     # SI: its numbers are SI values. Shown in its declared units,
                     # as with references, so .units and .to() agree with them
                     # (UNFILED 104: .to() said it had no units).
-                    return _si_array_in(reshaped, self.parent.units)
+                    return _si_array_in(reshaped, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
                     return reshaped
@@ -3392,11 +3413,11 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return _StoredView(unpacked, units=var_units)
+                        return _a_stored_view(self.parent, unpacked, var_units)
                 elif has_units:
                     # Without reference quantities the variable works in SI (see
                     # SimpleMeshArrayView; UNFILED 104)
-                    return _si_array_in(unpacked, self.parent.units)
+                    return _si_array_in(unpacked, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
                     return unpacked
@@ -3839,6 +3860,11 @@ class _BaseMeshVariable(Stateful, uw_object):
         round trip, which is collective: every rank must call this for the
         same variable.
         """
+        # This pack covers the whole variable on every rank, the values written
+        # through views with it: a mark left by a view write (UNFILED 148) is
+        # settled, so the next canonical point does not pack it again.
+        self._view_writes_pending = False
+
         canonical_array = numpy.atleast_2d(array)
         if canonical_array.shape != (canonical_array.shape[0], self.num_components):
             canonical_array = canonical_array.reshape(-1, self.num_components)
