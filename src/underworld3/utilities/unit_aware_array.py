@@ -2649,3 +2649,155 @@ def _to_nondim_ndarray(value, units=None):
     if hasattr(nd, "value"):
         return nd.value
     return np.asarray(nd)
+
+
+# --- UNFILED 106: a slice of a units-aware variable's .array is read-only ---
+
+_WRITE_THROUGH_HINT = (
+    "a slice of a variable's .array with units is a converted copy of its "
+    "values, so a write into it would be lost: write through the variable "
+    "instead, e.g. T.array[:2] = value or T.array[:2] *= 2")
+
+
+def _refuse_a_write_into_a_slice():
+    raise ValueError(_WRITE_THROUGH_HINT)
+
+
+class _ConvertedSlice(UnitAwareArray):
+    """Read-only converted slice of a units-aware variable's ``.array``.
+    Writes are refused with a hint; in-place operators return new arrays;
+    copies and results are ordinary (writable) UnitAwareArrays."""
+
+    def __setitem__(self, key, value):
+        _refuse_a_write_into_a_slice()
+
+    def fill(self, value):
+        _refuse_a_write_into_a_slice()
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        if out is not None and any(isinstance(o, _ConvertedSlice) for o in out):
+            _refuse_a_write_into_a_slice()
+        if method == "at" and inputs and isinstance(inputs[0], _ConvertedSlice):
+            _refuse_a_write_into_a_slice()
+        return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+
+    def __array_function__(self, func, types, args, kwargs):
+        out = kwargs.get("out", None)
+        targets = list(out) if isinstance(out, tuple) else [out]
+        if func in (np.copyto, np.put, np.place, np.putmask, np.fill_diagonal):
+            # The destination, given by position or by keyword.
+            targets.append(args[0] if args else
+                           kwargs.get("dst", kwargs.get("a", kwargs.get("arr"))))
+        if any(isinstance(t, _ConvertedSlice) for t in targets):
+            _refuse_a_write_into_a_slice()
+        return super().__array_function__(func, types, args, kwargs)
+
+    # Views of the slice stay read-only slices, with the hint: numpy's own
+    # view methods keep the subclass and the read-only flag.
+    def reshape(self, *shape, order="C"):
+        return np.ndarray.reshape(self, *shape, order=order)
+
+    def squeeze(self, axis=None):
+        return np.ndarray.squeeze(self, axis=axis)
+
+    def transpose(self, *axes):
+        return np.ndarray.transpose(self, *axes)
+
+    def _plain(self):
+        return UnitAwareArray(np.ndarray.view(self, np.ndarray).copy(),
+                              units=self._units, unit_checking=self._unit_checking,
+                              auto_convert=self._auto_convert)
+
+    def copy(self, order="C"):
+        out = super().copy(order=order)
+        return out if type(out) is UnitAwareArray else self._plain()
+
+    # In-place operators return a new array: `T.array[k] op= x` then stores
+    # it through the variable, which converts it; a held slice is rebound.
+    def __iadd__(self, other):
+        return self + other
+
+    def __isub__(self, other):
+        return self - other
+
+    def __imul__(self, other):
+        return self * other
+
+    def __itruediv__(self, other):
+        return self / other
+
+    def __ifloordiv__(self, other):
+        return self // other
+
+    def __imod__(self, other):
+        return self % other
+
+    def __ipow__(self, other):
+        return self ** other
+
+    def __imatmul__(self, other):
+        return self @ other
+
+
+class _StoredView(UnitAwareArray):
+    """A units-aware ``.array`` that IS the stored numbers: no conversion was
+    needed to show them (without reference quantities, a field in SI units is
+    stored as it is shown). A slice of it is a view, and a write into it lands,
+    rank-local, as numpy's views do (UNFILED 106). Through ``__setitem__``,
+    ``+=`` and ``-=`` a value with units is converted to the array's units, and
+    a different dimension is refused; ``*=`` and ``/=`` refuse a value that
+    would change its units. Other write paths (``fill``, ``.flat``, a reshaped
+    view's setitem, ``**=``, a ufunc's ``out=``) write plain numbers as numpy
+    does and do not check units: a known limit, shared with development."""
+
+    def _in_my_units(self, value, difference=False):
+        from ..scaling import units as ureg
+        qty = getattr(value, "_pint_qty", None)
+        if qty is None and getattr(value, "units", None) is not None \
+                and hasattr(value, "magnitude"):
+            qty = ureg.Quantity(np.asarray(value.magnitude), str(value.units))
+        if qty is None:
+            return getattr(value, "magnitude", value)
+        import pint
+        target = self._units
+        reason = "a different dimension"
+        if difference and not ureg.Quantity(1, target)._is_multiplicative:
+            # Adding to an offset unit (degC) adds a difference (delta_degC).
+            target = f"delta_{target}"
+            reason = "not a difference in its units (or a different dimension)"
+        try:
+            return np.asarray(qty.to(target).magnitude)
+        except pint.DimensionalityError as error:
+            raise ValueError(
+                f"cannot write a value in {qty.units} into an array in "
+                f"{self._units}: {reason}") from error
+
+    def _dimensionless(self, value):
+        units = getattr(value, "units", None)
+        if units is None:
+            return getattr(value, "magnitude", value)
+        from ..scaling import units as ureg
+        qty = getattr(value, "_pint_qty", None)
+        if qty is None:
+            qty = ureg.Quantity(np.asarray(value.magnitude), str(units))
+        if not qty.dimensionless:
+            raise ValueError(
+                f"an in-place product or quotient by a value in {qty.units} would "
+                f"change the units of an array in {self._units}: compute a new "
+                f"array instead (a = a * value)")
+        return np.asarray(qty.to("dimensionless").magnitude)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, self._in_my_units(value))
+
+    def __iadd__(self, other):
+        return super().__iadd__(self._in_my_units(other, difference=True))
+
+    def __isub__(self, other):
+        return super().__isub__(self._in_my_units(other, difference=True))
+
+    def __imul__(self, other):
+        return super().__imul__(self._dimensionless(other))
+
+    def __itruediv__(self, other):
+        return super().__itruediv__(self._dimensionless(other))
