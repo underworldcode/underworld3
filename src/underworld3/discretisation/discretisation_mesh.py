@@ -5247,8 +5247,7 @@ class Mesh(Stateful, uw_object):
             var = by_field.get(int(field_id))
             if var is None:
                 continue
-            var._view_writes_pending = False
-            var._flush_canonical_to_petsc(var.data)
+            var._flush_canonical_to_petsc(var.data)      # clears the mark
 
     @property
     def lvec(self) -> PETSc.Vec:

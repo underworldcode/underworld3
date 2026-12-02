@@ -3860,6 +3860,11 @@ class _BaseMeshVariable(Stateful, uw_object):
         round trip, which is collective: every rank must call this for the
         same variable.
         """
+        # This pack covers the whole variable on every rank, the values written
+        # through views with it: a mark left by a view write (UNFILED 148) is
+        # settled, so the next canonical point does not pack it again.
+        self._view_writes_pending = False
+
         canonical_array = numpy.atleast_2d(array)
         if canonical_array.shape != (canonical_array.shape[0], self.num_components):
             canonical_array = canonical_array.reshape(-1, self.num_components)

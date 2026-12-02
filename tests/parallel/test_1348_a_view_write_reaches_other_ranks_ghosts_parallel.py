@@ -149,3 +149,24 @@ def test_a_slice_of_a_held_view_marks_too(si_temperature):
     part[...] = q(600 + 50 * uw.mpi.rank, "K")
     _canonical_point(T, "evaluate")
     assert _owners_and_ghosts_agree(T)
+
+
+def test_a_direct_write_after_a_view_write_packs_once(si_temperature):
+    """The direct write packs and synchronises the whole variable on every rank,
+    the view's values with it, so it clears the mark: the next canonical point
+    does not pack the variable again."""
+    T = si_temperature
+    v = T.array[...]
+    if uw.mpi.rank == 0:
+        v[...] = q(800, "K")
+    T.array[...] = q(810 + uw.mpi.rank, "K")          # direct, on every rank
+    packs = []
+    var = T.mesh.vars[T.name]                          # the variable the mesh holds
+    flush = var._flush_canonical_to_petsc
+    var._flush_canonical_to_petsc = lambda array: (packs.append(1), flush(array))
+    try:
+        _canonical_point(T, "update_lvec")
+    finally:
+        del var._flush_canonical_to_petsc
+    assert uw.mpi.comm.allreduce(len(packs)) == 0
+    assert _owners_and_ghosts_agree(T)
