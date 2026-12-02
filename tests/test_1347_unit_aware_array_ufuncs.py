@@ -593,3 +593,72 @@ def test_a_shape_function_keeps_the_units(op, shape):
     assert _same(_units(result), "m"), _units(result)
     np.testing.assert_allclose(np.sort(np.asarray(result).ravel()),
                                np.sort(np.tile(np.arange(6.0), result.size // 6)))
+
+
+# A uw quantity on the left: + and - gave a UWQuantity holding an array, / of
+# the same units raised, where * gave an array. Every operator now gives what
+# the array on the right gives: an array with units.
+
+@pytest.mark.parametrize("op, q_units, expected_values, expected_units", [
+    (lambda q, a: q + a, "m", [3.0, 4.0, 5.0], "m"),
+    (lambda q, a: q - a, "m", [1.0, 0.0, -1.0], "m"),
+    (lambda q, a: q * a, "m", [2.0, 4.0, 6.0], "m**2"),
+    (lambda q, a: q / a, "s", [2.0, 1.0, 2.0 / 3.0], "s/m"),
+    (lambda q, a: q + a, "km", [2001.0, 2002.0, 2003.0], "m"),
+], ids=["add", "subtract", "multiply", "divide", "add-km"])
+def test_a_uw_quantity_on_the_left_gives_an_array(op, q_units, expected_values, expected_units):
+    q, a = uw.function.quantity(2.0, q_units), _ua([1.0, 2.0, 3.0], "m")
+    result = op(q, a)
+    assert isinstance(result, UnitAwareArray), type(result)
+    values = _q(np.asarray(result), _units(result)).to(expected_units).magnitude
+    np.testing.assert_allclose(values, expected_values)
+
+
+def test_a_uw_quantity_over_an_array_in_the_same_units_is_dimensionless():
+    result = uw.function.quantity(2.0, "m") / _ua([1.0, 2.0, 4.0], "m")
+    units = _units(result)
+    assert units is None or (1 * units).dimensionless, units
+    np.testing.assert_allclose(np.asarray(result), [2.0, 1.0, 0.5])
+
+
+def test_a_uw_quantity_on_the_left_of_an_incompatible_sum_is_refused():
+    with pytest.raises(ValueError):
+        uw.function.quantity(2.0, "s") + _ua([1.0, 2.0], "m")
+
+
+# An offset temperature with a delta or with kelvin, + and - both ways, in
+# degC and degF: the answer is pint's on scalars. A delta moves a temperature;
+# kelvin is pint's absolute temperature, so degC + K is refused (a sum of two
+# temperatures) and degC - K is their difference, a delta. Before, the kelvin
+# were converted to degC as a point and added: 20 degC + 10 K gave -243.15.
+
+_OTHERS = {
+    "array": lambda v, u: _ua([v, v], u),
+    "pint": lambda v, u: _q(v, u),
+    "uw-quantity": lambda v, u: uw.function.quantity(v, u),
+}
+
+
+@pytest.mark.parametrize("kind", list(_OTHERS))
+@pytest.mark.parametrize("base, other_units", [
+    ("degC", "delta_degC"), ("degC", "K"), ("degF", "delta_degF"), ("degF", "K"),
+    ("degF", "delta_degC")])
+@pytest.mark.parametrize("op", ["a+b", "a-b", "b+a", "b-a"])
+def test_offset_arithmetic_gives_pints_answer(kind, base, other_units, op):
+    import operator
+    apply = {"a+b": lambda a, b: a + b, "a-b": lambda a, b: a - b,
+             "b+a": lambda a, b: b + a, "b-a": lambda a, b: b - a}[op]
+    try:
+        expected = apply(_q(20.0, base), _q(10.0, other_units))
+    except Exception:
+        expected = None
+    a, b = _ua([20.0, 20.0], base), _OTHERS[kind](10.0, other_units)
+    if expected is None:
+        with pytest.raises(ValueError, match="offset"):
+            apply(a, b)
+        return
+    result = apply(a, b)
+    assert isinstance(result, UnitAwareArray), type(result)
+    got = _q(np.asarray(result), _units(result)).to(expected.units).magnitude
+    np.testing.assert_allclose(got, [expected.magnitude] * 2)
+    assert _q(1.0, _units(result)).dimensionality == expected.dimensionality

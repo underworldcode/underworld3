@@ -1212,7 +1212,7 @@ class UnitAwareArray(NDArray_With_Callback):
         if _involves_offset(self, other):
             return _offset_arithmetic("add", other, self)
 
-        if _is_pint_quantity(other):
+        if _is_quantity(other):
             return _from_pint(other).__add__(self)
 
         compatible, converted_other, result_units = self._check_unit_compatibility(other, "add")
@@ -1255,7 +1255,7 @@ class UnitAwareArray(NDArray_With_Callback):
         if _involves_offset(self, other):
             return _offset_arithmetic("sub", other, self)
 
-        if _is_pint_quantity(other):
+        if _is_quantity(other):
             return _from_pint(other).__sub__(self)
 
         compatible, converted_other, result_units = self._check_unit_compatibility(
@@ -1301,7 +1301,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __rmul__(self, other):
         """Right multiplication with unit handling."""
-        if _is_pint_quantity(other):
+        if _is_quantity(other):
             return _from_pint(other).__mul__(self)
 
         # CRITICAL FIX (2025-11-27): Handle Pint Quantity multiplication properly.
@@ -1350,7 +1350,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __rtruediv__(self, other):
         """Right division: other / self, in other's units over self's."""
-        if _is_pint_quantity(other) or (
+        if _is_quantity(other) or (
                 not np.isscalar(other) and _operand_units(other) is not None):
             # a quantity on the left: divide as arrays with units
             return _from_pint(other).__truediv__(self)
@@ -2275,6 +2275,15 @@ def _arithmetic(name, inputs):
 def _is_pint_quantity(x):
     import pint
     return isinstance(x, pint.Quantity)
+
+
+def _is_quantity(x):
+    """A pint quantity or a uw quantity: on the left of an operator, it defers
+    to the array (pint by the upcast registry, UWQuantity by NotImplemented)."""
+    if _is_pint_quantity(x):
+        return True
+    from underworld3.function.quantities import UWQuantity
+    return isinstance(x, UWQuantity)
 
 
 def _from_pint(x):
