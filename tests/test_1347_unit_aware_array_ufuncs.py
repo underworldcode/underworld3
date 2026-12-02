@@ -662,3 +662,151 @@ def test_offset_arithmetic_gives_pints_answer(kind, base, other_units, op):
     got = _q(np.asarray(result), _units(result)).to(expected.units).magnitude
     np.testing.assert_allclose(got, [expected.magnitude] * 2)
     assert _q(1.0, _units(result)).dimensionality == expected.dimensionality
+
+
+# --- full pass ---------------------------------------------------------------
+# A scale of an offset temperature, temperature scales compared, divmod,
+# ufunc.at and reduceat, a uw quantity in degC on the left, km // m.
+
+@pytest.mark.parametrize("op", [
+    lambda a: a * 2, lambda a: 2 * a, lambda a: a / 2, lambda a: a // 2,
+    lambda a: np.multiply(a, 2), lambda a: np.divide(a, 2),
+], ids=["mul", "rmul", "div", "floordiv", "np.multiply", "np.divide"])
+def test_a_scale_of_an_offset_temperature_is_refused(op):
+    # pint refuses 20 degC * 2: the answer depends on the scale's zero
+    with pytest.raises(ValueError, match="offset"):
+        op(_degc())
+
+
+def _imul(a):
+    a *= 2
+
+
+def _idiv(a):
+    a /= 2
+
+
+def _multiply_into(a):
+    np.multiply(a, 2, out=a)
+
+
+@pytest.mark.parametrize("op", [_imul, _idiv, _multiply_into], ids=["imul", "idiv", "multiply-out"])
+def test_an_in_place_scale_of_an_offset_temperature_is_refused_and_leaves_it(op):
+    a = _degc()
+    with pytest.raises(ValueError, match="offset"):
+        op(a)
+    np.testing.assert_allclose(np.asarray(a), [10.0, 20.0, 30.0])
+    assert _units(a) == uw.scaling.units.degC
+
+
+def test_a_scale_of_a_temperature_difference_is_accepted():
+    d = _ua([1.0, 2.0, 3.0], "delta_degC")
+    result = d * 2
+    assert _same(_units(result), "delta_degC")
+    np.testing.assert_allclose(np.asarray(result), [2.0, 4.0, 6.0])
+    d *= 2
+    np.testing.assert_allclose(np.asarray(d), [2.0, 4.0, 6.0])
+
+
+@pytest.fixture
+def _units_model():
+    model = uw.get_default_model()
+    model.set_reference_quantities(
+        length=uw.quantity(10, "km"), viscosity=uw.quantity(1e21, "Pa*s"),
+        velocity=uw.quantity(10, "mm/yr"))
+    yield model
+    uw.reset_default_model()
+
+
+def test_a_scale_of_a_celsius_field_in_place_is_refused(_units_model):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    C = uw.discretisation.MeshVariable("C_1347", mesh, 1, degree=1, units="degC")
+    C.array[...] = uw.quantity(20.0, "degC")
+    with pytest.raises(ValueError, match="offset"):
+        C.array[...] *= 2
+    values = np.asarray(C.array[...].to("degC") if hasattr(C.array[...], "to") else C.array[...])
+    np.testing.assert_allclose(values, 20.0)
+
+
+def test_temperature_scales_compare_after_conversion():
+    c = _ua([-10.0, 20.0, 30.0], "degC")
+    f = _ua([50.0, 68.0, 86.0], "degF")                  # 10, 20, 30 degC
+    np.testing.assert_array_equal(c < f, [True, False, False])
+    np.testing.assert_array_equal(c == f, [False, True, True])
+    np.testing.assert_array_equal(c >= f, [False, True, True])
+    np.testing.assert_array_equal(f > c, [True, False, False])
+    np.testing.assert_array_equal(c != f, [True, False, False])
+
+
+def test_a_conversion_does_not_change_exact_comparisons_of_lengths():
+    m, km = _ua([999.0, 1000.0, 1001.0], "m"), _ua([1.0, 1.0, 1.0], "km")
+    np.testing.assert_array_equal(m < km, [True, False, False])
+    np.testing.assert_array_equal(m == km, [False, True, False])
+    np.testing.assert_array_equal(m > km, [False, False, True])
+
+
+def test_divmod_converts_first():
+    m, km = _ua([1.0, 2.0, 3.0], "m"), _ua([1.0, 1.0, 1.0], "km")
+    q, r = np.divmod(m, km)
+    assert _units(q) is None or (1 * _units(q)).dimensionless, _units(q)
+    np.testing.assert_allclose(np.asarray(q), [0.0, 0.0, 0.0])
+    assert _same(_units(r), "m"), _units(r)
+    np.testing.assert_allclose(np.asarray(r), [1.0, 2.0, 3.0])
+    q, r = divmod(_ua([2500.0], "m"), km[:1])
+    np.testing.assert_allclose(np.asarray(q), [2.0])
+    np.testing.assert_allclose(np.asarray(r), [500.0])
+    with pytest.raises(ValueError, match="units"):
+        np.divmod(m, _ua([1.0, 1.0, 1.0], "s"))
+
+
+def test_floor_division_of_an_integral_ratio_is_exact():
+    # km // m was floored in km after a conversion: 999, 499, 333
+    km, m = _ua([1.0, 2.0, 3.0], "km"), _ua([1.0, 4.0, 9.0], "m")
+    np.testing.assert_allclose(np.asarray(km // m), [1000.0, 500.0, 333.0])
+    np.testing.assert_allclose(np.asarray(np.floor_divide(km, m)), [1000.0, 500.0, 333.0])
+    r = km % m
+    assert _same(_units(r), "km"), _units(r)
+    np.testing.assert_allclose(np.asarray(r), [0.0, 0.0, 0.003], atol=1e-12)   # 3000 % 9 = 3 m
+
+
+def test_ufunc_at_converts_or_refuses_in_our_words():
+    a = _ua([1.0, 2.0, 3.0], "m")
+    np.add.at(a, [0], _q(1.0, "km"))
+    np.testing.assert_allclose(np.asarray(a), [1001.0, 2.0, 3.0])
+    assert _same(_units(a), "m")
+    np.subtract.at(a, [1], _ua([1.0], "m"))
+    np.testing.assert_allclose(np.asarray(a), [1001.0, 1.0, 3.0])
+    np.maximum.at(a, [2], _q(0.01, "km"))
+    np.testing.assert_allclose(np.asarray(a), [1001.0, 1.0, 10.0])
+    for op in (lambda: np.add.at(a, [0], 1.0),                # a plain number into metres
+               lambda: np.add.at(a, [0], _q(1.0, "s")),
+               lambda: np.multiply.at(a, [0], _q(2.0, "m"))):  # the units would change in one entry
+        with pytest.raises(ValueError, match="units"):
+            op()
+    np.testing.assert_allclose(np.asarray(a), [1001.0, 1.0, 10.0])
+    t = _degc()
+    np.add.at(t, [0], _q(5.0, "delta_degC"))
+    np.testing.assert_allclose(np.asarray(t), [15.0, 20.0, 30.0])
+    with pytest.raises(ValueError, match="offset"):
+        np.add.at(t, [0], _q(5.0, "degC"))
+
+
+def test_reduceat_carries_the_units():
+    a = _ua([1.0, 2.0, 3.0, 4.0], "m")
+    result = np.add.reduceat(a, [0, 2])
+    assert _same(_units(result), "m"), _units(result)
+    np.testing.assert_allclose(np.asarray(result), [3.0, 7.0])
+    np.testing.assert_allclose(np.asarray(np.maximum.reduceat(a, [0, 2])), [2.0, 4.0])
+    with pytest.raises(ValueError, match="factors"):
+        np.multiply.reduceat(a, [0, 2])
+
+
+def test_a_uw_quantity_in_degc_on_the_left_of_a_difference_gives_a_delta():
+    # it was labelled kelvin: the uw quantity holds 5 degC as 278.15 K
+    result = uw.function.quantity(5.0, "degC") - _degc()
+    assert _units(result) == uw.scaling.units.delta_degC, _units(result)
+    np.testing.assert_allclose(np.asarray(result), [-5.0, -15.0, -25.0])
+    back = _degc() - uw.function.quantity(5.0, "degC")
+    assert _units(back) == uw.scaling.units.delta_degC, _units(back)
+    np.testing.assert_allclose(np.asarray(back), [5.0, 15.0, 25.0])

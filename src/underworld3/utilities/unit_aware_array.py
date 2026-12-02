@@ -36,6 +36,7 @@ _HANDLED_UFUNCS = frozenset({
     "sqrt", "cbrt", "square", "reciprocal", "power",
     "absolute", "fabs", "negative", "positive",
     "hypot", "maximum", "minimum", "fmax", "fmin", "remainder", "fmod", "floor_divide",
+    "divmod",
     "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
     "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
     "sin", "cos", "tan", "arcsin", "arccos", "arctan",
@@ -1272,6 +1273,11 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __mul__(self, other):
         """Multiplication with unit handling."""
+        if _involves_offset(self, other):
+            # pint refuses 20 degC * 2: the answer depends on the scale's zero
+            raise _offset_refusal("a product or quotient", next(
+                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+
         # CRITICAL FIX (2025-11-27): Handle Pint Quantity multiplication properly.
         # UnitAwareArray * Pint Quantity: Must combine units correctly.
         import pint
@@ -1301,6 +1307,11 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __rmul__(self, other):
         """Right multiplication with unit handling."""
+        if _involves_offset(self, other):
+            # pint refuses 20 degC * 2: the answer depends on the scale's zero
+            raise _offset_refusal("a product or quotient", next(
+                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+
         if _is_quantity(other):
             return _from_pint(other).__mul__(self)
 
@@ -1334,6 +1345,11 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __truediv__(self, other):
         """Division with unit handling."""
+        if _involves_offset(self, other):
+            # pint refuses 20 degC * 2: the answer depends on the scale's zero
+            raise _offset_refusal("a product or quotient", next(
+                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+
         if self._unit_checking and not np.isscalar(other):
             compatible, converted_other, result_units = self._check_unit_compatibility(
                 other, "divide"
@@ -1518,8 +1534,8 @@ class UnitAwareArray(NDArray_With_Callback):
     # the first test.
     _UFUNC_POWERS = {"sqrt": 0.5, "cbrt": 1.0 / 3.0, "square": 2.0, "reciprocal": -1.0}
     _UFUNC_SAME_UNITS = frozenset({"absolute", "fabs", "negative", "positive"})
-    _UFUNC_CONSISTENT = frozenset({"hypot", "maximum", "minimum", "fmax", "fmin",
-                                   "remainder", "fmod"})
+    _UFUNC_CONSISTENT = frozenset({"hypot", "maximum", "minimum", "fmax", "fmin"})
+    _UFUNC_INTEGER_DIVISION = frozenset({"floor_divide", "remainder", "fmod", "divmod"})
     _UFUNC_COMPARISON = frozenset({"equal", "not_equal", "less", "less_equal",
                                    "greater", "greater_equal"})
     _UFUNC_TRANSCENDENTAL = frozenset({
@@ -1610,20 +1626,14 @@ class UnitAwareArray(NDArray_With_Callback):
                     raise
                 shape = np.broadcast_shapes(*(np.shape(_operand_values(x)) for x in inputs))
                 return np.full(shape, name == "not_equal")
-            return super().__array_ufunc__(ufunc, method, *converted, **kwargs)
+            if all(_operand_units(x) in (None, units) for x in inputs) or kwargs:
+                return super().__array_ufunc__(ufunc, method, *converted, **kwargs)
+            # a conversion rounds in the last bits (68 degF is 20.000000000000004
+            # degC): values that agree to a few ulps compare equal
+            return _compare_converted(name, *converted, units)
 
-        if name == "floor_divide":
-            # m // km: the operands in one unit, a plain quotient; with one
-            # plain operand, the quotient's units
-            left_units, right_units = map(_operand_units, inputs)
-            if left_units is not None and right_units is not None:
-                converted = [_operand_values(inputs[0]), _values_in(inputs[1], left_units, name)]
-                units = None
-            else:
-                converted = [_operand_values(x) for x in inputs]
-                units = left_units if left_units is not None else _units_to_the_power(right_units, -1.0)
-            plain = super().__array_ufunc__(ufunc, method, *converted, **kwargs)
-            return self._wrap_result(plain, units)
+        if name in self._UFUNC_INTEGER_DIVISION:
+            return self._integer_division(ufunc, inputs, kwargs)
 
         if name in self._UFUNC_CONSISTENT:
             # one unit for the result: every operand in the first operand's
@@ -1652,6 +1662,46 @@ class UnitAwareArray(NDArray_With_Callback):
 
         return super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
 
+    def _integer_division(self, ufunc, inputs, kwargs):
+        """//, %, fmod and divmod: with two operands in units, both in the finer
+        of the two units (the conversion factor then multiplies, exact for an
+        integral ratio: km // m is 1000, not 999 from 1 / 0.001), a plain
+        quotient and a remainder in the left operand's units. With one plain
+        operand, the quotient has the quotient's units and the remainder is in
+        the operand's units, the plain one read in them. Offset units refused."""
+        name = ufunc.__name__
+        left, right = inputs
+        lu, ru = _operand_units(left), _operand_units(right)
+        for units in (lu, ru):
+            if units is not None and _is_offset_unit(units):
+                raise _offset_refusal(f"np.{name}", units)
+        lv, rv = _operand_values(left), _operand_values(right)
+        back = 1.0
+        if lu is not None and ru is not None:
+            from underworld3.scaling import units as ureg
+            try:
+                factor = float(ureg.Quantity(1.0, lu).to(ru).magnitude)
+            except Exception as err:
+                raise ValueError(
+                    f"np.{name} of operands in {lu} and {ru}: the units are not "
+                    f"compatible") from err
+            if factor >= 1.0:                       # the left is the coarser
+                lv = np.asarray(lv) * factor
+                back = 1.0 / factor
+            else:
+                rv = np.asarray(rv) / factor
+            q_units, r_units = None, lu
+        else:
+            q_units = lu if lu is not None else _units_to_the_power(ru, -1.0)
+            r_units = lu if lu is not None else ru
+        plain = super().__array_ufunc__(ufunc, "__call__", lv, rv, **kwargs)
+        if name == "floor_divide":
+            return self._wrap_result(plain, q_units)
+        if name == "divmod":
+            q, r = plain
+            return self._wrap_result(q, q_units), self._wrap_result(r * back if back != 1.0 else r, r_units)
+        return self._wrap_result(plain * back if back != 1.0 else plain, r_units)
+
     _REDUCE_SAME_UNITS = frozenset({"add", "subtract", "maximum", "minimum", "fmax", "fmin"})
 
     def _ufunc_method(self, ufunc, method, inputs, out, kwargs):
@@ -1669,11 +1719,13 @@ class UnitAwareArray(NDArray_With_Callback):
             raise ValueError(
                 f"np.{name}.{method} with out= is not supported on an array with units: "
                 f"compute the result, then assign it")
+        if method == "at":
+            return self._ufunc_at(ufunc, inputs, kwargs)
         if method == "outer":
             left, right = inputs
             left = np.reshape(left, np.shape(left) + (1,) * np.ndim(right))
             return self.__array_ufunc__(ufunc, "__call__", left, right, **kwargs)
-        if method not in ("reduce", "accumulate") or (
+        if method not in ("reduce", "accumulate", "reduceat") or (
                 name not in self._REDUCE_SAME_UNITS and name != "multiply"):
             return super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
         array = inputs[0]
@@ -1683,6 +1735,10 @@ class UnitAwareArray(NDArray_With_Callback):
         if name == "multiply":
             if method == "accumulate":
                 _af_cumulative_product(np.multiply.accumulate, inputs, kwargs)
+            if method == "reduceat":
+                raise ValueError(
+                    "np.multiply.reduceat of an array with units: segments of different "
+                    "lengths have a different number of factors, so no one unit for the result")
             if kwargs.get("where", True) is not True:
                 raise ValueError(
                     "a product of an array with units over a where= mask has a different "
@@ -1697,8 +1753,50 @@ class UnitAwareArray(NDArray_With_Callback):
                 units = _units_to_the_power(units, float(n))
             except Exception as err:
                 raise _offset_refusal(f"np.multiply.{method}", array._units) from err
-        plain = super().__array_ufunc__(ufunc, method, array.view(np.ndarray), **kwargs)
+        plain = super().__array_ufunc__(ufunc, method, array.view(np.ndarray), *inputs[1:], **kwargs)
         return _with_units(plain, units, like=self)
+
+    def _ufunc_at(self, ufunc, inputs, kwargs):
+        """ufunc.at, in place: add, subtract, maximum and minimum take the
+        operand in the array's units (an offset temperature takes a delta for
+        + and -); multiply and divide take a plain factor. Anything that would
+        leave entries in different units, a plain number into an array with
+        units, and the other ufuncs are refused."""
+        name = ufunc.__name__
+        array, indices = inputs[0], inputs[1]
+        operand = inputs[2] if len(inputs) > 2 else None
+        units = _operand_units(array)
+        o_units = _operand_units(operand)
+        if units is None or operand is None:
+            raise ValueError(
+                f"np.{name}.at with units on the operand only: the array has no units "
+                f"to give it. Use arrays in the same units")
+        if name in ("add", "subtract", "maximum", "minimum", "fmax", "fmin"):
+            if o_units is None:
+                raise ValueError(
+                    f"np.{name}.at of a plain number into an array in {units}: give the "
+                    f"number its units")
+            if _is_offset_unit(units) and name in ("add", "subtract"):
+                from underworld3.scaling import units as ureg
+                delta = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
+                if _is_offset_unit(o_units) or str(o_units) in _ABSOLUTE_TEMPERATURES:
+                    raise _offset_refusal(f"np.{name}.at (a sum of temperatures)", units)
+                value = _values_in(operand, delta, f"np.{name}.at")
+            else:
+                value = _values_in(operand, units, f"np.{name}.at")
+        elif name in ("multiply", "divide", "true_divide"):
+            if _is_offset_unit(units):
+                raise _offset_refusal(f"np.{name}.at", units)
+            if o_units is not None:
+                raise ValueError(
+                    f"np.{name}.at by a quantity in {o_units} would leave some entries in "
+                    f"other units than the rest: scale by a plain number")
+            value = operand
+        else:
+            raise ValueError(
+                f"np.{name}.at is not supported on an array with units ({units}): "
+                f"apply it to the magnitudes (np.asarray(x)) and keep the units yourself")
+        return super().__array_ufunc__(ufunc, "at", array, indices, value, **kwargs)
 
     def _ufunc_into(self, ufunc, inputs, out, kwargs):
         """A ufunc with units written into out= (the in-place operators among them).
@@ -1716,7 +1814,7 @@ class UnitAwareArray(NDArray_With_Callback):
                 f"array with units: compute the result, then assign it")
         name = ufunc.__name__
         if (name in ("multiply", "divide", "true_divide") and np.isscalar(inputs[1])
-                and inputs[0] is outs[0]):
+                and inputs[0] is outs[0] and not _involves_offset(inputs[0])):
             # a *= 2.0, a /= 2.0: a scaling keeps the units, in place as before
             return super().__array_ufunc__(ufunc, "__call__", *inputs, out=out)
         if name in _ARITHMETIC_UFUNCS:
@@ -2227,6 +2325,29 @@ def _involves_offset(*operands):
     return False
 
 
+_ABSOLUTE_TEMPERATURES = frozenset({"kelvin", "degree_Rankine"})
+
+
+def _compare_converted(name, a, b, units):
+    """A comparison of converted values, equal within a few ulps of the
+    conversion: for an offset unit the conversion goes through kelvin, so the
+    rounding scales with the absolute temperature (the scale's zero added)."""
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    zero = 0.0
+    if _is_offset_unit(units):
+        from underworld3.scaling import units as ureg
+        zero = abs(float(ureg.Quantity(0.0, "kelvin").to(units).magnitude))
+    scale = np.maximum(np.abs(a), np.abs(b)) + zero
+    close = np.abs(a - b) <= 16 * np.finfo(float).eps * scale
+    if name == "equal":
+        return close
+    if name == "not_equal":
+        return ~close
+    if name in ("less", "greater"):
+        return getattr(np, name)(a, b) & ~close
+    return getattr(np, name[:-6])(a, b) | close      # less_equal, greater_equal
+
+
 def _offset_arithmetic(op, left, right):
     """+ and - with an offset unit, by pint's rules on the whole arrays: a
     temperature plus a delta is a temperature, a difference of temperatures is
@@ -2237,8 +2358,18 @@ def _offset_arithmetic(op, left, right):
     def quantity(x):
         return ureg.Quantity(np.asarray(_operand_values(x), dtype=float),
                              _operand_units(x) or ureg.dimensionless)
+    lq, rq = quantity(left), quantity(right)
+    if op == "sub":
+        # a difference of an absolute temperature (kelvin: a uw quantity holds
+        # 5 degC as 278.15 K) and an offset one is a delta; pint labels K - degC
+        # kelvin, so the absolute one is taken to the offset scale first
+        for this, other in ((lq, rq), (rq, lq)):
+            if str(this.units) in _ABSOLUTE_TEMPERATURES and _is_offset_unit(other.units):
+                converted = this.to(other.units)
+                lq, rq = (converted, rq) if this is lq else (lq, converted)
+                break
     try:
-        result = getattr(operator, op)(quantity(left), quantity(right))
+        result = getattr(operator, op)(lq, rq)
     except Exception as err:
         offset = next(u for u in map(_operand_units, (left, right))
                       if u is not None and _is_offset_unit(u))
