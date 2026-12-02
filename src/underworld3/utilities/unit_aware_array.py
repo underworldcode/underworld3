@@ -2337,8 +2337,11 @@ def _compare_converted(name, a, b, units):
     if _is_offset_unit(units):
         from underworld3.scaling import units as ureg
         zero = abs(float(ureg.Quantity(0.0, "kelvin").to(units).magnitude))
-    scale = np.maximum(np.abs(a), np.abs(b)) + zero
-    close = np.abs(a - b) <= 16 * np.finfo(float).eps * scale
+    # non-finite entries compare exactly (inf - inf is nan; nan stays unequal)
+    finite = np.isfinite(a) & np.isfinite(b)
+    with np.errstate(invalid="ignore"):
+        scale = np.maximum(np.abs(a), np.abs(b)) + zero
+        close = np.where(finite, np.abs(a - b) <= 16 * np.finfo(float).eps * scale, a == b)
     if name == "equal":
         return close
     if name == "not_equal":

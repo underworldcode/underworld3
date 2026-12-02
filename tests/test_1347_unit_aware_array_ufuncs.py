@@ -810,3 +810,18 @@ def test_a_uw_quantity_in_degc_on_the_left_of_a_difference_gives_a_delta():
     back = _degc() - uw.function.quantity(5.0, "degC")
     assert _units(back) == uw.scaling.units.delta_degC, _units(back)
     np.testing.assert_allclose(np.asarray(back), [5.0, 15.0, 25.0])
+
+
+def test_non_finite_values_compare_exactly_across_units():
+    # the conversion tolerance took inf - inf = nan: inf m > 1 km read False
+    inf, nan = np.inf, np.nan
+    m = _ua([inf, -inf, inf, nan, 5.0], "m")
+    km = _ua([1.0, 1.0, inf, nan, inf], "km")
+    np.testing.assert_array_equal(m > km, [True, False, False, False, False])
+    np.testing.assert_array_equal(m < km, [False, True, False, False, True])
+    np.testing.assert_array_equal(m == km, [False, False, True, False, False])
+    np.testing.assert_array_equal(m != km, [True, True, False, True, True])
+    np.testing.assert_array_equal(m >= km, [True, False, True, False, False])
+    c, f = _ua([inf, -inf], "degC"), _ua([inf, -inf], "degF")
+    np.testing.assert_array_equal(c == f, [True, True])
+    np.testing.assert_array_equal(c > f, [False, False])
