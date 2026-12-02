@@ -369,6 +369,24 @@ from contextlib import contextmanager
 _USE_NONDIMENSIONAL_SCALING = False
 
 
+_SCALING_OFF_WITH_REFERENCES = (
+    "Non-dimensional scaling switched off in a model with reference quantities is "
+    "not supported: in that mode values are read in SI in some places and in model "
+    "units in others, so a value can come back scaled twice (a 300 K wall read back "
+    "as 300,000 K). Keep scaling on, the default, or work without reference "
+    "quantities, where every value is SI.")
+
+
+def _refuse_scaling_off_with_references(enabled):
+    """Refuse switching non-dimensional scaling off while the default model has
+    reference quantities (decision 7, option C)."""
+    if enabled:
+        return
+    model = get_default_model()
+    if getattr(model, "_fundamental_scales", None):
+        raise ValueError(_SCALING_OFF_WITH_REFERENCES)
+
+
 def use_nondimensional_scaling(enabled=True):
     """
     Enable or disable non-dimensional scaling globally.
@@ -425,6 +443,7 @@ def use_nondimensional_scaling(enabled=True):
     model.set_reference_quantities : Set reference scales
     """
     global _USE_NONDIMENSIONAL_SCALING
+    _refuse_scaling_off_with_references(enabled)
     _USE_NONDIMENSIONAL_SCALING = bool(enabled)
 
 
@@ -513,6 +532,7 @@ def nondimensional_scaling_context(enabled=True):
     is_nondimensional_scaling_active : Check current state
     """
     global _USE_NONDIMENSIONAL_SCALING
+    _refuse_scaling_off_with_references(enabled)
     old_value = _USE_NONDIMENSIONAL_SCALING
     _USE_NONDIMENSIONAL_SCALING = bool(enabled)
     try:

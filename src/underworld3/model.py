@@ -2203,6 +2203,11 @@ class Model(PintNativeModelMixin, BaseModel):
         # Check if units are locked
         self._check_units_locked()
 
+        # Reference quantities need non-dimensional scaling on (decision 7, C)
+        if not nondimensional_scaling:
+            import underworld3 as uw
+            raise ValueError(uw._SCALING_OFF_WITH_REFERENCES)
+
         # Store verbose flag for use in helper methods
         self._verbose_units = verbose
 
