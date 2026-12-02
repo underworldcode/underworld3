@@ -840,8 +840,11 @@ class _LazySum(sympy.Add):
 
     @staticmethod
     def _a_number(other):
-        return (isinstance(other, (int, float)) and not isinstance(other, bool)) or \
-            isinstance(other, sympy.Number)
+        # Python and NumPy numbers (np.int64, np.float32) and SymPy's, not bool
+        import numbers
+        if isinstance(other, (bool, np.bool_)):
+            return False
+        return isinstance(other, (numbers.Number, np.number, sympy.Number))
 
     def __mul__(self, other):
         if self._a_number(other):

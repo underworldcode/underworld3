@@ -159,9 +159,18 @@ def test_a_term_of_another_dimension_added_to_a_lazy_sum_is_refused(make):
     lambda W, U: sympy.Integer(3) * W + U,
     lambda W, U: W.subs(W.args[1], W.args[1]) + U,
     lambda W, U: W.xreplace({}) + U,
+    lambda W, U: W / np.int64(2) + U,
+    lambda W, U: W * np.int64(2) + U,
+    lambda W, U: np.int64(2) * W + U,
+    lambda W, U: W * np.float32(0.5) + U,
+    lambda W, U: W / np.float32(2) + U,
+    lambda W, U: W * sympy.Rational(1, 2) + U,
+    lambda W, U: W / sympy.Rational(3, 2) + U,
 ], ids=["2*sum+velocity", "sum*2+velocity", "sum/2+velocity", "-sum+velocity",
         "velocity+2*sum", "velocity-sum/2", "Integer*sum+velocity", "subs+velocity",
-        "xreplace+velocity"])
+        "xreplace+velocity", "sum/int64+velocity", "sum*int64+velocity",
+        "int64*sum+velocity", "sum*float32+velocity", "sum/float32+velocity",
+        "sum*Rational+velocity", "sum/Rational+velocity"])
 def test_a_scaled_lazy_sum_still_refuses_another_dimension(make):
     """A number times, over or negating a lazy sum is a lazy sum: SymPy
     distributed it into a plain Add, which took a velocity silently."""
@@ -192,6 +201,19 @@ def test_a_matrix_plus_a_lazy_sum_is_a_type_error(make):
     L1, L2 = _expr("L1_mx", q(1, "km")), _expr("L2_mx", q(1, "m"))
     with pytest.raises(TypeError):
         make(sympy.Matrix([[1]]), L1 + L2)
+
+
+@pytest.mark.xfail(strict=True, reason="a substitution that makes the terms equal "
+                   "collapses the sum to a product (2*L1), which is not a sum, so a term "
+                   "added afterwards is not checked when it is built; the evaluate-time "
+                   "check of UNFILED 139 refuses it, and flips this")
+def test_a_collapsed_lazy_sum_plus_another_dimension_is_refused_when_evaluated():
+    uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+    L1, L2 = _expr("L1_coll", q(1, "km")), _expr("L2_coll", q(1, "m"))
+    U1 = _expr("U1_coll", q(1, "mm/yr"))
+    S = (L1 + L2).subs(L2, L1) + U1
+    with pytest.raises(ValueError, match="(?i)dimension"):
+        uw.function.evaluate(S, np.array([[0.5, 0.5]]))
 
 
 @pytest.mark.xfail(strict=True, reason="simplify rebuilds the sum as a plain Add, so "
