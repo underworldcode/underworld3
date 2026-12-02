@@ -59,8 +59,9 @@ Why and how: [`guides/branching-strategy.md`](docs/developer/guides/branching-st
 - **Never work on `development` or `main`.** Work on a side branch (`feature/…`,
   `bugfix/…`, `docs/…`) in its own worktree, entered *before* building, and merge by PR.
 - **Attribution.** End commit messages and PR bodies with
-  `Underworld development team with AI support from Claude Code` (PR bodies may link
-  it). No `Co-Authored-By:` with a noreply address, no emoji in PR descriptions.
+  `Underworld development team with AI support from <assistant name>`, naming the
+  assistant used (`… from Claude Code`, `… from Codex`; PR bodies may link it). No
+  `Co-Authored-By:` with a noreply address, no emoji in PR descriptions.
 - **Solver stability is paramount.** The PETSc solvers in `petsc_generic_snes_solvers`
   are tuned and validated; no change without extensive benchmarking.
 - **The JOSS paper (`publications/joss-paper/`) is frozen**, the publication of record.
