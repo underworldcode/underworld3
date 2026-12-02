@@ -1939,18 +1939,19 @@ class _StoredView(UnitAwareArray):
             qty = ureg.Quantity(np.asarray(value.magnitude), str(value.units))
         if qty is None:
             return getattr(value, "magnitude", value)
+        import pint
         target = self._units
+        reason = "a different dimension"
+        if difference and not ureg.Quantity(1, target)._is_multiplicative:
+            # Adding to an offset unit (degC) adds a difference (delta_degC).
+            target = f"delta_{target}"
+            reason = "not a difference in its units (or a different dimension)"
         try:
             return np.asarray(qty.to(target).magnitude)
-        except Exception as error:
-            if difference:
-                try:
-                    return np.asarray(qty.to(f"delta_{target}").magnitude)
-                except Exception:
-                    pass
+        except pint.DimensionalityError as error:
             raise ValueError(
-                f"cannot write a value in {qty.units} into an array in {target}: "
-                f"a different dimension") from error
+                f"cannot write a value in {qty.units} into an array in "
+                f"{self._units}: {reason}") from error
 
     def _dimensionless(self, value):
         units = getattr(value, "units", None)
