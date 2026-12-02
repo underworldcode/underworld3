@@ -194,9 +194,8 @@ def test_augmented_assignment_through_the_variable_works(units_model, units, sta
     assert _values(T) == pytest.approx(expected)
 
 
-@pytest.mark.xfail(strict=True, reason="a units array refuses degC + delta_degC "
-                   "(an addition rule of the units array, not of slices); reported separately")
 def test_adding_a_temperature_difference_to_a_degc_slice(units_model):
+    # a units array now adds a delta to an offset temperature (UNFILED 147)
     C = _field(units_model, "C_delta", "degC", q(20, "degC"))
     C.array[:, 0, 0] += q(10, "delta_degC")
     assert _values(C) == pytest.approx(30.0)
