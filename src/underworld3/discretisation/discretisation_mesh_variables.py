@@ -259,23 +259,44 @@ def _a_stored_view(var, reshaped, units):
     return _StoredView(reshaped, units=units, owner=var, callback=_mark_a_view_write)
 
 
-def _read_only_slice(part):
-    """A slice of a units-aware ``.array``: read-only (UNFILED 106). With units
-    the slice is a converted copy, not a view of the stored numbers, so
-    ``v = T.array[:2]; v[...] = q`` changed the copy and the write was lost.
-    The slice now refuses writes with a hint to write through the variable;
-    the in-place operators return a new array, so ``T.array[k] *= 2`` (which
-    Python stores back through the variable) works. Anything else is returned
-    as it is: a plain-array slice, or a slice of an array shown as stored (a
-    ``_StoredView``), is a view of the data already."""
-    from ..utilities.unit_aware_array import UnitAwareArray, _ConvertedSlice, _StoredView
-    if (not isinstance(part, UnitAwareArray) or isinstance(part, _StoredView)
-            or numpy.ndim(part) == 0):
+def _storage_owner(array):
+    """The object that owns an array's memory, by numpy's ``.base`` chain."""
+    while isinstance(array, numpy.ndarray) and array.base is not None:
+        array = array.base
+    return array
+
+
+def _read_only_slice(part, whole=None):
+    """A slice of a variable's ``.array``.
+
+    With units and references the slice is a converted copy, not a view of
+    the stored numbers, so ``v = T.array[:2]; v[...] = q`` changed the copy and
+    the write was lost: it is read-only with a hint to write through the
+    variable (UNFILED 106). A fancy-index slice (a list, an index array, a
+    mask) of an array shown as stored (a ``_StoredView``) is numpy's copy, so
+    it is read-only too, with its own hint (UNFILED 149): it is told from a
+    view by whether it shares ``whole``'s storage owner (identity, so a
+    zero-size view is still a view). The in-place operators of either return
+    a new array, so ``T.array[k] *= 2`` (which Python stores back through the
+    variable) works. Anything else is returned as it is: a basic slice of a
+    ``_StoredView`` is a view of the data, and every slice of a plain array
+    (no units) keeps numpy's semantics, a fancy one a writable copy."""
+    from ..utilities.unit_aware_array import (
+        UnitAwareArray, _ConvertedSlice, _StoredView, _IndexedCopy)
+    if numpy.ndim(part) == 0:
         return part
-    ro = numpy.ndarray.view(part, _ConvertedSlice)
-    ro._callbacks = []
-    ro.flags.writeable = False
-    return ro
+    if isinstance(part, UnitAwareArray) and not isinstance(part, _StoredView):
+        ro = numpy.ndarray.view(part, _ConvertedSlice)
+        ro._callbacks = []
+        ro.flags.writeable = False
+        return ro
+    if (isinstance(part, _StoredView) and whole is not None
+            and _storage_owner(part) is not _storage_owner(whole)):
+        ro = numpy.ndarray.view(part, _IndexedCopy)
+        ro._callbacks = []
+        ro.flags.writeable = False
+        return ro
+    return part
 
 
 def _point_map_verdict(saved_order, source_file):
@@ -2958,6 +2979,11 @@ class _BaseMeshVariable(Stateful, uw_object):
           a plain number written to it is in the declared unit, what you see
           is what you write (3 written to a km variable is stored as 3000 m)
 
+        A fancy or boolean index (``T.array[[0, 2]]``, ``T.array[mask]``)
+        returns a copy, as in NumPy, so a write into a held one does not reach
+        the variable: write through the variable (``T.array[[0, 2]] = x``).
+        With units such a copy is read-only and says so.
+
         Returns
         -------
         NDArray
@@ -3072,7 +3098,8 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return reshaped
 
             def __getitem__(self, key):
-                return _read_only_slice(self._get_array_data()[key])
+                whole = self._get_array_data()
+                return _read_only_slice(whole[key], whole)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3423,7 +3450,8 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return unpacked
 
             def __getitem__(self, key):
-                return _read_only_slice(self._get_array_data()[key])
+                whole = self._get_array_data()
+                return _read_only_slice(whole[key], whole)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
