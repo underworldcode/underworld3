@@ -770,6 +770,12 @@ def _held_quantity_units(term):
     from .quantities import UWQuantity
     if isinstance(term, _LazySum):
         return term._sum_units()
+    if isinstance(term, sympy.Mul):
+        # a number times a held quantity (2*L1, -L2) has its units
+        coefficient, rest = term.as_coeff_Mul()
+        if coefficient.is_Number and rest is not term:
+            return _held_quantity_units(rest)
+        return None
     if isinstance(term, UWexpression):
         term = term._sym
     if isinstance(term, UWQuantity) and term._pint_qty is not None:
@@ -782,7 +788,9 @@ class _LazySum(sympy.Add):
     reassignment of a term is seen (UNFILED 127). Folded, the sum was a quantity,
     and pint refused a term of another dimension added to it; a term added to (or
     subtracted from) a lazy sum is checked the same way, with pint's message. A
-    term without units is taken, as it was by the folded sum."""
+    term without units is taken, as it was by the folded sum. A number times,
+    over or negating a lazy sum is a lazy sum (SymPy distributes the number into
+    a plain Add). A Matrix does not add to it: TypeError, as for a folded sum."""
 
     # Above a named expression's 10.0, so ``U + W`` reaches ``W.__radd__``;
     # below a Matrix's 10.01, which keeps its own dispatch.
@@ -806,16 +814,52 @@ class _LazySum(sympy.Add):
         return other
 
     def __add__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
         return _LazySum(self, self._checked(other))
 
     def __radd__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
         return _LazySum(self._checked(other), self)
 
     def __sub__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
         return _LazySum(self, -self._checked(other))
 
     def __rsub__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
         return _LazySum(self._checked(other), -self)
+
+    def _scaled(self, factor):
+        # term by term with sympy.Mul, not the terms' own operators, which
+        # would fold a named quantity times a number into a new quantity
+        return _LazySum(*(sympy.Mul(factor, term) for term in self.args))
+
+    @staticmethod
+    def _a_number(other):
+        return (isinstance(other, (int, float)) and not isinstance(other, bool)) or \
+            isinstance(other, sympy.Number)
+
+    def __mul__(self, other):
+        if self._a_number(other):
+            return self._scaled(sympy.sympify(other))
+        return super().__mul__(other)
+
+    def __rmul__(self, other):
+        if self._a_number(other):
+            return self._scaled(sympy.sympify(other))
+        return super().__rmul__(other)
+
+    def __truediv__(self, other):
+        if self._a_number(other):
+            return self._scaled(1 / sympy.sympify(other))
+        return super().__truediv__(other)
+
+    def __neg__(self):
+        return self._scaled(sympy.S.NegativeOne)
 
 
 # A missing attribute, told apart from one whose value is None.

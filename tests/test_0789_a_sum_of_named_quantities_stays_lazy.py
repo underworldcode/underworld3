@@ -149,6 +149,63 @@ def test_a_term_of_another_dimension_added_to_a_lazy_sum_is_refused(make):
         make(L1 + L2, U1, A + B)
 
 
+@pytest.mark.parametrize("make", [
+    lambda W, U: 2 * W + U,
+    lambda W, U: W * 2 + U,
+    lambda W, U: W / 2 + U,
+    lambda W, U: -W + U,
+    lambda W, U: U + 2 * W,
+    lambda W, U: U - W / 2,
+    lambda W, U: sympy.Integer(3) * W + U,
+    lambda W, U: W.subs(W.args[1], W.args[1]) + U,
+    lambda W, U: W.xreplace({}) + U,
+], ids=["2*sum+velocity", "sum*2+velocity", "sum/2+velocity", "-sum+velocity",
+        "velocity+2*sum", "velocity-sum/2", "Integer*sum+velocity", "subs+velocity",
+        "xreplace+velocity"])
+def test_a_scaled_lazy_sum_still_refuses_another_dimension(make):
+    """A number times, over or negating a lazy sum is a lazy sum: SymPy
+    distributed it into a plain Add, which took a velocity silently."""
+    L1, L2 = _expr("L1_sc", q(1, "km")), _expr("L2_sc", q(1, "m"))
+    U1 = _expr("U1_sc", q(1, "mm/yr"))
+    with pytest.raises(Exception, match=_REFUSED):
+        make(L1 + L2, U1)
+
+
+@pytest.mark.parametrize("make, value", [
+    (lambda W: 2 * W, 2002.0),
+    (lambda W: W / 2, 500.5),
+    (lambda W: -W, -1001.0),
+], ids=["2*sum", "sum/2", "-sum"])
+def test_a_scaled_lazy_sum_follows_a_reassignment(make, value):
+    L1, L2 = _expr("L1_scv", q(1, "km")), _expr("L2_scv", q(1, "m"))
+    S = make(L1 + L2)
+    assert _reduce(S) == pytest.approx(value)
+    L1.sym = q(2, "km")
+    assert _reduce(S) == pytest.approx(value * 2001.0 / 1001.0)
+
+
+@pytest.mark.parametrize("make", [
+    lambda M, W: M + W, lambda M, W: W + M, lambda M, W: M - W, lambda M, W: W - M,
+], ids=["Matrix+sum", "sum+Matrix", "Matrix-sum", "sum-Matrix"])
+def test_a_matrix_plus_a_lazy_sum_is_a_type_error(make):
+    """As on development: a scalar sum and a Matrix do not add."""
+    L1, L2 = _expr("L1_mx", q(1, "km")), _expr("L2_mx", q(1, "m"))
+    with pytest.raises(TypeError):
+        make(sympy.Matrix([[1]]), L1 + L2)
+
+
+@pytest.mark.xfail(strict=True, reason="simplify rebuilds the sum as a plain Add, so "
+                   "a term added afterwards is not checked when it is built; the "
+                   "evaluate-time check of UNFILED 139 refuses it, and flips this")
+def test_a_simplified_lazy_sum_plus_another_dimension_is_refused_when_evaluated():
+    uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+    L1, L2 = _expr("L1_simp", q(1, "km")), _expr("L2_simp", q(1, "m"))
+    U1 = _expr("U1_simp", q(1, "mm/yr"))
+    S = sympy.simplify(L1 + L2) + U1
+    with pytest.raises(ValueError, match="(?i)dimension"):
+        uw.function.evaluate(S, np.array([[0.5, 0.5]]))
+
+
 @pytest.mark.parametrize("make, value", [
     (lambda W, L3: W + L3, 1001.5),
     (lambda W, L3: L3 + W, 1001.5),
