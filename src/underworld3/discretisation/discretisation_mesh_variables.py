@@ -248,9 +248,11 @@ def _read_only_slice(part):
     The slice now refuses writes with a hint to write through the variable;
     the in-place operators return a new array, so ``T.array[k] *= 2`` (which
     Python stores back through the variable) works. Anything else is returned
-    as it is: a plain-array slice is a view of the data already."""
-    from ..utilities.unit_aware_array import UnitAwareArray, _ConvertedSlice
-    if not isinstance(part, UnitAwareArray) or numpy.ndim(part) == 0:
+    as it is: a plain-array slice, or a slice of an array shown as stored (a
+    ``_StoredView``), is a view of the data already."""
+    from ..utilities.unit_aware_array import UnitAwareArray, _ConvertedSlice, _StoredView
+    if (not isinstance(part, UnitAwareArray) or isinstance(part, _StoredView)
+            or numpy.ndim(part) == 0):
         return part
     ro = numpy.ndarray.view(part, _ConvertedSlice)
     ro._callbacks = []
@@ -305,10 +307,13 @@ def _si_array_in(values, var_units):
     UnitAwareArray in those units (a variable with units works in SI without
     reference quantities; UNFILED 104)."""
     from ..scaling import units as ureg
-    from ..utilities.unit_aware_array import UnitAwareArray
+    from ..utilities.unit_aware_array import UnitAwareArray, _StoredView
     if isinstance(var_units, str):
         var_units = ureg(var_units).units
     si = (1 * var_units).to_base_units().units
+    if si == var_units:
+        # Shown as stored: the stored numbers themselves, a writable view.
+        return _StoredView(values, units=var_units)
     return UnitAwareArray(values, units=si).to(var_units)
 
 
@@ -2993,7 +2998,7 @@ class _BaseMeshVariable(Stateful, uw_object):
     def _create_simple_array_view(self):
         """Array view for scalars/vectors using simple reshape operations"""
         import numpy as np
-        from underworld3.utilities.unit_aware_array import UnitAwareArray
+        from underworld3.utilities.unit_aware_array import UnitAwareArray, _StoredView
 
         class SimpleMeshArrayView:
             def __init__(self, parent_var):
@@ -3034,7 +3039,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return UnitAwareArray(reshaped, units=var_units)
+                        return _StoredView(reshaped, units=var_units)
                 elif has_units:
                     # Without reference quantities a variable with units works in
                     # SI: its numbers are SI values. Shown in its declared units,
@@ -3343,7 +3348,7 @@ class _BaseMeshVariable(Stateful, uw_object):
     def _create_tensor_array_view(self):
         """Array view for complex tensors using pack/unpack operations"""
         import numpy as np
-        from underworld3.utilities.unit_aware_array import UnitAwareArray
+        from underworld3.utilities.unit_aware_array import UnitAwareArray, _StoredView
 
         class TensorMeshArrayView:
             def __init__(self, parent_var):
@@ -3387,7 +3392,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return UnitAwareArray(unpacked, units=var_units)
+                        return _StoredView(unpacked, units=var_units)
                 elif has_units:
                     # Without reference quantities the variable works in SI (see
                     # SimpleMeshArrayView; UNFILED 104)

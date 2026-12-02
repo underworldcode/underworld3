@@ -1865,9 +1865,10 @@ class _ConvertedSlice(UnitAwareArray):
     def __array_function__(self, func, types, args, kwargs):
         out = kwargs.get("out", None)
         targets = list(out) if isinstance(out, tuple) else [out]
-        if func in (np.copyto, np.put, np.place, np.putmask,
-                    np.fill_diagonal) and args:
-            targets.append(args[0])
+        if func in (np.copyto, np.put, np.place, np.putmask, np.fill_diagonal):
+            # The destination, given by position or by keyword.
+            targets.append(args[0] if args else
+                           kwargs.get("dst", kwargs.get("a", kwargs.get("arr"))))
         if any(isinstance(t, _ConvertedSlice) for t in targets):
             _refuse_a_write_into_a_slice()
         return super().__array_function__(func, types, args, kwargs)
@@ -1917,3 +1918,63 @@ class _ConvertedSlice(UnitAwareArray):
 
     def __imatmul__(self, other):
         return self @ other
+
+
+class _StoredView(UnitAwareArray):
+    """A units-aware ``.array`` that IS the stored numbers: no conversion was
+    needed to show them (without reference quantities, a field in SI units is
+    stored as it is shown). A slice of it is a view, and a write into it lands,
+    rank-local, as numpy's views do (UNFILED 106). A value with units is
+    converted to the array's units first, never stripped: a different dimension
+    is refused, and so is a product or quotient that would change its units."""
+
+    def _in_my_units(self, value, difference=False):
+        from ..scaling import units as ureg
+        qty = getattr(value, "_pint_qty", None)
+        if qty is None and getattr(value, "units", None) is not None \
+                and hasattr(value, "magnitude"):
+            qty = ureg.Quantity(np.asarray(value.magnitude), str(value.units))
+        if qty is None:
+            return getattr(value, "magnitude", value)
+        target = self._units
+        try:
+            return np.asarray(qty.to(target).magnitude)
+        except Exception as error:
+            if difference:
+                try:
+                    return np.asarray(qty.to(f"delta_{target}").magnitude)
+                except Exception:
+                    pass
+            raise ValueError(
+                f"cannot write a value in {qty.units} into an array in {target}: "
+                f"a different dimension") from error
+
+    def _dimensionless(self, value):
+        units = getattr(value, "units", None)
+        if units is None:
+            return getattr(value, "magnitude", value)
+        from ..scaling import units as ureg
+        qty = getattr(value, "_pint_qty", None)
+        if qty is None:
+            qty = ureg.Quantity(np.asarray(value.magnitude), str(units))
+        if not qty.dimensionless:
+            raise ValueError(
+                f"an in-place product or quotient by a value in {qty.units} would "
+                f"change the units of an array in {self._units}: compute a new "
+                f"array instead (a = a * value)")
+        return np.asarray(qty.to("dimensionless").magnitude)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, self._in_my_units(value))
+
+    def __iadd__(self, other):
+        return super().__iadd__(self._in_my_units(other, difference=True))
+
+    def __isub__(self, other):
+        return super().__isub__(self._in_my_units(other, difference=True))
+
+    def __imul__(self, other):
+        return super().__imul__(self._dimensionless(other))
+
+    def __itruediv__(self, other):
+        return super().__itruediv__(self._dimensionless(other))

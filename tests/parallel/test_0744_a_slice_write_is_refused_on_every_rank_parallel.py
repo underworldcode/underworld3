@@ -1,4 +1,5 @@
-"""A write into a held slice of ``.array`` is refused on every rank, with no hang.
+"""A write into a held converted slice of ``.array`` is refused on every rank,
+with no hang; one into a held view of the stored numbers lands, rank-local.
 
 With units, a slice of a variable's ``.array`` is a converted copy, so a write
 into it is refused with a hint to write through the variable (UNFILED 106). The
@@ -83,3 +84,33 @@ def test_an_augmented_write_through_the_variable_empty_on_one_rank(temperature):
     # every value is the old or the doubled one: a node rank 0 shares with a
     # rank that doubled it is doubled there too (ghost update)
     assert np.all(np.isclose(data, 0.5) | np.isclose(data, 1.0))
+
+
+@pytest.fixture(params=[(4, 4), (2, 2)], ids=["4x4", "2x2"])
+def si_temperature(request):
+    """Without references a K field is stored as shown: a slice is a view."""
+    uw.reset_default_model()
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(False)
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=request.param, minCoords=(q(0, "km"), q(0, "km")),
+        maxCoords=(q(1000, "km"), q(1000, "km")))
+    T = uw.discretisation.MeshVariable("T_si", mesh, 1, degree=1, units="K")
+    T.array[...] = q(500, "K")
+    yield T
+    uw.use_strict_units(strict)
+    uw.reset_default_model()
+
+
+def test_a_write_into_an_si_view_lands_locally_with_no_collective(si_temperature):
+    """A write into a held view is rank-local, as numpy's is: no rank waits,
+    with the slice empty on rank 0."""
+    T = si_temperature
+    v = T.array[_empty_on_rank_0(T)]
+    v *= 2
+    v += q(1000, "mK")
+    data = np.asarray(T.data).ravel()
+    if uw.mpi.rank != 0 and data.size:
+        assert data[:2] == pytest.approx(1001.0)
+    if uw.mpi.rank == 0 and data.size:
+        assert data == pytest.approx(500.0)
