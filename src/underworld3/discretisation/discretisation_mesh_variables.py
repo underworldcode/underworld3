@@ -241,30 +241,21 @@ def _declared_layout(mesh, num_components, vtype):
 
 
 
-def _written_back(view, key, part):
-    """A slice of a variable's ``.array``, written back through the view when it
-    is modified (UNFILED 106). With units the slice is a converted copy, not a
-    view of the data: ``v = T.array[:2]; v[...] = q`` changed the copy only, and
-    the write was lost. Writing back goes through ``view[key] = part``, which
-    converts and scales it as a direct assignment does (and so is collective in
-    the same way). A view of the slice inherits the write-back; the whole slice
-    is written, so its shape is the key's. A copy of the slice holds other
-    memory and does not write back. A plain-array slice is a view of the data
-    already."""
-    from ..utilities.nd_array_callback import NDArray_With_Callback
-    if not isinstance(part, NDArray_With_Callback) or numpy.ndim(part) == 0:
+def _read_only_slice(part):
+    """A slice of a units-aware ``.array``: read-only (UNFILED 106). With units
+    the slice is a converted copy, not a view of the stored numbers, so
+    ``v = T.array[:2]; v[...] = q`` changed the copy and the write was lost.
+    The slice now refuses writes with a hint to write through the variable;
+    the in-place operators return a new array, so ``T.array[k] *= 2`` (which
+    Python stores back through the variable) works. Anything else is returned
+    as it is: a plain-array slice is a view of the data already."""
+    from ..utilities.unit_aware_array import UnitAwareArray, _ConvertedSlice
+    if not isinstance(part, UnitAwareArray) or numpy.ndim(part) == 0:
         return part
-
-    def write_back(array, change_info=None):
-        # The write-back is collective (it packs to PETSc): a rank whose part
-        # of the slice is empty shares no memory with it, but must take part,
-        # or the others wait for it.
-        if part.size == 0 or numpy.shares_memory(array.view(type=numpy.ndarray),
-                                                 part.view(type=numpy.ndarray)):
-            view[key] = part
-
-    part.set_callback(write_back)
-    return part
+    ro = numpy.ndarray.view(part, _ConvertedSlice)
+    ro._callbacks = []
+    ro.flags.writeable = False
+    return ro
 
 
 def _point_map_verdict(saved_order, source_file):
@@ -3055,7 +3046,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return reshaped
 
             def __getitem__(self, key):
-                return _written_back(self, key, self._get_array_data()[key])
+                return _read_only_slice(self._get_array_data()[key])
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3406,7 +3397,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return unpacked
 
             def __getitem__(self, key):
-                return _written_back(self, key, self._get_array_data()[key])
+                return _read_only_slice(self._get_array_data()[key])
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
