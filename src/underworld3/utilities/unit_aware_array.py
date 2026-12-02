@@ -1453,7 +1453,13 @@ class UnitAwareArray(NDArray_With_Callback):
         values to pint expect. Wrapping it back kept the units, and pint's offset
         conversion (kelvin to degC) then subtracted 273.15 from a unit-checked
         array and was refused: ``T.array`` on a degC field raised with scaling
-        on (UNFILED 97)."""
+        on (UNFILED 97).
+
+        A view of another ndarray subclass drops the units too:
+        ``a.view(np.matrix)`` and ``a.view(NDArray_With_Callback)`` come back as
+        the parent's callback array, without units. ``a.view(None, np.ndarray)``
+        (a type alone, given by keyword or after a None dtype) keeps the
+        array's dtype."""
         view_array = super().view(dtype, type)
         if (type is None and _builtins.isinstance(dtype, _builtins.type)
                 and issubclass(dtype, np.ndarray) and dtype is not UnitAwareArray):
