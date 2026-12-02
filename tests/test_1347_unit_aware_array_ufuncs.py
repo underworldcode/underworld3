@@ -427,3 +427,169 @@ def test_an_arithmetic_ufunc_converts_like_the_operator():
     total = np.add(_ua([1.0, 2.0], "m"), _ua([1.0, 1.0], "km"))
     assert _same(_units(total), "m"), _units(total)
     np.testing.assert_allclose(np.asarray(total), [1001.0, 1002.0])
+
+
+# --- review round 3 ------------------------------------------------------------
+# Comparisons with a quantity, offset arithmetic, // and %, the ufunc methods,
+# column_stack / dstack, and the shape-only functions.
+
+def _q(value, units):
+    return uw.scaling.units.Quantity(value, units)
+
+
+def test_a_pint_quantity_compares_with_an_array_in_both_directions():
+    a = _ua([1.0, 2.0, 3.0], "m")
+    two = _q(2.0, "m")
+    np.testing.assert_array_equal(two == a, [False, True, False])
+    np.testing.assert_array_equal(two < a, [False, False, True])
+    np.testing.assert_array_equal(two > a, [True, False, False])
+    np.testing.assert_array_equal(a > two, [False, False, True])
+    np.testing.assert_array_equal(a <= two, [True, True, False])
+    np.testing.assert_array_equal(np.where(a > 1 * a.units, 1, 0), [0, 1, 1])
+
+
+def test_a_comparison_converts_compatible_units():
+    a = _ua([1.0, 2.0, 3.0], "m")
+    np.testing.assert_array_equal(a == _q(2000.0, "mm"), [False, True, False])
+    np.testing.assert_array_equal(a < _ua([1.0, 1.0, 1.0], "km"), [True, True, True])
+    np.testing.assert_array_equal(_q(0.0025, "km") > a, [True, True, False])
+
+
+def test_a_comparison_of_incompatible_units():
+    # numpy's answer for == between things that cannot be equal; an order is refused
+    a = _ua([1.0, 2.0], "m")
+    np.testing.assert_array_equal(a == _q(2.0, "s"), [False, False])
+    np.testing.assert_array_equal(a != _q(2.0, "s"), [True, True])
+    with pytest.raises(ValueError, match="units"):
+        a < _q(2.0, "s")
+
+
+def test_a_comparison_with_a_plain_number_reads_it_in_the_array_units():
+    a = _ua([1.0, 2.0, 3.0], "m")
+    np.testing.assert_array_equal(a > 1.5, [False, True, True])
+    np.testing.assert_array_equal(a == 2.0, [False, True, False])
+
+
+# Offset units follow pint's scalars: a sum of temperatures is refused, a
+# difference is a delta, a mean and a maximum are temperatures.
+
+def _degc(values=(10.0, 20.0, 30.0)):
+    return _ua(list(values), "degC")
+
+
+@pytest.mark.parametrize("op", [lambda a, b: a + b, np.add], ids=["operator", "function"])
+def test_a_sum_of_two_temperatures_is_refused(op):
+    with pytest.raises(ValueError, match="offset"):
+        op(_degc(), _degc())
+
+
+@pytest.mark.parametrize("op", [lambda a, b: a - b, np.subtract], ids=["operator", "function"])
+def test_a_difference_of_two_temperatures_is_a_delta(op):
+    result = op(_degc((30.0, 40.0)), _degc((10.0, 10.0)))
+    assert _same(_units(result), "delta_degC"), _units(result)
+    np.testing.assert_allclose(np.asarray(result), [20.0, 30.0])
+
+
+def test_a_temperature_plus_a_delta_is_a_temperature():
+    result = _degc((10.0, 20.0)) + _ua([5.0, 5.0], "delta_degC")
+    assert _units(result) == uw.scaling.units.degC, _units(result)
+    np.testing.assert_allclose(np.asarray(result), [15.0, 25.0])
+
+
+@pytest.mark.parametrize("op", [np.sum, np.cumsum, np.var, np.std, np.add.reduce,
+                                np.add.accumulate, lambda a: a.sum(), lambda a: a.std()],
+                         ids=["sum", "cumsum", "var", "std", "add.reduce", "add.accumulate",
+                              "sum-method", "std-method"])
+def test_a_sum_of_temperatures_is_refused(op):
+    with pytest.raises(ValueError, match="offset"):
+        op(_degc())
+
+
+def test_a_mean_maximum_and_difference_of_temperatures():
+    a = _degc()
+
+    def in_degc(q):                     # a scalar quantity may be held in kelvin
+        return _q(float(_q_value(q)), _q_units(q)).to("degC").magnitude
+
+    assert in_degc(np.mean(a)) == pytest.approx(20.0)
+    assert in_degc(np.max(a)) == pytest.approx(30.0)
+    d = np.diff(a)
+    assert _same(_units(d), "delta_degC"), _units(d)
+    np.testing.assert_allclose(np.asarray(d), [10.0, 10.0])
+
+
+# Pre-existing, in the same territory.
+
+def test_a_double_negation_keeps_the_units():
+    a = _ua([1.0, -2.0], "m")
+    assert _same(_units(-(-a)), "m")
+    np.testing.assert_allclose(np.asarray(-(-a)), [1.0, -2.0])
+
+
+def test_an_array_without_units_over_one_with_units_inverts_them():
+    result = UnitAwareArray(np.array([2.0, 4.0])) / _ua([1.0, 2.0], "m")
+    assert _same(_units(result), "1/m"), _units(result)
+    np.testing.assert_allclose(np.asarray(result), [2.0, 2.0])
+
+
+def test_floor_division_and_remainder_convert_first():
+    m, km = _ua([1.0, 2.0, 3.0], "m"), _ua([1.0, 1.0, 1.0], "km")
+    for q in (m // km, np.floor_divide(m, km)):
+        assert _units(q) is None or (1 * _units(q)).dimensionless, _units(q)
+        np.testing.assert_allclose(np.asarray(q), [0.0, 0.0, 0.0])
+    for r in (m % km, np.remainder(m, km), np.fmod(m, km)):
+        assert _same(_units(r), "m"), _units(r)
+        np.testing.assert_allclose(np.asarray(r), [1.0, 2.0, 3.0])
+    r = m % 2.0
+    assert _same(_units(r), "m")
+    np.testing.assert_allclose(np.asarray(r), [1.0, 0.0, 1.0])
+    s = _ua([1.0, 1.0, 1.0], "s")
+    for op in (lambda: m // s, lambda: m % s):
+        with pytest.raises(ValueError, match="units"):
+            op()
+
+
+def test_the_ufunc_methods_carry_the_units():
+    a = _ua([1.0, 2.0, 3.0], "m")
+    total = np.add.reduce(a)
+    assert _same(_q_units(total), "m") and float(_q_value(total)) == pytest.approx(6.0)
+    assert _same(_q_units(np.maximum.reduce(a)), "m")
+    product = np.multiply.reduce(a)
+    assert _same(_q_units(product), "m**3") and float(_q_value(product)) == pytest.approx(6.0)
+    running = np.add.accumulate(a)
+    assert _same(_units(running), "m")
+    np.testing.assert_allclose(np.asarray(running), [1.0, 3.0, 6.0])
+    outer = np.multiply.outer(a, _ua([1.0, 2.0], "s"))
+    assert _same(_units(outer), "m*s") and outer.shape == (3, 2)
+    with pytest.raises(ValueError, match="cumulative product"):
+        np.multiply.accumulate(a)
+
+
+@pytest.mark.parametrize("join, shape", [(np.column_stack, (3, 2)), (np.dstack, (1, 3, 2))],
+                         ids=["column_stack", "dstack"])
+def test_column_stack_and_dstack_keep_the_units(join, shape):
+    a = _ua([1.0, 2.0, 3.0], "m")
+    result = join([a, a])
+    assert result.shape == shape and _same(_units(result), "m"), (result.shape, _units(result))
+    with pytest.raises(ValueError, match="units"):
+        join([a, _ua([1.0, 2.0, 3.0], "s")])
+
+
+@pytest.mark.parametrize("op, shape", [
+    (lambda a: np.reshape(a, (3, 2)), (3, 2)),
+    (np.copy, (2, 3)),
+    (np.transpose, (3, 2)),
+    (lambda a: np.squeeze(a[None]), (2, 3)),
+    (np.ravel, (6,)),
+    (lambda a: np.swapaxes(a, 0, 1), (3, 2)),
+    (lambda a: np.expand_dims(a, 0), (1, 2, 3)),
+    (lambda a: np.concatenate([a, a]), (4, 3)),
+], ids=["reshape", "copy", "transpose", "squeeze", "ravel", "swapaxes", "expand_dims",
+        "concatenate"])
+def test_a_shape_function_keeps_the_units(op, shape):
+    a = _ua(np.arange(6.0).reshape(2, 3), "m")
+    result = op(a)
+    assert isinstance(result, UnitAwareArray) and result.shape == shape, (type(result), np.shape(result))
+    assert _same(_units(result), "m"), _units(result)
+    np.testing.assert_allclose(np.sort(np.asarray(result).ravel()),
+                               np.sort(np.tile(np.arange(6.0), result.size // 6)))
