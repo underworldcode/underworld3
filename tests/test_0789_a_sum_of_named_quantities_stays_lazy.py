@@ -122,6 +122,63 @@ def test_quantities_of_different_dimensions_are_still_refused():
         A + L
 
 
+# --- a term added to a lazy sum is checked for dimension, as a folded sum was -----
+
+_REFUSED = "(?i)cannot convert from"          # pint's message, as on development
+
+
+@pytest.mark.parametrize("make", [
+    lambda W, U, T: W + U,
+    lambda W, U, T: U + W,
+    lambda W, U, T: W - U,
+    lambda W, U, T: U - W,
+    lambda W, U, T: W + q(1, "s"),
+    lambda W, U, T: q(1, "s") + W,
+    lambda W, U, T: W - q(1, "s"),
+    lambda W, U, T: W + T,
+    lambda W, U, T: T + W,
+], ids=["sum+velocity", "velocity+sum", "sum-velocity", "velocity-sum", "sum+seconds",
+        "seconds+sum", "sum-seconds", "sum+sum-of-rates", "sum-of-rates+sum"])
+def test_a_term_of_another_dimension_added_to_a_lazy_sum_is_refused(make):
+    """(L1 + L2) is a lazy sum of lengths; adding a velocity, a time, or a sum
+    of rates to it was refused when the sum was folded, and still is."""
+    L1, L2 = _expr("L1_chk", q(1, "km")), _expr("L2_chk", q(1, "m"))
+    U1 = _expr("U1_chk", q(1, "mm/yr"))
+    A, B = _expr("A_chk", q(1, "1/s")), _expr("B_chk", q(2, "1/s"))
+    with pytest.raises(Exception, match=_REFUSED):
+        make(L1 + L2, U1, A + B)
+
+
+@pytest.mark.parametrize("make, value", [
+    (lambda W, L3: W + L3, 1001.5),
+    (lambda W, L3: L3 + W, 1001.5),
+    (lambda W, L3: W + q(500, "mm"), 1001.5),
+    (lambda W, L3: q(500, "mm") + W, 1001.5),
+    (lambda W, L3: W - L3, 1000.5),
+], ids=["sum+length", "length+sum", "sum+quantity", "quantity+sum", "sum-length"])
+def test_a_term_of_one_dimension_extends_a_lazy_sum(make, value):
+    """A length added to a lazy sum of lengths is taken, and stays lazy: a later
+    reassignment of any term is seen."""
+    L1, L2 = _expr("L1_ext", q(1, "km")), _expr("L2_ext", q(1, "m"))
+    L3 = _expr("L3_ext", q(500, "mm"))
+    S = make(L1 + L2, L3)
+    assert _reduce(S) == pytest.approx(value)
+    L1.sym = q(2, "km")
+    assert _reduce(S) == pytest.approx(value + 1000.0)
+
+
+@pytest.mark.xfail(strict=True, reason="a term reassigned to another dimension after "
+                   "the sum is built is refused when the sum is evaluated; that is the "
+                   "evaluate-time check of UNFILED 139, which flips this")
+def test_a_term_reassigned_to_another_dimension_is_refused_when_evaluated():
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+    L1, L2 = _expr("L1_re", q(1, "km")), _expr("L2_re", q(1, "m"))
+    W = L1 + L2
+    L2.sym = q(1, "s")
+    with pytest.raises(ValueError, match="(?i)dimension"):
+        uw.function.evaluate(W, np.array([[0.5, 0.5]]))
+
+
 @pytest.mark.parametrize("make, value, dimension", [
     (lambda: _expr("L1_mx", q(1, "km")) + _expr("L2_mx", q(500, "m")), 1500.0, "m"),
     (lambda: _expr("L1_md", q(1, "km")) - _expr("L2_md", q(500, "m")), 500.0, "m"),

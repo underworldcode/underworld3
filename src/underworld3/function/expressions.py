@@ -764,6 +764,60 @@ def _quantity_as_expression(quantity):
     return UWexpression(latex_name, quantity, _unique_name_generation=True)
 
 
+def _held_quantity_units(term):
+    """The pint units of a term that holds a quantity: a UWQuantity, a named
+    expression holding one, or a lazy sum of them; None for anything else."""
+    from .quantities import UWQuantity
+    if isinstance(term, _LazySum):
+        return term._sum_units()
+    if isinstance(term, UWexpression):
+        term = term._sym
+    if isinstance(term, UWQuantity) and term._pint_qty is not None:
+        return term._pint_qty.units
+    return None
+
+
+class _LazySum(sympy.Add):
+    """A sum of named quantities of one dimension, kept symbolic so that a later
+    reassignment of a term is seen (UNFILED 127). Folded, the sum was a quantity,
+    and pint refused a term of another dimension added to it; a term added to (or
+    subtracted from) a lazy sum is checked the same way, with pint's message. A
+    term without units is taken, as it was by the folded sum."""
+
+    # Above a named expression's 10.0, so ``U + W`` reaches ``W.__radd__``;
+    # below a Matrix's 10.01, which keeps its own dispatch.
+    _op_priority = 10.001
+
+    def _sum_units(self):
+        for term in self.args:
+            units = _held_quantity_units(term)
+            if units is not None:
+                return units
+        return None
+
+    def _checked(self, other):
+        from .quantities import UWQuantity
+        mine, theirs = self._sum_units(), _held_quantity_units(other)
+        if mine is not None and theirs is not None:
+            # pint refuses another dimension: "Cannot convert from ... to ..."
+            (1 * theirs).to(mine)
+        if isinstance(other, UWQuantity):
+            return _quantity_as_expression(other)
+        return other
+
+    def __add__(self, other):
+        return _LazySum(self, self._checked(other))
+
+    def __radd__(self, other):
+        return _LazySum(self._checked(other), self)
+
+    def __sub__(self, other):
+        return _LazySum(self, -self._checked(other))
+
+    def __rsub__(self, other):
+        return _LazySum(self._checked(other), -self)
+
+
 # A missing attribute, told apart from one whose value is None.
 _ABSENT = object()
 
@@ -1546,7 +1600,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # stays a sum of the two named expressions, as a difference
                     # does, so reassigning either later is seen (folded, it kept
                     # the old value; UNFILED 127)
-                    return Symbol.__add__(self, other)
+                    return _LazySum(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1569,7 +1623,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                 if _a_lazy_sum(self._sym, other):
                     # stays a sum, as a difference does, so reassigning the named
                     # one later is seen (UNFILED 127)
-                    return Symbol.__add__(self, _quantity_as_expression(other))
+                    return _LazySum(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(
