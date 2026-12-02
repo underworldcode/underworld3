@@ -99,29 +99,34 @@ def _move(case, out):
     x, y = mesh.X
     metric = 1.0 + 4.0 * sympy.exp(-((x - 0.3) ** 2 + (y - 0.35) ** 2) / 0.04)
     options = dict(n_outer=40, stol=0.0)
+    # verbose: the movers' rank-0 progress line per outer step, a heartbeat
+    # for the supervisor's 120 s silence window (UNFILED 145); a real hang is
+    # still silent and still caught.
     if case == "mover":
-        _mmpde_mover(mesh, metric, BOUNDARIES, False, n_outer=2, metric_eval="sympy")
+        _mmpde_mover(mesh, metric, BOUNDARIES, True, n_outer=2, metric_eval="sympy")
     elif case == "redistribute_nodes":
-        mesh.redistribute_nodes(metric, pinned_labels=BOUNDARIES, method_kwargs=options)
+        mesh.redistribute_nodes(metric, pinned_labels=BOUNDARIES, verbose=True,
+                                method_kwargs=options)
     elif case == "node_redistribution":
-        uw.meshing.node_redistribution(mesh, metric, pinned_labels=BOUNDARIES,
+        uw.meshing.node_redistribution(mesh, metric, pinned_labels=BOUNDARIES, verbose=True,
                                        method_kwargs=options)
     elif case == "relax":
-        mesh.relax()
+        mesh.relax(verbose=True)
     elif case == "frozen_meshvariable_metric":
         M = uw.discretisation.MeshVariable("M", mesh, vtype=uw.VarType.TENSOR, degree=1)
         value = np.asarray(uw.function.evaluate(metric, np.asarray(M.coords_nd))).reshape(-1)
         tensor = np.zeros((len(value), 2, 2))
         tensor[:, 0, 0] = tensor[:, 1, 1] = value
         M.array[...] = tensor.reshape(M.array.shape)
-        mesh.redistribute_nodes(M, pinned_labels=BOUNDARIES, method_kwargs=options)
+        mesh.redistribute_nodes(M, pinned_labels=BOUNDARIES, verbose=True,
+                                method_kwargs=options)
     elif case == "facet_slip":
         # Without the box's registered plane surfaces, its sides slip on
         # facet surfaces, whose normals are a collective projection.
         for label in list(mesh.bounding_surfaces):
             del mesh.bounding_surfaces[label]
         mesh.redistribute_nodes(metric, pinned_labels=BOUNDARIES, slip_surfaces=True,
-                                method_kwargs=options)
+                                verbose=True, method_kwargs=options)
 
     after = np.asarray(mesh.X.coords).copy()
     before = uw.mpi.comm.gather(before, root=0)
@@ -138,7 +143,7 @@ def _run(case, ranks, out):
     root = Path(__file__).resolve().parents[1]
     launcher = [] if ranks == 1 else [str(Path(sys.executable).with_name("mpirun")), "-np", str(ranks)]
     command = [sys.executable, str(root / "scripts/mpi_supervisor.py"), "--silence", "120", "--",
-               *launcher, sys.executable, "-m", "mpi4py", str(Path(__file__).resolve()),
+               *launcher, sys.executable, "-u", "-m", "mpi4py", str(Path(__file__).resolve()),
                case, str(out)]
     log = out.with_suffix(".log")
     with log.open("w") as fh:

@@ -1482,6 +1482,14 @@ def evaluate_nd(   expr,
                                 mesh,
                                 simplify=simplify,
                                 verbose=verbose, )
+            # A rank holding no cells has nothing to extrapolate from: the
+            # RBF gives zeros there, which read as a real 0.0. Those points are
+            # NaN instead; the caller is still warned, each being flagged (row
+            # 140). Rank-local, after the call above.
+            _cS, _cE = mesh.dm.getHeightStratum(0)
+            if _cE == _cS:
+                evaluation_exterior = np.full(
+                    np.shape(evaluation_exterior), np.nan)
         else:
             evaluation_exterior = None
 
