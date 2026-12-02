@@ -243,12 +243,13 @@ driving_buoyancy = (-1.0 * rho / 3300.0 * rho_g + rho_g) * yhat
 # buoyant material each representation actually carries. If the twins disagree
 # here, they will disagree on topography amplitude for that reason alone, and
 # no amount of surface-side debugging will explain it.
-if uw.mpi.rank == 0:
-    print("  integrated driving buoyancy = %.6e   <-- compare between the twins"
-          % float(uw.maths.Integral(mesh, driving_buoyancy[1]).evaluate()))
-    print("  (analytic for a sharp disc  = %.6e)"
+# The integral is collective: every rank computes it, rank 0 prints it.
+integrated_buoyancy = float(uw.maths.Integral(mesh, driving_buoyancy[1]).evaluate())
+uw.pprint("  integrated driving buoyancy = %.6e   <-- compare between the twins"
+          % integrated_buoyancy)
+uw.pprint("  (analytic for a sharp disc  = %.6e)"
           % (np.pi * plume_r**2 * (1.0 - plume_rho / 3300.0) * rho_g))
-    print("")
+uw.pprint("")
 
 stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
 stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
