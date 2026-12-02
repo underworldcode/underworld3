@@ -702,6 +702,15 @@ class UnitAwareArray(NDArray_With_Callback):
             return _with_units(result, units)
         return self._wrap_result(result, units)
 
+    def clip(self, min=None, max=None, out=None, **kwargs):
+        """Clip with the bounds in this array's units, as np.clip (UNFILED 151)."""
+        if out is not None and self.has_units:
+            raise ValueError("clip with out= is not supported on an array with units: "
+                             "assign the result")
+        if out is not None:
+            return np.ndarray.clip(self.view(np.ndarray), min, max, out=out, **kwargs)
+        return np.clip(self, min, max, **kwargs)
+
     def cumsum(self, axis=None, dtype=None, out=None):
         """Return the cumulative sum with units preserved."""
         if self._units is not None and _is_offset_unit(self._units):
@@ -1620,6 +1629,7 @@ class UnitAwareArray(NDArray_With_Callback):
             return inputs[0]._wrap_result(plain, units)
 
         if name in self._UFUNC_COMPARISON:
+            _refuse_a_point_against_a_difference(inputs, f"np.{name}")
             # compare in one unit: a quantity or an array in other units is
             # converted, a plain number is read in the array's units. == and !=
             # of incompatible units answer as numpy does for things that cannot
@@ -1793,11 +1803,12 @@ class UnitAwareArray(NDArray_With_Callback):
         elif name in ("multiply", "divide", "true_divide"):
             if _is_offset_unit(units):
                 raise _offset_refusal(f"np.{name}.at", units)
-            if o_units is not None:
+            if o_units is not None and not (1 * o_units).dimensionless:
                 raise ValueError(
                     f"np.{name}.at by a quantity in {o_units} would leave some entries in "
                     f"other units than the rest: scale by a plain number")
-            value = operand
+            # a dimensionless quantity scales by its value (200 percent by 2)
+            value = operand if o_units is None else _values_in(operand, "dimensionless", f"np.{name}.at")
         else:
             raise ValueError(
                 f"np.{name}.at is not supported on an array with units ({units}): "
@@ -2014,19 +2025,21 @@ class UnitAwareArray(NDArray_With_Callback):
                     ref_units = units
                     break
 
-            # Check compatibility
+            # One unit for the result: compatible units are converted to the
+            # first array's (UNFILED 151: [m, km] was refused), and an operand
+            # without units is refused, as + refuses it (it was labelled)
             if ref_units is not None:
-                for units in units_list:
-                    if units is not None and units != ref_units:
+                for arr, units in zip(arrays, units_list):
+                    if units is None:
                         raise ValueError(
-                            f"Cannot concatenate arrays with incompatible units: "
-                            f"'{ref_units}' and '{units}'"
-                        )
+                            f"Cannot join an array in {ref_units} with one without "
+                            f"units: give it its units")
+                values = [_values_in(arr, ref_units, "a join") for arr in arrays]
+            else:
+                values = [np.asarray(arr) for arr in arrays]
 
             # Perform concatenation
-            result = _join(
-                [np.asarray(arr) for arr in arrays], *args, **kwargs
-            )
+            result = _join(values, *args, **kwargs)
 
             # Wrap with units if present
             if ref_units is not None:
@@ -2059,15 +2072,29 @@ class UnitAwareArray(NDArray_With_Callback):
 
         @implements(np.array_equal)
         def array_equal_impl(a1, a2, *args, **kwargs):
-            """Compare arrays for equality, ignoring units."""
-            # Convert to plain numpy arrays and compare
-            return np.array_equal(np.asarray(a1), np.asarray(a2), *args, **kwargs)
+            """Equal after conversion to one unit (they compared raw magnitudes:
+            UNFILED 151); a plain operand is read in that unit."""
+            units = next((u for u in map(_operand_units, (a1, a2)) if u is not None), None)
+            if units is None:
+                return np.array_equal(np.asarray(a1), np.asarray(a2), *args, **kwargs)
+            _refuse_a_point_against_a_difference((a1, a2), "np.array_equal")
+            for x in (a1, a2):
+                if _operand_units(x) is None:
+                    _values_given_units(x, units, "np.array_equal")
+            try:
+                v1, v2 = (_values_in(x, units, "np.array_equal") for x in (a1, a2))
+            except ValueError:
+                return False
+            if np.shape(v1) != np.shape(v2):
+                return False
+            if all(_operand_units(x) in (None, units) for x in (a1, a2)):
+                return np.array_equal(v1, v2, *args, **kwargs)
+            return bool(np.all(_compare_converted("equal", v1, v2, units)))
 
         @implements(np.allclose)
         def allclose_impl(a, b, *args, **kwargs):
-            """Check if arrays are close, ignoring units."""
-            # Convert to plain numpy arrays and compare
-            return np.allclose(np.asarray(a), np.asarray(b), *args, **kwargs)
+            """Close after conversion to one unit (UNFILED 151), as np.isclose."""
+            return bool(np.all(_af_isclose(np.isclose, (a, b) + tuple(args), kwargs)))
 
         @implements(np.shape)
         def shape_impl(a):
@@ -2277,6 +2304,110 @@ def _af_cumulative_product(func, args, kwargs):
         f"of the magnitudes (np.asarray(x)) and attach the units yourself")
 
 
+def _is_temperature_difference(units):
+    return str(units).startswith("delta_")
+
+
+def _is_temperature(units):
+    """A temperature (degC, degF, K, degR), not a temperature difference."""
+    if _is_temperature_difference(units):
+        return False
+    from underworld3.scaling import units as ureg
+    return dict(ureg.Quantity(1.0, units).dimensionality) == {"[temperature]": 1}
+
+
+def _refuse_a_point_against_a_difference(operands, what):
+    """A temperature (degC, K) and a temperature difference (delta_degC) are
+    different quantities of one dimension: comparing them has no meaning, so
+    it is refused (degC == delta_degC answered False, K == delta_degC
+    converted)."""
+    units = [u for u in map(_operand_units, operands) if u is not None]
+    if any(map(_is_temperature, units)) and any(map(_is_temperature_difference, units)):
+        raise ValueError(
+            f"{what} of a temperature ({', '.join(str(u) for u in units)}) with a "
+            f"temperature difference is refused: they are different quantities")
+
+
+def _values_given_units(x, units, what):
+    """``x``'s values in ``units``, for an operand that must say its units: a
+    plain operand is refused unless it is zero (zero in any unit), as a join
+    and + refuse one (a plain atol=2 next to an array in km meant 2 km)."""
+    if _operand_units(x) is None:
+        values = np.asarray(_operand_values(x))
+        if values.size and np.any(values != 0):
+            raise ValueError(
+                f"{what}: a plain number next to an array in {units} does not say its "
+                f"units; give it its units (a plain 0 is allowed)")
+        return values
+    return _values_in(x, units, what)
+
+
+def _af_where(func, args, kwargs):
+    """np.where(cond, x, y): x and y in one unit (the first with units; a plain
+    branch is read in it); np.where(cond) gives indices."""
+    if len(args) + len(kwargs) < 3:
+        return _plain_call(func, args, kwargs)
+    condition, x, y = (list(args) + [kwargs.get("x"), kwargs.get("y")])[:3]
+    units = next((u for u in map(_operand_units, (x, y)) if u is not None), None)
+    if units is None:
+        return _plain_call(func, args, kwargs)
+    values = [_values_given_units(v, units, "np.where") for v in (x, y)]
+    return _with_units(np.where(np.asarray(_operand_values(condition)), *values), units)
+
+
+def _af_clip(func, args, kwargs):
+    """np.clip(a, lower, upper): the bounds in a's units (a plain bound is read
+    in them; None is no bound)."""
+    a = args[0]
+    units = _operand_units(a)
+    rest = list(args[1:])
+    bounds = {}
+    for i, key in enumerate(("a_min", "a_max")):
+        alias = ("min", "max")[i]
+        if i < len(rest):
+            bounds[key] = rest[i]
+        else:
+            bounds[key] = kwargs.pop(key, kwargs.pop(alias, None))
+    if units is None:
+        return func(_operand_values(a), *(_operand_values(b) for b in bounds.values()),
+                    **{k: _operand_values(v) for k, v in kwargs.items()})
+    lower, upper = (None if b is None else _values_given_units(b, units, "np.clip")
+                    for b in bounds.values())
+    return _with_units(np.clip(_operand_values(a), lower, upper,
+                               **{k: _operand_values(v) for k, v in kwargs.items()}), units)
+
+
+def _af_isclose(func, args, kwargs):
+    """np.isclose(a, b, rtol, atol) with units: a and b in one unit (a plain
+    operand must be 0). atol, when given, is a quantity in compatible units,
+    and for an offset unit it is a temperature DIFFERENCE: atol=q(0.5, "degC")
+    means 0.5 degC apart, as q(0.5, "delta_degC") does. A plain atol is refused
+    unless 0; numpy's default atol (1e-8) and rtol (1e-5) are taken as they
+    are, the atol in the array's units. rtol is dimensionless."""
+    a, b = args[0], args[1]
+    rest = dict(zip(("rtol", "atol", "equal_nan"), args[2:]))
+    rest.update(kwargs)
+    units = next((u for u in map(_operand_units, (a, b)) if u is not None), None)
+    if units is None:
+        return np.isclose(np.asarray(_operand_values(a)), np.asarray(_operand_values(b)), **rest)
+    _refuse_a_point_against_a_difference((a, b), "np.isclose")
+    av, bv = (_values_given_units(x, units, "np.isclose") for x in (a, b))
+    atol = rest.get("atol")
+    if atol is not None:
+        target = units
+        atol_units = _operand_units(atol)
+        if _is_offset_unit(units):
+            from underworld3.scaling import units as ureg
+            target = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
+            if atol_units is not None and _is_offset_unit(atol_units):
+                # a tolerance is a difference: q(0.5, "degC") as 0.5 delta_degC
+                atol = ureg.Quantity(np.asarray(_operand_values(atol)), f"delta_{atol_units}")
+        rest["atol"] = _values_given_units(atol, target, "np.isclose's atol")
+    if "rtol" in rest and _operand_units(rest["rtol"]) is not None:
+        rest["rtol"] = _values_in(rest["rtol"], "dimensionless", "np.isclose's rtol")
+    return np.isclose(av, bv, **rest)
+
+
 def _af_plain(func, args, kwargs):
     return _plain_call(func, args, kwargs)
 
@@ -2312,6 +2443,9 @@ def _array_function_table():
             table[getattr(np, name)] = _af_same_units
     table[np.linalg.norm] = _af_same_units
     table[np.nanvar] = _af_squared
+    table[np.where] = _af_where
+    table[np.clip] = _af_clip
+    table[np.isclose] = _af_isclose
     for name in ("einsum", "inner", "outer", "tensordot", "kron", "vdot"):
         table[getattr(np, name)] = _af_product
     for name in ("argmax", "argmin", "argsort", "nanargmax", "nanargmin",
