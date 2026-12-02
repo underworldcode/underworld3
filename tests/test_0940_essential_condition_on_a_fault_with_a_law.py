@@ -104,12 +104,10 @@ def test_a_pressure_condition_on_a_side_is_not_this_refusal():
 
 
 def test_an_all_free_condition_on_a_side_is_not_this_refusal():
-    """(None, None) constrains no component, so it is not said to. (Such a
-    condition fails on any boundary, a wall included, in the discretisation
-    set-up; that is not #940's.)"""
+    """(None, None) constrains no component, so it is not said to. Such a
+    condition is refused when it is added, on any boundary, by
+    add_dirichlet_bc (#1309): that refusal, not #940's."""
     s = _sheared()
-    s.add_dirichlet_bc((None, None), "FltMinus")
-    try:
-        s.solve()
-    except Exception as err:            # noqa: BLE001 - only the message is checked
-        assert "#940" not in str(err)
+    with pytest.raises(ValueError, match="constrains nothing") as err:
+        s.add_dirichlet_bc((None, None), "FltMinus")
+    assert "#940" not in str(err.value)
