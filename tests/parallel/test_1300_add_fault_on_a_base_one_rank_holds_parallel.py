@@ -24,8 +24,7 @@ pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.level_1, pytest.mark.tier
 TRACE = np.array([[0.3, 0.45], [0.7, 0.55]])
 
 
-@pytest.fixture
-def every_cell_on_rank_0(monkeypatch):
+def _put_every_cell_on_rank_0(monkeypatch):
     from petsc4py import PETSc
     from underworld3.discretisation import discretisation_mesh as dmod
     original = dmod._from_plexh5
@@ -43,6 +42,11 @@ def every_cell_on_rank_0(monkeypatch):
         return out
 
     monkeypatch.setattr(dmod, "_from_plexh5", loaded)
+
+
+@pytest.fixture
+def every_cell_on_rank_0(monkeypatch):
+    _put_every_cell_on_rank_0(monkeypatch)
 
 
 def _cells(dm):
@@ -85,3 +89,24 @@ def test_the_faulted_mesh_solves(every_cell_on_rank_0):
     peak = uw.mpi.comm.allreduce(float(np.abs(u).max()) if u.size else 0.0, op=uw.MPI.MAX)
     finite = uw.mpi.comm.allreduce(int(np.isfinite(u).all()), op=uw.MPI.MIN)
     assert finite and peak > 0.1, peak             # the walls shear at up to 0.5
+
+
+def test_adapt_then_fault_matches_the_default_partition(monkeypatch):
+    """The usual workflow: adapt a refined base, then add_fault. Mesh.adapt's
+    child wraps its refined DM as a Mesh too; with every cell on one rank it
+    was distributed afresh and add_fault refused (678 cells at np 2). The
+    slip of a shear solve must match the same model on the default
+    partition."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(__file__))
+    from fault_fixtures import faulted_2d, shear_fault_solve
+    _stokes, _info, reference = shear_fault_solve(faulted_2d(2))
+    _put_every_cell_on_rank_0(monkeypatch)
+    mesh = faulted_2d(2)
+    held = _cells(mesh.dm)
+    # the premise: the shell partition put every cell on rank 0
+    assert held[0] > 0 and not any(held[1:]), held
+    _stokes, _info, slip = shear_fault_solve(mesh)
+    assert reference > 0.1, reference
+    assert abs(slip - reference) < 1e-6 * reference, (slip, reference, held)

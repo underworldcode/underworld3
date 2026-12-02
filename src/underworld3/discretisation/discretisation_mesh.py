@@ -5172,6 +5172,11 @@ class Mesh(Stateful, uw_object):
                     swarm._sync_before_assembly()
             finally:
                 self._swarm_sync_in_progress = False
+            # Writes through views of the stored numbers (UNFILED 148) are
+            # synchronised here, on the all-ranks path only: one reduction
+            # agrees which variables any rank wrote, then each runs its
+            # ordinary pack-and-synchronise once, on every rank.
+            self._synchronise_view_writes()
 
         if self._stale_lvec:
             if not self._lvec:
@@ -5211,6 +5216,38 @@ class Mesh(Stateful, uw_object):
             self.dm.globalToLocal(a_global, self._lvec)
             self.dm.restoreGlobalVec(a_global)
             self._stale_lvec = False
+
+    def _synchronise_view_writes(self):
+        """Agree and synchronise the variables written through views (UNFILED 148).
+
+        A write through a view of a variable's stored numbers lands in the
+        writing rank's local values and marks the variable, rank-locally. Here,
+        on every rank, one ``MPI_MAX`` reduction over a flag per DM field
+        agrees which variables any rank marked, whatever the number of writes
+        on each rank (none included); each agreed variable is then packed and
+        synchronised once, in field order, as a direct write would have done.
+        All ranks hold the same variables, as the field loop in
+        ``update_lvec`` already assumes.
+        """
+        from mpi4py import MPI
+        import underworld3 as uw
+
+        by_field = {}
+        for var in list(self.vars.values()):
+            if var is not None:
+                by_field[var.field_id] = var
+        nfields = self.dm.getNumFields()
+        marked = numpy.zeros(nfields, dtype=numpy.int32)
+        for field_id, var in by_field.items():
+            if getattr(var, "_view_writes_pending", False) and 0 <= field_id < nfields:
+                marked[field_id] = 1
+        agreed = numpy.zeros_like(marked)
+        uw.mpi.comm.Allreduce(marked, agreed, op=MPI.MAX)
+        for field_id in numpy.flatnonzero(agreed):
+            var = by_field.get(int(field_id))
+            if var is None:
+                continue
+            var._flush_canonical_to_petsc(var.data)      # clears the mark
 
     @property
     def lvec(self) -> PETSc.Vec:
@@ -11435,6 +11472,9 @@ class Mesh(Stateful, uw_object):
                          f"({len(markers_per_level)} {engine} level(s))")
 
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
+        # With every cell on one rank the DM reads as not distributed and the
+        # constructor would distribute it afresh, unnesting it from its
+        # levels (UNFILED 44): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11442,6 +11482,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
         if _relax_mode == "end":
