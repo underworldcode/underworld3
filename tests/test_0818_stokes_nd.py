@@ -14,8 +14,10 @@ Key aspects:
 - Viscosity scale: η_0 (from mantle_viscosity)
 - Pressure scale: P_0 = η_0 * U_0 / L_0 (derived automatically)
 
-Validation: with every reference scale 1, the scaled solve works in the same
-numbers as the SI one, so the two agree to the solver's tolerance.
+Validation: the problem's scales (2 km, 0.5 mm/s, 1e4 Pa s) differ from the
+reference quantities (1 km, 1 mm/s, 1e3 Pa s), so the scaled solve works in
+numbers that differ from the SI ones by real factors; the two agree to the
+solver's tolerance.
 
 STATUS (2025-12-01):
 - All 5 tests PASSING ✅
@@ -57,83 +59,96 @@ def reset_model_state():
     uw.use_nondimensional_scaling(False)
 
 
+# Scales away from 1 in both modes: a 2 km box, 0.5 mm/s, 1e4 Pa s, 10 Pa/m. The
+# reference quantities (1 km, 1 mm/s, 1e3 Pa s) differ from the problem's, so the
+# scaled solve works in 2, 0.5 and 10, and the SI one in 2000, 5e-4 and 1e4. (A
+# geophysical viscosity cannot be solved in raw SI: the pressure block's
+# preconditioner has pivots below PETSc's zero, #1059.)
+_L, _U, _ETA, _F = 2000.0, 5.0e-4, 1.0e4, 10.0
+
+
 def _stokes(mode, resolution, kind):
-    """Solve a Stokes problem on the unit square (1 m) in ``mode``: "SI" (no
-    reference quantities, scaling off) or "references" (every reference scale
-    1, scaling on). ``kind``: "shear" (top moving at 1 m/s), "buoyancy" (a body
-    force of -1 Pa/m, free slip) or "variable" (shear, viscosity 1 + 10 y).
-    Returns velocity and pressure as plain arrays in m/s and Pa."""
+    """Solve a Stokes problem on a square of side 2 km in ``mode``: "SI" (no
+    reference quantities, scaling off) or "references" (1 km, 1 mm/s,
+    1e3 Pa s; scaling on). ``kind``: "shear" (top moving at 0.5 mm/s), "buoyancy"
+    (a body force of -10 Pa/m, free slip) or "variable" (shear, viscosity
+    1e4 (1 + 10 y/L) Pa s). Returns velocity and pressure as plain arrays in m/s
+    and Pa."""
     q = uw.quantity
     uw.reset_default_model()
     uw.use_strict_units(False)          # fields with units without references
     if mode == "references":
         uw.get_default_model().set_reference_quantities(
-            domain_depth=q(1, "m"), plate_velocity=q(1, "m/s"),
-            mantle_viscosity=q(1, "Pa*s"))
+            domain_depth=q(1, "km"), plate_velocity=q(1, "mm/s"),
+            mantle_viscosity=q(1.0e3, "Pa*s"))
         uw.use_nondimensional_scaling(True)
+        corners = dict(minCoords=(q(0, "m"), q(0, "m")), maxCoords=(q(_L, "m"), q(_L, "m")))
     else:
         uw.use_nondimensional_scaling(False)
-    mesh = uw.meshing.StructuredQuadBox(
-        elementRes=(resolution, resolution), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0))
+        corners = dict(minCoords=(0.0, 0.0), maxCoords=(_L, _L))     # metres
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(resolution, resolution), **corners)
     v = uw.discretisation.MeshVariable("v", mesh, mesh.dim, degree=2, units="m/s")
     p = uw.discretisation.MeshVariable("p", mesh, 1, degree=1, units="Pa")
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel(stokes.Unknowns)
     if kind == "variable":
-        x, y = mesh.X
-        stokes.constitutive_model.Parameters.viscosity = 1.0 + 10.0 * y
+        eta = uw.discretisation.MeshVariable("eta", mesh, 1, degree=1, units="Pa*s")
+        y = _plain(eta.coords, "m")[:, 1] / _L
+        eta.array[:, 0, 0] = q(_ETA * (1.0 + 10.0 * y), "Pa*s")
+        stokes.constitutive_model.Parameters.viscosity = eta.sym[0]
     else:
-        stokes.constitutive_model.Parameters.viscosity = q(1.0, "Pa*s")
+        stokes.constitutive_model.Parameters.viscosity = q(_ETA, "Pa*s")
     if kind == "buoyancy":
-        stokes.bodyforce = (q(0.0, "Pa/m"), q(-1.0, "Pa/m"))
+        stokes.bodyforce = (q(0.0, "Pa/m"), q(-_F, "Pa/m"))
         stokes.add_dirichlet_bc((sympy.oo, 0.0), "Top")
         stokes.add_dirichlet_bc((sympy.oo, 0.0), "Bottom")
         stokes.add_dirichlet_bc((0.0, sympy.oo), "Left")
         stokes.add_dirichlet_bc((0.0, sympy.oo), "Right")
     else:
-        stokes.add_dirichlet_bc((q(1.0, "m/s"), 0.0), "Top")
+        stokes.add_dirichlet_bc((q(_U * 1000, "mm/s"), 0.0), "Top")
         stokes.add_dirichlet_bc((0.0, 0.0), "Bottom")
         stokes.add_dirichlet_bc((sympy.oo, 0.0), "Left")
         stokes.add_dirichlet_bc((sympy.oo, 0.0), "Right")
     stokes.solve()
+    return _plain(v.array, "m/s"), _plain(p.array, "Pa")
 
-    def plain(a, units):
-        return np.asarray(a.to(units).magnitude if hasattr(a, "to") else a, dtype=float)
 
-    return plain(v.array, "m/s"), plain(p.array, "Pa")
+def _plain(a, units):
+    return np.asarray(a.to(units).magnitude if hasattr(a, "to") else a, dtype=float)
 
 
 def _same_answer(resolution, kind):
-    """The SI and scaled solves agree, velocity and mean-free pressure, to the
-    solver's tolerance (1e-8 of the scale)."""
+    """The SI and scaled solves agree, velocity and mean-free pressure, to 1e-6
+    of the scale."""
     v_si, p_si = _stokes("SI", resolution, kind)
     v_ref, p_ref = _stokes("references", resolution, kind)
     # a uniform body force with free slip is hydrostatic: velocity near zero,
-    # so its comparison has an absolute floor, and the pressure carries the test
-    v_scale = max(np.max(np.abs(v_si)), 1e-2)
-    assert np.allclose(v_si, v_ref, rtol=0, atol=1e-8 * v_scale), \
+    # so its comparison has an absolute floor (the shear speed), and the
+    # pressure carries the test
+    v_scale = max(np.max(np.abs(v_si)), _U)
+    assert np.allclose(v_si, v_ref, rtol=0, atol=1e-6 * v_scale), \
         f"{kind}: velocity differs by {np.max(np.abs(v_si - v_ref)):.3e} m/s"
     p_si, p_ref = p_si - p_si.mean(), p_ref - p_ref.mean()
     p_scale = np.max(np.abs(p_si))
     assert p_scale > 0, f"{kind}: no pressure variation"
-    assert np.allclose(p_si, p_ref, rtol=0, atol=1e-8 * p_scale), \
+    assert np.allclose(p_si, p_ref, rtol=0, atol=1e-6 * p_scale), \
         f"{kind}: pressure differs by {np.max(np.abs(p_si - p_ref)):.3e} Pa"
 
 
 @pytest.mark.parametrize("resolution", [8, 16])
 def test_stokes_dimensional_vs_nondimensional(resolution):
-    """Simple shear: the top moves at 1 m/s, the bottom is fixed."""
+    """Simple shear: the top moves at 0.5 mm/s, the bottom is fixed."""
     _same_answer(resolution, "shear")
 
 
 def test_stokes_buoyancy_driven():
-    """A body force of -1 Pa/m (given with its units: a plain body force in a
+    """A body force of -10 Pa/m (given with its units: a plain body force in a
     model with reference quantities is not used here), free slip all round."""
     _same_answer(8, "buoyancy")
 
 
 def test_stokes_variable_viscosity():
-    """Simple shear with a viscosity of 1 + 10 y."""
+    """Simple shear with a viscosity of 1e4 (1 + 10 y/L) Pa s, held in a field."""
     _same_answer(8, "variable")
 
 

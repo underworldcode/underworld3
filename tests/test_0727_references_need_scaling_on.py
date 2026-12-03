@@ -64,3 +64,24 @@ def test_after_a_reset_scaling_can_be_switched_off():
     uw.reset_default_model()
     uw.use_nondimensional_scaling(False)
     assert not uw.is_nondimensional_scaling_active()
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["context-off", "context-on"])
+def test_references_set_inside_a_context_keep_scaling_on_after_it(inside):
+    """Entered from scaling off (no references), a context that sets reference
+    quantities would restore "off" on exit, leaving the refused mode. The exit
+    keeps scaling on instead: the model now has reference quantities, which need
+    it, as set_reference_quantities itself switches it on."""
+    uw.use_nondimensional_scaling(False)
+    with uw.nondimensional_scaling_context(inside):
+        uw.get_default_model().set_reference_quantities(**_REFS)
+    assert uw.is_nondimensional_scaling_active()
+    with pytest.raises(ValueError, match="not supported"):
+        uw.use_nondimensional_scaling(False)
+
+
+def test_a_context_without_new_references_restores_off():
+    uw.use_nondimensional_scaling(False)
+    with uw.nondimensional_scaling_context(True):
+        assert uw.is_nondimensional_scaling_active()
+    assert not uw.is_nondimensional_scaling_active()

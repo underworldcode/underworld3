@@ -377,13 +377,14 @@ _SCALING_OFF_WITH_REFERENCES = (
     "quantities, where every value is SI.")
 
 
+def _model_has_references():
+    return bool(getattr(get_default_model(), "_fundamental_scales", None))
+
+
 def _refuse_scaling_off_with_references(enabled):
     """Refuse switching non-dimensional scaling off while the default model has
     reference quantities."""
-    if enabled:
-        return
-    model = get_default_model()
-    if getattr(model, "_fundamental_scales", None):
+    if not enabled and _model_has_references():
         raise ValueError(_SCALING_OFF_WITH_REFERENCES)
 
 
@@ -525,6 +526,20 @@ def nondimensional_scaling_context(enabled=True):
     enabled : bool, default=True
         True to enable non-dimensional scaling within context
 
+    Raises
+    ------
+    ValueError
+        On ``False`` while the default model has reference quantities, as
+        :func:`use_nondimensional_scaling` does.
+
+    Notes
+    -----
+    If reference quantities are set inside the context and the state before it
+    was "off", scaling stays on after it: the model now has reference
+    quantities, which need scaling on (``set_reference_quantities`` switches it
+    on itself). Restoring "off" would leave the refused mode; raising on exit
+    would hide any exception from the body and leave the flag unrestored.
+
     Examples
     --------
     >>> # Temporarily enable non-dimensional mode
@@ -545,7 +560,8 @@ def nondimensional_scaling_context(enabled=True):
     try:
         yield
     finally:
-        _USE_NONDIMENSIONAL_SCALING = old_value
+        # references set inside the context need scaling on after it
+        _USE_NONDIMENSIONAL_SCALING = old_value or _model_has_references()
 
 
 # ============================================================================

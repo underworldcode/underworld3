@@ -77,9 +77,10 @@ def _poisson(mode, length_m, cell_fraction, source=None):
     return np.asarray(x) / length_m, np.asarray(values).ravel()
 
 
-# The solver converges to its tolerance, not to round-off: each mode is compared
-# with the exact profile at 5e-5 of its scale (errors seen: up to 1.3e-5). (The two meshes are the same
-# geometry, but not node for node, so the modes are compared through it.)
+# The solver converges to its tolerance, not to round-off, so each mode is
+# compared with the exact profile at 5e-5 of its scale (errors seen: up to
+# 1.3e-5). The two meshes are the same geometry but not node for node, so the
+# modes are compared with each other through the exact profile.
 _TOL = 5e-5
 
 
