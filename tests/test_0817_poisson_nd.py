@@ -173,7 +173,9 @@ def test_poisson_with_source_term():
     poisson_dim = uw.systems.Poisson(mesh, u_Field=T)
     poisson_dim.constitutive_model = uw.constitutive_models.DiffusionModel
     poisson_dim.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")
-    poisson_dim.f = uw.quantity(10.0, "kelvin")  # Source term with units
+    # A heating rate: with a diffusivity in m**2/s the source is in K/s (a
+    # source in K is refused as the wrong dimension)
+    poisson_dim.f = uw.quantity(10.0, "kelvin/s")  # Source term with units
 
     poisson_dim.add_dirichlet_bc(0.0, "Left")
     poisson_dim.add_dirichlet_bc(0.0, "Right")
@@ -189,7 +191,7 @@ def test_poisson_with_source_term():
     poisson_nd = uw.systems.Poisson(mesh, u_Field=T)
     poisson_nd.constitutive_model = uw.constitutive_models.DiffusionModel
     poisson_nd.constitutive_model.Parameters.diffusivity = model_units(1.0, "m**2/s")
-    poisson_nd.f = uw.quantity(10.0, "kelvin")  # Same source with units (auto-scaled)
+    poisson_nd.f = uw.quantity(10.0, "kelvin/s")  # Same source with units (auto-scaled)
 
     poisson_nd.add_dirichlet_bc(0.0, "Left")
     poisson_nd.add_dirichlet_bc(0.0, "Right")

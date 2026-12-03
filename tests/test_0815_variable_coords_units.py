@@ -145,7 +145,7 @@ def test_variable_coords_consistency_with_mesh():
     assert np.all(var_max <= mesh_max)
 
     # And should match the expected physical scale (domain_size km = domain_size * 1e3 meters)
-    expected_scale = domain_size * 1e3
+    expected_scale = uw.scaling.units.Quantity(domain_size * 1e3, "m")
     assert np.allclose(mesh_max, expected_scale, rtol=1e-5)
     assert np.allclose(var_max, expected_scale, rtol=1e-5)
 

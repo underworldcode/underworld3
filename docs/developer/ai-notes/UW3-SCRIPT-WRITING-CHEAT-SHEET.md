@@ -222,8 +222,9 @@ model.set_reference_quantities(
 # Create variable with units
 T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="K")
 
-# Set values with units
-poisson.f = uw.quantity(2.0, "K")
+# Set values with units: a heat source is a heating rate (K/s for a
+# diffusivity in m**2/s); a source of another dimension is refused
+poisson.f = uw.quantity(2.0, "K/s")
 
 # Non-dimensionalize
 value_nd = uw.non_dimensionalise(uw.quantity(1500, "K"))
@@ -321,7 +322,7 @@ stokes.constitutive_model.Parameters.viscosity = eta
 ### 6. Units Everywhere or Nowhere
 When `model.has_units()` is True:
 ❌ `poisson.f = 2.0`  # Missing units
-✅ `poisson.f = uw.quantity(2.0, "K")`  # With units
+✅ `poisson.f = uw.quantity(2.0, "K/s")`  # With units (a heating rate)
 
 ---
 

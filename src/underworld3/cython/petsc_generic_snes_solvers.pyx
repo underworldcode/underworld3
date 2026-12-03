@@ -5567,7 +5567,7 @@ class SolverBaseClass(uw_object):
         if c_type not in ['dirichlet', 'neumann']:
             raise ValueError("'c_type' unknown. Value must be either 'dirichlet' or 'neumann'")
 
-        self.is_setup = False
+        written = conds                 # as the caller wrote it, for the messages
         import numpy as np
         import underworld3 as uw
 
@@ -5680,6 +5680,54 @@ class SolverBaseClass(uw_object):
         else:
             raise TypeError("Unsupported BC 'components' argument")
 
+        # A natural condition is a traction (a flux) on every component: it has
+        # no free component. (None, 1.0) on a natural condition solved to NaN
+        # (SNES reason -4); (0.0, 1.0) is what it means. Every free entry of a
+        # natural condition is refused, the all-free one included.
+        def _is_free(value):
+            return value is sympy.oo or value is -sympy.oo or value == sympy.oo \
+                or value == -sympy.oo
+
+        n_given = len(conds) if hasattr(conds, "__len__") else 1
+        # an example for this field's component count: 0.0, (0.0, 1.0), ...
+        example = ("0.0" if n_given == 1 else
+                   "(" + ", ".join(["0.0"] * (n_given - 1) + ["1.0"]) + ")")
+        if c_type == 'neumann' and any(_is_free(conds[i]) for i in range(n_given)):
+            raise ValueError(
+                f"the natural condition on {label!r} has a free (None) component "
+                f"({written!r}). A natural condition sets a traction (a flux) on "
+                f"every component, so none is free: give 0.0 for no traction on "
+                f"a component, e.g. {example}; or drop the condition to leave "
+                f"{label!r} traction-free.")
+
+        # An essential condition with every component free constrains nothing.
+        # It failed later, inside the discretisation set-up, with an IndexError
+        # (UNFILED 46): it is refused here, where the call is named.
+        if components.size == 0:
+            if c_type == 'neumann':
+                raise ValueError(
+                    f"the natural condition on {label!r} sets no component "
+                    f"({written!r}, components=[]). A natural condition sets every "
+                    f"component: drop components= (deprecated), e.g. {example}; or "
+                    f"drop the condition to leave {label!r} traction-free.")
+            raise ValueError(
+                f"the essential condition on {label!r} leaves every component "
+                f"free ({written!r}), so it constrains nothing. It must fix at "
+                f"least one component: give that component a value, e.g. "
+                f"(None, 0.0) to fix only the second; or drop the condition to "
+                f"leave {label!r} free.")
+
+        # A component named by components= must have a value: one whose value
+        # is None (oo) was accepted and solved to NaN (SNES reason -4).
+        named_free = [int(c) for c in components
+                      if int(c) < n_given and _is_free(conds[int(c)])]
+        if named_free:
+            raise ValueError(
+                f"the condition on {label!r} names component(s) {named_free} in "
+                f"components=, but gives them no value ({written!r}). Give each "
+                f"named component a value, or leave it out of components= (or, "
+                f"better, drop components= and write None for the free ones).")
+
         # The value holds one entry per field component, the free ones None:
         # a component named by `components` must have its entry. A shorter
         # value (the deprecated `components=` form with only the named values,
@@ -5787,6 +5835,9 @@ class SolverBaseClass(uw_object):
         elif c_type == 'dirichlet':
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
             self.essential_bcs.append(BC(f_id, components,sympy_fn, label, -1,  'essential', -1))
+        # a condition was added: the solver rebuilds (a refused call above
+        # leaves it as it was)
+        self.is_setup = False
 
 
     def _value_first_bc_args(self, method, conds, boundary, alias=None,
@@ -5898,12 +5949,14 @@ class SolverBaseClass(uw_object):
         ----------
         conds : array-like, float, or sympy.Matrix
             Boundary condition values representing flux (scalar problems)
-            or traction (vector problems).
+            or traction (vector problems): one value per component, every
+            component set. A natural condition has no free component: give
+            ``0.0`` for no traction on a component; ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
         components : array-like or None, optional
-            Deprecated. Use ``None`` in ``conds`` for unconstrained components.
+            Deprecated. A natural condition sets every component; leave it out.
 
         Examples
         --------

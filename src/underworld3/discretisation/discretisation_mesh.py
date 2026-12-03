@@ -252,6 +252,9 @@ def _from_plexh5(
     if comm == None:
         comm = PETSc.COMM_WORLD
 
+    # resolved before _short_io_path changes into the file's directory: a
+    # relative path resolved inside it names a file that does not exist
+    source_file = os.path.realpath(filename)
     with _short_io_path(filename) as io_filename:
         viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=comm)
         h5plex = PETSc.DMPlex().create(comm=comm)
@@ -259,6 +262,9 @@ def _from_plexh5(
         viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
         try:
             sf0 = h5plex.topologyLoad(viewer)
+            # the file whose point numbering sf0 maps from: read_checkpoint
+            # checks a variable file against it (UNFILED 48)
+            sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
             # DMPlexCoordinatesLoad restores the coordinates with their stored
             # block size but leaves the embedding dimension at the topological
@@ -1186,6 +1192,9 @@ class Mesh(Stateful, uw_object):
             self.sf = self.sf0.compose(self.sf1)
         else:
             self.sf = self.sf0  # could be None !
+        if not hasattr(self, "_sf_source_file"):
+            self._sf_source_file = (None if self.sf0 is None
+                                    else self.sf0.getAttr("_uw_source_file"))
 
         if self.name is None:
             self.name = "mesh"
@@ -1785,6 +1794,8 @@ class Mesh(Stateful, uw_object):
 
         # The matched SF replaces sf0 (which maps the file to the loaded DM,
         # now discarded); there is no later distribute to compose with.
+        # (it maps the same file's points, so the source recorded at load stands)
+        self._sf_source_file = (None if sf0 is None else sf0.getAttr("_uw_source_file"))
         self.sf0, self.sf1 = sf, None
 
         # Defer the deformed-coordinate stamp: the hierarchy and working dm
@@ -5161,6 +5172,11 @@ class Mesh(Stateful, uw_object):
                     swarm._sync_before_assembly()
             finally:
                 self._swarm_sync_in_progress = False
+            # Writes through views of the stored numbers (UNFILED 148) are
+            # synchronised here, on the all-ranks path only: one reduction
+            # agrees which variables any rank wrote, then each runs its
+            # ordinary pack-and-synchronise once, on every rank.
+            self._synchronise_view_writes()
 
         if self._stale_lvec:
             if not self._lvec:
@@ -5200,6 +5216,38 @@ class Mesh(Stateful, uw_object):
             self.dm.globalToLocal(a_global, self._lvec)
             self.dm.restoreGlobalVec(a_global)
             self._stale_lvec = False
+
+    def _synchronise_view_writes(self):
+        """Agree and synchronise the variables written through views (UNFILED 148).
+
+        A write through a view of a variable's stored numbers lands in the
+        writing rank's local values and marks the variable, rank-locally. Here,
+        on every rank, one ``MPI_MAX`` reduction over a flag per DM field
+        agrees which variables any rank marked, whatever the number of writes
+        on each rank (none included); each agreed variable is then packed and
+        synchronised once, in field order, as a direct write would have done.
+        All ranks hold the same variables, as the field loop in
+        ``update_lvec`` already assumes.
+        """
+        from mpi4py import MPI
+        import underworld3 as uw
+
+        by_field = {}
+        for var in list(self.vars.values()):
+            if var is not None:
+                by_field[var.field_id] = var
+        nfields = self.dm.getNumFields()
+        marked = numpy.zeros(nfields, dtype=numpy.int32)
+        for field_id, var in by_field.items():
+            if getattr(var, "_view_writes_pending", False) and 0 <= field_id < nfields:
+                marked[field_id] = 1
+        agreed = numpy.zeros_like(marked)
+        uw.mpi.comm.Allreduce(marked, agreed, op=MPI.MAX)
+        for field_id in numpy.flatnonzero(agreed):
+            var = by_field.get(int(field_id))
+            if var is None:
+                continue
+            var._flush_canonical_to_petsc(var.data)      # clears the mark
 
     @property
     def lvec(self) -> PETSc.Vec:
@@ -6699,11 +6747,29 @@ class Mesh(Stateful, uw_object):
             iset.destroy()
             subdm.destroy()
 
+    def _petsc_layout_token(self):
+        """This rank's part of the mesh's parallel layout: the chart, the cell
+        count and the point SF's graph. Adding a variable rebuilds the DM but
+        keeps these, and so does moving the mesh. The same token on every rank
+        at a read means a vector this mesh wrote loads directly. Rank-local."""
+        import hashlib
+        pS, pE = self.dm.getChart()
+        cS, cE = self.dm.getHeightStratum(0)
+        digest = hashlib.sha1()
+        if uw.mpi.size > 1:
+            _nroots, leaves, remotes = self.dm.getPointSF().getGraph()
+            for arr in (leaves, remotes):
+                if arr is not None:
+                    digest.update(numpy.ascontiguousarray(arr).tobytes())
+        return (uw.mpi.size, int(pS), int(pE), int(cE - cS), digest.hexdigest())
+
     def _write_petsc_reload_file(self, checkpoint_file, variables, mode="w"):
         """Write compact DMPlex reload metadata and native global vectors."""
 
         old_dm_name = self.dm.getName()
         self.dm.setName("uw_mesh")
+        # resolved before _short_io_path changes directory (see _from_plexh5)
+        written_key = os.path.realpath(checkpoint_file)
 
         with _short_io_path(checkpoint_file) as io_filename:
             viewer = PETSc.ViewerHDF5().create(
@@ -6722,6 +6788,13 @@ class Mesh(Stateful, uw_object):
                     self._write_petsc_reload_variable(viewer, var)
 
                 uw.mpi.barrier()
+                # this mesh, in this layout, wrote the file: read_checkpoint on
+                # it may read it back directly (same_layout) when its own point
+                # map is for another file (UNFILED 48)
+                written = getattr(self, "_petsc_reload_written", None)
+                if written is None:
+                    written = self._petsc_reload_written = {}
+                written[written_key] = self._petsc_layout_token()
             finally:
                 viewer.popGroup()
                 viewer.popFormat()
@@ -9269,7 +9342,13 @@ class Mesh(Stateful, uw_object):
     @timing.routine_timer_decorator
     def _wrap_coarse_level(self, dm):
         """Wrap a (static) coarse-hierarchy DM as a UW Mesh carrying this mesh's
-        boundary labels — a coarse level for the custom-P geometric-MG hierarchy."""
+        boundary labels — a coarse level for the custom-P geometric-MG hierarchy.
+
+        The wrap keeps the partition the level has: it nests under the finer
+        level. A level whose cells all sit on one rank reads as not distributed
+        (``DMPlexIsDistributed``), and the constructor would distribute it
+        afresh, so that the add-on levels are no longer co-partitioned
+        (UNFILED 44)."""
         return Mesh(
             dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -9277,6 +9356,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
     def _cached_finest_wrap_is_stale(self, wrap):
@@ -11392,6 +11472,9 @@ class Mesh(Stateful, uw_object):
                          f"({len(markers_per_level)} {engine} level(s))")
 
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
+        # With every cell on one rank the DM reads as not distributed and the
+        # constructor would distribute it afresh, unnesting it from its
+        # levels (UNFILED 44): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11399,6 +11482,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
         if _relax_mode == "end":
