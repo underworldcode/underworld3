@@ -46,17 +46,21 @@ def _shell_solver(mesh, T, tag, tolerance):
 
 
 def _gathered(var):
-    """Every node once, sorted by coordinate, with its coordinates: each rank's local
-    values (ghosts included) gathered with their own coordinates, then one row per
-    distinct node. Pairing a field's gathered values with separately gathered
-    coordinates mismatches them across ranks (it read a rigid-rotation share of 1e-2
-    at np 2 where the field has none)."""
-    vals = np.concatenate(uw.mpi.comm.allgather(np.asarray(var.data)), axis=0)
-    xyz = np.concatenate(uw.mpi.comm.allgather(np.asarray(var.coords)), axis=0)
-    key = np.round(xyz, 12)
-    _, first = np.unique(key, axis=0, return_index=True)
-    order = np.lexsort(key[first].T[::-1])
-    return vals[first][order], xyz[first][order]
+    """Every node once, in the DM's global numbering: each rank's owned entries of the
+    variable's global vector, gathered in rank order. Ghost copies are not in the
+    global vector, so no node is counted twice and none is matched by its position."""
+    var._sync_lvec_to_gvec()
+    owned = np.array(var._gvec.array).reshape(-1, var.num_components)
+    return np.concatenate(uw.mpi.comm.allgather(owned), axis=0)
+
+
+def _gathered_coordinates(var, tag):
+    """The coordinates of ``var``'s nodes in the same global order as :func:`_gathered`:
+    written into a vector variable of the same degree and gathered the same way."""
+    mesh = var.mesh
+    X = uw.discretisation.MeshVariable(f"X1131w{tag}", mesh, mesh.dim, degree=var.degree)
+    X.array[:, 0, :] = np.asarray(X.coords)
+    return _gathered(X)
 
 
 # Cells 0.4 and 0.3 are two different meshes on which a warm re-solve and a fresh one
@@ -78,8 +82,9 @@ def test_a_warm_re_solve_matches_a_fresh_solve(cell):
     assert warm._rotated_freeslip_info["converged"]
     assert fresh._rotated_freeslip_info["converged"]
 
-    (vw, _), (pw, _) = _gathered(v), _gathered(p)
-    (vF, X), (pF, _) = _gathered(vf), _gathered(pf)
+    vw, pw = _gathered(v), _gathered(p)
+    vF, pF = _gathered(vf), _gathered(pf)
+    X = _gathered_coordinates(vf, cell)
     dv = np.linalg.norm(vw - vF) / np.linalg.norm(vF)
     dp = (np.linalg.norm((pw - pw.mean()) - (pF - pF.mean()))
           / np.linalg.norm(pF - pF.mean()))
