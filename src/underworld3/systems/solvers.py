@@ -2111,7 +2111,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
 
     .. math::
 
-        \boldsymbol{\tau} = \frac{\eta}{2}\left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
+        \boldsymbol{\tau} = \eta\left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
 
     The constraint equation gives incompressible flow by default but can be set
     to any function of the unknown :math:`\mathbf{u}` and :math:`\nabla \cdot \mathbf{u}`.
@@ -5948,7 +5948,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
 
         \underbrace{\frac{\partial \mathbf{u}}{\partial t}
         + \left( \mathbf{u} \cdot \nabla \right) \mathbf{u}}_{\dot{\mathbf{u}}}
-        - \nabla \cdot \underbrace{\left[ \frac{\boldsymbol{\eta}}{2}
+        - \nabla \cdot \underbrace{\left[ \boldsymbol{\eta}
         \left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
         - p \mathbf{I} \right]}_{\mathbf{F}} = \underbrace{\mathbf{f}}_{\mathbf{h}}
 
