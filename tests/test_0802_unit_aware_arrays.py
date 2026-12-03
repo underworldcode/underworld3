@@ -50,7 +50,7 @@ def test_unit_aware_array_basic_creation():
 
     assert length.has_units == True
     assert units_match(length.units, "m")
-    assert np.array_equal(length, [1, 2, 3])
+    assert np.array_equal(np.asarray(length), [1, 2, 3])
 
     # Create array without units
     dimensionless = UnitAwareArray([1, 2, 3])
@@ -67,13 +67,13 @@ def test_unit_aware_array_arithmetic_operations():
     # Scalar multiplication preserves units
     doubled_length = length * 2
     assert units_match(doubled_length.units, "m")
-    assert np.array_equal(doubled_length, [2, 4, 6])
+    assert np.array_equal(np.asarray(doubled_length), [2, 4, 6])
 
     # Same units can be added
     more_length = UnitAwareArray([4, 5, 6], units="m")
     total_length = length + more_length
     assert units_match(total_length.units, "m")
-    assert np.array_equal(total_length, [5, 7, 9])
+    assert np.array_equal(np.asarray(total_length), [5, 7, 9])
 
     # Incompatible units raise error
     with pytest.raises(ValueError, match="Cannot add arrays with incompatible units"):
@@ -159,7 +159,7 @@ def test_unit_aware_array_convenience_functions():
     # Test create_unit_aware_array
     created_array = create_unit_aware_array([1, 2, 3], units="N")
     assert units_match(created_array.units, "N")
-    assert np.array_equal(created_array, [1, 2, 3])
+    assert np.array_equal(np.asarray(created_array), [1, 2, 3])
 
 
 def test_unit_aware_array_unit_checking_toggle():
@@ -176,7 +176,7 @@ def test_unit_aware_array_unit_checking_toggle():
 
     # Now incompatible addition works (but result units may be incorrect)
     result = length + time
-    assert np.array_equal(result, [2, 4, 6])
+    assert np.array_equal(np.asarray(result), [2, 4, 6])
 
 
 def test_unit_aware_array_edge_cases():
