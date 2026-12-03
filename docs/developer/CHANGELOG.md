@@ -6,6 +6,26 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Reference quantities need non-dimensional scaling on (December 2026)
+
+A behaviour change that removes a mode which gave wrong answers. Switching
+non-dimensional scaling off in a model with reference quantities is refused:
+`uw.use_nondimensional_scaling(False)`, `nondimensional_scaling_context(False)`
+and `set_reference_quantities(..., nondimensional_scaling=False)` raise a
+`ValueError` that says why. In that mode values were read in SI in some places,
+in model units in others and in their own units in `unwrap`, so a value could
+come back scaled twice (a 300 K wall read back as 300,000 K) or off by its unit's
+factor (a viscosity in MPa s used as Pa s).
+
+Two modes remain, and they give the same answers: no reference quantities (every
+value SI, scaling off), and reference quantities with scaling on (the default
+once they are set). To switch scaling off, reset the model first
+(`uw.reset_default_model()`). Scripts that compared "dimensional" and
+"non-dimensional" solves of one model now compare an SI model with a scaled one.
+A later change is planned to make scaling off with reference quantities work in
+SI throughout.
+
+
 ### TransientDarcy's storage and Richards' capacity have units (November 2026, UNFILED 96)
 
 Specific storage and moisture capacity are per unit length (1/m). Their default

@@ -109,6 +109,7 @@ class TestEvaluateNondimensionalScaling:
         yield
 
         # Cleanup
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_pure_number_dimensionless(self):
@@ -313,6 +314,7 @@ class TestEvaluateReturnsPhysicalUnits:
 
         yield
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_result_has_physical_units_not_dimensionless(self):
