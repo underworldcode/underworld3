@@ -16,6 +16,8 @@ What is asserted:
   degree-2 field reproduces it (solver tolerance 1e-12, asserted to 1e-9), and
   the module was stored in the disk cache before its build directory went;
 * ``debug=True``, or ``UW_JIT_KEEP_BUILD=1``, keeps the directory.
+* a failed build leaves nothing either, and its error carries the compiler's
+  output; kept on request, its error names the directory.
 """
 import os
 import tempfile
@@ -114,3 +116,34 @@ def test_the_environment_keeps_the_build_directory(private_tmp, monkeypatch):
     mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
     _compile(mesh, 11)
     assert len(built) == 1 and os.path.exists(os.path.join(built[0], "cy_ext.h")), built
+
+
+BAD_FLAG = "-fthis-flag-does-not-exist-0903"
+
+
+def test_a_failed_build_leaves_nothing_and_its_error_carries_the_compilers_output(
+        private_tmp, monkeypatch):
+    """A failed build kept its directory (the sources, setup.py, the build tree),
+    one per failed compile per rank; nothing ever removed it. The error carries the
+    compiler's output, so the directory is removed too."""
+    tmp, _built = private_tmp
+    monkeypatch.setenv("UW3_JIT_CFLAGS", BAD_FLAG)
+    mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
+    with pytest.raises(RuntimeError) as err:
+        _compile(mesh, 13)
+    assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
+    assert "this-flag-does-not-exist-0903" in str(err.value), str(err.value)[-2000:]
+    assert "UW_JIT_KEEP_BUILD" in str(err.value), str(err.value)[-2000:]
+
+
+def test_a_failed_build_is_kept_when_asked_and_its_error_names_it(private_tmp, monkeypatch):
+    tmp, _built = private_tmp
+    monkeypatch.setenv("UW3_JIT_CFLAGS", BAD_FLAG)
+    monkeypatch.setenv("UW_JIT_KEEP_BUILD", "1")
+    mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
+    with pytest.raises(RuntimeError) as err:
+        _compile(mesh, 17)
+    left = [os.path.join(tmp, d) for d in os.listdir(tmp)]
+    kept = [d for d in left if os.path.exists(os.path.join(d, "cy_ext.h"))]
+    assert len(kept) == 1, left
+    assert kept[0] in str(err.value), str(err.value)[:2000]

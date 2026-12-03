@@ -1024,7 +1024,8 @@ def getext(
                         )
                     try:
                         module, tmpdir = compile_and_load(
-                            real_modname, codeguys_final, verbose=verbose
+                            real_modname, codeguys_final, verbose=verbose,
+                            keep=_keep_build(debug)
                         )
                     except Exception as error:
                         build_error = error
@@ -1065,7 +1066,8 @@ def getext(
                         # fail here alone, so its outcome is agreed too.
                         try:
                             module, _tmpdir = compile_and_load(
-                                real_modname, codeguys_final, verbose=verbose
+                                real_modname, codeguys_final, verbose=verbose,
+                                keep=_keep_build(debug)
                             )
                         except Exception as error:
                             fallback_error = error
@@ -1082,7 +1084,8 @@ def getext(
                 if module is None:
                     try:
                         module, tmpdir = compile_and_load(
-                            real_modname, codeguys_final, verbose=verbose
+                            real_modname, codeguys_final, verbose=verbose,
+                            keep=_keep_build(debug)
                         )
                         compiled = True
                     except Exception as error:
@@ -2208,7 +2211,7 @@ def _discard_build(tmpdir, keep=False):
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def compile_and_load(modname, codeguys, verbose=False):
+def compile_and_load(modname, codeguys, verbose=False, keep=False):
     """Write ``codeguys`` files to a temp directory, build with Cython, and dynamically load.
 
     Split out of the former ``_createext`` so that generation and compilation
@@ -2222,6 +2225,12 @@ def compile_and_load(modname, codeguys, verbose=False):
         Source files from :func:`generate_c_source`.
     verbose : bool, optional
         Print build diagnostics on failure.
+    keep : bool, optional
+        Keep the build directory when the build fails (``_keep_build``:
+        ``debug=True`` or ``UW_JIT_KEEP_BUILD=1``). Otherwise a failed build's
+        directory is removed: the error carries the compiler's output. A
+        successful build's directory is returned either way; the caller
+        removes it once the module is loaded and cached (``_discard_build``).
 
     Returns
     -------
@@ -2238,7 +2247,8 @@ def compile_and_load(modname, codeguys, verbose=False):
 
     # Under the temporary directory Python is pointed at (TMPDIR), unique to
     # this call. The caller removes it once the module is loaded and cached
-    # (_discard_build); a failed build keeps it, since the error names it.
+    # (_discard_build); a failed build removes it here unless ``keep``, and its
+    # error carries the compiler's output instead.
     try:
         tmpdir = tempfile.mkdtemp(prefix=f"{modname}_")
     except OSError as e:
@@ -2287,23 +2297,34 @@ def compile_and_load(modname, codeguys, verbose=False):
         return _load(spec)
 
     module = None
-    if os.path.exists(tmpdir):
-        for _file in os.listdir(tmpdir):
-            if _file.endswith(".so"):
-                module = load_dynamic(modname, os.path.join(tmpdir, _file))
-                break
-    elif verbose:
-        print(f"Warning: tmpdir {tmpdir} does not exist - build process may have failed")
+    try:
+        if os.path.exists(tmpdir):
+            for _file in os.listdir(tmpdir):
+                if _file.endswith(".so"):
+                    module = load_dynamic(modname, os.path.join(tmpdir, _file))
+                    break
+        elif verbose:
+            print(f"Warning: tmpdir {tmpdir} does not exist - build process may have failed")
+    except BaseException:
+        # a module that built but will not load: nothing returns the directory
+        _discard_build(tmpdir, keep=keep)
+        raise
 
     if module is None:
-        raise RuntimeError(
-            f"The Underworld extension module does not appear to have been built successfully. "
-            f"The generated module may be found at:\n    {str(tmpdir)}\n"
+        _discard_build(tmpdir, keep=keep)
+        where = (
+            f"The generated module is kept at:\n    {str(tmpdir)}\n"
             f"To investigate, you may attempt to build it manually by running\n"
             f"    python3 setup.py build_ext --inplace\n"
             f"from the above directory. Note that a new module will always be written by "
             f"Underworld and therefore any modifications to the above files will not persist into "
             f"your Underworld runtime.\n"
+            if keep else
+            f"Its build directory has been removed; set UW_JIT_KEEP_BUILD=1 (or pass "
+            f"debug=True) to keep the sources of a failed build.\n")
+        raise RuntimeError(
+            f"The Underworld extension module does not appear to have been built successfully. "
+            f"{where}"
             f"Please contact the developers if you are unable to resolve the issue."
             f"{build_output}"
         )
