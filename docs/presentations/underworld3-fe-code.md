@@ -419,6 +419,97 @@ from the free-surface solver.
 
 <--o-->
 
+## Faults in the mesh
+
+<img class="fig" src="figures/fault-anatomy.png" style="height: 470px" alt="Three panels, each the same triangulation. (a) A curved fault trace crosses the flat grid, and the cells near it are tinted, each with a short stroke perpendicular to the trace. (b) The grid is bent so that the trace runs along element edges, and the cells either side of it are tinted. (c) The bent grid again, with each interior vertex of the trace duplicated: a solid upper copy, v-plus, and a dashed lower copy, v-minus, meeting at a single vertex marked tip at each end.">
+
+<div class="caption" style="text-align: left">
+
+One fault, three strategies, on one mesh. (a) The non-conforming paint: the
+trace across the flat grid, and the band is whichever cells fall within $w/2$
+of it. (b) The ribbon: the mesh is bent so that the same trace runs along
+element edges, and the band is the cells either side of it, each carrying a
+director; nothing is duplicated and every field is continuous. (c) The split,
+on the bent mesh: each interior vertex of the chain is duplicated and the
+cells on the Minus side are rewired to the replica; the tips are not
+duplicated.
+
+</div>
+
+<p class="aside">UWTN: <a href="https://www.underworldcode.org/putting-a-fault-in-a-mesh/">Faults: to mesh or not to mesh?</a></p>
+
+Note:
+A fault is a discontinuity and a mesh represents continuity, so the first
+question is whether the fault has to go into the mesh at all. A painted band
+(a) costs no mesh work: the cells near the trace get a weak, anisotropic
+viscosity. The ribbon (b) bends the mesh so the band follows element edges.
+The split (c) duplicates the vertices along the trace, so the velocity can
+jump across it; the condition between each vertex and its replica is the
+fault law (no opening, free slip, or friction). The tips are not split, so
+slip goes to zero there. In the lower panel the copies are drawn apart only
+so that they can be seen: they are at the same position.
+
+<--o-->
+
+## A fault that moves: subduction in an annulus
+
+<video class="fig" data-autoplay controls loop muted playsinline poster="figures/fault-annulus-still.jpg" data-src="https://www.underworldcode.org/build/annulus-movie-4eda9b3ffa430bb8ff74324ca15bcffd.mp4" style="display: block; margin: 0.3em auto; width: 900px"></video>
+
+<div class="caption" style="text-align: left">
+
+The trench run, 3–1,103 Myr. Left: the annulus, with the initial trench at
+the top and the black arc marking rollback. Right: a view centred on the
+moving trench, with surface velocity above it. Temperature runs from blue
+(cold) to red (hot); green marks the melange layer, orange the oceanic crust
+and black the fault.
+
+</div>
+
+<p class="aside">UWTN: <a href="https://www.underworldcode.org/faults-on-an-add-on-mesh/">Faults and patch-refinement of the mesh</a></p>
+
+Note:
+A subducting plate in a mantle-depth annulus, with free-slip walls, basal
+and internal heating, and a continent behind the incoming plate. A
+frictionless fault follows the base of the melange layer at the plate
+interface, with a weak zone continuing it to the surface. The fault is cut
+into a short-lived add-on mesh: a copy of the base mesh's finest level with a
+narrow band of cells along the fault, split so the two sides can slip. The
+base mesh holds the fields, the particles and the multigrid levels; as the
+trench moves the add-on is rebuilt around the fault and the base is reused.
+The trench rolls back 2,228 km, then advances again. The model demonstrates
+the numerical method; the subduction science is still being developed.
+
+The movie streams from the technical note's site (about 13 MB), so it needs
+the network; the poster frame is part of the deck.
+
+<--o-->
+
+## A fault network
+
+<img class="fig" src="figures/fault-network-stress-slip.png" style="width: 1000px" alt="Two square panels of the same fault network, coloured by the logarithm of the second stress invariant: an S-bent main fault running from lower left to upper right, a parallel branch, a short stepover segment at each end, and three short en-echelon strands. Each trace is drawn as a tube coloured by its slip rate, dark green on the main fault. Bright stress concentrations sit at the fault tips and dark low-stress lobes flank the traces. Left: split nodes; right: a transversely isotropic band. The two look the same at this scale.">
+
+<div class="caption" style="text-align: left">
+
+The same network as a cut (left) and as a band (right), both at $w = 0.005$
+with $\eta_1/w = 0.1$. Background: log10 of the second stress invariant on one
+scale. Traces: each representation's own slip rate.
+
+</div>
+
+<p class="aside">UWTN: <a href="https://www.underworldcode.org/putting-a-fault-in-a-mesh/">Faults: to mesh or not to mesh?</a></p>
+
+Note:
+A synthetic fault network, in the style of a strike-slip plate boundary,
+that we use to test the fault implementations: several faults in one domain,
+a curved main fault, junctions, and steps and breaks along a single fault.
+There is a viscosity jump across the main fault, and the system is driven by
+shear on the boundaries. As a cut and as a band the network gives the same
+picture; the two part company at the junctions, where a cut cannot join
+another cut and a band can. The band's strength is the ratio of its
+viscosity to its width, not the viscosity alone.
+
+<--o-->
+
 ## PETSc does the heavy lifting
 
 - SymPy writes the residual and Jacobian as **C functions** at each
@@ -645,6 +736,7 @@ represents.
 ## Where to go next
 
 - Documentation and tutorials: [underworld3.readthedocs.io](https://underworld3.readthedocs.io/)
+- Methods, benchmarks and examples: the [Underworld Technical Notes](https://www.underworldcode.org/), including the fault notes [Faults: to mesh or not to mesh?](https://www.underworldcode.org/putting-a-fault-in-a-mesh/) and [Faults and patch-refinement of the mesh](https://www.underworldcode.org/faults-on-an-add-on-mesh/)
 - Install and a first model with an AI assistant: [Underworld3 quickstart, with AI](../underworld3-quickstart-ai/)
 - Run the tutorials in a browser: [Binder](https://mybinder.org/v2/gh/underworldcode/uw3-binder-launcher/development?labpath=docs%2Fbeginner%2Ftutorials%2FNotebook_Index.ipynb)
 - Source: [github.com/underworldcode/underworld3](https://github.com/underworldcode/underworld3)
