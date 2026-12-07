@@ -339,8 +339,11 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # --deselect, not --ignore: the glob names the file on the command line, and pytest
   # collects a named file even under --ignore. The node id is relative to tests/, the
   # rootdir that tests/pytest.ini sets.
-  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py
-  batch 6 tests/test_0022_rotated_adjoint.py
+  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py \
+    --deselect=test_0022_rotated_adjoint_shell.py
+  # The shell's adjoint against finite differences (about 5 min serial) runs with the
+  # annulus one on shard 6, off shard 4's slow tail.
+  batch 6 tests/test_0022_rotated_adjoint.py tests/test_0022_rotated_adjoint_shell.py
   batch 4 tests/test_0050*py
   # test_006[2-9] and test_007x matched NO batch glob and so never ran in CI:
   # the whole integration-point suite (0064-0067), swarm repopulation,
@@ -489,8 +492,13 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # the PRs that bring them.
   batch 4 tests/test_111*py
   batch 4 tests/test_112*py
-  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py
-  batch 3 tests/test_1131*py  # 3-4 min
+  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py \
+    --deselect=test_1131_rotated_shell_warm_start_matches_fresh.py \
+    --deselect=test_1131_rotated_gauge_correction_conditioning.py
+  # The shell warm-start test's cell 0.2 case (level 3, about 17 min serial) stays off
+  # this path; its cells 0.4 and 0.3 (about 2.5 min) run here.
+  batch 3 tests/test_1131*py \
+    "--deselect=test_1131_rotated_shell_warm_start_matches_fresh.py::test_a_warm_re_solve_matches_a_fresh_solve[0.2]"  # 6-7 min
   batch 4 tests/test_114*py --deselect=test_1141_rotated_traction_constrained_node.py \
     --deselect=test_1142_rotated_exact_mode_projected_pc.py
   batch 3 tests/test_1141*py
@@ -698,6 +706,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # (The variable lets Open MPI start three ranks on a two-slot host; MPICH ignores it.)
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1084_rotated_datum_collectives.py || status=1
+
+    # The shell's warm re-solve against a fresh one at two ranks, cell 0.4 only (about
+    # 35 s): a measure that gathers ranks' values is where np > 1 has gone wrong before.
+    $SUPERVISE mpirun -n 2 python -m pytest --with-mpi \
+      tests/test_1131_rotated_shell_warm_start_matches_fresh.py -k "0.4" || status=1
 
     # An internal boundary's facet on a partition seam once took a normal at
     # three ranks and more, never at two (seeds 1 to 12 measured): this file
