@@ -386,4 +386,4 @@ The following slash commands help manage test reliability:
 
 - **Pytest Markers**: https://docs.pytest.org/en/stable/how-to/mark.html
 - **Test Coverage Analysis**: `docs/reviews/2025-10/TEST-COVERAGE-ANALYSIS.md`
-- **Project Test Organization**: `CLAUDE.md` (Test Suite Organization section)
+- **Project Test Organization**: `tests/AGENTS.md`
