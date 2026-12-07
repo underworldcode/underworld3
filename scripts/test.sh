@@ -448,6 +448,10 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1183_contained_points_owned_parallel.py
   # So is the line cut on a mesh wound clockwise throughout (#874).
   batch 3 tests/parallel/test_0874_mirrored_mesh_cut_parallel.py
+  # So is a ribbon beside a wall: placed gathered, refused seam-conforming, alike on every rank.
+  batch 3 tests/parallel/test_0904_place_ribbon_beside_the_wall_parallel.py
+  # So is the outcrop sliver warning: the same angle on every rank, printed once.
+  batch 3 tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
   # So are the multigrid levels an adapt keeps, the same at any rank count (#865).
   batch 3 tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
   # So is a P3 velocity's route off native FMG, which PETSc cannot inject (#821).
@@ -722,6 +726,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # to solve for), so the solve on it with a rank without cells runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_0786_stokes_rank_without_cells_parallel.py || status=1
+
+    # At three ranks the outcrop's surgery runs on a rank that is not rank 0, so the
+    # sliver warning's reduction over the ranks is exercised; at two it is not.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_0907_outcrop_sliver_warning_parallel.py || status=1
 
     # The parallel plotting helpers: the non-plotting ranks join the plotting
     # rank's global_evaluate with no points; at three ranks two of them do.
