@@ -54,6 +54,7 @@ class TestUnitConversionCompositeExpressions:
 
     def teardown_method(self):
         """Disable scaling after each test."""
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_to_base_units_composite_expression(self):

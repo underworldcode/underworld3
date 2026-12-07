@@ -66,13 +66,19 @@ def test_view_copy_and_to_keep_the_values_of_any_dtype(dtype):
 
 
 @pytest.mark.parametrize("units, value", [("degC", 20.0), ("degF", 68.0)])
-@pytest.mark.parametrize("scaling", [True, False], ids=["scaling on", "scaling off"])
-def test_an_offset_field_reads_its_array(units, value, scaling):
+@pytest.mark.parametrize("references", [True, False],
+                         ids=["with references", "without references"])
+def test_an_offset_field_reads_its_array(units, value, references):
+    """With reference quantities (scaling on) and without them (SI; reference
+    quantities with scaling off is refused)."""
     uw.reset_default_model()
-    uw.get_default_model().set_reference_quantities(
-        length=uw.quantity(1000, "m"), time=uw.quantity(1, "day"),
-        mass=uw.quantity(1000, "kg"), temperature=uw.quantity(1000, "K"),
-        nondimensional_scaling=scaling)
+    strict = uw.is_strict_units_active()
+    if references:
+        uw.get_default_model().set_reference_quantities(
+            length=uw.quantity(1000, "m"), time=uw.quantity(1, "day"),
+            mass=uw.quantity(1000, "kg"), temperature=uw.quantity(1000, "K"))
+    else:
+        uw.use_strict_units(False)      # a field with units without references
     try:
         mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
                                             maxCoords=(1.0, 1.0))
@@ -81,6 +87,7 @@ def test_an_offset_field_reads_its_array(units, value, scaling):
         assert np.allclose(np.asarray(T.array, dtype=float).reshape(-1), value)
     finally:
         uw.reset_default_model()
+        uw.use_strict_units(strict)
 
 
 @pytest.mark.parametrize("dtype", [np.int64, np.float32])
