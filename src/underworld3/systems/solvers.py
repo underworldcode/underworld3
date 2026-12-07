@@ -972,6 +972,36 @@ def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
             f"or check the parameters' units if the flux's are not what you meant.")
 
 
+def _refuse_a_plain_body_force(value, velocity):
+    """Raise if ``value``, a body force component, is a plain nonzero constant
+    (a number, a SymPy number, or a named expression holding one without units)
+    while the model has reference quantities and ``velocity`` has units: it is
+    ambiguous (Pa/m, or model units?), as a plain nonzero boundary value is.
+    Zero, an expression of a field or coordinate, and any plain constant without
+    reference quantities (SI) are taken."""
+    field_units = getattr(velocity, "units", None)
+    if field_units is None or not uw.get_default_model().has_units():
+        return
+    val = value
+    if isinstance(val, uw.function.expressions.UWexpression):
+        if uw.get_units(val) is not None:
+            return                      # it has units: the dimension check's
+        val = sympy.sympify(uw.function.expressions.unwrap(val, keep_constants=False))
+    if isinstance(val, (bool, np.bool_)):
+        return
+    if isinstance(val, sympy.Basic):
+        if not (val.is_number and val.is_real):
+            return
+    elif not isinstance(val, (numbers.Real, np.number)):
+        return
+    if float(val) != 0.0:
+        raise ValueError(
+            f"Stokes.bodyforce: the plain number {float(val):g}, with the velocity "
+            f"'{getattr(velocity, 'name', velocity)}' in {field_units}, in a model "
+            f"with reference quantities, is ambiguous: {float(val):g} of what? Give "
+            f"it units, e.g. uw.quantity({float(val):g}, \"Pa/m\"). Zero needs none.")
+
+
 def _refuse_a_body_force_of_another_dimension(value):
     """Raise if ``value``, a body force or one of its components, has units
     whose dimension is not a force per unit volume ([pressure]/[length]). A
@@ -2999,6 +3029,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                 # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
                 item = uw.function.quantities.from_raw_pint(item)
                 _refuse_a_body_force_of_another_dimension(item)
+                _refuse_a_plain_body_force(item, self.Unknowns.u)
                 if isinstance(item, uw.function.quantities.UWQuantity):
                     nd = uw.non_dimensionalise(item)
                     sympified = nd.magnitude if hasattr(nd, "magnitude") else nd

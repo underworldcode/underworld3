@@ -5,10 +5,12 @@ the density), Pa and N were each non-dimensionalised by their own dimension and
 used, with and without reference quantities. A quantity component, or a named
 expression, or a sum of named quantities, of a dimension other than
 [pressure]/[length] is now refused. A dimensionless quantity, a plain number and
-any other expression are taken as before; with reference quantities, a plain
-constant is taken in model units (a test relies on that; it is not refused as a
-plain boundary value is).
+any other expression are taken as before. With reference quantities and a
+velocity with units, a plain nonzero constant is refused as ambiguous, as a
+plain nonzero boundary value is; zero, and any plain constant without reference
+quantities (SI), are taken.
 """
+import numpy as np
 import pytest
 import sympy
 import underworld3 as uw
@@ -71,12 +73,53 @@ def test_a_named_component_is_checked(stokes):
         stokes.bodyforce = (0, uw.expression("F_g", q(-9.8, "m/s**2"), "gravity"))
 
 
-def test_plain_numbers_and_expressions_are_taken_as_before(stokes):
-    stokes.bodyforce = (0, -1.0)
-    assert float(stokes.bodyforce.sym[1]) == -1.0
+def test_expressions_and_zeros_are_taken_as_before(stokes):
     y = stokes.mesh.X[1]
     stokes.bodyforce = sympy.Matrix([0, -y])
     assert stokes.bodyforce.sym[1] == -y
+    stokes.bodyforce = (0, 0.0)
+    stokes.bodyforce = (sympy.S.Zero, np.float64(0))
+
+
+@pytest.mark.parametrize("plain", [-1.0, -1, np.float64(-1.0), sympy.Integer(-1),
+                                   sympy.Float(-2.5)],
+                         ids=["float", "int", "numpy", "sympy-int", "sympy-float"])
+def test_a_plain_nonzero_constant(stokes, plain):
+    """With reference quantities and a velocity with units, a plain nonzero
+    constant body force is ambiguous (Pa/m, or model units?) and is refused,
+    as a plain nonzero boundary value is; without reference quantities it is
+    SI (Pa/m) and is taken."""
+    if uw.get_default_model().has_units():
+        with pytest.raises(ValueError, match=r"ambiguous.*uw\.quantity\(.*Pa/m"):
+            stokes.bodyforce = (0, plain)
+    else:
+        stokes.bodyforce = (0, plain)
+        assert float(stokes.bodyforce.sym[1]) == pytest.approx(float(plain))
+
+
+def test_a_named_plain_constant(stokes):
+    """A named expression holding a plain number is that number."""
+    F = uw.expression("F_plain", -1.0, "a plain body force")
+    if uw.get_default_model().has_units():
+        with pytest.raises(ValueError, match="ambiguous"):
+            stokes.bodyforce = (0, F)
+    else:
+        stokes.bodyforce = (0, F)
+    stokes.bodyforce = (0, uw.expression("F_zero", 0.0, "no body force"))
+
+
+def test_a_plain_constant_on_a_velocity_without_units_is_taken():
+    """The rule is for a velocity with units, as for boundary values."""
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=q(1000, "km"), viscosity=q(1e21, "Pa*s"), velocity=q(5, "cm/yr"))
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+    v = uw.discretisation.MeshVariable("v_nu", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("p_nu", mesh, 1, degree=1)
+    s = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    s.bodyforce = (0, -1.0)
+    assert float(s.bodyforce.sym[1]) == -1.0
+    uw.reset_default_model()
 
 
 def test_a_buoyancy_holding_a_field_is_taken(stokes):
