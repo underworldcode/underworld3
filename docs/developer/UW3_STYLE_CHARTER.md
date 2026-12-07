@@ -166,7 +166,7 @@ module and the tier on each test.
 Fix what you were asked to fix. No drive-by refactors, renames, or "while I was here"
 cleanups — they turn a reviewable diff into an unreviewable one and have been the
 main vector of drift. When you find a real problem outside your task, mark the exact
-location with the project's `# TODO(BUG): description` format (see CLAUDE.md) and
+location with the project's `# TODO(BUG): description` format (see `AGENTS.md`) and
 mention it in your report; do not fix it silently.
 
 ## 10. Authority

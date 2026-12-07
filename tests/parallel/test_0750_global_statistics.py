@@ -34,11 +34,10 @@ def setup_model_with_units():
     model = uw.get_default_model()
 
     # Set reference quantities with a length dimension of 1 meter
-    # This ensures coordinates stay unscaled (0-1 stays 0-1) but have units
-    model.set_reference_quantities(
-        domain_depth=uw.quantity(1, "m"),
-        nondimensional_scaling=False,  # Keep dimensional for easier testing
-    )
+    # This ensures coordinates stay unscaled (0-1 stays 0-1) but have units.
+    # Scaling stays on: reference quantities with scaling off is refused, and
+    # with a 1 m length scale the scaled numbers are the metres themselves.
+    model.set_reference_quantities(domain_depth=uw.quantity(1, "m"))
 
     yield model
 

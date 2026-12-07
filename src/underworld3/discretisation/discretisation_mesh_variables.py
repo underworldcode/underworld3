@@ -241,6 +241,64 @@ def _declared_layout(mesh, num_components, vtype):
 
 
 
+def _mark_a_view_write(array, change_context):
+    """A write through a view of the stored numbers (UNFILED 148): mark the
+    variable, rank-local and with no collective. The next canonical point,
+    ``mesh.update_lvec()`` on all ranks, agrees the marks and synchronises
+    each marked variable once, as a direct ``T.array[sel] = x`` does."""
+    var = array.owner
+    if var is not None and change_context.get("data_has_changed", True):
+        var._view_writes_pending = True
+
+
+def _a_stored_view(var, reshaped, units):
+    """A ``_StoredView`` of ``var``'s stored numbers whose writes mark ``var``
+    (a view built from the canonical array's buffer carries none of its
+    callbacks, so a write into it never reached the other ranks' ghosts)."""
+    from ..utilities.unit_aware_array import _StoredView
+    return _StoredView(reshaped, units=units, owner=var, callback=_mark_a_view_write)
+
+
+def _storage_owner(array):
+    """The object that owns an array's memory, by numpy's ``.base`` chain."""
+    while isinstance(array, numpy.ndarray) and array.base is not None:
+        array = array.base
+    return array
+
+
+def _read_only_slice(part, whole=None):
+    """A slice of a variable's ``.array``.
+
+    With units and references the slice is a converted copy, not a view of
+    the stored numbers, so ``v = T.array[:2]; v[...] = q`` changed the copy and
+    the write was lost: it is read-only with a hint to write through the
+    variable (UNFILED 106). A fancy-index slice (a list, an index array, a
+    mask) of an array shown as stored (a ``_StoredView``) is numpy's copy, so
+    it is read-only too, with its own hint (UNFILED 149): it is told from a
+    view by whether it shares ``whole``'s storage owner (identity, so a
+    zero-size view is still a view). The in-place operators of either return
+    a new array, so ``T.array[k] *= 2`` (which Python stores back through the
+    variable) works. Anything else is returned as it is: a basic slice of a
+    ``_StoredView`` is a view of the data, and every slice of a plain array
+    (no units) keeps numpy's semantics, a fancy one a writable copy."""
+    from ..utilities.unit_aware_array import (
+        UnitAwareArray, _ConvertedSlice, _StoredView, _IndexedCopy)
+    if numpy.ndim(part) == 0:
+        return part
+    if isinstance(part, UnitAwareArray) and not isinstance(part, _StoredView):
+        ro = numpy.ndarray.view(part, _ConvertedSlice)
+        ro._callbacks = []
+        ro.flags.writeable = False
+        return ro
+    if (isinstance(part, _StoredView) and whole is not None
+            and _storage_owner(part) is not _storage_owner(whole)):
+        ro = numpy.ndarray.view(part, _IndexedCopy)
+        ro._callbacks = []
+        ro.flags.writeable = False
+        return ro
+    return part
+
+
 def _point_map_verdict(saved_order, source_file):
     """``"match"`` when a variable file's saved point order is the order of the
     topology file a mesh's SF maps from, ``"mismatch"`` when it is not,
@@ -283,15 +341,21 @@ def _point_map_verdict(saved_order, source_file):
     return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
 
 
-def _si_array_in(values, var_units):
+def _si_array_in(values, var_units, var=None):
     """``values``, SI numbers of a variable declared in ``var_units``, as a
     UnitAwareArray in those units (a variable with units works in SI without
-    reference quantities; UNFILED 104)."""
+    reference quantities; UNFILED 104). Shown as stored, it is a view whose
+    writes mark ``var`` for synchronisation (UNFILED 148)."""
     from ..scaling import units as ureg
-    from ..utilities.unit_aware_array import UnitAwareArray
+    from ..utilities.unit_aware_array import UnitAwareArray, _StoredView
     if isinstance(var_units, str):
         var_units = ureg(var_units).units
     si = (1 * var_units).to_base_units().units
+    if si == var_units:
+        # Shown as stored: the stored numbers themselves, a writable view.
+        if var is not None:
+            return _a_stored_view(var, values, var_units)
+        return _StoredView(values, units=var_units)
     return UnitAwareArray(values, units=si).to(var_units)
 
 
@@ -2915,6 +2979,11 @@ class _BaseMeshVariable(Stateful, uw_object):
           a plain number written to it is in the declared unit, what you see
           is what you write (3 written to a km variable is stored as 3000 m)
 
+        A fancy or boolean index (``T.array[[0, 2]]``, ``T.array[mask]``)
+        returns a copy, as in NumPy, so a write into a held one does not reach
+        the variable: write through the variable (``T.array[[0, 2]] = x``).
+        With units such a copy is read-only and says so.
+
         Returns
         -------
         NDArray
@@ -2976,7 +3045,7 @@ class _BaseMeshVariable(Stateful, uw_object):
     def _create_simple_array_view(self):
         """Array view for scalars/vectors using simple reshape operations"""
         import numpy as np
-        from underworld3.utilities.unit_aware_array import UnitAwareArray
+        from underworld3.utilities.unit_aware_array import UnitAwareArray, _StoredView
 
         class SimpleMeshArrayView:
             def __init__(self, parent_var):
@@ -3017,19 +3086,20 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return UnitAwareArray(reshaped, units=var_units)
+                        return _a_stored_view(self.parent, reshaped, var_units)
                 elif has_units:
                     # Without reference quantities a variable with units works in
                     # SI: its numbers are SI values. Shown in its declared units,
                     # as with references, so .units and .to() agree with them
                     # (UNFILED 104: .to() said it had no units).
-                    return _si_array_in(reshaped, self.parent.units)
+                    return _si_array_in(reshaped, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
                     return reshaped
 
             def __getitem__(self, key):
-                return self._get_array_data()[key]
+                whole = self._get_array_data()
+                return _read_only_slice(whole[key], whole)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3326,7 +3396,7 @@ class _BaseMeshVariable(Stateful, uw_object):
     def _create_tensor_array_view(self):
         """Array view for complex tensors using pack/unpack operations"""
         import numpy as np
-        from underworld3.utilities.unit_aware_array import UnitAwareArray
+        from underworld3.utilities.unit_aware_array import UnitAwareArray, _StoredView
 
         class TensorMeshArrayView:
             def __init__(self, parent_var):
@@ -3370,17 +3440,18 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return UnitAwareArray(unpacked, units=var_units)
+                        return _a_stored_view(self.parent, unpacked, var_units)
                 elif has_units:
                     # Without reference quantities the variable works in SI (see
                     # SimpleMeshArrayView; UNFILED 104)
-                    return _si_array_in(unpacked, self.parent.units)
+                    return _si_array_in(unpacked, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
                     return unpacked
 
             def __getitem__(self, key):
-                return self._get_array_data()[key]
+                whole = self._get_array_data()
+                return _read_only_slice(whole[key], whole)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3817,6 +3888,11 @@ class _BaseMeshVariable(Stateful, uw_object):
         round trip, which is collective: every rank must call this for the
         same variable.
         """
+        # This pack covers the whole variable on every rank, the values written
+        # through views with it: a mark left by a view write (UNFILED 148) is
+        # settled, so the next canonical point does not pack it again.
+        self._view_writes_pending = False
+
         canonical_array = numpy.atleast_2d(array)
         if canonical_array.shape != (canonical_array.shape[0], self.num_components):
             canonical_array = canonical_array.reshape(-1, self.num_components)

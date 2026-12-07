@@ -6,6 +6,26 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Reference quantities need non-dimensional scaling on (December 2026)
+
+A behaviour change that removes a mode which gave wrong answers. Switching
+non-dimensional scaling off in a model with reference quantities is refused:
+`uw.use_nondimensional_scaling(False)`, `nondimensional_scaling_context(False)`
+and `set_reference_quantities(..., nondimensional_scaling=False)` raise a
+`ValueError` that says why. In that mode values were read in SI in some places,
+in model units in others and in their own units in `unwrap`, so a value could
+come back scaled twice (a 300 K wall read back as 300,000 K) or off by its unit's
+factor (a viscosity in MPa s used as Pa s).
+
+Two modes remain, and they give the same answers: no reference quantities (every
+value SI, scaling off), and reference quantities with scaling on (the default
+once they are set). To switch scaling off, reset the model first
+(`uw.reset_default_model()`). Scripts that compared "dimensional" and
+"non-dimensional" solves of one model now compare an SI model with a scaled one.
+A later change is planned to make scaling off with reference quantities work in
+SI throughout.
+
+
 ### TransientDarcy's storage and Richards' capacity have units (November 2026, UNFILED 96)
 
 Specific storage and moisture capacity are per unit length (1/m). Their default
@@ -75,6 +95,27 @@ stress in time a second time and diverged at BDF order 2. The history is built a
 model's order. Results change at every order, and a viscoelastic `NavierStokesSLCN`
 checkpoint written before this change does not restart identically after it: restart
 such a run on the version that wrote it. Viscous-only runs are unchanged. (#1300)
+
+### A sum of named quantities follows a later reassignment (November 2026, UNFILED 127)
+
+A behaviour change that fixes a stale value. `W = L1 + L2`, with both named
+expressions holding quantities, was folded into a new quantity when it was built,
+so reassigning `L1.sym` afterwards changed nothing: `W` kept the old value in
+`unwrap` and in every later solve. A sum of named quantities of one dimension now
+stays the sum of the two named expressions, as a difference `L1 - L2` already did,
+so a reassignment reaches it. Each term counts at its own units (its SI value
+without reference quantities), so `1 km + 500 m` is 1500 m.
+
+The sum is now a SymPy expression, not a named expression: `(L1 + L2).value`,
+`.units` and `.to(...)` are no longer there, as they were not for `L1 - L2`. Use
+`uw.get_units(L1 + L2)` for its units and `uw.unwrap(L1 + L2)` for its value. To
+keep a handle on it, name it: `uw.expression("W", L1 + L2)` is reassigned as one
+and read by `uw.get_units` and `uw.unwrap` (its `.units` is not set and `.to` is
+refused, as for any named expression holding an expression).
+
+A sum of temperatures is still folded, so the offset-temperature rules apply, and
+quantities of different dimensions are still refused.
+
 
 ### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
 

@@ -51,6 +51,7 @@ Set up a Stokes solver:
 >>> stokes.solve()
 """
 
+import numbers
 import sympy
 from sympy import sympify
 import numpy as np
@@ -969,6 +970,42 @@ def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
             f"{expected} (the flux reads {flux_units}, from the constitutive "
             f"model's parameters). Give the source in units of that dimension, "
             f"or check the parameters' units if the flux's are not what you meant.")
+
+
+def _refuse_a_body_force_of_another_dimension(value):
+    """Raise if ``value``, a body force or one of its components, has units
+    whose dimension is not a force per unit volume ([pressure]/[length]). A
+    quantity of a number, a named constant and a sum of named quantities are
+    compared. A quantity times a field reads without the field's units
+    (rho*alpha*g*T reads per kelvin), so one that holds a field or coordinate
+    is not; nor is a dimensionless one, a plain number or any other expression.
+    With reference quantities a plain constant is taken in model units, unlike
+    a plain boundary value: a test relies on it."""
+    if isinstance(value, uw.function.expressions.UWexpression):
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        if units is None:
+            return
+        dimensionality = uw.units(str(units)).dimensionality
+    elif (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None
+            and isinstance(value.value, numbers.Number)):
+        dimensionality = value._pint_qty.dimensionality
+    elif isinstance(value, uw.function.expressions._LazySum):
+        # a sum of named quantities of one dimension, kept symbolic: compared
+        # by its terms' units, as the folded sum was by its own
+        units = value._sum_units()
+        if units is None:
+            return
+        dimensionality = (1 * units).dimensionality
+    else:
+        return
+    expected = uw.units("Pa/m").dimensionality
+    if dimensionality == uw.units("").dimensionality or dimensionality == expected:
+        return
+    raise ValueError(
+        f"The body force {value} has the dimension {dimensionality}; a body "
+        f"force is a force per unit volume, {expected} (Pa/m or N/m**3). A "
+        f"density times gravity is one: rho * g in kg/m**3 * m/s**2.")
 
 
 def _source_term_in_model_units(value, solver=None):
@@ -2074,7 +2111,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
 
     .. math::
 
-        \boldsymbol{\tau} = \frac{\eta}{2}\left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
+        \boldsymbol{\tau} = \eta\left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
 
     The constraint equation gives incompressible flow by default but can be set
     to any function of the unknown :math:`\mathbf{u}` and :math:`\nabla \cdot \mathbf{u}`.
@@ -2947,6 +2984,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """Set the body force vector (e.g., gravity, buoyancy)."""
         self._needs_function_rewire = True
         if isinstance(value, uw.function.expressions.UWexpression):
+            _refuse_a_body_force_of_another_dimension(value)
             self._bodyforce.sym = value.sym
         else:
             # Convert UWQuantity components to their NON-DIMENSIONAL value before
@@ -2960,6 +2998,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             for item in value:
                 # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
                 item = uw.function.quantities.from_raw_pint(item)
+                _refuse_a_body_force_of_another_dimension(item)
                 if isinstance(item, uw.function.quantities.UWQuantity):
                     nd = uw.non_dimensionalise(item)
                     sympified = nd.magnitude if hasattr(nd, "magnitude") else nd
@@ -5967,7 +6006,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
 
         \underbrace{\frac{\partial \mathbf{u}}{\partial t}
         + \left( \mathbf{u} \cdot \nabla \right) \mathbf{u}}_{\dot{\mathbf{u}}}
-        - \nabla \cdot \underbrace{\left[ \frac{\boldsymbol{\eta}}{2}
+        - \nabla \cdot \underbrace{\left[ \boldsymbol{\eta}
         \left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
         - p \mathbf{I} \right]}_{\mathbf{F}} = \underbrace{\mathbf{f}}_{\mathbf{h}}
 
