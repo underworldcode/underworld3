@@ -491,7 +491,21 @@ def read_snapshot(model, path: str) -> None:
     """
     import h5py
 
-    md = read_snapshot_metadata(path)
+    # Every rank opens the wrapper; on a file system that is not shared it can
+    # be missing or unreadable on some ranks only, and the restore below is
+    # collective, so the outcome is agreed. A built-in error class is kept
+    # (a missing file stays FileNotFoundError, a foreign file ValueError).
+    md, problem, error = None, None, RuntimeError
+    try:
+        md = read_snapshot_metadata(path)
+    except Exception as err:
+        problem = f"{type(err).__name__}: {err}" if not str(err) else str(err)
+        error = type(err) if type(err).__module__ == "builtins" else RuntimeError
+        try:
+            error(problem)
+        except Exception:
+            error = RuntimeError
+    uw.mpi.collective_raise(problem, error=error)
     write_size = int(md.get("mpi_ranks_at_write", 1))
     if write_size != int(uw.mpi.size):
         raise ValueError(

@@ -7010,12 +7010,15 @@ class Mesh(Stateful, uw_object):
 
         coords = numpy.asarray(payload["coords"])
         expected_shape = numpy.asarray(self._coords).shape
+        # the shapes are per rank and the move below is collective: agreed
+        problem = None
         if coords.shape != expected_shape:
-            raise SnapshotInvalidatedError(
+            problem = (
                 f"mesh {self.name!r}: coordinate shape changed "
                 f"({coords.shape} vs current {expected_shape}); programming "
                 f"error since _mesh_version matched"
             )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
         # Snapshot restore: variables are reloaded just below, so this is a
         # sanctioned internal coordinate move (no live-state transfer needed).
         # Only when the geometry actually moved: a move bumps the mesh version
@@ -7028,22 +7031,32 @@ class Mesh(Stateful, uw_object):
             with self._coord_mutation():
                 self._deform_mesh(coords)
 
+        # Every variable is synced and checked before any is written, and the
+        # first problem agreed over the ranks: the shapes are per rank, and
+        # the sync and the scatter below are collective, so no rank may leave
+        # the loop early.
         current_vars = {var.clean_name: var for var in self.vars.values()}
+        problem = None
         for var_clean_name, saved_array in payload["vars"].items():
             var = current_vars.get(var_clean_name)
             if var is None:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} "
                     f"from snapshot is no longer present"
                 )
+                continue
             var._sync_lvec_to_gvec()
             current_shape = numpy.asarray(var._gvec.array).shape
             if saved_array.shape != current_shape:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} gvec "
                     f"shape changed ({saved_array.shape} vs current "
                     f"{current_shape})"
                 )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
+
+        for var_clean_name, saved_array in payload["vars"].items():
+            var = current_vars[var_clean_name]
             var._gvec.array[...] = saved_array
             iset, subdm = self.dm.createSubDM(var.field_id)
             subdm.globalToLocal(var._gvec, var._lvec, addv=False)

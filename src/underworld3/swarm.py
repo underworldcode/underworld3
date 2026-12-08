@@ -257,6 +257,38 @@ def _validate_index_proxy_sampling(proxy_location, proxy_sampling):
     return proxy_sampling
 
 
+def _read_failure(err, *paths):
+    """The message and class for a saved file that could not be read, to agree
+    over the ranks. A built-in class is kept (it takes the message alone); any
+    other becomes a RuntimeError naming it."""
+    names = ", ".join(os.path.abspath(p) for p in paths)
+    message = f"cannot read {names}: {type(err).__name__}: {err}"
+    error = type(err) if type(err).__module__ == "builtins" else RuntimeError
+    try:
+        error(message)
+    except Exception:
+        error = RuntimeError
+    return message, error
+
+
+def _coordinates_problem(points, cdim):
+    """(message, class) when ``points`` is not an ``(n, cdim)`` numpy array,
+    else ``(None, None)``: the add methods' input check, as a verdict that
+    can be agreed over the ranks."""
+    if not isinstance(points, np.ndarray):
+        return "'coordinateArray' must be provided as a numpy array", TypeError
+    if not len(points.shape) == 2:
+        return "The 'coordinateArray' is expected to be two dimensional.", ValueError
+    if not points.shape[1] == cdim:
+        return (
+            "The 'coordinateArray' must have shape (n, cdim), where 'n' is the "
+            "number of particles to add, and 'cdim' is the embedding (coordinate) "
+            f"dimensionality of the supporting mesh ({cdim}); got shape {points.shape}. "
+            "A rank adding no particle passes np.zeros((0, cdim))."
+        ), ValueError
+    return None, None
+
+
 class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object):
     r"""
     Variable supported by a particle swarm (point cloud).
@@ -264,6 +296,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
     A SwarmVariable stores values at discrete particle locations and provides
     a mesh-based proxy representation for use in symbolic expressions. This
     enables Lagrangian tracking of material properties through deformation.
+
+    Collective: every rank creates the variable, together, before the swarm
+    holds particles, because the swarm's fields must match on every rank and
+    the "already populated" refusal is agreed over the ranks.
 
     Parameters
     ----------
@@ -550,7 +586,14 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                     f"  variable = swarm.add_variable('{name}', {size})  # Create variables first\n"
                     f"  swarm.populate(fill_param=3)  # Then populate with particles"
                 )
-            uw.mpi.collective_raise(problem)
+            if getattr(self.swarm, "_building", False):
+                # the swarm's own variables, made in Swarm.__init__ before any
+                # rank can hold a particle: no agreement, so that building a
+                # swarm stays free of communication
+                if problem is not None:
+                    raise RuntimeError(problem)
+            else:
+                uw.mpi.collective_raise(problem)
 
             self.swarm.dm.registerField(self.clean_name, self.num_components, dtype=petsc_type)
 
@@ -2603,14 +2646,6 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         swarmFilename = output_base_name + f".{swarmID}.{index:05}.h5"
         filename = output_base_name + f".{swarmID}.{data_name}.{index:05}.h5"
 
-        # both files must exist; agreed over the ranks, since a file system
-        # that is not shared can differ from rank to rank
-        problem = None
-        for path in (swarmFilename, filename):
-            if not os.path.isfile(os.path.abspath(path)):  # easier to debug abs path
-                problem = f"{os.path.abspath(path)} does not exist"
-                break
-        uw.mpi.collective_raise(problem)
         print(f"Reading swarm information from {swarmFilename}", flush=True)
         print(f"Reading variable information from {filename}", flush=True)
 
@@ -2628,24 +2663,36 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         n_components = self.num_components
         dim = self.swarm.mesh.dim
 
+        # Only rank 0 reads, so only rank 0 checks the files; its verdict
+        # (a file missing or unreadable) is agreed before the collective
+        # routing below.
+        X_chunk = np.empty((0, dim), dtype=np.float64)
+        D_chunk = np.empty((0, n_components), dtype=np.float64)
+        problem, error = None, RuntimeError
         if uw.mpi.rank == 0:
-            with (
-                h5py.File(f"{filename}", "r") as h5f_data,
-                h5py.File(f"{swarmFilename}", "r") as h5f_swarm,
-            ):
-                file_dtype = h5f_data["data"].dtype
-                if self.dtype != file_dtype:
-                    warnings.warn(
-                        f"{os.path.basename(filename)} dtype ({file_dtype}) "
-                        f"does not match {self.name} swarm variable dtype "
-                        f"({self.dtype}) which may result in a loss of data.",
-                        stacklevel=2,
-                    )
-                X_chunk = h5f_swarm["coordinates"][()].reshape(-1, dim)
-                D_chunk = h5f_data["data"][()].reshape(-1, n_components)
-        else:
-            X_chunk = np.empty((0, dim), dtype=np.float64)
-            D_chunk = np.empty((0, n_components), dtype=np.float64)
+            missing = [path for path in (swarmFilename, filename)
+                       if not os.path.isfile(os.path.abspath(path))]  # easier to debug abs path
+            if missing:
+                problem = f"{os.path.abspath(missing[0])} does not exist"
+            else:
+                try:
+                    with (
+                        h5py.File(f"{filename}", "r") as h5f_data,
+                        h5py.File(f"{swarmFilename}", "r") as h5f_swarm,
+                    ):
+                        file_dtype = h5f_data["data"].dtype
+                        if self.dtype != file_dtype:
+                            warnings.warn(
+                                f"{os.path.basename(filename)} dtype ({file_dtype}) "
+                                f"does not match {self.name} swarm variable dtype "
+                                f"({self.dtype}) which may result in a loss of data.",
+                                stacklevel=2,
+                            )
+                        X_chunk = h5f_swarm["coordinates"][()].reshape(-1, dim)
+                        D_chunk = h5f_data["data"][()].reshape(-1, n_components)
+                except Exception as err:
+                    problem, error = _read_failure(err, swarmFilename, filename)
+        uw.mpi.collective_raise(problem, error=error)
 
         tmp_swarm = uw.swarm.Swarm(self.swarm.mesh)
         saved = SwarmVariable(
@@ -3491,6 +3538,7 @@ class Swarm(Stateful, uw_object):
         self._vars = weakref.WeakValueDictionary()
 
         # add variable to handle particle coords - match name from PIC_Swarm for consistency
+        self._building = True
         self._coord_var = SwarmVariable(
             "DMSwarmPIC_coor",
             self,
@@ -3522,6 +3570,7 @@ class Swarm(Stateful, uw_object):
             _proxy=False,
             rebuild_on_cycle=False,
         )
+        self._building = False
 
         self._X0_uninitialised = True
         # Callables run at the top of advection(), before any particle moves:
@@ -4734,18 +4783,10 @@ class Swarm(Stateful, uw_object):
             Number of points actually added on this rank.
         """
 
-        if not isinstance(coordinatesArray, np.ndarray):
-            raise TypeError("'coordinateArray' must be provided as a numpy array")
-        if not len(coordinatesArray.shape) == 2:
-            raise ValueError("The 'coordinateArray' is expected to be two dimensional.")
-        if not coordinatesArray.shape[1] == self.mesh.cdim:
-            raise ValueError(
-                """The 'coordinateArray' must have shape (n, cdim), where 'n' is the
-                              number of particles to add, and 'cdim' is the embedding
-                              (coordinate) dimensionality of the supporting mesh ({}).""".format(
-                    self.mesh.cdim
-                )
-            )
+        # agreed over the ranks: each rank passes its own array, and the add
+        # ends in a collective migration
+        problem, error = _coordinates_problem(coordinatesArray, self.mesh.cdim)
+        uw.mpi.collective_raise(problem, error=error or ValueError)
 
         # A point on a partition seam is claimed by every rank on the seam; it
         # goes to the lowest of them, so it is added once.
@@ -4836,18 +4877,13 @@ class Swarm(Stateful, uw_object):
             Number of points added on this rank before migration.
         """
 
-        if not isinstance(globalCoordinatesArray, np.ndarray):
-            raise TypeError("'coordinateArray' must be provided as a numpy array")
-        if not len(globalCoordinatesArray.shape) == 2:
-            raise ValueError("The 'coordinateArray' is expected to be two dimensional.")
-        if not globalCoordinatesArray.shape[1] == self.mesh.cdim:
-            raise ValueError(
-                """The 'coordinateArray' must have shape (n, cdim), where 'n' is the
-                                number of particles to add, and 'cdim' is the embedding
-                                (coordinate) dimensionality of the supporting mesh ({}).""".format(
-                    self.mesh.cdim
-                )
-            )
+        # agreed over the ranks when the add migrates (collective); with
+        # migrate=False each rank inserts on its own and refuses on its own
+        problem, error = _coordinates_problem(globalCoordinatesArray, self.mesh.cdim)
+        if migrate:
+            uw.mpi.collective_raise(problem, error=error or ValueError)
+        elif problem is not None:
+            raise error(problem)
 
         npoints = len(globalCoordinatesArray)
         swarm_size = self.dm.getLocalSize()
@@ -5116,8 +5152,15 @@ class Swarm(Stateful, uw_object):
             # Reading everywhere and inserting via the *global* method with
             # migration restores one copy of the swarm per rank — migration
             # is a scatter with no deduplication (issue #324).
-            with h5py.File(f"{swarm_file}", "r") as h5f:
-                coordinates = h5f["coordinates"][:]
+            # every rank reads; a file missing or unreadable on some ranks
+            # (a file system that is not shared) is agreed before the add
+            coordinates, problem, error = None, None, RuntimeError
+            try:
+                with h5py.File(f"{swarm_file}", "r") as h5f:
+                    coordinates = h5f["coordinates"][:]
+            except Exception as err:
+                problem, error = _read_failure(err, swarm_file)
+            uw.mpi.collective_raise(problem, error=error)
 
             self.add_particles_with_coordinates(coordinates)
         else:
