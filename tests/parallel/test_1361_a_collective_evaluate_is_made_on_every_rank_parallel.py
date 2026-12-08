@@ -8,7 +8,7 @@ made it only on the ranks that had points:
   owned_reactions.size:``. A rank owning no node on the wall skipped it and
   waited in the next broadcast while the others waited in the evaluate:
   confirmed at np 2 and 3 on development, a 6 x 1 box, the Left wall.
-- ``AdvDiffusion._advective_rate`` (``estimate_dt(basis="accuracy")``) under
+- ``AdvDiffusion._advective_rate`` (``estimate_dt()``, the "accuracy" basis) under
   ``if n:``, with the Clement gradient, which builds a scratch DM and is
   collective too. A rank holding no cells skipped both.
 
@@ -68,13 +68,17 @@ def test_the_traction_integral_of_a_mesh_variable_with_a_rank_off_the_wall():
     assert len(set(uw.mpi.comm.allgather(from_variable))) == 1
 
 
-def test_the_advective_rate_on_a_mesh_with_an_empty_rank():
-    from empty_rank_fixtures import cells_per_rank, right_triangle_of_cells
+def test_the_accuracy_time_step_on_a_mesh_with_an_empty_rank():
+    from empty_rank_fixtures import (cells_along_a_side_leaving_one_rank_empty,
+                                     cells_per_rank, right_triangle_of_cells)
 
     if uw.mpi.size < 3:
-        pytest.skip("at np 2 the fixture's cells are redistributed onto both ranks")
-    mesh = uw.discretisation.Mesh(right_triangle_of_cells(4, uw.mpi.size - 1), degree=1,
-                                  qdegree=3)
+        pytest.skip("at np 2 the fixture's cells are redistributed onto both ranks "
+                    "(run at np 3 in scripts/test.sh)")
+    size = uw.mpi.size
+    mesh = uw.discretisation.Mesh(
+        right_triangle_of_cells(cells_along_a_side_leaving_one_rank_empty(size), size - 1),
+        degree=1, qdegree=3)
     assert 0 in cells_per_rank(mesh)
     u = uw.discretisation.MeshVariable("U1361", mesh, 1, degree=1)
     V = uw.discretisation.MeshVariable("W1361", mesh, 2, degree=1)
@@ -83,5 +87,6 @@ def test_the_advective_rate_on_a_mesh_with_an_empty_rank():
     ad = uw.systems.AdvDiffusion(mesh, u_Field=u, V_fn=V.sym)
     ad.constitutive_model = uw.constitutive_models.DiffusionModel
     ad.constitutive_model.Parameters.diffusivity = 1.0
-    rate = ad._advective_rate()
-    assert rate == pytest.approx(2.0, rel=1e-6)
+    # before any solve the "accuracy" basis takes the advective rate
+    # max|V . grad u| = 2 and the field range 1: dt = 0.02 * 1 / 2
+    assert float(ad.estimate_dt()) == pytest.approx(0.01, rel=1e-6)
