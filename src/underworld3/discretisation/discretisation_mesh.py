@@ -5157,9 +5157,9 @@ class Mesh(Stateful, uw_object):
         # Swarm dependencies first (issues #215 Bug 3 / #289): run any
         # deferred particle migration and refresh stale swarm-variable
         # proxies BEFORE the staleness check below — the refresh writes
-        # proxy MeshVariable data, which is what sets _stale_lvec. Solvers
-        # read the proxy DM directly, so the lazy `.sym` refresh alone
-        # cannot guarantee freshness at assembly. Collective; flag-guarded
+        # proxy MeshVariable data, which is what sets _stale_lvec. This is
+        # where a proxy is refreshed (`.sym` does not refresh, UNFILED 171);
+        # solvers read the proxy DM directly. Collective; flag-guarded
         # no-op when nothing changed. Ordered deterministically so all
         # ranks act on swarms in the same sequence.
         if swarm_sync and not getattr(self, "_swarm_sync_in_progress", False):
@@ -6588,6 +6588,11 @@ class Mesh(Stateful, uw_object):
         time scale or FreeSurface time metadata.
 
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (UNFILED 171; .sym does not refresh).
+        self.update_lvec()
+
         if create_xdmf:
             for var in meshVars or []:
                 if getattr(var, "is_integration_point", False):
@@ -6852,6 +6857,11 @@ class Mesh(Stateful, uw_object):
             convention ``<base>.mesh.<variable>.<index>.h5``. This mode does
             not support ``unique_id=True`` or ``separate_variable_files=False``.
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (UNFILED 171; .sym does not refresh).
+        self.update_lvec()
+
         import warnings
 
         warnings.warn(
