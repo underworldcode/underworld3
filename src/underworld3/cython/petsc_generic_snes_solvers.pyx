@@ -5892,15 +5892,11 @@ class SolverBaseClass(uw_object):
                 f"rather than a short value with components=.")
 
         # A value that is not a real number (nan, zoo, a complex constant) is
-        # refused in every model, with or without units, and a lone infinity (it
-        # frees every component, so nothing is prescribed). add_condition agrees
-        # the refusal on every rank (UNFILED 90).
+        # refused in every model, with or without units. (A lone infinity frees
+        # every component and is refused above, as an all-free condition.)
+        # add_condition agrees the refusal on every rank (UNFILED 90).
         kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
         refusal = None
-        if lone is not None and lone in (float("inf"), -float("inf")):
-            refusal = (f"{kind_nr} condition on '{label}': the value {lone} frees every "
-                       f"component, so nothing is prescribed. Give a value, or None for "
-                       f"each free component of a tuple.")
         for index, val in enumerate(list(conds)):
             if refusal is not None:
                 break

@@ -136,8 +136,9 @@ def test_a_constant_not_known_to_be_real_is_refused_with_evalf_named():
 @pytest.mark.parametrize("value", [float("inf"), np.float32("inf"), -np.float64("inf")],
                          ids=["float", "float32", "minus-float64"])
 def test_a_lone_infinity_is_refused(value):
-    """It freed every component, and the solve failed with an IndexError."""
+    """It freed every component, and the solve failed with an IndexError. It is
+    refused as an all-free condition (#1309)."""
     uw.reset_default_model()
     _mesh, poisson = _poisson()
-    with pytest.raises(ValueError, match="frees every component"):
+    with pytest.raises(ValueError, match="constrains nothing"):
         poisson.add_dirichlet_bc(value, "Left")
