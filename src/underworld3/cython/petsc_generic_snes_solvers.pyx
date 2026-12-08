@@ -1689,9 +1689,10 @@ class SolverBaseClass(uw_object):
         # time with err62 "Could not locate matching functional for injection"
         # on the common curved-shell cases (issue #276) as well as some flat
         # high-degree ones. The Stokes velocity sub-block (prefix
-        # "fieldsplit_velocity_") is the validated, robust native-FMG path and is
-        # unaffected. So a single-field solver never routes to NATIVE FMG. Two
-        # routes instead (#478):
+        # "fieldsplit_velocity_") is the validated, robust native-FMG path for a
+        # P2 velocity; a velocity of degree 3 or more cannot take it either, and
+        # is gated below (#821). So a single-field solver never routes to NATIVE
+        # FMG. Two routes instead (#478):
         #  * explicit `preconditioner="fmg"` is honoured via custom-P transfers
         #    over the mesh's own dm_hierarchy (no DMCreateInjection anywhere, so
         #    the err62 failure mode cannot arise). The options DB deliberately
@@ -1728,6 +1729,33 @@ class SolverBaseClass(uw_object):
                     reason="declined",
                     detail="single-field native FMG is fragile (#276); "
                            "auto never routes there")
+            want_fmg = False
+
+        # PETSc cannot inject a Lagrange space of degree 3 or more between the
+        # levels of a refined DMPlex: DMCreateInjection fails with error 62 ("Could
+        # not locate matching functional for injection") on simplices and quads,
+        # whatever the node placement, so a P3 velocity on the native route failed
+        # at its first solve (#821). The custom-P transfers need no injection and
+        # converge on the same hierarchy, so a P3+ velocity takes them, as an
+        # explicit single-field "fmg" does: GAMG stays the base configuration, the
+        # custom-P PCMG is installed at the first solve, and a failed transfer
+        # build degrades to GAMG, recorded. This is not a new default for any
+        # discretisation that worked: the native route raised for these.
+        velocity_degree = getattr(getattr(self, "u", None), "degree", 0) or 0
+        if want_fmg and prefix == "fieldsplit_velocity_" and velocity_degree >= 3:
+            self._pc_single_field_geo_requested = True
+            # an explicit set_custom_fmg already owns the block: nothing was declined
+            if getattr(self, "_custom_mg", None) is None:
+                self._record_pc_fallback(
+                  "high_degree_velocity_gate",
+                  requested=f"native geometric FMG (preconditioner={self._preconditioner!r})",
+                  installed="custom-P geometric MG (resolved at first solve)",
+                  reason="declined",
+                  detail=f"native FMG needs DMCreateInjection, which PETSc cannot build "
+                         f"for a degree-{velocity_degree} velocity on a refined DMPlex "
+                         f"(#821); the velocity block takes custom-P transfers over the "
+                         f"mesh hierarchy instead, degrading to GAMG (recorded) if the "
+                         f"transfer build fails")
             want_fmg = False
 
         # The option VALUES live in utilities.multigrid_options, which is the
@@ -5632,6 +5660,9 @@ class SolverBaseClass(uw_object):
         _refuse_on_every_rank(error)
         bcs, bc = record
         bcs.append(bc)
+        # a condition was added: the solver rebuilds (a refused call above
+        # leaves it as it was)
+        self.is_setup = False
 
     def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
         """``add_condition`` on this rank: the list to record in, and the condition,
@@ -5642,7 +5673,7 @@ class SolverBaseClass(uw_object):
         if c_type not in ['dirichlet', 'neumann']:
             raise ValueError("'c_type' unknown. Value must be either 'dirichlet' or 'neumann'")
 
-        self.is_setup = False
+        written = conds                 # as the caller wrote it, for the messages
         import numpy as np
         import underworld3 as uw
 
@@ -5773,6 +5804,54 @@ class SolverBaseClass(uw_object):
         else:
             raise TypeError("Unsupported BC 'components' argument")
 
+        # A natural condition is a traction (a flux) on every component: it has
+        # no free component. (None, 1.0) on a natural condition solved to NaN
+        # (SNES reason -4); (0.0, 1.0) is what it means. Every free entry of a
+        # natural condition is refused, the all-free one included.
+        def _is_free(value):
+            return value is sympy.oo or value is -sympy.oo or value == sympy.oo \
+                or value == -sympy.oo
+
+        n_given = len(conds) if hasattr(conds, "__len__") else 1
+        # an example for this field's component count: 0.0, (0.0, 1.0), ...
+        example = ("0.0" if n_given == 1 else
+                   "(" + ", ".join(["0.0"] * (n_given - 1) + ["1.0"]) + ")")
+        if c_type == 'neumann' and any(_is_free(conds[i]) for i in range(n_given)):
+            raise ValueError(
+                f"the natural condition on {label!r} has a free (None) component "
+                f"({written!r}). A natural condition sets a traction (a flux) on "
+                f"every component, so none is free: give 0.0 for no traction on "
+                f"a component, e.g. {example}; or drop the condition to leave "
+                f"{label!r} traction-free.")
+
+        # An essential condition with every component free constrains nothing.
+        # It failed later, inside the discretisation set-up, with an IndexError
+        # (UNFILED 46): it is refused here, where the call is named.
+        if components.size == 0:
+            if c_type == 'neumann':
+                raise ValueError(
+                    f"the natural condition on {label!r} sets no component "
+                    f"({written!r}, components=[]). A natural condition sets every "
+                    f"component: drop components= (deprecated), e.g. {example}; or "
+                    f"drop the condition to leave {label!r} traction-free.")
+            raise ValueError(
+                f"the essential condition on {label!r} leaves every component "
+                f"free ({written!r}), so it constrains nothing. It must fix at "
+                f"least one component: give that component a value, e.g. "
+                f"(None, 0.0) to fix only the second; or drop the condition to "
+                f"leave {label!r} free.")
+
+        # A component named by components= must have a value: one whose value
+        # is None (oo) was accepted and solved to NaN (SNES reason -4).
+        named_free = [int(c) for c in components
+                      if int(c) < n_given and _is_free(conds[int(c)])]
+        if named_free:
+            raise ValueError(
+                f"the condition on {label!r} names component(s) {named_free} in "
+                f"components=, but gives them no value ({written!r}). Give each "
+                f"named component a value, or leave it out of components= (or, "
+                f"better, drop components= and write None for the free ones).")
+
         # The value holds one entry per field component, the free ones None:
         # a component named by `components` must have its entry. A shorter
         # value (the deprecated `components=` form with only the named values,
@@ -5891,6 +5970,13 @@ class SolverBaseClass(uw_object):
                 where = f" component {index}" if len(entries) > 1 else ""
                 if isinstance(val, np.ndarray) and val.ndim == 0:
                     val = val.item()        # a 0-d array is its number
+                if (isinstance(val, sympy.Basic) and not val.is_number
+                        and uw.get_units(val) is None):
+                    # a named expression holding a plain number, without units,
+                    # is that number: reduced, it meets the plain-number rule
+                    reduced = sympy.sympify(uw.unwrap(val, keep_constants=False))
+                    if reduced.is_number:
+                        val = reduced
                 if ((isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real)
                         or (isinstance(val, (float, np.floating)) and val != val)):
                     # a complex value, zoo, or nan (sympy's or a float's)
@@ -5942,6 +6028,52 @@ class SolverBaseClass(uw_object):
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
             return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
+
+    def _check_a_scalar_wall_datum(self, value, label, method):
+        """The plain-number rule, and a dimension check, for the scalar wall
+        datum of a rotated free-slip wall (u.n) or a Nitsche condition (u.d):
+        in a model with reference quantities, on a velocity with units, a
+        plain nonzero number is ambiguous and is refused (zero is taken), and a
+        value with units of another dimension than the field's is refused (a
+        length on a velocity). A value of the field's dimension, or a symbolic
+        one without units, is taken as before. Library-internal work is not
+        checked."""
+        from underworld3.function import functions_unit_system as _fus
+        if value is None or _fus._internal_resampling_depth:
+            return
+        if not uw.get_default_model().has_units():
+            return
+        field = getattr(getattr(self, "Unknowns", None), "u", None)
+        field_units = getattr(field, "units", None)
+        if field_units is None:
+            return
+        field_dim = uw.units(str(field_units)).dimensionality
+        if not bool(dict(field_dim)):
+            return
+        val = value
+        if isinstance(val, np.ndarray) and val.ndim == 0:
+            val = val.item()
+        given = uw.get_units(val)
+        if given is not None and bool(dict(uw.units(str(given)).dimensionality)):
+            if uw.units(str(given)).dimensionality != field_dim:
+                raise ValueError(
+                    f"{method} on '{label}': the value {val} is in {given}, and the "
+                    f"field '{getattr(field, 'name', field)}' is in {field_units}. "
+                    f"Give the value in the field's units.")
+            return
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            val = sympy.sympify(uw.unwrap(val, keep_constants=False))
+            if not val.is_number:
+                return                  # symbolic, without units: taken
+        plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+            isinstance(val, sympy.Basic) and val.is_number)
+        if plain and float(val) != 0.0:
+            raise ValueError(
+                f"{method} on '{label}': the plain number {float(val):g} on the "
+                f"field '{getattr(field, 'name', field)}', which is in {field_units}, "
+                f"in a model with reference quantities, is ambiguous: {float(val):g} "
+                f"of what? Give it units, e.g. uw.quantity({float(val):g}, "
+                f"\"{field_units}\"). Zero needs none.")
 
     def _value_first_bc_args(self, method, conds, boundary, alias=None,
                              alias_name="g"):
@@ -6057,12 +6189,14 @@ class SolverBaseClass(uw_object):
         ----------
         conds : array-like, float, or sympy.Matrix
             Boundary condition values representing flux (scalar problems)
-            or traction (vector problems).
+            or traction (vector problems): one value per component, every
+            component set. A natural condition has no free component: give
+            ``0.0`` for no traction on a component; ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
         components : array-like or None, optional
-            Deprecated. Use ``None`` in ``conds`` for unconstrained components.
+            Deprecated. A natural condition sets every component; leave it out.
 
         Examples
         --------
@@ -6827,6 +6961,12 @@ class SolverBaseClass(uw_object):
         cdef DM _time_dm
         if not (self._rotated_freeslip_bcs or self._fault_contact_faults):
             return False
+        # every solver's rotated path passes here (a vector projection with a
+        # law included); the check reads registrations only, the same on every
+        # rank (#940)
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults)
+        refuse_essential_conditions_on_law_faults(self)
         # Rotated strong free-slip: delegate to the rotated_bc module (per-node DOF
         # rotation + strong v_n=0 + reaction=sigma_nn). Handles the whole assemble/
         # solve/rotate-back/gauge-removal; stashes info for boundary_normal_traction.
@@ -7037,12 +7177,15 @@ class SolverBaseClass(uw_object):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
+            self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
             # Value comparison, not sympy's structural ==: Float(0.0) != Integer(0)
             # structurally, but both are zero data (the free-slip member of the
             # family). is_zero is True only when sympy can PROVE zero, so a
             # symbolic datum (field read, expression) is correctly kept.
             if sympy.sympify(conds).is_zero is not True:
                 self._rotated_freeslip_datum[boundary] = conds
+        from underworld3.utilities.rotated_bc import _refuse_a_field_normal
+        _refuse_a_field_normal(normal, boundary)
         self._rotated_freeslip_bcs.append((boundary, normal))
         self.is_setup = False
         return
@@ -8411,6 +8554,7 @@ class SNES_Vector(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         if mask is not None:
             raise NotImplementedError(
@@ -10741,6 +10885,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         self.is_setup = False
 
@@ -14071,7 +14216,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._reject_mixed_constraint_mechanisms("solve")
         # a split fault this solver neither ties nor constrains is an open
         # crack: said, not refused (#1099)
-        from underworld3.utilities.fault_contact import warn_unpaired_split_faults
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults, warn_unpaired_split_faults)
+        # a law and an essential condition on one fault: refused (#940)
+        refuse_essential_conditions_on_law_faults(self)
         warn_unpaired_split_faults(self)
 
         _check_homotopy_value(homotopy)

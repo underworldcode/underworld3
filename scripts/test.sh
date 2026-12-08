@@ -339,8 +339,11 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # --deselect, not --ignore: the glob names the file on the command line, and pytest
   # collects a named file even under --ignore. The node id is relative to tests/, the
   # rootdir that tests/pytest.ini sets.
-  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py
-  batch 6 tests/test_0022_rotated_adjoint.py
+  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py \
+    --deselect=test_0022_rotated_adjoint_shell.py
+  # The shell's adjoint against finite differences (about 5 min serial) runs with the
+  # annulus one on shard 6, off shard 4's slow tail.
+  batch 6 tests/test_0022_rotated_adjoint.py tests/test_0022_rotated_adjoint_shell.py
   batch 4 tests/test_0050*py
   # test_006[2-9] and test_007x matched NO batch glob and so never ran in CI:
   # the whole integration-point suite (0064-0067), swarm repopulation,
@@ -362,6 +365,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
 
   # Units system tests (0800-0899: unit-aware functions, arrays, and conversions)
   batch 3 tests/test_08*py
+  # the 09xx decade (#940 opened it): on shard 6, not shard 3, the longest (#1245)
+  batch 6 tests/test_09*py
 
   # 0900-0999 (the spherical generators' refinement, #949). The band had no
   # line, so a test placed in it matched no glob.
@@ -445,6 +450,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_0874_mirrored_mesh_cut_parallel.py
   # So are the multigrid levels an adapt keeps, the same at any rank count (#865).
   batch 3 tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
+  # So is a P3 velocity's route off native FMG, which PETSc cannot inject (#821).
+  batch 3 tests/parallel/test_0821_stokes_p3_velocity_fmg_parallel.py
   # So are custom_mg's builder statistics, per call, counting only nodes a rebuild can place (#885).
   batch 3 tests/parallel/test_0885_custom_mg_builder_stats_parallel.py
   # So is the monotone clamp by the containing cell, the same bound at any rank count for a point inside a cell (#682).
@@ -487,8 +494,13 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # the PRs that bring them.
   batch 4 tests/test_111*py
   batch 4 tests/test_112*py
-  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py
-  batch 3 tests/test_1131*py  # 3-4 min
+  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py \
+    --deselect=test_1131_rotated_shell_warm_start_matches_fresh.py \
+    --deselect=test_1131_rotated_gauge_correction_conditioning.py
+  # The shell warm-start test's cell 0.2 case (level 3, about 17 min serial) stays off
+  # this path; its cells 0.4 and 0.3 (about 2.5 min) run here.
+  batch 3 tests/test_1131*py \
+    "--deselect=test_1131_rotated_shell_warm_start_matches_fresh.py::test_a_warm_re_solve_matches_a_fresh_solve[0.2]"  # 6-7 min
   batch 4 tests/test_114*py --deselect=test_1141_rotated_traction_constrained_node.py \
     --deselect=test_1142_rotated_exact_mode_projected_pc.py
   batch 3 tests/test_1141*py
@@ -508,6 +520,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_127*py
   batch 4 tests/test_128*py
   batch 4 tests/test_129*py --deselect=test_1293_docs_examples_reach_their_first_solve.py
+  batch 4 tests/test_13*py
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
@@ -695,6 +708,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # (The variable lets Open MPI start three ranks on a two-slot host; MPICH ignores it.)
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1084_rotated_datum_collectives.py || status=1
+
+    # The shell's warm re-solve against a fresh one at two ranks, cell 0.4 only (about
+    # 35 s): a measure that gathers ranks' values is where np > 1 has gone wrong before.
+    $SUPERVISE mpirun -n 2 python -m pytest --with-mpi \
+      tests/test_1131_rotated_shell_warm_start_matches_fresh.py -k "0.4" || status=1
 
     # An internal boundary's facet on a partition seam once took a normal at
     # three ranks and more, never at two (seeds 1 to 12 measured): this file

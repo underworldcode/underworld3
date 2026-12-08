@@ -16,6 +16,7 @@ Key Features:
    global_norm, global_size, global_rms)
 """
 
+import builtins as _builtins
 import numpy as np
 from typing import Optional, Union, Any, Dict, List
 from .nd_array_callback import NDArray_With_Callback
@@ -28,6 +29,36 @@ from ..function.unit_conversion import (
 )
 # NOTE: get_units has been moved to units module
 from ..units import get_units
+
+
+_HANDLED_UFUNCS = frozenset({
+    "matmul",
+    "sqrt", "cbrt", "square", "reciprocal", "power",
+    "absolute", "fabs", "negative", "positive",
+    "hypot", "maximum", "minimum", "fmax", "fmin", "remainder", "fmod", "floor_divide",
+    "divmod",
+    "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
+    "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+    "sin", "cos", "tan", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
+
+# arithmetic ufuncs: np.add(a, b), np.multiply(a, b, out=a), a *= b ... give
+# what the operator gives. The operators compute on plain views, so they do
+# not come back here
+_ARITHMETIC_UFUNCS = {"add": "add", "subtract": "sub", "multiply": "mul",
+                       "divide": "truediv", "true_divide": "truediv"}
+
+
+def _units_to_the_power(units, p, _cache={}):
+    """``units ** p`` as a pint Unit, cached per (units, p): pint's arithmetic
+    dominated the cost of a ufunc on a small array. Raises as pint does for an
+    offset unit (nothing is cached then)."""
+    key = (units, p)
+    result = _cache.get(key)
+    if result is None:
+        result = ((1 * units) ** p).units
+        _cache[key] = result
+    return result
 
 
 class UnitAwareArray(NDArray_With_Callback):
@@ -301,8 +332,12 @@ class UnitAwareArray(NDArray_With_Callback):
         if hasattr(other, "units"):
             # Could be UnitAwareArray, Pint Quantity, or UWQuantity
             other_units_obj = other.units
-            # Convert to string if it's a Pint Unit object
-            if hasattr(other_units_obj, "__str__") and not isinstance(other_units_obj, str):
+            # Convert to string if it's a Pint Unit object. An array without
+            # units has units None, not the unit "None" (UNFILED 147: a
+            # product of two arrays without units raised)
+            if other_units_obj is None:
+                other_units = None
+            elif hasattr(other_units_obj, "__str__") and not isinstance(other_units_obj, str):
                 other_units = str(other_units_obj)
             else:
                 other_units = other_units_obj
@@ -342,10 +377,16 @@ class UnitAwareArray(NDArray_With_Callback):
                     f"Cannot {operation} dimensionless array "
                     f"and array with units '{other_units}'. Convert to same unit system first."
                 )
+            if operation == "divide":
+                # a plain array over one in m is in 1/m (UNFILED 147)
+                from underworld3.scaling import units as ureg
+                return True, other, (1 / ureg.Quantity(1.0, other_units)).units
             return True, other, other_units
 
-        # Both have units - check compatibility
-        if self._units == other_units:
+        # Both have units - check compatibility. The same units are the result
+        # of a sum, not of a product or a quotient: m * m is m**2 and m / m is
+        # dimensionless, which the unit algebra below gives (UNFILED 147).
+        if self._units == other_units and operation not in ("multiply", "divide"):
             return True, other, self._units
 
         # Different units - try conversion if auto_convert enabled
@@ -496,7 +537,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def max(self, axis=None, out=None, keepdims=False, initial=None, where=True):
         """Return maximum with units preserved."""
-        result = super().max(axis=axis, out=out, keepdims=keepdims, initial=initial, where=where)
+        result = self.view(np.ndarray).max(axis=axis, out=out, keepdims=keepdims, initial=initial, where=where)
         if axis is None and not keepdims:
             # Scalar result - wrap with units
             return self._wrap_scalar_result(result)
@@ -507,7 +548,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def min(self, axis=None, out=None, keepdims=False, initial=None, where=True):
         """Return minimum with units preserved."""
-        result = super().min(axis=axis, out=out, keepdims=keepdims, initial=initial, where=where)
+        result = self.view(np.ndarray).min(axis=axis, out=out, keepdims=keepdims, initial=initial, where=where)
         if axis is None and not keepdims:
             # Scalar result - wrap with units
             return self._wrap_scalar_result(result)
@@ -518,7 +559,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def mean(self, axis=None, dtype=None, out=None, keepdims=False, where=True):
         """Return mean with units preserved."""
-        result = super().mean(axis=axis, dtype=dtype, out=out, keepdims=keepdims, where=where)
+        result = self.view(np.ndarray).mean(axis=axis, dtype=dtype, out=out, keepdims=keepdims, where=where)
         if axis is None and not keepdims:
             # Scalar result - wrap with units
             return self._wrap_scalar_result(result)
@@ -529,7 +570,9 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def sum(self, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=True):
         """Return sum with units preserved."""
-        result = super().sum(
+        if self._units is not None and _is_offset_unit(self._units):
+            raise _offset_refusal("a sum", self._units)
+        result = self.view(np.ndarray).sum(
             axis=axis, dtype=dtype, out=out, keepdims=keepdims, initial=initial, where=where
         )
         if axis is None and not keepdims:
@@ -578,6 +621,10 @@ class UnitAwareArray(NDArray_With_Callback):
             return super().var(
                 axis=axis, dtype=dtype, out=out, ddof=ddof, keepdims=keepdims, where=where
             )
+
+        if _is_offset_unit(self._units):
+            # pint refuses it on its own arrays: a variance needs differences
+            raise _offset_refusal("a variance (or standard deviation)", self._units)
 
         # Calculate variance manually using unit-aware mean to avoid numpy's internal mean
         # var = mean((x - mean(x))**2)
@@ -630,6 +677,53 @@ class UnitAwareArray(NDArray_With_Callback):
         else:
             # Array result
             return self._wrap_result(variance_value, var_units)
+
+    def prod(self, axis=None, dtype=None, out=None, keepdims=False, initial=None, where=True):
+        """Return the product with the units raised to the number of factors."""
+        result = self.view(np.ndarray).prod(
+            axis=axis, dtype=dtype, out=out, keepdims=keepdims, initial=initial, where=where
+        )
+        if not self.has_units:
+            return result
+        if where is not True:
+            raise ValueError(
+                "a product of an array with units over a where= mask has a different "
+                "number of factors in each entry, so no one unit for the result")
+        if axis is None:
+            n = self.size
+        else:
+            axes = axis if isinstance(axis, tuple) else (axis,)
+            n = int(np.prod([self.shape[ax] for ax in axes]))
+        try:
+            units = _units_to_the_power(self._units, float(n))
+        except Exception as err:
+            raise _offset_refusal("prod", self._units) from err
+        if axis is None and not keepdims:
+            return _with_units(result, units)
+        return self._wrap_result(result, units)
+
+    def clip(self, min=None, max=None, out=None, **kwargs):
+        """Clip with the bounds in this array's units, as np.clip (UNFILED 151)."""
+        if out is not None and self.has_units:
+            raise ValueError("clip with out= is not supported on an array with units: "
+                             "assign the result")
+        if out is not None:
+            return np.ndarray.clip(self.view(np.ndarray), min, max, out=out, **kwargs)
+        return np.clip(self, min, max, **kwargs)
+
+    def cumsum(self, axis=None, dtype=None, out=None):
+        """Return the cumulative sum with units preserved."""
+        if self._units is not None and _is_offset_unit(self._units):
+            raise _offset_refusal("a cumulative sum", self._units)
+        result = self.view(np.ndarray).cumsum(axis=axis, dtype=dtype, out=out)
+        return self._wrap_result(result, self._units) if self.has_units else result
+
+    def cumprod(self, axis=None, dtype=None, out=None):
+        """A cumulative product of an array with units is refused: each entry
+        has a different power of the units."""
+        if self.has_units:
+            _af_cumulative_product(np.cumprod, (self,), {})
+        return self.view(np.ndarray).cumprod(axis=axis, dtype=dtype, out=out)
 
     # === GLOBAL REDUCTION OPERATIONS (MPI-aware) ===
     # These operations extend the parent class implementations to add unit preservation.
@@ -1102,50 +1196,97 @@ class UnitAwareArray(NDArray_With_Callback):
     # Override arithmetic operations for unit checking
     def __add__(self, other):
         """Addition with unit compatibility checking."""
+        if (type(other) is UnitAwareArray and self._units is not None and other._units == self._units
+                and self._unit_checking and not _is_offset_unit(self._units)):
+            # the same units, no conversion: the common case, kept cheap
+            return self._wrap_result(np.add(self.view(np.ndarray), other.view(np.ndarray)), self._units)
+        if _involves_offset(self, other):
+            return _offset_arithmetic("add", self, other)
+
         compatible, converted_other, result_units = self._check_unit_compatibility(other, "add")
 
         if compatible:
-            result = super().__add__(converted_other)
+            result = _plain_binop(np.add, self, converted_other)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
 
     def __radd__(self, other):
         """Right addition with unit compatibility checking."""
+        if (type(other) is UnitAwareArray and self._units is not None and other._units == self._units
+                and self._unit_checking and not _is_offset_unit(self._units)):
+            # the same units, no conversion: the common case, kept cheap
+            return self._wrap_result(np.add(other.view(np.ndarray), self.view(np.ndarray)), self._units)
+        if _involves_offset(self, other):
+            return _offset_arithmetic("add", other, self)
+
+        if _is_quantity(other):
+            return _from_pint(other).__add__(self)
+
         compatible, converted_other, result_units = self._check_unit_compatibility(other, "add")
 
         if compatible:
-            result = super().__radd__(converted_other)
+            result = _plain_binop(np.add, converted_other, self)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
 
     def __sub__(self, other):
         """Subtraction with unit compatibility checking."""
+        if (type(other) is UnitAwareArray and self._units is not None and other._units == self._units
+                and self._unit_checking and not _is_offset_unit(self._units)):
+            # the same units, no conversion: the common case, kept cheap
+            return self._wrap_result(np.subtract(self.view(np.ndarray), other.view(np.ndarray)), self._units)
+        if _involves_offset(self, other):
+            return _offset_arithmetic("sub", self, other)
+
         compatible, converted_other, result_units = self._check_unit_compatibility(
             other, "subtract"
         )
 
         if compatible:
-            result = super().__sub__(converted_other)
+            result = _plain_binop(np.subtract, self, converted_other)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
 
     def __rsub__(self, other):
         """Right subtraction with unit compatibility checking."""
+        if (type(other) is UnitAwareArray and self._units is not None and other._units == self._units
+                and self._unit_checking and not _is_offset_unit(self._units)):
+            # the same units, no conversion: the common case, kept cheap
+            return self._wrap_result(np.subtract(other.view(np.ndarray), self.view(np.ndarray)), self._units)
+        if _involves_offset(self, other):
+            return _offset_arithmetic("sub", other, self)
+
+        if _is_quantity(other):
+            return _from_pint(other).__sub__(self)
+
         compatible, converted_other, result_units = self._check_unit_compatibility(
             other, "subtract"
         )
 
         if compatible:
-            result = super().__rsub__(converted_other)
+            result = _plain_binop(np.subtract, converted_other, self)
+            if result is NotImplemented:
+                return NotImplemented
             return self._wrap_result(result, result_units)
         else:
             return NotImplemented
 
     def __mul__(self, other):
         """Multiplication with unit handling."""
+        if _involves_offset(self, other):
+            # pint refuses 20 degC * 2: the answer depends on the scale's zero
+            raise _offset_refusal("a product or quotient", next(
+                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+
         # CRITICAL FIX (2025-11-27): Handle Pint Quantity multiplication properly.
         # UnitAwareArray * Pint Quantity: Must combine units correctly.
         import pint
@@ -1168,11 +1309,21 @@ class UnitAwareArray(NDArray_With_Callback):
             converted_other = other
             result_units = self._units
 
-        result = super().__mul__(converted_other)
+        result = _plain_binop(np.multiply, self, converted_other)
+        if result is NotImplemented:
+            return NotImplemented
         return self._wrap_result(result, result_units)
 
     def __rmul__(self, other):
         """Right multiplication with unit handling."""
+        if _involves_offset(self, other):
+            # pint refuses 20 degC * 2: the answer depends on the scale's zero
+            raise _offset_refusal("a product or quotient", next(
+                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+
+        if _is_quantity(other):
+            return _from_pint(other).__mul__(self)
+
         # CRITICAL FIX (2025-11-27): Handle Pint Quantity multiplication properly.
         # Pint Quantity * UnitAwareArray: Pint sees UnitAwareArray as plain array,
         # so it returns a Pint Quantity with wrong units. We intercept here.
@@ -1196,11 +1347,18 @@ class UnitAwareArray(NDArray_With_Callback):
             converted_other = other
             result_units = self._units
 
-        result = super().__rmul__(converted_other)
+        result = _plain_binop(np.multiply, converted_other, self)
+        if result is NotImplemented:
+            return NotImplemented
         return self._wrap_result(result, result_units)
 
     def __truediv__(self, other):
         """Division with unit handling."""
+        if _involves_offset(self, other):
+            # pint refuses 20 degC * 2: the answer depends on the scale's zero
+            raise _offset_refusal("a product or quotient", next(
+                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+
         if self._unit_checking and not np.isscalar(other):
             compatible, converted_other, result_units = self._check_unit_compatibility(
                 other, "divide"
@@ -1210,22 +1368,29 @@ class UnitAwareArray(NDArray_With_Callback):
             converted_other = other
             result_units = self._units
 
-        result = super().__truediv__(converted_other)
+        result = _plain_binop(np.true_divide, self, converted_other)
+        if result is NotImplemented:
+            return NotImplemented
         return self._wrap_result(result, result_units)
 
     def __rtruediv__(self, other):
-        """Right division with unit handling."""
-        if self._unit_checking and not np.isscalar(other):
-            compatible, converted_other, result_units = self._check_unit_compatibility(
-                other, "divide"
-            )
-        else:
-            # Scalar division - units are inverted
-            converted_other = other
-            result_units = f"1/({self._units})" if self._units else None
-
-        result = super().__rtruediv__(converted_other)
-        return self._wrap_result(result, result_units)
+        """Right division: other / self, in other's units over self's."""
+        if _is_quantity(other) or (
+                not np.isscalar(other) and _operand_units(other) is not None):
+            # a quantity on the left: divide as arrays with units
+            return _from_pint(other).__truediv__(self)
+        result = _plain_binop(np.true_divide, other, self)
+        if result is NotImplemented:
+            return NotImplemented
+        if self._units is None:
+            return self._wrap_result(result, None)
+        # a plain number or array over this array: the units are inverted
+        # (a plain array took this array's units before, UNFILED 147)
+        try:
+            units = _units_to_the_power(self._units, -1.0)
+        except Exception as err:
+            raise _offset_refusal("a quotient", self._units) from err
+        return self._wrap_result(result, units)
 
     def __repr__(self):
         """String representation including units."""
@@ -1290,8 +1455,32 @@ class UnitAwareArray(NDArray_With_Callback):
         return converted_array
 
     def view(self, dtype=None, type=None):
-        """Return a view of the array with preserved units."""
+        """A view of the array: with its units, except a plain view.
+
+        As numpy's: ``a.view(np.ndarray)`` (a type given in the dtype place) is a
+        view of that type, a plain array without units, as callers that hand the
+        values to pint expect. Wrapping it back kept the units, and pint's offset
+        conversion (kelvin to degC) then subtracted 273.15 from a unit-checked
+        array and was refused: ``T.array`` on a degC field raised with scaling
+        on (UNFILED 97).
+
+        A view of another ndarray subclass drops the units too:
+        ``a.view(np.matrix)`` and ``a.view(NDArray_With_Callback)`` come back as
+        the parent's callback array, without units. ``a.view(None, np.ndarray)``
+        (a type alone, given by keyword or after a None dtype) keeps the
+        array's dtype."""
         view_array = super().view(dtype, type)
+        if (type is None and _builtins.isinstance(dtype, _builtins.type)
+                and issubclass(dtype, np.ndarray) and dtype is not UnitAwareArray):
+            # a.view(np.ndarray): numpy reads a type in the dtype place as the
+            # type of the view; it is plain, and is not wrapped back. numpy's
+            # own call is kept: an explicit dtype=None reads as float64 and
+            # would reinterpret the data (the parent's view passes a type alone
+            # for that reason). A view as np.matrix comes back as the parent's
+            # callback array, without units: no caller asks for one.
+            # The parent class wraps it again (its callback array), so the plain
+            # view is taken here, without a copy.
+            return np.asarray(view_array) if dtype is np.ndarray else view_array
 
         if type is None or type is UnitAwareArray:
             if isinstance(view_array, UnitAwareArray):
@@ -1350,6 +1539,311 @@ class UnitAwareArray(NDArray_With_Callback):
 
     # === NUMPY FUNCTION INTEGRATION ===
 
+    # --- elementwise ufuncs (UNFILED 147) ---------------------------------
+    # The base class computes every ufunc on plain views and returns a plain
+    # ndarray, so np.sqrt, square, abs, power and the ** operator dropped the
+    # units. These classes are dispatched here; every other ufunc (the
+    # arithmetic the operators above already handle, comparisons, ...) and
+    # every out= / reduce call goes to the base class unchanged. A plain
+    # ndarray never reaches this method, and an array without units leaves at
+    # the first test.
+    _UFUNC_POWERS = {"sqrt": 0.5, "cbrt": 1.0 / 3.0, "square": 2.0, "reciprocal": -1.0}
+    _UFUNC_SAME_UNITS = frozenset({"absolute", "fabs", "negative", "positive"})
+    _UFUNC_CONSISTENT = frozenset({"hypot", "maximum", "minimum", "fmax", "fmin"})
+    _UFUNC_INTEGER_DIVISION = frozenset({"floor_divide", "remainder", "fmod", "divmod"})
+    _UFUNC_COMPARISON = frozenset({"equal", "not_equal", "less", "less_equal",
+                                   "greater", "greater_equal"})
+    _UFUNC_TRANSCENDENTAL = frozenset({
+        "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+        "sin", "cos", "tan", "arcsin", "arccos", "arctan",
+        "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        name = ufunc.__name__
+        # the ufuncs not handled here (the operators' own arithmetic among them)
+        # pay one set lookup; the arithmetic is handled only when it writes into
+        # out= (the in-place operators), where the target's label must change
+        if name not in _HANDLED_UFUNCS and name not in _ARITHMETIC_UFUNCS:
+            return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+        if not any(isinstance(x, UnitAwareArray) and x._units is not None for x in inputs):
+            return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+        if method != "__call__":
+            return self._ufunc_method(ufunc, method, inputs, out, kwargs)
+
+        if out is not None:
+            return self._ufunc_into(ufunc, inputs, out, kwargs)
+
+        if name in _ARITHMETIC_UFUNCS:
+            if kwargs:
+                raise ValueError(
+                    f"np.{name} with {', '.join(kwargs)} is not supported on an array "
+                    f"with units: use the operator, then convert")
+            return _arithmetic(name, inputs)
+
+        if name == "matmul":
+            # a sum of products: the operands' units multiply. A 0-d result (two
+            # vectors) is a quantity, as np.dot gives
+            units, factor = _product_units([_operand_units(x) for x in inputs], "a matrix product")
+            plain = super().__array_ufunc__(
+                ufunc, method, *[_operand_values(x) for x in inputs], **kwargs)
+            if units is None:
+                return np.asarray(plain) * factor if factor != 1.0 else plain
+            return _with_units(plain, units, like=self)
+
+        if name in self._UFUNC_POWERS or name == "power":
+            base = inputs[0]
+            if name == "power":
+                exponent = inputs[1]
+                if (isinstance(exponent, UnitAwareArray) and exponent._units is not None
+                        and not (1 * exponent._units).dimensionless):
+                    raise ValueError(
+                        f"a power's exponent must be a plain number, not a quantity "
+                        f"in {exponent._units}")
+                if not (isinstance(base, UnitAwareArray) and base._units is not None):
+                    raise ValueError(
+                        f"a power of a plain number to an exponent with units "
+                        f"({exponent._units}) has no units to give the result")
+                values = np.unique(np.asarray(exponent))
+                if values.size != 1:
+                    raise ValueError(
+                        "a power of an array with units takes one exponent for every "
+                        "entry, so that the result has one unit; this exponent varies")
+                p = float(values[0])
+            else:
+                p = self._UFUNC_POWERS[name]
+            units = base._units
+            try:
+                result_units = _units_to_the_power(units, p)
+            except Exception as err:     # pint: OffsetUnitCalculusError and kin
+                raise _offset_refusal(name, units) from err
+            plain = super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
+            return base._wrap_result(plain, result_units)
+
+        if name in self._UFUNC_SAME_UNITS:
+            units = inputs[0]._units
+            if name != "positive" and _is_offset_unit(units):
+                # pint refuses abs(-10 degC) on a scalar: the sign of an offset
+                # temperature depends on the scale's zero
+                raise _offset_refusal(name, units)
+            plain = super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
+            return inputs[0]._wrap_result(plain, units)
+
+        if name in self._UFUNC_COMPARISON:
+            _refuse_a_point_against_a_difference(inputs, f"np.{name}")
+            # compare in one unit: a quantity or an array in other units is
+            # converted, a plain number is read in the array's units. == and !=
+            # of incompatible units answer as numpy does for things that cannot
+            # be equal; an order between them is refused
+            units = next(u for u in map(_operand_units, inputs) if u is not None)
+            try:
+                converted = [_values_in(x, units, name) for x in inputs]
+            except ValueError:
+                if name not in ("equal", "not_equal"):
+                    raise
+                shape = np.broadcast_shapes(*(np.shape(_operand_values(x)) for x in inputs))
+                return np.full(shape, name == "not_equal")
+            if all(_operand_units(x) in (None, units) for x in inputs) or kwargs:
+                return super().__array_ufunc__(ufunc, method, *converted, **kwargs)
+            # a conversion rounds in the last bits (68 degF is 20.000000000000004
+            # degC): values that agree to a few ulps compare equal
+            return _compare_converted(name, *converted, units)
+
+        if name in self._UFUNC_INTEGER_DIVISION:
+            return self._integer_division(ufunc, inputs, kwargs)
+
+        if name in self._UFUNC_CONSISTENT:
+            # one unit for the result: every operand in the first operand's
+            # units; a plain operand is read in them
+            units = next(u for u in map(_operand_units, inputs) if u is not None)
+            if name == "hypot" and _is_offset_unit(units):
+                raise _offset_refusal(name, units)
+            converted = [_values_in(x, units, name) for x in inputs]
+            plain = super().__array_ufunc__(ufunc, method, *converted, **kwargs)
+            return self._wrap_result(plain, units)
+
+        if name in self._UFUNC_TRANSCENDENTAL:
+            converted = []
+            for x in inputs:
+                if isinstance(x, UnitAwareArray) and x._units is not None:
+                    quantity = 1 * x._units
+                    if not quantity.dimensionless:
+                        raise ValueError(
+                            f"{name} takes a dimensionless input; this array is in "
+                            f"{x._units}")
+                    factor = float(quantity.to("dimensionless").magnitude)
+                    converted.append(np.asarray(x) * factor)
+                else:
+                    converted.append(x)
+            return super().__array_ufunc__(ufunc, method, *converted, **kwargs)
+
+        return super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
+
+    def _integer_division(self, ufunc, inputs, kwargs):
+        """//, %, fmod and divmod: with two operands in units, both in the finer
+        of the two units (the conversion factor then multiplies, exact for an
+        integral ratio: km // m is 1000, not 999 from 1 / 0.001), a plain
+        quotient and a remainder in the left operand's units. With one plain
+        operand, the quotient has the quotient's units and the remainder is in
+        the operand's units, the plain one read in them. Offset units refused."""
+        name = ufunc.__name__
+        left, right = inputs
+        lu, ru = _operand_units(left), _operand_units(right)
+        for units in (lu, ru):
+            if units is not None and _is_offset_unit(units):
+                raise _offset_refusal(f"np.{name}", units)
+        lv, rv = _operand_values(left), _operand_values(right)
+        back = 1.0
+        if lu is not None and ru is not None:
+            from underworld3.scaling import units as ureg
+            try:
+                factor = float(ureg.Quantity(1.0, lu).to(ru).magnitude)
+            except Exception as err:
+                raise ValueError(
+                    f"np.{name} of operands in {lu} and {ru}: the units are not "
+                    f"compatible") from err
+            if factor >= 1.0:                       # the left is the coarser
+                lv = np.asarray(lv) * factor
+                back = 1.0 / factor
+            else:
+                rv = np.asarray(rv) / factor
+            q_units, r_units = None, lu
+        else:
+            q_units = lu if lu is not None else _units_to_the_power(ru, -1.0)
+            r_units = lu if lu is not None else ru
+        plain = super().__array_ufunc__(ufunc, "__call__", lv, rv, **kwargs)
+        if name == "floor_divide":
+            return self._wrap_result(plain, q_units)
+        if name == "divmod":
+            q, r = plain
+            return self._wrap_result(q, q_units), self._wrap_result(r * back if back != 1.0 else r, r_units)
+        return self._wrap_result(plain * back if back != 1.0 else plain, r_units)
+
+    _REDUCE_SAME_UNITS = frozenset({"add", "subtract", "maximum", "minimum", "fmax", "fmin"})
+
+    def _ufunc_method(self, ufunc, method, inputs, out, kwargs):
+        """reduce, accumulate and outer with units (np.add.reduce was a bare number).
+
+        outer is the call on broadcast operands, so it has the call's units;
+        reduce and accumulate of add, subtract, maximum and minimum keep the
+        units, multiply.reduce raises them to the number of factors and
+        multiply.accumulate is refused (a different power in every entry).
+        Other ufuncs' methods (logical_or.reduce behind any() ...) are left to
+        the base class, as before.
+        """
+        name = ufunc.__name__
+        if out is not None:
+            raise ValueError(
+                f"np.{name}.{method} with out= is not supported on an array with units: "
+                f"compute the result, then assign it")
+        if method == "at":
+            return self._ufunc_at(ufunc, inputs, kwargs)
+        if method == "outer":
+            left, right = inputs
+            left = np.reshape(left, np.shape(left) + (1,) * np.ndim(right))
+            return self.__array_ufunc__(ufunc, "__call__", left, right, **kwargs)
+        if method not in ("reduce", "accumulate", "reduceat") or (
+                name not in self._REDUCE_SAME_UNITS and name != "multiply"):
+            return super().__array_ufunc__(ufunc, method, *inputs, **kwargs)
+        array = inputs[0]
+        units = array._units
+        if name in ("add", "subtract") and _is_offset_unit(units):
+            raise _offset_refusal(f"np.{name}.{method}", units)
+        if name == "multiply":
+            if method == "accumulate":
+                _af_cumulative_product(np.multiply.accumulate, inputs, kwargs)
+            if method == "reduceat":
+                raise ValueError(
+                    "np.multiply.reduceat of an array with units: segments of different "
+                    "lengths have a different number of factors, so no one unit for the result")
+            if kwargs.get("where", True) is not True:
+                raise ValueError(
+                    "a product of an array with units over a where= mask has a different "
+                    "number of factors in each entry, so no one unit for the result")
+            axis = kwargs.get("axis", 0)
+            if axis is None:
+                n = array.size
+            else:
+                axes = axis if isinstance(axis, tuple) else (axis,)
+                n = int(np.prod([array.shape[ax] for ax in axes]))
+            try:
+                units = _units_to_the_power(units, float(n))
+            except Exception as err:
+                raise _offset_refusal(f"np.multiply.{method}", array._units) from err
+        plain = super().__array_ufunc__(ufunc, method, array.view(np.ndarray), *inputs[1:], **kwargs)
+        return _with_units(plain, units, like=self)
+
+    def _ufunc_at(self, ufunc, inputs, kwargs):
+        """ufunc.at, in place: add, subtract, maximum and minimum take the
+        operand in the array's units (an offset temperature takes a delta for
+        + and -); multiply and divide take a plain factor. Anything that would
+        leave entries in different units, a plain number into an array with
+        units, and the other ufuncs are refused."""
+        name = ufunc.__name__
+        array, indices = inputs[0], inputs[1]
+        operand = inputs[2] if len(inputs) > 2 else None
+        units = _operand_units(array)
+        o_units = _operand_units(operand)
+        if units is None or operand is None:
+            raise ValueError(
+                f"np.{name}.at with units on the operand only: the array has no units "
+                f"to give it. Use arrays in the same units")
+        if name in ("add", "subtract", "maximum", "minimum", "fmax", "fmin"):
+            if o_units is None:
+                raise ValueError(
+                    f"np.{name}.at of a plain number into an array in {units}: give the "
+                    f"number its units")
+            if _is_offset_unit(units) and name in ("add", "subtract"):
+                from underworld3.scaling import units as ureg
+                delta = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
+                if _is_offset_unit(o_units) or str(o_units) in _ABSOLUTE_TEMPERATURES:
+                    raise _offset_refusal(f"np.{name}.at (a sum of temperatures)", units)
+                value = _values_in(operand, delta, f"np.{name}.at")
+            else:
+                value = _values_in(operand, units, f"np.{name}.at")
+        elif name in ("multiply", "divide", "true_divide"):
+            if _is_offset_unit(units):
+                raise _offset_refusal(f"np.{name}.at", units)
+            if o_units is not None and not (1 * o_units).dimensionless:
+                raise ValueError(
+                    f"np.{name}.at by a quantity in {o_units} would leave some entries in "
+                    f"other units than the rest: scale by a plain number")
+            # a dimensionless quantity scales by its value (200 percent by 2)
+            value = operand if o_units is None else _values_in(operand, "dimensionless", f"np.{name}.at")
+        else:
+            raise ValueError(
+                f"np.{name}.at is not supported on an array with units ({units}): "
+                f"apply it to the magnitudes (np.asarray(x)) and keep the units yourself")
+        return super().__array_ufunc__(ufunc, "at", array, indices, value, **kwargs)
+
+    def _ufunc_into(self, ufunc, inputs, out, kwargs):
+        """A ufunc with units written into out= (the in-place operators among them).
+
+        The result is computed with its units as without out=, written into
+        the target (the base class fires the target's callback) and the target
+        takes the result's units: a **= 2 is in m**2, a /= (m) is
+        dimensionless, a += (km) converts. A plain target takes the values.
+        """
+        outs = out if isinstance(out, tuple) else (out,)
+        if len(outs) != 1 or kwargs:
+            raise ValueError(
+                f"{ufunc.__name__} with out= and further keywords "
+                f"({', '.join(kwargs) or 'several outputs'}) is not supported on an "
+                f"array with units: compute the result, then assign it")
+        name = ufunc.__name__
+        if (name in ("multiply", "divide", "true_divide") and np.isscalar(inputs[1])
+                and inputs[0] is outs[0] and not _involves_offset(inputs[0])):
+            # a *= 2.0, a /= 2.0: a scaling keeps the units, in place as before
+            return super().__array_ufunc__(ufunc, "__call__", *inputs, out=out)
+        if name in _ARITHMETIC_UFUNCS:
+            result = _arithmetic(name, inputs)
+        else:
+            result = self.__array_ufunc__(ufunc, "__call__", *inputs)
+        target = outs[0]
+        super().__array_ufunc__(np.positive, "__call__", _operand_values(result), out=(target,))
+        if isinstance(target, UnitAwareArray):
+            target._units = _operand_units(result)
+        return target
+
     def __array_function__(self, func, types, args, kwargs):
         """
         Intercept numpy functions to preserve units.
@@ -1391,9 +1885,15 @@ class UnitAwareArray(NDArray_With_Callback):
         Returns
         -------
         result
-            Result with appropriate unit handling, or NotImplemented if the
-            function is not handled (falls back to default numpy behavior)
+            Result with appropriate unit handling. A function not handled
+            runs as on plain arrays when no operand has units, and is refused
+            (TypeError) when one does.
         """
+        # the units table (UNFILED 147) first; see _ARRAY_FUNCTION_UNITS
+        handler = _ARRAY_FUNCTION_UNITS.get(func)
+        if handler is not None:
+            return handler(func, args, kwargs)
+
         # Supported numpy functions with unit handling
         HANDLED_FUNCTIONS = {}
 
@@ -1439,6 +1939,9 @@ class UnitAwareArray(NDArray_With_Callback):
             # Extract units
             a_units = getattr(a, "_units", None)
             b_units = getattr(b, "_units", None)
+            for units in (a_units, b_units):     # pint's own error, in our words
+                if units is not None and _is_offset_unit(units):
+                    raise _offset_refusal("np.cross", units)
 
             # Compute cross product. numpy 2.0 removed the 2-D cross that
             # returned the scalar z-component, so emulate it for (...,2) inputs
@@ -1477,6 +1980,9 @@ class UnitAwareArray(NDArray_With_Callback):
             # Extract units
             a_units = getattr(a, "_units", None)
             b_units = getattr(b, "_units", None)
+            for units in (a_units, b_units):     # pint's own error, in our words
+                if units is not None and _is_offset_unit(units):
+                    raise _offset_refusal("np.dot", units)
 
             # Compute dot product
             result = np.dot(np.asarray(a), np.asarray(b), *args, **kwargs)
@@ -1500,10 +2006,14 @@ class UnitAwareArray(NDArray_With_Callback):
                     unit_checking=getattr(a, "_unit_checking", True),
                     auto_convert=getattr(a, "_auto_convert", True),
                 )
+            # a scalar result (two vectors) keeps its units too (UNFILED 147)
+            if result_units is not None and np.ndim(result) == 0:
+                import underworld3 as uw
+                return uw.function.quantity(float(result), result_units)
             return result
 
         @implements(np.concatenate)
-        def concatenate_impl(arrays, *args, **kwargs):
+        def concatenate_impl(arrays, *args, _join=np.concatenate, **kwargs):
             """Concatenate arrays with unit compatibility checking."""
             # Check that all arrays have compatible units
             units_list = [getattr(arr, "_units", None) for arr in arrays]
@@ -1515,19 +2025,21 @@ class UnitAwareArray(NDArray_With_Callback):
                     ref_units = units
                     break
 
-            # Check compatibility
+            # One unit for the result: compatible units are converted to the
+            # first array's (UNFILED 151: [m, km] was refused), and an operand
+            # without units is refused, as + refuses it (it was labelled)
             if ref_units is not None:
-                for units in units_list:
-                    if units is not None and units != ref_units:
+                for arr, units in zip(arrays, units_list):
+                    if units is None:
                         raise ValueError(
-                            f"Cannot concatenate arrays with incompatible units: "
-                            f"'{ref_units}' and '{units}'"
-                        )
+                            f"Cannot join an array in {ref_units} with one without "
+                            f"units: give it its units")
+                values = [_values_in(arr, ref_units, "a join") for arr in arrays]
+            else:
+                values = [np.asarray(arr) for arr in arrays]
 
             # Perform concatenation
-            result = np.concatenate(
-                [np.asarray(arr) for arr in arrays], *args, **kwargs
-            )
+            result = _join(values, *args, **kwargs)
 
             # Wrap with units if present
             if ref_units is not None:
@@ -1543,29 +2055,46 @@ class UnitAwareArray(NDArray_With_Callback):
         def stack_impl(arrays, *args, **kwargs):
             """Stack arrays with unit compatibility checking."""
             # Use same logic as concatenate
-            return concatenate_impl(arrays, *args, **kwargs)
+            # the same units check, np.stack's own shape (it concatenated: UNFILED 147)
+            return concatenate_impl(arrays, *args, _join=np.stack, **kwargs)
 
         @implements(np.vstack)
         def vstack_impl(arrays, *args, **kwargs):
             """Vertically stack arrays with unit compatibility checking."""
-            return concatenate_impl(arrays, *args, **kwargs)
+            # the same units check, np.vstack's own shape (it concatenated: UNFILED 147)
+            return concatenate_impl(arrays, *args, _join=np.vstack, **kwargs)
 
         @implements(np.hstack)
         def hstack_impl(arrays, *args, **kwargs):
             """Horizontally stack arrays with unit compatibility checking."""
-            return concatenate_impl(arrays, *args, **kwargs)
+            # the same units check, np.hstack's own shape (it concatenated: UNFILED 147)
+            return concatenate_impl(arrays, *args, _join=np.hstack, **kwargs)
 
         @implements(np.array_equal)
         def array_equal_impl(a1, a2, *args, **kwargs):
-            """Compare arrays for equality, ignoring units."""
-            # Convert to plain numpy arrays and compare
-            return np.array_equal(np.asarray(a1), np.asarray(a2), *args, **kwargs)
+            """Equal after conversion to one unit (they compared raw magnitudes:
+            UNFILED 151); a plain operand is read in that unit."""
+            units = next((u for u in map(_operand_units, (a1, a2)) if u is not None), None)
+            if units is None:
+                return np.array_equal(np.asarray(a1), np.asarray(a2), *args, **kwargs)
+            _refuse_a_point_against_a_difference((a1, a2), "np.array_equal")
+            for x in (a1, a2):
+                if _operand_units(x) is None:
+                    _values_given_units(x, units, "np.array_equal")
+            try:
+                v1, v2 = (_values_in(x, units, "np.array_equal") for x in (a1, a2))
+            except ValueError:
+                return False
+            if np.shape(v1) != np.shape(v2):
+                return False
+            if all(_operand_units(x) in (None, units) for x in (a1, a2)):
+                return np.array_equal(v1, v2, *args, **kwargs)
+            return bool(np.all(_compare_converted("equal", v1, v2, units)))
 
         @implements(np.allclose)
         def allclose_impl(a, b, *args, **kwargs):
-            """Check if arrays are close, ignoring units."""
-            # Convert to plain numpy arrays and compare
-            return np.allclose(np.asarray(a), np.asarray(b), *args, **kwargs)
+            """Close after conversion to one unit (UNFILED 151), as np.isclose."""
+            return bool(np.all(_af_isclose(np.isclose, (a, b) + tuple(args), kwargs)))
 
         @implements(np.shape)
         def shape_impl(a):
@@ -1584,27 +2113,476 @@ class UnitAwareArray(NDArray_With_Callback):
 
         @implements(np.column_stack)
         def column_stack_impl(tup):
-            """Column stack arrays (convert to plain arrays, units not preserved)."""
-            return np.column_stack([np.asarray(arr) for arr in tup])
+            """Column stack arrays with the units check (they were dropped: UNFILED 147)."""
+            return concatenate_impl(tup, _join=np.column_stack)
 
         # (np.row_stack was removed in numpy 2.0; it aliased np.vstack, which is
         # already handled by vstack_impl above — no separate handler needed.)
 
         @implements(np.dstack)
         def dstack_impl(tup):
-            """Depth stack arrays (convert to plain arrays, units not preserved)."""
-            return np.dstack([np.asarray(arr) for arr in tup])
+            """Depth stack arrays with the units check (they were dropped: UNFILED 147)."""
+            return concatenate_impl(tup, _join=np.dstack)
 
         # Look up the handler
         if func not in HANDLED_FUNCTIONS:
-            # Function not handled - use default numpy behavior
-            return NotImplemented
+            return _af_unhandled(func, args, kwargs)
 
-        # Call the handler
         return HANDLED_FUNCTIONS[func](*args, **kwargs)
 
 
 # Convenience functions for creating unit-aware arrays
+
+
+# --- units for NumPy's functions (UNFILED 147) --------------------------------
+# __array_function__ returned NotImplemented outside a short list, so np.sum,
+# np.mean, np.linalg.norm, ... raised TypeError on an array with units. The
+# table below gives each function the units of its result:
+#
+# * the methods' functions (sum, mean, std, var, max, min, prod, cumsum,
+#   cumprod) run NumPy's own implementation, which calls the method: the
+#   function form and the method form are one code path and cannot disagree;
+# * same units: median, ptp, diff, sort, linalg.norm, the nan- reductions ...;
+# * squared: nanvar;
+# * products of the operands' units: einsum, inner, outer, tensordot, kron, vdot;
+# * index functions (argmax, argsort, nonzero ...): plain integers.
+#
+# Any other function, on an array with units, is refused with a TypeError
+# naming the way to get a plain answer. A plain answer with a warning was the
+# alternative; it is not taken because the warning can be filtered and the bare
+# number is the mislabelling this table removes, and because a refusal is what
+# NumPy gave before (no code that runs today changes). On an array without
+# units, every function runs as on a plain array.
+
+def _is_offset_unit(units, _cache={}):
+    """An offset unit (degC, degF): pint's non-multiplicative units."""
+    flag = _cache.get(units)
+    if flag is None:
+        from underworld3.scaling import units as ureg
+        flag = not ureg.Quantity(1.0, units)._is_multiplicative
+        _cache[units] = flag
+    return flag
+
+
+def _offset_refusal(what, units):
+    return ValueError(
+        f"{what} of an array in {units}, an offset unit, is refused: it has no "
+        f"meaning for a temperature measured from an offset zero. Convert to an "
+        f"absolute unit first (kelvin), or work with differences (delta_degC).")
+
+
+def _operand_units(x):
+    """The pint Unit an operand carries, or None (plain numbers, unitless arrays)."""
+    if isinstance(x, UnitAwareArray):
+        return x._units
+    if isinstance(x, np.ndarray) or np.isscalar(x) or x is None:
+        return None
+    units = getattr(x, "units", None)
+    if units is not None and hasattr(x, "magnitude"):
+        return getattr(units, "units", units) if not hasattr(units, "dimensionality") else units
+    return None
+
+
+def _operand_values(x):
+    """An operand's plain values (a view for an array)."""
+    if isinstance(x, UnitAwareArray):
+        return x.view(np.ndarray)
+    if isinstance(x, np.ndarray) or np.isscalar(x):
+        return x
+    if hasattr(x, "magnitude") and hasattr(x, "units"):
+        return np.asarray(x.magnitude)
+    if isinstance(x, (list, tuple)):
+        return type(x)(_operand_values(y) for y in x)
+    return x
+
+
+def _values_in(x, units, what):
+    """An operand's values in ``units``; a plain operand is read in them."""
+    x_units = _operand_units(x)
+    if x_units is None or x_units == units:
+        return _operand_values(x)
+    from underworld3.scaling import units as ureg
+    try:
+        return ureg.Quantity(np.asarray(_operand_values(x)), x_units).to(units).magnitude
+    except Exception as err:
+        raise ValueError(
+            f"{what} of operands in {x_units} and {units}: the units are not "
+            f"compatible") from err
+
+
+def _product_units(units_list, what):
+    """The units of a product of operands: (pint Unit, 1.0), or (None, factor)
+    for a dimensionless product, whose factor scales the plain result."""
+    from underworld3.scaling import units as ureg
+    product = 1 * ureg.dimensionless
+    for units in units_list:
+        if units is None:
+            continue
+        if _is_offset_unit(units):
+            raise _offset_refusal(what, units)
+        product = product * (1 * units)
+    if product.dimensionless:
+        return None, float(product.to("dimensionless").magnitude)
+    return product.units, float(product.magnitude)
+
+
+def _with_units(result, units, like=None):
+    """A result with units: a quantity when 0-d, as the methods give, else an array."""
+    if units is None:
+        return result
+    if np.ndim(result) == 0:
+        import underworld3 as uw
+        return uw.function.quantity(float(result), units)
+    if like is not None:
+        return like._wrap_result(np.asarray(result), units)
+    return UnitAwareArray(np.asarray(result), units=units)
+
+
+def _has_any_units(args, kwargs):
+    def carries(x):
+        if isinstance(x, (list, tuple)):
+            return any(map(carries, x))
+        return _operand_units(x) is not None
+    return any(map(carries, args)) or any(map(carries, kwargs.values()))
+
+
+def _plain_call(func, args, kwargs):
+    return func(*[_operand_values(x) for x in args],
+                **{k: _operand_values(v) for k, v in kwargs.items()})
+
+
+def _af_method(func, args, kwargs):
+    # NumPy's implementation calls the array's method of the same name
+    return func._implementation(*args, **kwargs)
+
+
+def _af_same_units(func, args, kwargs):
+    units = _operand_units(args[0])
+    if units is not None and _is_offset_unit(units):
+        if func in (np.diff, np.ptp):
+            # a difference of temperatures is a delta, as pint gives
+            from underworld3.scaling import units as ureg
+            units = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
+        elif func in (np.nansum, np.nancumsum, np.nanstd):
+            raise _offset_refusal(f"np.{func.__name__}", units)
+    for key in ("prepend", "append"):              # np.diff's edges, in the array's units
+        if key in kwargs and units is not None:
+            kwargs = {**kwargs, key: _values_in(kwargs[key], units, func.__name__)}
+    result = _plain_call(func, args, kwargs)
+    if func is np.linalg.norm:
+        order = kwargs.get("ord", args[1] if len(args) > 1 else None)
+        if order == 0:                             # a count of the non-zero entries
+            return result
+    return _with_units(result, units)
+
+
+def _af_squared(func, args, kwargs):
+    units = _operand_units(args[0])
+    if units is not None:
+        try:
+            units = _units_to_the_power(units, 2.0)
+        except Exception as err:
+            raise _offset_refusal(func.__name__, _operand_units(args[0])) from err
+    return _with_units(_plain_call(func, args, kwargs), units)
+
+
+def _af_product(func, args, kwargs):
+    operands = args[1:] if func is np.einsum else args[:2]
+    if func is np.einsum and not isinstance(args[0], str):
+        return _af_unhandled(func, args, kwargs)   # the interleaved form
+    units, factor = _product_units([_operand_units(x) for x in operands], f"np.{func.__name__}")
+    result = _plain_call(func, args, kwargs)
+    if units is None:
+        return result * factor if factor != 1.0 else result
+    return _with_units(result, units)
+
+
+def _af_cumulative_product(func, args, kwargs):
+    raise ValueError(
+        f"a cumulative product of an array with units has a different power of "
+        f"the units in every entry, so no one unit for the result: take np.{func.__name__} "
+        f"of the magnitudes (np.asarray(x)) and attach the units yourself")
+
+
+def _is_temperature_difference(units):
+    return str(units).startswith("delta_")
+
+
+def _is_temperature(units):
+    """A temperature (degC, degF, K, degR), not a temperature difference."""
+    if _is_temperature_difference(units):
+        return False
+    from underworld3.scaling import units as ureg
+    return dict(ureg.Quantity(1.0, units).dimensionality) == {"[temperature]": 1}
+
+
+def _refuse_a_point_against_a_difference(operands, what):
+    """A temperature (degC, K) and a temperature difference (delta_degC) are
+    different quantities of one dimension: comparing them has no meaning, so
+    it is refused (degC == delta_degC answered False, K == delta_degC
+    converted)."""
+    units = [u for u in map(_operand_units, operands) if u is not None]
+    if any(map(_is_temperature, units)) and any(map(_is_temperature_difference, units)):
+        raise ValueError(
+            f"{what} of a temperature ({', '.join(str(u) for u in units)}) with a "
+            f"temperature difference is refused: they are different quantities")
+
+
+def _values_given_units(x, units, what):
+    """``x``'s values in ``units``, for an operand that must say its units: a
+    plain operand is refused unless it is zero (zero in any unit), as a join
+    and + refuse one (a plain atol=2 next to an array in km meant 2 km)."""
+    if _operand_units(x) is None:
+        values = np.asarray(_operand_values(x))
+        if values.size and np.any(values != 0):
+            raise ValueError(
+                f"{what}: a plain number next to an array in {units} does not say its "
+                f"units; give it its units (a plain 0 is allowed)")
+        return values
+    return _values_in(x, units, what)
+
+
+def _af_where(func, args, kwargs):
+    """np.where(cond, x, y): x and y in one unit (the first with units; a plain
+    branch is read in it); np.where(cond) gives indices."""
+    if len(args) + len(kwargs) < 3:
+        return _plain_call(func, args, kwargs)
+    condition, x, y = (list(args) + [kwargs.get("x"), kwargs.get("y")])[:3]
+    units = next((u for u in map(_operand_units, (x, y)) if u is not None), None)
+    if units is None:
+        return _plain_call(func, args, kwargs)
+    values = [_values_given_units(v, units, "np.where") for v in (x, y)]
+    return _with_units(np.where(np.asarray(_operand_values(condition)), *values), units)
+
+
+def _af_clip(func, args, kwargs):
+    """np.clip(a, lower, upper): the bounds in a's units (a plain bound is read
+    in them; None is no bound)."""
+    a = args[0]
+    units = _operand_units(a)
+    rest = list(args[1:])
+    bounds = {}
+    for i, key in enumerate(("a_min", "a_max")):
+        alias = ("min", "max")[i]
+        if i < len(rest):
+            bounds[key] = rest[i]
+        else:
+            bounds[key] = kwargs.pop(key, kwargs.pop(alias, None))
+    if units is None:
+        return func(_operand_values(a), *(_operand_values(b) for b in bounds.values()),
+                    **{k: _operand_values(v) for k, v in kwargs.items()})
+    lower, upper = (None if b is None else _values_given_units(b, units, "np.clip")
+                    for b in bounds.values())
+    return _with_units(np.clip(_operand_values(a), lower, upper,
+                               **{k: _operand_values(v) for k, v in kwargs.items()}), units)
+
+
+def _af_isclose(func, args, kwargs):
+    """np.isclose(a, b, rtol, atol) with units: a and b in one unit (a plain
+    operand must be 0). atol, when given, is a quantity in compatible units,
+    and for an offset unit it is a temperature DIFFERENCE: atol=q(0.5, "degC")
+    means 0.5 degC apart, as q(0.5, "delta_degC") does. A plain atol is refused
+    unless 0; numpy's default atol (1e-8) and rtol (1e-5) are taken as they
+    are, the atol in the array's units. rtol is dimensionless."""
+    a, b = args[0], args[1]
+    rest = dict(zip(("rtol", "atol", "equal_nan"), args[2:]))
+    rest.update(kwargs)
+    units = next((u for u in map(_operand_units, (a, b)) if u is not None), None)
+    if units is None:
+        return np.isclose(np.asarray(_operand_values(a)), np.asarray(_operand_values(b)), **rest)
+    _refuse_a_point_against_a_difference((a, b), "np.isclose")
+    av, bv = (_values_given_units(x, units, "np.isclose") for x in (a, b))
+    atol = rest.get("atol")
+    if atol is not None:
+        target = units
+        atol_units = _operand_units(atol)
+        if _is_offset_unit(units):
+            from underworld3.scaling import units as ureg
+            target = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
+            if atol_units is not None and _is_offset_unit(atol_units):
+                # a tolerance is a difference: q(0.5, "degC") as 0.5 delta_degC
+                atol = ureg.Quantity(np.asarray(_operand_values(atol)), f"delta_{atol_units}")
+        rest["atol"] = _values_given_units(atol, target, "np.isclose's atol")
+    if "rtol" in rest and _operand_units(rest["rtol"]) is not None:
+        rest["rtol"] = _values_in(rest["rtol"], "dimensionless", "np.isclose's rtol")
+    return np.isclose(av, bv, **rest)
+
+
+def _af_plain(func, args, kwargs):
+    return _plain_call(func, args, kwargs)
+
+
+def _af_unhandled(func, args, kwargs):
+    if not _has_any_units(args, kwargs):
+        return _plain_call(func, args, kwargs)
+    units = next(u for u in (_operand_units(x) for x in args) if u is not None) \
+        if any(_operand_units(x) is not None for x in args) else "its units"
+    raise TypeError(
+        f"np.{func.__name__} is not defined for an array with units here: a plain "
+        f"answer would read as a bare number. Call it on the magnitudes "
+        f"(np.asarray(x) or x.magnitude, in {units}) and attach the units the "
+        f"result should carry.")
+
+
+def _array_function_table():
+    table = {}
+    for name in ("sum", "mean", "std", "var", "max", "min", "amax", "amin",
+                 "prod", "cumsum"):
+        table[getattr(np, name)] = _af_method
+    for name in ("cumprod", "nancumprod"):
+        table[getattr(np, name)] = _af_cumulative_product
+    # shape-only functions: the same values, the same units
+    for name in ("reshape", "copy", "transpose", "squeeze", "ravel", "swapaxes",
+                 "expand_dims", "moveaxis", "broadcast_to", "tile", "repeat", "flip",
+                 "roll", "take", "zeros_like", "ones_like", "empty_like"):
+        table[getattr(np, name)] = _af_same_units
+    for name in ("median", "nanmedian", "ptp", "diff", "sort", "round", "around",
+                 "nansum", "nanmean", "nanstd", "nanmax", "nanmin", "nancumsum",
+                 "average", "percentile", "nanpercentile", "quantile", "nanquantile"):
+        if hasattr(np, name):
+            table[getattr(np, name)] = _af_same_units
+    table[np.linalg.norm] = _af_same_units
+    table[np.nanvar] = _af_squared
+    table[np.where] = _af_where
+    table[np.clip] = _af_clip
+    table[np.isclose] = _af_isclose
+    for name in ("einsum", "inner", "outer", "tensordot", "kron", "vdot"):
+        table[getattr(np, name)] = _af_product
+    for name in ("argmax", "argmin", "argsort", "nanargmax", "nanargmin",
+                 "nonzero", "count_nonzero", "argwhere", "flatnonzero"):
+        table[getattr(np, name)] = _af_plain
+    return table
+
+
+_ARRAY_FUNCTION_UNITS = _array_function_table()
+
+
+def _involves_offset(*operands):
+    for x in operands:
+        units = _operand_units(x)
+        if units is not None and _is_offset_unit(units):
+            return True
+    return False
+
+
+_ABSOLUTE_TEMPERATURES = frozenset({"kelvin", "degree_Rankine"})
+
+
+def _compare_converted(name, a, b, units):
+    """A comparison of converted values, equal within a few ulps of the
+    conversion: for an offset unit the conversion goes through kelvin, so the
+    rounding scales with the absolute temperature (the scale's zero added)."""
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    zero = 0.0
+    if _is_offset_unit(units):
+        from underworld3.scaling import units as ureg
+        zero = abs(float(ureg.Quantity(0.0, "kelvin").to(units).magnitude))
+    # non-finite entries compare exactly (inf - inf is nan; nan stays unequal)
+    finite = np.isfinite(a) & np.isfinite(b)
+    with np.errstate(invalid="ignore"):
+        scale = np.maximum(np.abs(a), np.abs(b)) + zero
+        close = np.where(finite, np.abs(a - b) <= 16 * np.finfo(float).eps * scale, a == b)
+    if name == "equal":
+        return close
+    if name == "not_equal":
+        return ~close
+    if name in ("less", "greater"):
+        return getattr(np, name)(a, b) & ~close
+    return getattr(np, name[:-6])(a, b) | close      # less_equal, greater_equal
+
+
+def _offset_arithmetic(op, left, right):
+    """+ and - with an offset unit, by pint's rules on the whole arrays: a
+    temperature plus a delta is a temperature, a difference of temperatures is
+    a delta, a sum of temperatures is refused."""
+    import operator
+    from underworld3.scaling import units as ureg
+
+    def quantity(x):
+        return ureg.Quantity(np.asarray(_operand_values(x), dtype=float),
+                             _operand_units(x) or ureg.dimensionless)
+    lq, rq = quantity(left), quantity(right)
+    if op == "sub":
+        # a difference of an absolute temperature (kelvin: a uw quantity holds
+        # 5 degC as 278.15 K) and an offset one is a delta; pint labels K - degC
+        # kelvin, so the absolute one is taken to the offset scale first
+        for this, other in ((lq, rq), (rq, lq)):
+            if str(this.units) in _ABSOLUTE_TEMPERATURES and _is_offset_unit(other.units):
+                converted = this.to(other.units)
+                lq, rq = (converted, rq) if this is lq else (lq, converted)
+                break
+    try:
+        result = getattr(operator, op)(lq, rq)
+    except Exception as err:
+        offset = next(u for u in map(_operand_units, (left, right))
+                      if u is not None and _is_offset_unit(u))
+        raise _offset_refusal("a sum" if op == "add" else "a difference", offset) from err
+    return _with_units(result.magnitude, result.units)
+
+
+def _plain_binop(ufunc, left, right):
+    """The operators' arithmetic on plain views: it does not come back to
+    __array_ufunc__. An operand that opts out of ufuncs (__array_ufunc__ =
+    None) gets NotImplemented, as the base operator gave it."""
+    for x in (left, right):
+        if getattr(type(x), "__array_ufunc__", True) is None:
+            return NotImplemented
+    return ufunc(_operand_values(left), _operand_values(right))
+
+
+def _arithmetic(name, inputs):
+    """np.add / subtract / multiply / divide of operands with units: the
+    operator's answer (unit checks, conversion, unit algebra)."""
+    import operator
+    op = _ARITHMETIC_UFUNCS[name]
+    left, right = inputs
+    if isinstance(left, UnitAwareArray):
+        result = getattr(operator, op)(left, right)
+    else:
+        result = getattr(right, f"__r{op}__")(left)
+    if result is NotImplemented:
+        raise TypeError(f"np.{name} is not supported between {type(left).__name__} "
+                        f"and {type(right).__name__}")
+    return result
+
+
+def _is_pint_quantity(x):
+    import pint
+    return isinstance(x, pint.Quantity)
+
+
+def _is_quantity(x):
+    """A pint quantity or a uw quantity: on the left of an operator, it defers
+    to the array (pint by the upcast registry, UWQuantity by NotImplemented)."""
+    if _is_pint_quantity(x):
+        return True
+    from underworld3.function.quantities import UWQuantity
+    return isinstance(x, UWQuantity)
+
+
+def _from_pint(x):
+    """A quantity (pint or ours) as an array with units, for the operators."""
+    return UnitAwareArray(np.asarray(_operand_values(x)), units=_operand_units(x))
+
+
+def _register_with_pint():
+    """Tell pint to defer to UnitAwareArray: without it, a pint quantity on the
+    left of an operator took the array for a plain one, so (2 m) * (array in m)
+    was labelled m and (2 s) / (array in m) s. Pint then returns NotImplemented
+    and the array's reflected operator gives the product its units."""
+    try:
+        import pint.compat as pint_compat
+        key = f"{UnitAwareArray.__module__}.{UnitAwareArray.__qualname__}"
+        pint_compat.upcast_type_map[key] = UnitAwareArray
+    except (ImportError, AttributeError):               # a pint without the upcast registry
+        import warnings
+        warnings.warn("this pint has no upcast registry: a pint quantity on the left of a "
+                      "UnitAwareArray will take the array as plain numbers", RuntimeWarning)
+
+
+_register_with_pint()
+
+
 def create_unit_aware_array(data, units=None, **kwargs):
     """
     Convenience function to create a UnitAwareArray.
@@ -1805,3 +2783,184 @@ def _to_nondim_ndarray(value, units=None):
     if hasattr(nd, "value"):
         return nd.value
     return np.asarray(nd)
+
+
+# --- UNFILED 106: a slice of a units-aware variable's .array is read-only ---
+
+_WRITE_THROUGH_HINT = (
+    "a slice of a variable's .array with units is a converted copy of its "
+    "values, so a write into it would be lost: write through the variable "
+    "instead, e.g. T.array[:2] = value or T.array[:2] *= 2")
+
+
+_INDEXED_COPY_HINT = (
+    "a slice of a variable's .array by a list, an index array or a mask is a "
+    "copy of its values (numpy's fancy indexing), so a write into it would be "
+    "lost: write through the variable instead, e.g. T.array[[0, 2]] = value or "
+    "T.array[[0, 2]] *= 2, or take .copy() for a scratch array")
+
+
+def _refuse_a_write_into_a_slice(hint=_WRITE_THROUGH_HINT):
+    raise ValueError(hint)
+
+
+def _write_targets(func, args, kwargs):
+    """The arrays a numpy function writes into: out=, and the destination of
+    copyto / put / place / putmask / fill_diagonal (by position or keyword)."""
+    out = kwargs.get("out", None)
+    targets = list(out) if isinstance(out, tuple) else [out]
+    if func in (np.copyto, np.put, np.place, np.putmask, np.fill_diagonal):
+        targets.append(args[0] if args else
+                       kwargs.get("dst", kwargs.get("a", kwargs.get("arr"))))
+    return targets
+
+
+class _ConvertedSlice(UnitAwareArray):
+    """Read-only converted slice of a units-aware variable's ``.array``.
+    Writes are refused with a hint; in-place operators return new arrays;
+    copies and results are ordinary (writable) UnitAwareArrays."""
+
+    _hint = _WRITE_THROUGH_HINT
+
+    def __setitem__(self, key, value):
+        _refuse_a_write_into_a_slice(self._hint)
+
+    def fill(self, value):
+        _refuse_a_write_into_a_slice(self._hint)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        if out is not None:
+            for o in out:
+                if isinstance(o, _ConvertedSlice):
+                    _refuse_a_write_into_a_slice(o._hint)
+        if method == "at" and inputs and isinstance(inputs[0], _ConvertedSlice):
+            _refuse_a_write_into_a_slice(inputs[0]._hint)
+        return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+
+    def __array_function__(self, func, types, args, kwargs):
+        for t in _write_targets(func, args, kwargs):
+            if isinstance(t, _ConvertedSlice):
+                _refuse_a_write_into_a_slice(t._hint)
+        return super().__array_function__(func, types, args, kwargs)
+
+    # Views of the slice stay read-only slices, with the hint: numpy's own
+    # view methods keep the subclass and the read-only flag.
+    def reshape(self, *shape, order="C"):
+        return np.ndarray.reshape(self, *shape, order=order)
+
+    def squeeze(self, axis=None):
+        return np.ndarray.squeeze(self, axis=axis)
+
+    def transpose(self, *axes):
+        return np.ndarray.transpose(self, *axes)
+
+    def _plain(self):
+        return UnitAwareArray(np.ndarray.view(self, np.ndarray).copy(),
+                              units=self._units, unit_checking=self._unit_checking,
+                              auto_convert=self._auto_convert)
+
+    def copy(self, order="C"):
+        out = super().copy(order=order)
+        return out if type(out) is UnitAwareArray else self._plain()
+
+    # In-place operators return a new array: `T.array[k] op= x` then stores
+    # it through the variable, which converts it; a held slice is rebound.
+    def __iadd__(self, other):
+        return self + other
+
+    def __isub__(self, other):
+        return self - other
+
+    def __imul__(self, other):
+        return self * other
+
+    def __itruediv__(self, other):
+        return self / other
+
+    def __ifloordiv__(self, other):
+        return self // other
+
+    def __imod__(self, other):
+        return self % other
+
+    def __ipow__(self, other):
+        return self ** other
+
+    def __imatmul__(self, other):
+        return self @ other
+
+
+class _IndexedCopy(_ConvertedSlice):
+    """A fancy-index slice (a list, an index array, a mask) of a variable's
+    ``.array`` shown as stored (UNFILED 149): numpy gives a copy, so it is
+    read-only, as a converted slice is, with a hint that says so."""
+
+    _hint = _INDEXED_COPY_HINT
+
+
+class _StoredView(UnitAwareArray):
+    """A units-aware ``.array`` that IS the stored numbers: no conversion was
+    needed to show them (without reference quantities, a field in SI units is
+    stored as it is shown). A slice of it is a view, and a write into it lands,
+    rank-local, as numpy's views do (UNFILED 106). Through ``__setitem__``,
+    ``+=`` and ``-=`` a value with units is converted to the array's units, and
+    a different dimension is refused; ``*=`` and ``/=`` refuse a value that
+    would change its units. Other write paths (``fill``, ``.flat``, a reshaped
+    view's setitem, ``**=``, a ufunc's ``out=``) write plain numbers as numpy
+    does and do not check units: a known limit, shared with development."""
+
+    def _in_my_units(self, value, difference=False, with_units=False):
+        from ..scaling import units as ureg
+        qty = getattr(value, "_pint_qty", None)
+        if qty is None and getattr(value, "units", None) is not None \
+                and hasattr(value, "magnitude"):
+            qty = ureg.Quantity(np.asarray(value.magnitude), str(value.units))
+        if qty is None:
+            return getattr(value, "magnitude", value)
+        import pint
+        target = self._units
+        reason = "a different dimension"
+        if difference and not ureg.Quantity(1, target)._is_multiplicative:
+            # Adding to an offset unit (degC) adds a difference (delta_degC).
+            target = f"delta_{target}"
+            reason = "not a difference in its units (or a different dimension)"
+        try:
+            converted = np.asarray(qty.to(target).magnitude)
+            # += and -= go through the units dispatch of the in-place
+            # ufuncs (UNFILED 147), which refuses a plain number into an
+            # array with units: hand it the converted value with its units
+            return UnitAwareArray(converted, units=target) if with_units else converted
+        except pint.DimensionalityError as error:
+            raise ValueError(
+                f"cannot write a value in {qty.units} into an array in "
+                f"{self._units}: {reason}") from error
+
+    def _dimensionless(self, value):
+        units = getattr(value, "units", None)
+        if units is None:
+            return getattr(value, "magnitude", value)
+        from ..scaling import units as ureg
+        qty = getattr(value, "_pint_qty", None)
+        if qty is None:
+            qty = ureg.Quantity(np.asarray(value.magnitude), str(units))
+        if not qty.dimensionless:
+            raise ValueError(
+                f"an in-place product or quotient by a value in {qty.units} would "
+                f"change the units of an array in {self._units}: compute a new "
+                f"array instead (a = a * value)")
+        return np.asarray(qty.to("dimensionless").magnitude)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, self._in_my_units(value))
+
+    def __iadd__(self, other):
+        return super().__iadd__(self._in_my_units(other, difference=True, with_units=True))
+
+    def __isub__(self, other):
+        return super().__isub__(self._in_my_units(other, difference=True, with_units=True))
+
+    def __imul__(self, other):
+        return super().__imul__(self._dimensionless(other))
+
+    def __itruediv__(self, other):
+        return super().__itruediv__(self._dimensionless(other))
