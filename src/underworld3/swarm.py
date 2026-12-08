@@ -4253,6 +4253,9 @@ class Swarm(Stateful, uw_object):
         Context manager that temporarily disables mesh clipping for the swarm.
         `swarm.migrate` is called automatically when exiting the context.
 
+        Collective: every rank enters and leaves it together, because the
+        exit migrates.
+
         Usage:
             with swarm.dont_clip_to_mesh():
                 # swarm operations that should not be clipped to mesh
@@ -4299,6 +4302,10 @@ class Swarm(Stateful, uw_object):
     def migration_control(self, disable=False):
         """
         Context manager to control particle migration behavior.
+
+        Collective: every rank enters and leaves it together, because the exit
+        decides over the ranks whether to migrate, then migrates on every rank
+        or on none.
 
         Parameters
         ----------
@@ -4375,6 +4382,9 @@ class Swarm(Stateful, uw_object):
         """
         Populate the swarm with particles throughout the domain.
 
+        Collective: every rank calls it, together, because it ends in a
+        particle migration.
+
         Parameters
         ----------
         fill_param:
@@ -4442,6 +4452,10 @@ class Swarm(Stateful, uw_object):
     ):
         """
         Migrate swarm across processes after coordinates have been updated.
+
+        Collective: every rank calls it, together, including ranks with no
+        particles; a swarm that has never been populated migrates as an empty
+        one.
 
         The algorithm uses a global kD-tree for the centroids of the domains to decide the particle mpi.rank (send to the closest)
         If the particles are mis-assigned to a particular mpi.rank, the next choice is the second-closest and so on.
@@ -4672,13 +4686,17 @@ class Swarm(Stateful, uw_object):
             self._migration_disabled = original_migration_disabled
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def add_particles_with_coordinates(self, coordinatesArray) -> int:
         """Add particles at given coordinates, keeping only locally-owned points.
 
-        Each rank filters the input array and adds only the points that fall
-        within its local domain partition. Non-local points are silently
-        ignored, so it is safe to pass the same global coordinate array to
-        every rank — no duplicates will be created.
+        Collective: every rank calls it, together, because it ends in a
+        particle migration. Each rank filters the array it is given and adds
+        only the points that fall within its own part of the mesh, so the same
+        global coordinate array may be passed to every rank without creating
+        duplicates. A rank with nothing to add passes an empty ``(0, dim)``
+        array; a call on some ranks only (for example under
+        ``if len(points):``) hangs in the migration.
 
         This is the recommended method for user code.  For pre-partitioned
         data where each rank already holds only its own points, this method
@@ -4748,6 +4766,7 @@ class Swarm(Stateful, uw_object):
         return npoints
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def add_particles_with_global_coordinates(
         self,
         globalCoordinatesArray,
@@ -4755,6 +4774,11 @@ class Swarm(Stateful, uw_object):
         delete_lost_points=True,
     ) -> int:
         """Insert the full coordinate array on every rank (low-level primitive).
+
+        Collective: every rank calls it, together, because it ends in a
+        particle migration. A rank with nothing to add passes an empty ``(0,
+        dim)`` array; a call on some ranks only (for example under
+        ``if len(points):``) hangs.
 
         Every rank inserts **all** supplied points into its local swarm.
         There is no locality filtering and no deduplication: migration is a
@@ -4845,6 +4869,7 @@ class Swarm(Stateful, uw_object):
         return npoints
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def save(
         self,
         filename: int,
@@ -4855,6 +4880,9 @@ class Swarm(Stateful, uw_object):
         """
 
         Save the swarm coordinates to a h5 file.
+
+        Collective: every rank calls it, together, because the file is written
+        with parallel HDF5. A rank that holds no particles still calls it.
 
         Parameters
         ----------
@@ -5002,6 +5030,7 @@ class Swarm(Stateful, uw_object):
         return
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def read_timestep(
         self,
         base_filename: str,
@@ -5011,6 +5040,9 @@ class Swarm(Stateful, uw_object):
         migrate=True,
     ):
         """Restore the swarm's particle coordinates from a saved timestep.
+
+        Collective: every rank calls it, together, because the particles read
+        are placed by a collective add and migration.
 
         Adds particles at the coordinates saved by
         ``Swarm.write_timestep``; call this on a freshly-built swarm
@@ -5149,6 +5181,7 @@ class Swarm(Stateful, uw_object):
         )
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def petsc_save_checkpoint(
         self,
         swarmName: str,
@@ -5159,6 +5192,9 @@ class Swarm(Stateful, uw_object):
 
         Save the swarm and its variables to h5 files with an XDMF file,
         ``{outputPath}{swarmName}_{index:05d}.xmf``, that points at them.
+
+        Collective: every rank calls it, together, because PETSc writes the
+        file from every rank.
 
         The data is written by :meth:`write_timestep`, with ``swarmName`` as
         both its file name and swarm name, so
@@ -5187,6 +5223,7 @@ class Swarm(Stateful, uw_object):
         uw.mpi.barrier()
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def write_timestep(
         self,
         filename: str,
@@ -5202,6 +5239,9 @@ class Swarm(Stateful, uw_object):
         """
 
         Save data to h5 and a corresponding xdmf for visualisation using h5py.
+
+        Collective: every rank calls it, together, because the swarm and its
+        variables are written with parallel HDF5.
 
         Parameters
         ----------
@@ -5620,6 +5660,9 @@ class Swarm(Stateful, uw_object):
         """Add particles to cells that hold too few, remove from cells that hold
         too many, so every cell can support a well-posed fit of its particles.
 
+        Collective: every rank calls it, together, because it ends in a
+        particle migration.
+
         The trigger is the per-cell census (owning cells from the strict
         locator). A starved cell is filled from its own lattice, the points
         ``populate`` uses (degree ``fill_param``, cell interior), choosing the
@@ -5832,6 +5875,7 @@ class Swarm(Stateful, uw_object):
 
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def advection(
         self,
         V_fn,
@@ -6161,10 +6205,14 @@ class Swarm(Stateful, uw_object):
             pass
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def estimate_dt(self, V_fn):
         """
         Calculates an appropriate advective timestep for the given
         mesh and velocity configuration.
+
+        Collective: every rank calls it, together, because the time step is
+        reduced over the ranks.
         """
         # we'll want to do this on an element by element basis
         # for more general mesh
