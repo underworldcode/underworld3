@@ -6025,6 +6025,21 @@ class SolverBaseClass(uw_object):
             return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
 
+    def _wall_datum_in_model_units(self, value):
+        """A scalar wall datum given as a quantity, as the number the solver
+        uses: non-dimensionalised in a model with reference quantities, its SI
+        magnitude without them. The rotated free-slip datum is stored and
+        sympified as it is, so a quantity there raised a bare SympifyError,
+        although the plain-number refusal hints uw.quantity(v, "<units>").
+        Anything else is returned unchanged."""
+        if not (isinstance(value, uw.function.quantities.UWQuantity)
+                and getattr(value, "_pint_qty", None) is not None):
+            return value
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
     def _check_a_scalar_wall_datum(self, value, label, method):
         """The plain-number rule, and a dimension check, for the scalar wall
         datum of a rotated free-slip wall (u.n) or a Nitsche condition (u.d):
@@ -7173,7 +7188,10 @@ class SolverBaseClass(uw_object):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
+            # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+            conds = uw.function.quantities.from_raw_pint(conds)
             self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
+            conds = self._wall_datum_in_model_units(conds)
             # Value comparison, not sympy's structural ==: Float(0.0) != Integer(0)
             # structurally, but both are zero data (the free-slip member of the
             # family). is_zero is True only when sympy can PROVE zero, so a
