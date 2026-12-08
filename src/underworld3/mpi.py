@@ -23,6 +23,7 @@ size :: int
 
 from mpi4py import MPI as _MPI
 import atexit as _atexit
+import functools as _functools
 import faulthandler as _faulthandler
 import os as _os
 import secrets as _secrets
@@ -374,8 +375,9 @@ def collective_operation(func):
 
         return func(*args, **kwargs)
 
-    wrapper.__name__ = func.__name__
-    wrapper.__doc__ = func.__doc__
+    # name, docstring, qualified name and signature (through __wrapped__):
+    # help() and inspect show the method's own arguments
+    _functools.update_wrapper(wrapper, func)
     wrapper._is_collective = True
     return wrapper
 
