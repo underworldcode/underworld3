@@ -4231,9 +4231,11 @@ def boundary_normal_traction_integral(solver, boundary, solve_result, fn,
     xs, loads, owned = _wall_normal_loads(solver, boundary, solve_result)
     owned_reactions = loads[owned]
 
+    # evaluate is collective when fn reads a mesh variable: every rank makes
+    # the call, a rank owning no node on the wall with no points
+    coords = np.ascontiguousarray(xs[owned], dtype=float).reshape(-1, solver.mesh.cdim)
+    weights = np.asarray(uw.function.evaluate(fn, coords), dtype=float).reshape(-1)
     if owned_reactions.size:
-        coords = np.ascontiguousarray(xs[owned], dtype=float)
-        weights = np.asarray(uw.function.evaluate(fn, coords), dtype=float).reshape(-1)
         if weights.size == 1 and len(owned_reactions) != 1:
             weights = np.full(len(owned_reactions), float(weights[0]))
         if weights.size != len(owned_reactions):
