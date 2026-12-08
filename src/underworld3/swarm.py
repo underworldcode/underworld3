@@ -2183,6 +2183,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         """
         Set variable data through the view's write path, as MeshVariable does.
 
+        For an :class:`IndexSwarmVariable` the write is collective (it
+        refreshes the mask proxies): every rank makes it, outside
+        ``swarm.migration_control()``; see the class docstring.
+
         The view's ``__setitem__`` converts units and packs tensor layouts.
         Writing the magnitude straight into ``.data`` stored a dimensional
         number as non-dimensional (#993).
@@ -2753,6 +2757,16 @@ class IndexSwarmVariable(SwarmVariable):
     used for tracking distinct material types. It automatically generates
     symbolic mask expressions for each material index, enabling material-
     dependent properties in constitutive models.
+
+    Collective writes: a write to ``.array`` refreshes the mask proxies, which
+    is collective, so every rank makes the write, together, even a rank whose
+    selection is empty (``material.array[mask] = 1`` with ``mask`` all False is
+    fine; the same write under ``if uw.mpi.rank == 0:`` hangs). Inside
+    ``swarm.migration_control()`` the writes are deferred to its exit, which
+    every rank leaves together, so there the ranks may write unevenly (not
+    when nested inside ``migration_disabled()``, whose exit is rank-local).
+    This is the rule mesh-variable writes follow with
+    ``uw.synchronised_array_update()``, which does not cover swarm variables.
 
     Parameters
     ----------
@@ -3702,22 +3716,37 @@ class Swarm(Stateful, uw_object):
         :meth:`migrate` entry; a no-op when nothing is pending (SWARM-04).
 
         COLLECTIVE when ``agree`` (from :meth:`migrate`, :meth:`repopulate`
-        and a deferring ``migration_control`` exit): a layout mismatch on one
-        rank is raised on every rank. A ``disable=True`` exit passes
-        ``agree=False`` and raises on its own rank, since that context need
-        not be entered on every rank.
+        and a deferring ``migration_control`` exit): the names pending on any
+        rank are flushed on every rank, in one order, because packing an
+        :class:`IndexSwarmVariable` refreshes its proxies collectively; a rank
+        that wrote nothing to a variable still enters that refresh. So inside
+        ``migration_control()`` the ranks may write unevenly (#1355). A layout
+        mismatch on one rank is raised on every rank.
+
+        A ``disable=True`` exit passes ``agree=False``: it flushes and raises
+        on its own rank, since that context need not be entered on every rank.
         """
         pending, self._pending_petsc_sync = self._pending_petsc_sync, set()
+        if agree:
+            # the union of every rank's pending names, so each collective
+            # proxy refresh below is entered on every rank (#1355)
+            names = sorted(set().union(*uw.mpi.comm.allgather(sorted(pending))))
+        else:
+            # no exchange: this exit need not be collective, and under the
+            # collective-write contract every rank pends the same names here
+            names = sorted(pending)
         flush = []
         problem = None
-        for name in sorted(pending):
+        for name in names:
             var = self._vars.get(name, None)
             if var is None:
                 continue
             canonical = getattr(var, "_canonical_data", None)
-            if canonical is None:
-                # cache was invalidated after the write; PETSc already holds
-                # the authoritative data — nothing left to flush.
+            if name not in pending or canonical is None:
+                # nothing to pack here (written on other ranks only, or the
+                # cache was invalidated after the write, so PETSc already
+                # holds the data); the proxy refresh is still entered
+                flush.append((var, None))
                 continue
             arr = np.asarray(canonical).reshape(-1, var.num_components)
             if arr.shape[0] != max(self.dm.getLocalSize(), 0) and problem is None:
@@ -3735,9 +3764,16 @@ class Swarm(Stateful, uw_object):
         elif problem is not None:
             raise RuntimeError(problem)
         for var, arr in flush:
-            var.pack_raw_data_to_petsc(arr)
-            if self._coord_var is var:
-                self._needs_migration = True
+            if arr is not None:
+                var.pack_raw_data_to_petsc(arr)   # refreshes the proxy
+                if self._coord_var is var:
+                    self._needs_migration = True
+            elif agree:
+                var._update()                     # the same refresh, nothing packed
+            else:
+                continue                          # as before: nothing to do here
+            # every rank that took part marks the proxy alike, so a later
+            # .sym refreshes on every rank or none
             if hasattr(var, "_on_data_changed"):
                 var._on_data_changed()
 
@@ -4432,6 +4468,10 @@ class Swarm(Stateful, uw_object):
                 # when an enclosing context still holds the flag (it flushes
                 # on its own exit).
                 if not self.swarm._migration_disabled:
+                    # disable=True is not agreed on purpose: that context need not be
+                    # collective, and under the collective-write contract its pending
+                    # names are the same on every rank (#1355; data-access.md, which
+                    # also says a migration_control() nested in it loses the promise)
                     self.swarm._flush_pending_petsc_sync(agree=not self.disable)
 
                 # Perform deferred migration if not disabled and not still blocked
@@ -5526,6 +5566,9 @@ class Swarm(Stateful, uw_object):
 
         Algorithm:
 
+        0. Check the payload's variables (names both ways, and shapes)
+           against the live swarm, agreed over the ranks, so a refusal
+           leaves the swarm as it was (#1354).
         1. Drop every current local particle (``dm.removePoint`` from
            the end is O(1) per call, O(N) total).
         2. Add the captured-rank's particles back via the raw PETSc
@@ -5547,6 +5590,50 @@ class Swarm(Stateful, uw_object):
         from underworld3.checkpoint.snapshot import SnapshotInvalidatedError
 
         saved_coords = np.asarray(payload["coords"])
+        n_saved = int(saved_coords.shape[0])
+
+        # Step 0: check the payload against the live swarm BEFORE the
+        # population is touched, so a refusal leaves the swarm as it was
+        # (#1354). The variable sets must match both ways: a live user
+        # variable missing from the snapshot would keep stale contents after
+        # the rebuild (Copilot review on #195), and a snapshot variable
+        # missing from the swarm has nowhere to go. Each saved array must be
+        # (n_saved, num_components), the shape ``.data`` has after the
+        # rebuild. The verdict is agreed over the ranks: the shapes are per
+        # rank, and the steps below are collective.
+        current_user_vars = {
+            var.clean_name: var
+            for var in self._vars.values()
+            if not var.name.startswith("DMSwarm")
+        }
+        extras = set(current_user_vars) - set(payload["vars"])
+        problem = None
+        if extras:
+            problem = (
+                f"swarm {self._snapshot_stable_name()!r}: variables "
+                f"{sorted(extras)!r} exist on the live swarm but were "
+                f"not in the snapshot. Restore would leave them with "
+                f"incoherent data after the population rebuild — add "
+                f"them before the snapshot was taken, or remove them "
+                f"before restoring."
+            )
+        for var_clean_name, saved in payload["vars"].items():
+            if problem is not None:
+                break
+            var = current_user_vars.get(var_clean_name)
+            if var is None:
+                problem = (
+                    f"swarm {self._snapshot_stable_name()!r}: variable "
+                    f"{var_clean_name!r} from snapshot is not present"
+                )
+            elif np.shape(saved) != (n_saved, var.num_components):
+                problem = (
+                    f"swarm {self._snapshot_stable_name()!r}: variable "
+                    f"{var_clean_name!r} data shape mismatch — restored "
+                    f"{(n_saved, var.num_components)} vs snapshot {np.shape(saved)}"
+                )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
+
 
         # Step 1: clear local population. removePoint() removes the last
         # particle, so this is O(N) total.
@@ -5557,7 +5644,6 @@ class Swarm(Stateful, uw_object):
         # A failure here is rank-local and agreed below, before the
         # collective steps that follow.
         problem = None
-        n_saved = int(saved_coords.shape[0])
         if n_saved > 0:
             self.dm.finalizeFieldRegister()
             self.dm.addNPoints(npoints=n_saved)
@@ -5599,56 +5685,11 @@ class Swarm(Stateful, uw_object):
         # (Comment rewritten per Copilot review on #195.)
         self._population_generation += 1
 
-        # Step 3: write captured per-variable data. Per Copilot
-        # review on #195, also raise on the inverse direction —
-        # any user swarm variable on the LIVE swarm that wasn't in
-        # the snapshot would retain stale/uninitialised contents
-        # after the clear+addNPoints reallocation, which is exactly
-        # the silent-incoherence failure we want loud rather than
-        # quiet. The contract is symmetric with the mesh-variable
-        # restore: same variable set on both sides.
-        current_user_vars = {
-            var.clean_name: var
-            for var in self._vars.values()
-            if not var.name.startswith("DMSwarm")
-        }
-        captured_names = set(payload["vars"].keys())
-        live_names = set(current_user_vars.keys())
-        extras = live_names - captured_names
-        # Every variable is checked before any is written, and the verdict
-        # agreed over the ranks: the shapes are per rank, and the writes
-        # below refresh proxies collectively.
-        problem = None
-        if extras:
-            problem = (
-                f"swarm {self._snapshot_stable_name()!r}: variables "
-                f"{sorted(extras)!r} exist on the live swarm but were "
-                f"not in the snapshot. Restore would leave them with "
-                f"incoherent data after the population rebuild — add "
-                f"them before the snapshot was taken, or remove them "
-                f"before restoring."
-            )
-        for var_clean_name, saved in payload["vars"].items():
-            if problem is not None:
-                break
-            var = current_user_vars.get(var_clean_name)
-            if var is None:
-                problem = (
-                    f"swarm {self._snapshot_stable_name()!r}: variable "
-                    f"{var_clean_name!r} from snapshot is not present"
-                )
-            elif np.asarray(var.data).shape != saved.shape:
-                problem = (
-                    f"swarm {self._snapshot_stable_name()!r}: variable "
-                    f"{var_clean_name!r} data shape mismatch — current "
-                    f"{np.asarray(var.data).shape} vs snapshot {saved.shape}"
-                )
-        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
-
+        # Step 3: write captured per-variable data (checked in step 0).
         for var_clean_name, saved in payload["vars"].items():
             var = current_user_vars[var_clean_name]
-            # Write THROUGH the canonical array (not the detached
-            # np.asarray view above) so the PETSc pack callback fires.
+            # Write THROUGH the canonical array (not a detached
+            # np.asarray view) so the PETSc pack callback fires.
             # Writing into the view mutated only the cached copy: the
             # DMSwarm field kept its post-realloc garbage, and the first
             # cache invalidation after restore (e.g. migrate() at the end

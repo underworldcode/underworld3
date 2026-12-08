@@ -57,6 +57,34 @@ with uw.synchronised_array_update():
 
 This defers PETSc synchronization until all assignments complete, ensuring atomic updates and better performance for batch operations.
 
+### Writes in Parallel
+
+A write that synchronises at once is collective when its synchronisation is, so every rank makes it, including a rank whose selection is empty. A write deferred to the exit of a collective context may differ from rank to rank when that exit synchronises every variable that any rank wrote. Each kind of variable has its own such context.
+
+| Variable | Write outside a context | Context where ranks may write unevenly |
+|---|---|---|
+| `MeshVariable` | collective (the pack into the PETSc vectors) | `uw.synchronised_array_update()` |
+| `IndexSwarmVariable` | collective (the mask proxies are refreshed) | `swarm.migration_control()` |
+| other `SwarmVariable` | the write is rank-local, but it marks the proxy stale on the writing ranks only, and the next `.sym` refresh is collective, so write on every rank | `swarm.migration_control()` |
+
+`uw.synchronised_array_update()` does not cover swarm variables: each rank synchronises only the swarm variables it wrote.
+
+```python
+# Safe: every rank writes; on some ranks the mask selects nothing
+material.array[mask] = 1
+
+# Hangs: the refresh runs on rank 0 alone
+if uw.mpi.rank == 0:
+    material.array[...] = 1
+
+# Safe: deferred to the exit, which every rank leaves together
+with swarm.migration_control():
+    if uw.mpi.rank == 0:
+        material.array[...] = 1
+```
+
+`swarm.migration_disabled()` (`migration_control(disable=True)`) does not count: it need not be entered on every rank, so its exit synchronises each rank's own writes only. For the same reason a `migration_control()` nested inside `migration_disabled()` loses the promise. The inner exit leaves its writes to the outer one, which synchronises them rank by rank.
+
 ### Solver Integration
 
 Solvers access data through the `vec` property, which provides direct PETSc vector access:
