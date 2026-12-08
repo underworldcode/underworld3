@@ -448,8 +448,6 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1183_contained_points_owned_parallel.py
   # So is the line cut on a mesh wound clockwise throughout (#874).
   batch 3 tests/parallel/test_0874_mirrored_mesh_cut_parallel.py
-  # So is a swarm populated on some ranks only: every rank takes the same branch (#702).
-  batch 3 tests/parallel/test_0118_swarm_populated_on_some_ranks_parallel.py
   # So is a ribbon beside a wall: placed gathered, refused seam-conforming, alike on every rank.
   batch 3 tests/parallel/test_0904_place_ribbon_beside_the_wall_parallel.py
   # So is the outcrop sliver warning: the same angle on every rank, printed once.

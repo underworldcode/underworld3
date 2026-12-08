@@ -842,6 +842,11 @@ def _apply_swarm_sidecar(swarm, payload) -> None:
         rank_field[...] = uw.mpi.rank
         swarm.dm.restoreField("DMSwarm_rank")
 
+    # a rank that restored no particle into a fresh swarm is still never
+    # populated while the others are not: it becomes an empty rank, so the
+    # variable writes below (and their proxy updates) run alike
+    swarm._agree_never_populated()
+
     # Invalidate canonical-data caches so subsequent var.data reads
     # re-resolve to the rebuilt PETSc fields.
     swarm._invalidate_canonical_data()

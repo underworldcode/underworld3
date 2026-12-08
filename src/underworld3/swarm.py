@@ -3662,7 +3662,7 @@ class Swarm(Stateful, uw_object):
                 raise RuntimeError(
                     f"Cannot flush deferred writes for swarm variable "
                     f"'{name}': cached array has {arr.shape[0]} rows but the "
-                    f"DMSwarm holds {self.dm.getLocalSize()} particles. The "
+                    f"DMSwarm holds {self.local_size} particles. The "
                     "particle layout changed while migration was disabled."
                 )
             var.pack_raw_data_to_petsc(arr)
@@ -4338,7 +4338,9 @@ class Swarm(Stateful, uw_object):
                 self.original_value = self.swarm._migration_disabled
                 self.swarm._migration_disabled = True
                 if not self.disable:
-                    self.initial_size = self.swarm.local_size
+                    # PETSc's own count (-1 while never populated): a first
+                    # add of no particles changes it, as any add does
+                    self.initial_size = self.swarm.dm.getLocalSize()
                 return self
 
             def __exit__(self, exc_type, exc_val, exc_tb):
@@ -4353,8 +4355,11 @@ class Swarm(Stateful, uw_object):
 
                 # Perform deferred migration if not disabled and not still blocked
                 if not self.disable and not self.swarm._migration_disabled:
-                    # Check if particle positions might have changed
-                    if self.swarm.local_size == self.initial_size:
+                    # Check if particle positions might have changed. The
+                    # count is rank-local, the migration collective: migrate
+                    # only if no rank's count changed, on every rank alike
+                    unchanged = int(self.swarm.dm.getLocalSize() == self.initial_size)
+                    if uw.mpi.comm.allreduce(unchanged, op=uw.MPI.MIN):
                         self.swarm.migrate()
                         for var in self.swarm._vars.values():
                             var._update()
@@ -5447,6 +5452,11 @@ class Swarm(Stateful, uw_object):
             rank_field = self.dm.getField("DMSwarm_rank")
             rank_field[...] = uw.mpi.rank
             self.dm.restoreField("DMSwarm_rank")
+
+        # a rank that restored no particle into a fresh swarm is still never
+        # populated while the others are not: it becomes an empty rank, so
+        # the variable writes below (and their proxy updates) run alike
+        self._agree_never_populated()
 
         # Invalidate canonical-data caches — the underlying arrays
         # have been reallocated by the addNPoints path.

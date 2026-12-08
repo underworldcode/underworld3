@@ -31,6 +31,8 @@ def _never_populated():
                                     {"delete_lost_points": False}],
                          ids=["default", "delete", "keep"])
 def test_migrating_a_never_populated_swarm_does_nothing(kwargs):
+    # migrate returns before it reads delete_lost_points; the three forms are
+    # kept so that a reordering of migrate cannot bring one of them back
     swarm, s, _v = _never_populated()
     swarm.migrate(**kwargs)
     assert swarm.local_size == 0
