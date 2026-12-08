@@ -257,6 +257,38 @@ def _validate_index_proxy_sampling(proxy_location, proxy_sampling):
     return proxy_sampling
 
 
+def _read_failure(err, *paths):
+    """The message and class for a saved file that could not be read, to agree
+    over the ranks. A built-in class is kept (it takes the message alone); any
+    other becomes a RuntimeError naming it."""
+    names = ", ".join(os.path.abspath(p) for p in paths)
+    message = f"cannot read {names}: {type(err).__name__}: {err}"
+    error = type(err) if type(err).__module__ == "builtins" else RuntimeError
+    try:
+        error(message)
+    except Exception:
+        error = RuntimeError
+    return message, error
+
+
+def _coordinates_problem(points, cdim):
+    """(message, class) when ``points`` is not an ``(n, cdim)`` numpy array,
+    else ``(None, None)``: the add methods' input check, as a verdict that
+    can be agreed over the ranks."""
+    if not isinstance(points, np.ndarray):
+        return "'coordinateArray' must be provided as a numpy array", TypeError
+    if not len(points.shape) == 2:
+        return "The 'coordinateArray' is expected to be two dimensional.", ValueError
+    if not points.shape[1] == cdim:
+        return (
+            "The 'coordinateArray' must have shape (n, cdim), where 'n' is the "
+            "number of particles to add, and 'cdim' is the embedding (coordinate) "
+            f"dimensionality of the supporting mesh ({cdim}); got shape {points.shape}. "
+            "A rank adding no particle passes np.zeros((0, cdim))."
+        ), ValueError
+    return None, None
+
+
 class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object):
     r"""
     Variable supported by a particle swarm (point cloud).
@@ -264,6 +296,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
     A SwarmVariable stores values at discrete particle locations and provides
     a mesh-based proxy representation for use in symbolic expressions. This
     enables Lagrangian tracking of material properties through deformation.
+
+    Collective: every rank creates the variable, together, before the swarm
+    holds particles, because the swarm's fields must match on every rank and
+    the "already populated" refusal is agreed over the ranks.
 
     Parameters
     ----------
@@ -538,8 +574,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         if _register:
             # Check if swarm is already populated - PETSc doesn't allow registering
             # new fields after DMSwarmFinalizeFieldRegister() has been called
+            # agreed over the ranks: the count is rank-local and the next step collective
+            problem = None
             if self.swarm.local_size > 0:
-                raise RuntimeError(
+                problem = (
                     f"Cannot add variable '{name}' to swarm: swarm is already populated "
                     f"with {self.swarm.local_size} particles. Variables must be created "
                     f"before calling swarm.populate() or any other operation that adds particles.\n"
@@ -548,6 +586,14 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                     f"  variable = swarm.add_variable('{name}', {size})  # Create variables first\n"
                     f"  swarm.populate(fill_param=3)  # Then populate with particles"
                 )
+            if getattr(self.swarm, "_building", False):
+                # the swarm's own variables, made in Swarm.__init__ before any
+                # rank can hold a particle: no agreement, so that building a
+                # swarm stays free of communication
+                if problem is not None:
+                    raise RuntimeError(problem)
+            else:
+                uw.mpi.collective_raise(problem)
 
             self.swarm.dm.registerField(self.clean_name, self.num_components, dtype=petsc_type)
 
@@ -2564,7 +2610,9 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         * this variable's data:
           ``{outputPath}/{data_filename}.{swarmID}.{data_name}.{index:05}.h5``
 
-        Both files must exist (``RuntimeError`` otherwise).
+        Rank 0 reads both files, so they must exist and be readable there
+        (``RuntimeError`` when missing, the read's own error class otherwise),
+        and every rank raises the same error.
 
         Parameters
         ----------
@@ -2600,19 +2648,8 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         swarmFilename = output_base_name + f".{swarmID}.{index:05}.h5"
         filename = output_base_name + f".{swarmID}.{data_name}.{index:05}.h5"
 
-        # check if swarmFilename exists
-        if os.path.isfile(os.path.abspath(swarmFilename)):  # easier to debug abs path
-            print(f"Reading swarm information from {swarmFilename}", flush=True)
-            pass
-        else:
-            raise RuntimeError(f"{os.path.abspath(swarmFilename)} does not exist")
-
-        if os.path.isfile(os.path.abspath(filename)):
-            print(f"Reading variable information from {filename}", flush=True)
-
-            pass
-        else:
-            raise RuntimeError(f"{os.path.abspath(filename)} does not exist")
+        print(f"Reading swarm information from {swarmFilename}", flush=True)
+        print(f"Reading variable information from {filename}", flush=True)
 
         # Memory-bounded parallel read. Rank 0 reads the saved file in one
         # shot (this is not chunked — the file is the smallest copy of the
@@ -2628,24 +2665,39 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         n_components = self.num_components
         dim = self.swarm.mesh.dim
 
+        # Only rank 0 reads, so only rank 0 checks the files; its verdict
+        # (a file missing or unreadable) is agreed before the collective
+        # routing below.
+        X_chunk = np.empty((0, dim), dtype=np.float64)
+        D_chunk = np.empty((0, n_components), dtype=np.float64)
+        problem, error = None, RuntimeError
         if uw.mpi.rank == 0:
-            with (
-                h5py.File(f"{filename}", "r") as h5f_data,
-                h5py.File(f"{swarmFilename}", "r") as h5f_swarm,
-            ):
-                file_dtype = h5f_data["data"].dtype
-                if self.dtype != file_dtype:
-                    warnings.warn(
-                        f"{os.path.basename(filename)} dtype ({file_dtype}) "
-                        f"does not match {self.name} swarm variable dtype "
-                        f"({self.dtype}) which may result in a loss of data.",
-                        stacklevel=2,
-                    )
-                X_chunk = h5f_swarm["coordinates"][()].reshape(-1, dim)
-                D_chunk = h5f_data["data"][()].reshape(-1, n_components)
-        else:
-            X_chunk = np.empty((0, dim), dtype=np.float64)
-            D_chunk = np.empty((0, n_components), dtype=np.float64)
+            missing = [path for path in (swarmFilename, filename)
+                       if not os.path.isfile(os.path.abspath(path))]  # easier to debug abs path
+            if missing:
+                problem = f"{os.path.abspath(missing[0])} does not exist"
+            else:
+                try:
+                    with (
+                        h5py.File(f"{filename}", "r") as h5f_data,
+                        h5py.File(f"{swarmFilename}", "r") as h5f_swarm,
+                    ):
+                        file_dtype = h5f_data["data"].dtype
+                        X_chunk = h5f_swarm["coordinates"][()].reshape(-1, dim)
+                        D_chunk = h5f_data["data"][()].reshape(-1, n_components)
+                except Exception as err:
+                    problem, error = _read_failure(err, swarmFilename, filename)
+                else:
+                    # outside the read's try, so an error-filter warning is not
+                    # reported as a read failure
+                    if self.dtype != file_dtype:
+                        warnings.warn(
+                            f"{os.path.basename(filename)} dtype ({file_dtype}) "
+                            f"does not match {self.name} swarm variable dtype "
+                            f"({self.dtype}) which may result in a loss of data.",
+                            stacklevel=2,
+                        )
+        uw.mpi.collective_raise(problem, error=error)
 
         tmp_swarm = uw.swarm.Swarm(self.swarm.mesh)
         saved = SwarmVariable(
@@ -3491,6 +3543,7 @@ class Swarm(Stateful, uw_object):
         self._vars = weakref.WeakValueDictionary()
 
         # add variable to handle particle coords - match name from PIC_Swarm for consistency
+        self._building = True
         self._coord_var = SwarmVariable(
             "DMSwarmPIC_coor",
             self,
@@ -3522,6 +3575,7 @@ class Swarm(Stateful, uw_object):
             _proxy=False,
             rebuild_on_cycle=False,
         )
+        self._building = False
 
         self._X0_uninitialised = True
         # Callables run at the top of advection(), before any particle moves:
@@ -3638,7 +3692,7 @@ class Swarm(Stateful, uw_object):
         self._kdtree = None
         self._owning_cells_cache = None
 
-    def _flush_pending_petsc_sync(self):
+    def _flush_pending_petsc_sync(self, agree=True):
         """Pack canonical arrays written while migration was suppressed.
 
         Writes made inside ``migration_control()`` / ``migration_disabled()``
@@ -3646,9 +3700,17 @@ class Swarm(Stateful, uw_object):
         deferred (see the sync callbacks). This flushes them into the DMSwarm
         fields. Called on migration-context exit and defensively at
         :meth:`migrate` entry; a no-op when nothing is pending (SWARM-04).
+
+        COLLECTIVE when ``agree`` (from :meth:`migrate`, :meth:`repopulate`
+        and a deferring ``migration_control`` exit): a layout mismatch on one
+        rank is raised on every rank. A ``disable=True`` exit passes
+        ``agree=False`` and raises on its own rank, since that context need
+        not be entered on every rank.
         """
         pending, self._pending_petsc_sync = self._pending_petsc_sync, set()
-        for name in pending:
+        flush = []
+        problem = None
+        for name in sorted(pending):
             var = self._vars.get(name, None)
             if var is None:
                 continue
@@ -3658,13 +3720,21 @@ class Swarm(Stateful, uw_object):
                 # the authoritative data — nothing left to flush.
                 continue
             arr = np.asarray(canonical).reshape(-1, var.num_components)
-            if arr.shape[0] != max(self.dm.getLocalSize(), 0):
-                raise RuntimeError(
+            if arr.shape[0] != max(self.dm.getLocalSize(), 0) and problem is None:
+                problem = (
                     f"Cannot flush deferred writes for swarm variable "
                     f"'{name}': cached array has {arr.shape[0]} rows but the "
                     f"DMSwarm holds {self.local_size} particles. The "
                     "particle layout changed while migration was disabled."
                 )
+            flush.append((var, arr))
+        # the pending writes are rank-local, the callers collective (a context
+        # exit, migrate, repopulate): a mismatch on one rank is raised on all
+        if agree:
+            uw.mpi.collective_raise(problem)
+        elif problem is not None:
+            raise RuntimeError(problem)
+        for var, arr in flush:
             var.pack_raw_data_to_petsc(arr)
             if self._coord_var is var:
                 self._needs_migration = True
@@ -4362,7 +4432,7 @@ class Swarm(Stateful, uw_object):
                 # when an enclosing context still holds the flag (it flushes
                 # on its own exit).
                 if not self.swarm._migration_disabled:
-                    self.swarm._flush_pending_petsc_sync()
+                    self.swarm._flush_pending_petsc_sync(agree=not self.disable)
 
                 # Perform deferred migration if not disabled and not still blocked
                 if not self.disable and not self.swarm._migration_disabled:
@@ -4401,11 +4471,14 @@ class Swarm(Stateful, uw_object):
             If the swarm has already been initialized with particles.
         """
 
+        # agreed over the ranks: the count is rank-local and the next step collective
+        problem = None
         if self.local_size > 0:
-            raise RuntimeError(
+            problem = (
                 f"Cannot populate swarm that already has {self.local_size} particles. "
                 "populate() is only for swarm initialization."
             )
+        uw.mpi.collective_raise(problem)
 
         self.fill_param = fill_param
 
@@ -4715,18 +4788,10 @@ class Swarm(Stateful, uw_object):
             Number of points actually added on this rank.
         """
 
-        if not isinstance(coordinatesArray, np.ndarray):
-            raise TypeError("'coordinateArray' must be provided as a numpy array")
-        if not len(coordinatesArray.shape) == 2:
-            raise ValueError("The 'coordinateArray' is expected to be two dimensional.")
-        if not coordinatesArray.shape[1] == self.mesh.cdim:
-            raise ValueError(
-                """The 'coordinateArray' must have shape (n, cdim), where 'n' is the
-                              number of particles to add, and 'cdim' is the embedding
-                              (coordinate) dimensionality of the supporting mesh ({}).""".format(
-                    self.mesh.cdim
-                )
-            )
+        # agreed over the ranks: each rank passes its own array, and the add
+        # ends in a collective migration
+        problem, error = _coordinates_problem(coordinatesArray, self.mesh.cdim)
+        uw.mpi.collective_raise(problem, error=error or ValueError)
 
         # A point on a partition seam is claimed by every rank on the seam; it
         # goes to the lowest of them, so it is added once.
@@ -4817,18 +4882,13 @@ class Swarm(Stateful, uw_object):
             Number of points added on this rank before migration.
         """
 
-        if not isinstance(globalCoordinatesArray, np.ndarray):
-            raise TypeError("'coordinateArray' must be provided as a numpy array")
-        if not len(globalCoordinatesArray.shape) == 2:
-            raise ValueError("The 'coordinateArray' is expected to be two dimensional.")
-        if not globalCoordinatesArray.shape[1] == self.mesh.cdim:
-            raise ValueError(
-                """The 'coordinateArray' must have shape (n, cdim), where 'n' is the
-                                number of particles to add, and 'cdim' is the embedding
-                                (coordinate) dimensionality of the supporting mesh ({}).""".format(
-                    self.mesh.cdim
-                )
-            )
+        # agreed over the ranks when the add migrates (collective); with
+        # migrate=False each rank inserts on its own and refuses on its own
+        problem, error = _coordinates_problem(globalCoordinatesArray, self.mesh.cdim)
+        if migrate:
+            uw.mpi.collective_raise(problem, error=error or ValueError)
+        elif problem is not None:
+            raise error(problem)
 
         npoints = len(globalCoordinatesArray)
         swarm_size = self.dm.getLocalSize()
@@ -5097,8 +5157,15 @@ class Swarm(Stateful, uw_object):
             # Reading everywhere and inserting via the *global* method with
             # migration restores one copy of the swarm per rank — migration
             # is a scatter with no deduplication (issue #324).
-            with h5py.File(f"{swarm_file}", "r") as h5f:
-                coordinates = h5f["coordinates"][:]
+            # every rank reads; a file missing or unreadable on some ranks
+            # (a file system that is not shared) is agreed before the add
+            coordinates, problem, error = None, None, RuntimeError
+            try:
+                with h5py.File(f"{swarm_file}", "r") as h5f:
+                    coordinates = h5f["coordinates"][:]
+            except Exception as err:
+                problem, error = _read_failure(err, swarm_file)
+            uw.mpi.collective_raise(problem, error=error)
 
             self.add_particles_with_coordinates(coordinates)
         else:
@@ -5171,8 +5238,10 @@ class Swarm(Stateful, uw_object):
         >>> material = swarm.add_variable("material", 1)  # ERROR!
         """
         # Check early to provide a clear error message
+        # agreed over the ranks: the count is rank-local and the next step collective
+        problem = None
         if self.local_size > 0:
-            raise RuntimeError(
+            problem = (
                 f"Cannot add variable '{name}' to swarm: swarm is already populated "
                 f"with {self.local_size} particles. Variables must be created "
                 f"before calling swarm.populate() or any other operation that adds particles.\n"
@@ -5181,6 +5250,7 @@ class Swarm(Stateful, uw_object):
                 f"  variable = swarm.add_variable('{name}', {size})  # Create variables first\n"
                 f"  swarm.populate(fill_param=3)  # Then populate with particles"
             )
+        uw.mpi.collective_raise(problem)
 
         return SwarmVariable(
             name,
@@ -5280,17 +5350,14 @@ class Swarm(Stateful, uw_object):
         # check the directory where we will write checkpoint
         dir_path = os.path.dirname(output_base_name)  # get directory
 
-        # check if path exists
-        if os.path.exists(os.path.abspath(dir_path)):  # easier to debug abs
-            pass
-        else:
-            raise RuntimeError(f"{os.path.abspath(dir_path)} does not exist")
-
-        # check if we have write access
-        if os.access(os.path.abspath(dir_path), os.W_OK):
-            pass
-        else:
-            raise RuntimeError(f"No write access to {os.path.abspath(dir_path)}")
+        # the directory must exist and be writable; agreed over the ranks,
+        # since a file system that is not shared can differ from rank to rank
+        problem = None
+        if not os.path.exists(os.path.abspath(dir_path)):  # easier to debug abs
+            problem = f"{os.path.abspath(dir_path)} does not exist"
+        elif not os.access(os.path.abspath(dir_path), os.W_OK):
+            problem = f"No write access to {os.path.abspath(dir_path)}"
+        uw.mpi.collective_raise(problem)
 
         # could also try to coerce this to be a list and raise if it fails (tuple, singleton ... )
         # also ... why the typechecking if this can still happen
@@ -5487,6 +5554,9 @@ class Swarm(Stateful, uw_object):
             self.dm.removePoint()
 
         # Step 2: re-add. add raw points, write coords + ranks directly.
+        # A failure here is rank-local and agreed below, before the
+        # collective steps that follow.
+        problem = None
         n_saved = int(saved_coords.shape[0])
         if n_saved > 0:
             self.dm.finalizeFieldRegister()
@@ -5496,18 +5566,20 @@ class Swarm(Stateful, uw_object):
                 (-1, self.dim)
             )
             if coord_field.shape != saved_coords.shape:
-                self.dm.restoreField("DMSwarmPIC_coor")
-                raise SnapshotInvalidatedError(
+                problem = (
                     f"swarm {self._snapshot_stable_name()!r}: after "
                     f"addNPoints({n_saved}) the coord field has shape "
                     f"{coord_field.shape}, expected {saved_coords.shape}"
                 )
-            coord_field[...] = saved_coords
+            else:
+                coord_field[...] = saved_coords
             self.dm.restoreField("DMSwarmPIC_coor")
 
-            rank_field = self.dm.getField("DMSwarm_rank")
-            rank_field[...] = uw.mpi.rank
-            self.dm.restoreField("DMSwarm_rank")
+            if problem is None:
+                rank_field = self.dm.getField("DMSwarm_rank")
+                rank_field[...] = uw.mpi.rank
+                self.dm.restoreField("DMSwarm_rank")
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
 
         # a rank that restored no particle into a fresh swarm is still never
         # populated while the others are not: it becomes an empty rank, so
@@ -5543,8 +5615,12 @@ class Swarm(Stateful, uw_object):
         captured_names = set(payload["vars"].keys())
         live_names = set(current_user_vars.keys())
         extras = live_names - captured_names
+        # Every variable is checked before any is written, and the verdict
+        # agreed over the ranks: the shapes are per rank, and the writes
+        # below refresh proxies collectively.
+        problem = None
         if extras:
-            raise SnapshotInvalidatedError(
+            problem = (
                 f"swarm {self._snapshot_stable_name()!r}: variables "
                 f"{sorted(extras)!r} exist on the live swarm but were "
                 f"not in the snapshot. Restore would leave them with "
@@ -5552,21 +5628,25 @@ class Swarm(Stateful, uw_object):
                 f"them before the snapshot was taken, or remove them "
                 f"before restoring."
             )
-
         for var_clean_name, saved in payload["vars"].items():
+            if problem is not None:
+                break
             var = current_user_vars.get(var_clean_name)
             if var is None:
-                raise SnapshotInvalidatedError(
+                problem = (
                     f"swarm {self._snapshot_stable_name()!r}: variable "
                     f"{var_clean_name!r} from snapshot is not present"
                 )
-            current = np.asarray(var.data)
-            if current.shape != saved.shape:
-                raise SnapshotInvalidatedError(
+            elif np.asarray(var.data).shape != saved.shape:
+                problem = (
                     f"swarm {self._snapshot_stable_name()!r}: variable "
                     f"{var_clean_name!r} data shape mismatch — current "
-                    f"{current.shape} vs snapshot {saved.shape}"
+                    f"{np.asarray(var.data).shape} vs snapshot {saved.shape}"
                 )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
+
+        for var_clean_name, saved in payload["vars"].items():
+            var = current_user_vars[var_clean_name]
             # Write THROUGH the canonical array (not the detached
             # np.asarray view above) so the PETSc pack callback fires.
             # Writing into the view mutated only the cached copy: the
