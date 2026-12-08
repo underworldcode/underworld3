@@ -478,15 +478,42 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
     """
     import gmsh
 
-    ring = [int(v) for v in ring]
+    # gmsh's fill depends on the order its input arrives in: where each loop
+    # starts, and the order and direction of the curves. The caller's order
+    # comes from the gathered rank's local numbering, which depends on the
+    # partition (UNFILED 155: a ring started 113 vertices further on moved
+    # seven fill points by up to 1.1 km at two ranks). So every loop starts at
+    # its lexicographically smallest (x, y), keeping its orientation; every
+    # chain runs from its lower end; and the chains and the holes are taken in
+    # the order of those points. Exact comparison is right here: the gathered
+    # coordinates are the same bits at every rank count, which is what makes
+    # the smallest one the same vertex. The node tags must follow the order the
+    # nodes are added in, because gmsh numbers its output nodes in that order.
+    def lowest_first(loop):
+        loop = [int(v) for v in loop]
+        if not loop:
+            return loop
+        k = int(np.lexsort((Xall[loop, 1], Xall[loop, 0]))[0])
+        return loop[k:] + loop[:k]
+
+    def from_lower_end(c):
+        c = [int(v) for v in c]
+        if len(c) > 1 and (tuple(Xall[c[-1], :2]) < tuple(Xall[c[0], :2])):
+            c = c[::-1]
+        return c
+
+    def start_key(c):
+        return tuple(Xall[c[:2], :2].ravel())
+
+    ring = lowest_first(ring)
     if chain is None or not len(chain):
         chains = []
     elif isinstance(chain[0], (list, tuple, np.ndarray)):
-        chains = [[int(v) for v in c] for c in chain]
+        chains = sorted((from_lower_end(c) for c in chain if len(c)), key=start_key)
     else:
-        chains = [[int(v) for v in chain]]
+        chains = [from_lower_end(chain)]
     flat_chain = [v for c in chains for v in c]
-    holes = [[int(v) for v in loop] for loop in holes]
+    holes = sorted((lowest_first(loop) for loop in holes if len(loop)), key=start_key)
     if len(set(flat_chain)) != len(flat_chain):
         raise RuntimeError("the surface's chain repeats a vertex")
     tag_of = {v: i + 1 for i, v in enumerate(ring)}
