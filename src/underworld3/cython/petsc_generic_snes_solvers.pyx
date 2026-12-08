@@ -6048,10 +6048,17 @@ class SolverBaseClass(uw_object):
         value with units of another dimension than the field's is refused (a
         length on a velocity). A value of the field's dimension, or a symbolic
         one without units, is taken as before. Library-internal work is not
-        checked."""
+        checked. In every model, a value that is not a real number (nan, zoo, a
+        complex) is refused, on every rank alike (UNFILED 90)."""
         from underworld3.function import functions_unit_system as _fus
         if value is None or _fus._internal_resampling_depth:
             return
+        number = value
+        if isinstance(number, uw.function.quantities.UWQuantity):
+            number = getattr(number, "value", number)
+        why = _not_real(number)
+        _refuse_on_every_rank(
+            None if why is None else f"{method} on '{label}': the value {value} {why}.")
         if not uw.get_default_model().has_units():
             return
         field = getattr(getattr(self, "Unknowns", None), "u", None)
@@ -7184,6 +7191,8 @@ class SolverBaseClass(uw_object):
                 f"add_rotated_freeslip_bc(): the mesh holds no boundary labelled "
                 f"{boundary!r}; the boundaries it holds are {held}")
         if conds is not None:
+            if isinstance(conds, np.ndarray) and conds.ndim == 0:
+                conds = conds.item()        # a 0-d array is its number
             if isinstance(conds, (sympy.MatrixBase, list, tuple, np.ndarray)):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "

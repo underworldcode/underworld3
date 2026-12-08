@@ -82,3 +82,17 @@ def test_an_error_that_is_not_a_refusal_on_the_last_rank_is_raised_on_every_rank
     messages = _messages(lambda: poisson.add_dirichlet_bc(value, "Left"))
     _refused_everywhere(messages, "OverflowError")
     assert not poisson.essential_bcs
+
+
+@pytest.mark.parametrize("method", ["add_rotated_freeslip_bc", "add_nitsche_bc"])
+def test_a_wall_datum_nan_on_the_last_rank_is_refused_on_every_rank(model, method):
+    """The wall datum of a rotated free-slip wall or a Nitsche condition is
+    checked as a boundary value is, and agreed across ranks."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    stokes = uw.systems.Stokes(mesh)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    value = float("nan") if uw.mpi.rank == uw.mpi.size - 1 else 0.0
+    messages = _messages(lambda: getattr(stokes, method)(value, "Top"))
+    _refused_everywhere(messages, "the value nan is not a real number")
+    assert not getattr(stokes, "_rotated_freeslip_datum", {})
