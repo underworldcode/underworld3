@@ -46,3 +46,16 @@ def test_an_index_write_on_rank_0_only_is_flushed_without_a_hang(context, proxy_
     expected = 1 if uw.mpi.rank == 0 else 0
     held = uw.mpi.comm.allgather(bool(np.all(material.array[...] == expected)))
     assert all(held), held
+
+
+@pytest.mark.parametrize("proxy_location", ["integration_points", "nodes"])
+def test_an_index_write_on_rank_0_only_outside_any_context(proxy_location):
+    # the same write with no context: it packs at once, and the pack refreshes
+    # the proxy (collective) on the writing rank only
+    _mesh, swarm, material = _swarm_with_material(proxy_location)
+    if uw.mpi.rank == 0:
+        material.array[...] = 1
+    swarm._invalidate_canonical_data()
+    expected = 1 if uw.mpi.rank == 0 else 0
+    held = uw.mpi.comm.allgather(bool(np.all(material.array[...] == expected)))
+    assert all(held), held
