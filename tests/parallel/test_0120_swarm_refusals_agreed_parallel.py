@@ -117,7 +117,9 @@ def test_a_flat_empty_array_on_some_ranks_refused_on_every_rank():
     mesh = _mesh()
     swarm = uw.swarm.Swarm(mesh)
     _s = uw.swarm.SwarmVariable("s", swarm, 1)   # held: the swarm keeps weak references
-    pts = _rank_0_points(mesh) if uw.mpi.rank == 0 else np.array([])
+    pts = _rank_0_points(mesh)          # collective (cell sizes): every rank
+    if uw.mpi.rank != 0:
+        pts = np.array([])
     _raised_everywhere(lambda: swarm.add_particles_with_coordinates(pts), ValueError,
                        "two dimensional")
 
@@ -200,6 +202,9 @@ def test_a_mesh_payload_that_does_not_fit_on_one_rank():
     mesh = _mesh()
     T = uw.discretisation.MeshVariable("T", mesh, 1)
     payload = mesh.snapshot_payload()
+    # the restore reads the version the snapshot captured, as
+    # checkpoint.snapshot._build_mesh_payload passes it
+    payload["captured_mesh_version"] = payload["mesh_version"]
     if uw.mpi.rank == LAST:
         saved = payload["vars"][T.clean_name]
         payload["vars"][T.clean_name] = np.zeros((saved.shape[0] + 1, *saved.shape[1:]))
