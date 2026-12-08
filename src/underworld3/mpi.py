@@ -121,6 +121,47 @@ def first_verdict(message, *, site, error=RuntimeError, kwargs=None):
     return first
 
 
+def collective_raise(problem, error=RuntimeError, **error_kwargs):
+    """One synchronisation point for rank-local failures in collective paths.
+
+    ``problem`` is ``None`` or an error message string. The verdicts are
+    allgathered and, if any rank failed, the SAME error is raised on EVERY
+    rank — the same contract as fault_split's refusals. Without this, a
+    rank-local raise (a rotation build, an interface assembler, a swarm or
+    checkpoint check that depends on the rank's particles or file system)
+    leaves the other ranks blocked in the next collective instead of
+    aborting: a deadlock where an error was meant. COLLECTIVE — every rank
+    must reach it.
+
+    ``error`` (with ``error_kwargs``) is the class raised: a hierarchy build
+    passes ``custom_mg.CollectiveBuildError`` so the ranks retry or degrade
+    together, as its other checks do.
+
+    Every rank raises the class of the FIRST failing rank's call, with that
+    rank's message: two calls that pair can pass different classes (an
+    ``agreed_build`` exit and a guard inside the build), and the ranks must
+    still raise one class, or a caller that catches one of them parts the
+    ranks (#874, W1's review of #1218).
+
+    The exchange is a one-integer flag first, and the messages are gathered
+    only when some rank failed, so a healthy path costs one small allreduce.
+    World-collective: the verdict communicator is a duplicate of the world.
+    """
+    # on the verdict communicator (first_verdict): a rank still inside a
+    # collective of the path cannot be paired with this exchange
+    first = first_verdict(problem, site="mpi.collective_raise",
+                          error=error, kwargs=error_kwargs)
+    if first is None:
+        return
+    problem, error, error_kwargs = first.message, first.error, first.kwargs
+    if problem is not None:
+        exc = error(problem, **error_kwargs)
+        # every rank raises this one together: an agreed_build context passes
+        # it through rather than agreeing a second time (#874)
+        exc.agreed = True
+        raise exc
+
+
 # State tracking for selective execution
 _in_selective_ranks = False
 _selective_executing_ranks = None

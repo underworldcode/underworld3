@@ -502,11 +502,15 @@ def read_snapshot(model, path: str) -> None:
         )
 
     bulk_dir = _bulk_dir_for(path)
+    # agreed over the ranks: a file system that is not shared can differ from
+    # rank to rank, and the restore below is collective
+    problem = None
     if not os.path.isdir(bulk_dir):
-        raise FileNotFoundError(
+        problem = (
             f"snapshot bulk directory missing: {bulk_dir} (expected next "
             f"to wrapper {path})"
         )
+    uw.mpi.collective_raise(problem, error=FileNotFoundError)
 
     # Build {original_name -> registered Mesh} for lookup
     meshes = model._live_meshes()

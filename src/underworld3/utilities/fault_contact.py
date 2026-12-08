@@ -58,44 +58,10 @@ from underworld3.utilities.facet_normals import facet_measure_and_normal
 _VELOCITY_FIELD = 0
 
 
-def _collective_raise(problem, error=RuntimeError, **error_kwargs):
-    """One synchronisation point for rank-local failures in collective paths.
-
-    ``problem`` is ``None`` or an error message string. The verdicts are
-    allgathered and, if any rank failed, the SAME error is raised on EVERY
-    rank — the same contract as fault_split's refusals. Without this, a
-    rank-local raise inside the rotation build or the interface assembler
-    leaves the other ranks blocked in the next collective (Q assembly, the
-    trace-mass exchange, the Newton loop) instead of aborting: a deadlock
-    where an error was meant. COLLECTIVE — every rank must reach it.
-
-    ``error`` (with ``error_kwargs``) is the class raised: a hierarchy build
-    passes ``custom_mg.CollectiveBuildError`` so the ranks retry or degrade
-    together, as its other checks do.
-
-    Every rank raises the class of the FIRST failing rank's call, with that
-    rank's message: two calls that pair can pass different classes (an
-    ``agreed_build`` exit and a guard inside the build), and the ranks must
-    still raise one class, or a caller that catches one of them parts the
-    ranks (#874, W1's review of #1218).
-
-    The exchange is a one-integer flag first, and the messages are gathered
-    only when some rank failed, so a healthy path costs one small allreduce.
-    World-collective: the verdict communicator is a duplicate of the world.
-    """
-    # on the verdict communicator (mpi.first_verdict): a rank still inside a
-    # collective of the path cannot be paired with this exchange
-    first = mpi.first_verdict(problem, site="fault_contact._collective_raise",
-                              error=error, kwargs=error_kwargs)
-    if first is None:
-        return
-    problem, error, error_kwargs = first.message, first.error, first.kwargs
-    if problem is not None:
-        exc = error(problem, **error_kwargs)
-        # every rank raises this one together: an agreed_build context passes
-        # it through rather than agreeing a second time (#874)
-        exc.agreed = True
-        raise exc
+# One synchronisation point for rank-local failures in collective paths; it
+# lives in underworld3.mpi (it is not specific to faults). The private name is
+# kept for the callers that import it from here.
+from underworld3.mpi import collective_raise as _collective_raise  # noqa: E402
 
 
 def _constrains_a_component(bc):
