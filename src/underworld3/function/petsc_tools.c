@@ -217,6 +217,139 @@ PetscErrorCode DMInterpolationSetUp_UW(DMInterpolationInfo ctx, DM dm, PetscBool
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*
+  Reference coordinates of a point in the cell's LOCALIZED coordinate chart.
+
+  A periodic DM keeps, in its cell-coordinate DM, a per-cell copy of the
+  coordinates of the cells that straddle the seam, unwrapped so that each cell
+  is contiguous (DMLocalizeCoordinates, reported by
+  DMGetCoordinatesLocalized). DMPlexGetCellCoordinates returns that chart, and
+  PETSc's own geometry readers use it: DMLocatePoints locates in it and
+  DMPlexComputeCellGeometryFEM integrates in it.
+
+  DMPlexCoordinatesToReference does not. For a tensor cell it solves against
+  DMGetCoordinatesLocal, the raw vertex chart, in which a seam cell spans the
+  whole domain; a query inside the seam element then maps outside the
+  reference cell and the caller's clamp collapses it onto one vertex. This
+  solves the same multilinear map the tensor path solves, against the
+  localized coordinates. Corner k of that chart is reference corner k, with
+  bit l of k the direction l (x fastest) — the permutation
+  DMPlexCoordinatesToReference_Tensor applies.
+
+  Falls back to DMPlexCoordinatesToReference when the cell carries no
+  cell-wise coordinates (every cell of a non-periodic mesh), and for layouts
+  other than a 2-D or 3-D tensor cell, so those paths are unchanged.
+*/
+static PetscErrorCode DMInterpolationCoordinatesToReference(DM dm, PetscInt cell, const PetscReal point[], PetscReal xi[])
+{
+  const PetscInt     zToPlex2[4] = {0, 1, 3, 2};
+  const PetscInt     zToPlex3[8] = {0, 3, 1, 2, 4, 5, 7, 6};
+  const PetscInt    *zToPlex = NULL;
+  PetscBool          isDG, converged = PETSC_FALSE;
+  PetscInt           dimR, dimC, numV, numCoords, k, l, m, n, its;
+  const PetscScalar *readHandle = NULL; /* the vector's own array: read-only, transient */
+  PetscScalar       *cellCoords = NULL; /* the cell's copy, which is what we read */
+  PetscReal          P[8][3], J[3][3], res[3], step[3], scale = 1.0;
+
+  PetscFunctionBegin;
+  PetscCall(DMGetDimension(dm, &dimR));
+  PetscCall(DMGetCoordinateDim(dm, &dimC));
+  PetscCall(DMPlexGetCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
+  numV = 1 << dimR;
+  switch (dimR) {
+  case 2:
+    zToPlex = zToPlex2;
+    break;
+  case 3:
+    zToPlex = zToPlex3;
+    break;
+  default:
+    break;
+  }
+  if (!isDG || !zToPlex || dimC != dimR || numCoords != numV * dimC) {
+    PetscCall(DMPlexRestoreCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
+    PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+  for (k = 0; k < numV; ++k)
+    for (l = 0; l < dimC; ++l) P[k][l] = PetscRealPart(cellCoords[dimC * zToPlex[k] + l]);
+  PetscCall(DMPlexRestoreCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
+
+  for (l = 0; l < dimC; ++l) scale = PetscMax(scale, PetscAbsReal(point[l]));
+  /* Solved on [0,1]^dimR, reported on [-1,1]^dimR: the reference cell
+   * DMPlexCoordinatesToReference uses, and the one the caller clamps to. */
+  for (l = 0; l < dimR; ++l) xi[l] = 0.5;
+  for (its = 0; its < 12 && !converged; ++its) {
+    PetscReal maxres = 0.0;
+
+    for (l = 0; l < dimC; ++l) res[l] = -point[l];
+    for (l = 0; l < dimR; ++l)
+      for (m = 0; m < dimR; ++m) J[l][m] = 0.0;
+    for (k = 0; k < numV; ++k) {
+      PetscReal ext = 1.0, dExt[3];
+
+      /* Multilinear LAGRANGE basis on the reference cell, corner k the corner
+       * whose bit l is direction l. (PETSc's tensor path expands the same map
+       * in the monomial basis, having shuffled the corner values into
+       * coefficients first; the Lagrange form needs no shuffle.) */
+      for (l = 0; l < dimR; ++l) {
+        const PetscInt dep = (k >> l) & 1;
+
+        ext *= dep ? xi[l] : 1.0 - xi[l];
+        dExt[l] = dep ? 1.0 : -1.0;
+        for (m = 0; m < dimR; ++m) {
+          if (m != l) dExt[l] *= ((k >> m) & 1) ? xi[m] : 1.0 - xi[m];
+        }
+      }
+      for (l = 0; l < dimC; ++l) {
+        res[l] += P[k][l] * ext;
+        for (m = 0; m < dimR; ++m) J[l][m] += P[k][l] * dExt[m];
+      }
+    }
+    for (l = 0; l < dimC; ++l) maxres = PetscMax(maxres, PetscAbsReal(res[l]));
+    if (maxres <= PETSC_SMALL * scale) {
+      converged = PETSC_TRUE;
+      break;
+    }
+    /* Gaussian elimination with partial pivoting; dimR is at most 3 */
+    for (l = 0; l < dimR; ++l) {
+      PetscInt p = l;
+
+      for (m = l + 1; m < dimR; ++m)
+        if (PetscAbsReal(J[m][l]) > PetscAbsReal(J[p][l])) p = m;
+      if (PetscAbsReal(J[p][l]) < PETSC_MACHINE_EPSILON * scale) break;
+      if (p != l) {
+        PetscReal swap;
+
+        for (m = 0; m < dimR; ++m) {
+          swap    = J[l][m];
+          J[l][m] = J[p][m];
+          J[p][m] = swap;
+        }
+        swap   = res[l];
+        res[l] = res[p];
+        res[p] = swap;
+      }
+      for (m = l + 1; m < dimR; ++m) {
+        const PetscReal factor = J[m][l] / J[l][l];
+
+        for (n = l; n < dimR; ++n) J[m][n] -= factor * J[l][n];
+        res[m] -= factor * res[l];
+      }
+    }
+    if (l < dimR) break; /* singular Jacobian: leave xi where it was */
+    for (l = dimR - 1; l >= 0; --l) {
+      PetscReal sum = res[l];
+
+      for (m = l + 1; m < dimR; ++m) sum -= J[l][m] * step[m];
+      step[l] = sum / J[l][l];
+    }
+    for (l = 0; l < dimR; ++l) xi[l] -= step[l];
+  }
+  for (l = 0; l < dimR; ++l) xi[l] = 2.0 * xi[l] - 1.0;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 /*@C
   DMInterpolationEvaluate - Using the input from dm and x, calculates interpolated field values at the interpolation points.
 
@@ -291,7 +424,7 @@ PetscErrorCode DMInterpolationEvaluate_UW(DMInterpolationInfo ctx, DM dm, Vec x,
         continue;
       }
       for (d = 0; d < cdim; ++d) pcoords[d] = PetscRealPart(coords[p * cdim + d]);
-      PetscCall(DMPlexCoordinatesToReference(dm, ctx->cells[p], 1, pcoords, xi));
+      PetscCall(DMInterpolationCoordinatesToReference(dm, ctx->cells[p], pcoords, xi));
       // Clamp reference coords to the cell's valid range. When a
       // hint cell was used (via SetUp's owning_cell fallback) for a
       // point sitting on a shared face, the physical-to-reference

@@ -1973,6 +1973,17 @@ class Mesh(Stateful, uw_object):
         else:
             self._nav_coords = self._coords
 
+        # Whether PETSc holds a per-cell (unwrapped) chart for a periodic mesh,
+        # cached here because both questions below are COLLECTIVE and the
+        # locator reads them from rank-dependent paths (one rank builds its
+        # tables while another skips them, so a collective taken there
+        # deadlocks). DMGetCoordinatesLocalized reports a global flag via an
+        # allreduce; DMGetCellCoordinatesLocal sets its local vector up on
+        # first use, also collectively. Every rank reaches this installer.
+        self._periodic_chart = bool(self.dm.getCoordinatesLocalized())
+        if self._periodic_chart:
+            self.dm.getCellCoordinatesLocal()
+
     def _install_coords_array(self, verbose=False):
         """(Re)wrap the DM's local coordinates as the canonical coord array.
 
@@ -7530,6 +7541,82 @@ class Mesh(Stateful, uw_object):
         )
         return numpy.array(local_coords.array).reshape(-1, self.cdim)
 
+    def _localized_cell_vertices(self, dm, cells, P_raw):
+        """Per-cell vertex coordinates from PETSc's periodic coordinate chart.
+
+        A periodic ``DM`` keeps, in its cell-coordinate DM, a per-cell copy of
+        the coordinates of the cells that straddle the seam, unwrapped so that
+        each cell is contiguous (``DMLocalizeCoordinates``, reported by
+        ``DMGetCoordinatesLocalized``). ``DMPlexGetCellCoordinates`` returns
+        that chart, and PETSc's own geometry readers use it: ``DMLocatePoints``
+        locates in it, ``DMPlexComputeCellGeometryFEM`` integrates in it.
+
+        The locator tables below did not. They read ``_nav_coords``, the raw
+        vertex chart, in which a seam cell spans the whole domain: its centroid
+        sits at mid-domain, its half-spaces enclose every point of that row (so
+        it claims its neighbours' points), and the strip past the last raw
+        vertex belongs to no cell at all — which makes
+        :meth:`points_in_domain` report it exterior, and ``Swarm.migrate``
+        delete a marker there.
+
+        Parameters
+        ----------
+        dm : petsc4py.PETSc.DMPlex
+            The DM the cells are numbered on (the nav DM where there is one).
+        cells : numpy.ndarray
+            Cell point numbers, the order ``P_raw`` is stacked in.
+        P_raw : numpy.ndarray
+            Raw vertex coordinates, shape ``(n_cells, n_vertices, cdim)``, in
+            closure order.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``P_raw`` itself when no cell's chart differs from its raw one, so
+            a mesh without a periodic seam takes exactly the path it took
+            before.
+        """
+        if dm is not self.dm or not getattr(self, "_periodic_chart", False):
+            return P_raw
+        section = dm.getCellCoordinateSection()
+        coordinates = dm.getCellCoordinatesLocal()
+        if section is None or coordinates is None or not coordinates.handle:
+            return P_raw
+        array = coordinates.getArray()
+        n_cells, num_vertices, cdim = P_raw.shape
+        moved = {}
+        stale = 0
+        for cell in range(n_cells):
+            point = int(cells[cell])
+            if section.getDof(point) != num_vertices * cdim:
+                # A cell whose chart is unchanged carries no cell-wise dofs:
+                # DMLocalizeCoordinates stores only the cells that need it.
+                continue
+            offset = section.getOffset(point)
+            block = numpy.asarray(
+                array[offset:offset + num_vertices * cdim]
+            ).reshape(num_vertices, cdim)
+            if numpy.allclose(block, P_raw[cell]):
+                continue
+            if numpy.abs(block - P_raw[cell]).max(axis=1).min() > 1e-12:
+                # DMLocalizeCoordinates leaves a localized cell's anchor vertex
+                # where it was, so a genuine chart has one vertex per cell that
+                # still matches the raw coordinates. If none does, the chart no
+                # longer describes this mesh — a deform moves the vertex
+                # coordinates and PETSc does not refresh the cell-wise copy —
+                # and the raw chart is the safer of the two.
+                stale += 1
+                continue
+            moved[cell] = block
+        section.destroy()
+        coordinates.destroy()
+        if stale or not moved:
+            return P_raw
+        localized = P_raw.copy()
+        for cell, block in moved.items():
+            localized[cell] = block
+        return localized
+
     def _build_kd_tree_index(self):
 
         if hasattr(self, "_index") and self._index is not None:
@@ -7562,6 +7649,9 @@ class Mesh(Stateful, uw_object):
         # Use raw internal array for KD-tree construction (avoid unit-aware wrapping)
         P = nav_coords[self._coord_rows_for_points(nav_dm, verts.ravel())].reshape(
             n_cells, cell_num_points, self.cdim)
+        # A periodic DM's seam cells have a different, unwrapped chart (see the
+        # helper); everything else comes back unchanged.
+        P = self._localized_cell_vertices(nav_dm, cells, P)
         centroids = P.mean(axis=1)
         # Largest distance from a cell centroid to one of that cell's own
         # vertices, maximised over local cells. A convex cell is the convex
@@ -7728,17 +7818,40 @@ class Mesh(Stateful, uw_object):
             shape=(cell_num_faces, num_local_cells, self.cdim)
         )
 
+        cells = numpy.arange(cStart, cEnd, dtype=numpy.int64)
+        cell_vertices = numpy.array(
+            [nav_dm.getTransitiveClosure(int(c))[0][-cell_num_points:]
+             for c in cells],
+            dtype=numpy.int64).reshape(num_local_cells, cell_num_points)
+        raw_coords = nav_coords[
+            self._coord_rows_for_points(nav_dm, cell_vertices.ravel())].reshape(
+                num_local_cells, cell_num_points, self.cdim)
+        vertex_coords = self._localized_cell_vertices(
+            nav_dm, cells, raw_coords)
+        chart_moves = vertex_coords is not raw_coords
+
         for cell, cell_id in enumerate(range(cStart, cEnd)):
             cell_faces = nav_dm.getCone(cell_id)
-            points = nav_dm.getTransitiveClosure(cell_id)[0][-cell_num_points:]
-            # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
-            cell_point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]
+            if chart_moves:
+                # This cell's own chart. A vertex shared with a neighbouring
+                # cell has two positions and only this one describes THIS cell,
+                # so the face vertices are looked up here, never globally.
+                cell_point_coords = vertex_coords[cell]
+                row_of = {int(p): i for i, p in enumerate(cell_vertices[cell])}
+            else:
+                # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
+                cell_point_coords = raw_coords[cell]
 
             for face in range(cell_num_faces):
 
                 points = nav_dm.getTransitiveClosure(cell_faces[face])[0][-face_num_points:]
-                # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
-                point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]
+                if chart_moves:
+                    point_coords = numpy.array(
+                        [cell_point_coords[row_of[int(p)]] for p in points])
+                else:
+                    # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
+                    point_coords = nav_coords[
+                        self._coord_rows_for_points(nav_dm, points)]
 
                 face_centroid = point_coords.mean(axis=0)
                 cell_centroid = cell_point_coords.mean(axis=0)
@@ -7981,12 +8094,45 @@ class Mesh(Stateful, uw_object):
         if nav_centroids is None:
             nav_centroids = self._centroids
 
+        # A periodic seam cell's boundary faces must be built from that cell's
+        # own chart (see _localized_cell_vertices): on a mesh periodic in a
+        # direction that carries boundary faces, the raw chart puts the face at
+        # the wrong end of the period, so its normal and its control points
+        # would sit a whole period away from the face they belong to.
+        chart_moves = (nav_dm is self.dm
+                        and bool(getattr(self, "_periodic_chart", False)))
+        chart_row = None
+        if chart_moves:
+            boundary_cells = numpy.unique(numpy.array(
+                [int(nav_dm.getJoin(face)[0]) for face in boundary_faces],
+                dtype=numpy.int64))
+            cell_vertices = numpy.array(
+                [nav_dm.getTransitiveClosure(int(c))[0][-cell_num_points:]
+                 for c in boundary_cells],
+                dtype=numpy.int64).reshape(len(boundary_cells), cell_num_points)
+            raw_coords = nav_coords[
+                self._coord_rows_for_points(nav_dm, cell_vertices.ravel())].reshape(
+                    len(boundary_cells), cell_num_points, self.cdim)
+            vertex_coords = self._localized_cell_vertices(
+                nav_dm, boundary_cells, raw_coords)
+            chart_moves = vertex_coords is not raw_coords
+            if chart_moves:
+                chart_row = {int(c): i for i, c in enumerate(boundary_cells)}
+
         for face in boundary_faces:
             cell = nav_dm.getJoin(face)[0]
             points = nav_dm.getTransitiveClosure(face)[0][-face_num_points:]
-            point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]  # raw array for internal calculations
+            if chart_moves:
+                row = chart_row[int(cell)]
+                chart_index = {int(p): i
+                               for i, p in enumerate(cell_vertices[row])}
+                point_coords = numpy.array(
+                    [vertex_coords[row][chart_index[int(p)]] for p in points])
+                cell_centroid = vertex_coords[row].mean(axis=0)
+            else:
+                point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]  # raw array for internal calculations
+                cell_centroid = nav_centroids[cell - cStart]
             face_centroid = point_coords.mean(axis=0)
-            cell_centroid = nav_centroids[cell - cStart]
 
             # Dimension-case dispatch lives in _facet_outward_unit_normal;
             # only the tangent-plane case (bounded 2-manifold in 3-space,
@@ -7994,8 +8140,11 @@ class Mesh(Stateful, uw_object):
             # coordinates, fetched lazily to keep the common cases cheap.
             cell_point_coords = None
             if self.dim == 2 and self.cdim == 3:
-                cell_points = nav_dm.getTransitiveClosure(cell)[0][-cell_num_points:]
-                cell_point_coords = nav_coords[self._coord_rows_for_points(nav_dm, cell_points)]
+                if chart_moves:
+                    cell_point_coords = vertex_coords[row]
+                else:
+                    cell_points = nav_dm.getTransitiveClosure(cell)[0][-cell_num_points:]
+                    cell_point_coords = nav_coords[self._coord_rows_for_points(nav_dm, cell_points)]
 
             normal = self._facet_outward_unit_normal(
                 point_coords, face_centroid, cell_centroid,
