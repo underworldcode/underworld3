@@ -262,7 +262,7 @@ def _evaluate_impl(
     expr_unwrapped, result_dimensionality = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)
 
     # A swarm proxy the expression reads is refreshed here, on every rank
-    # together, for every mode: .sym does not refresh (UNFILED 171), and the
+    # together, for every mode: .sym does not refresh, and the
     # rbf, evalf and derivative paths read the proxy before, or without, the
     # update_lvec of the default path.
     from underworld3.swarm import _sync_swarms_read_by
@@ -561,7 +561,7 @@ def _global_evaluate_impl(
     # reduced form: the Cython path lambdifies it as given, and a named
     # constant's symbol was not defined there (NameError; UNFILED 105).
     from .expressions import mesh_vars_in_expression, unwrap
-    # the agreed refresh of any swarm proxy read, as in evaluate (UNFILED 171)
+    # the agreed refresh of any swarm proxy read, as in evaluate
     from underworld3.swarm import _sync_swarms_read_by
     _sync_swarms_read_by(unwrap(_as_symbolic(expr)))
     expr_for_nd = expr

@@ -3,7 +3,7 @@
 A write to a swarm variable marks its proxy mesh variable stale on the ranks
 that wrote. The refresh writes the proxy, which is collective, so it has to run
 on every rank together. ``.sym`` used to refresh on the rank's own flag, which
-hung after a write some ranks did not make (UNFILED 171). ``.sym`` now returns
+hung after a write some ranks did not make. ``.sym`` now returns
 the symbol only, and every reader of the proxy's numbers refreshes first,
 agreed over the ranks: solves and the default evaluate at ``Mesh.update_lvec``,
 the other evaluate modes at the evaluate entry, the writers at theirs.

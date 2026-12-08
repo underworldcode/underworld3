@@ -147,7 +147,7 @@ def _evaluate_gradient_interpolant(scalar_var, coords, component=None):
 
     mesh = scalar_var.mesh
     # a swarm proxy is refreshed here, on every rank together: this reads
-    # its vector directly (UNFILED 171; .sym does not refresh)
+    # its vector directly (.sym does not refresh)
     from underworld3.swarm import _sync_swarms_holding
     _sync_swarms_holding(mesh, [scalar_var])
     dm = mesh.dm
@@ -298,7 +298,7 @@ def _evaluate_gradient_projection(scalar_var, coords, component=None):
 
     mesh = scalar_var.mesh
     # a swarm proxy is refreshed here, on every rank together: this reads
-    # its vector directly (UNFILED 171; .sym does not refresh)
+    # its vector directly (.sym does not refresh)
     from underworld3.swarm import _sync_swarms_holding
     _sync_swarms_holding(mesh, [scalar_var])
     dim = mesh.dim
@@ -623,7 +623,7 @@ def compute_clement_gradient_at_nodes(var, component=None):
     """
     mesh = var.mesh
     # a swarm proxy is refreshed here, on every rank together: this reads
-    # its vector directly (UNFILED 171; .sym does not refresh)
+    # its vector directly (.sym does not refresh)
     from underworld3.swarm import _sync_swarms_holding
     _sync_swarms_holding(mesh, [var])
     dm = mesh.dm

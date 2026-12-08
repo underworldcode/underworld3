@@ -4882,8 +4882,8 @@ class Lagrangian_Swarm(_DDtBase):
         proxy mesh variable's symbol.
         """
         # Reading the proxy's numbers: refresh first, on every rank together
-        # (a refresh on this rank's own flag hung when the flags differed,
-        # UNFILED 171), else the residual is taken against a stale fit.
+        # (a refresh on this rank's own flag hung when the flags differed),
+        # else the residual is taken against a stale fit.
         slot._refresh_proxy_collective()
         projector = getattr(slot, "_cell_projector", None)
         if projector is not None and getattr(slot, "_proxy_location", None) == "cells":

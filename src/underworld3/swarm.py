@@ -1487,7 +1487,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
     # integrals), from the evaluate entries (the other modes) and from the
     # writers. `.sym` does not refresh: it returns the symbol only, because a
     # refresh on the rank's own flag hung after a write some ranks did not
-    # make (UNFILED 171). This method is the refresh itself, run only where
+    # make. This method is the refresh itself, run only where
     # every rank has agreed to.
     def _warn_if_fossil(self):
         """True when the parent swarm is gone (the variable holds it by weak
@@ -3803,7 +3803,7 @@ class Swarm(Stateful, uw_object):
            per-write, which would deadlock under uneven writes — SWARM-03);
         2. a refresh of stale proxy mesh variables. This is where a reader
            of the proxy's numbers gets it refreshed: ``.sym`` returns the
-           symbol and does not refresh (UNFILED 171), so everything that
+           symbol and does not refresh, so everything that
            reads them comes through here first (issue #215 Bug 3 / issue
            #289). An IndexSwarmVariable also refreshes at its writes, which
            are collective.

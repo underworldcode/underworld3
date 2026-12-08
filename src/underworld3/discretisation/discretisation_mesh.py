@@ -5158,7 +5158,7 @@ class Mesh(Stateful, uw_object):
         # deferred particle migration and refresh stale swarm-variable
         # proxies BEFORE the staleness check below — the refresh writes
         # proxy MeshVariable data, which is what sets _stale_lvec. This is
-        # where a proxy is refreshed (`.sym` does not refresh, UNFILED 171);
+        # where a proxy is refreshed (`.sym` does not refresh);
         # solvers read the proxy DM directly. Collective; flag-guarded
         # no-op when nothing changed. Ordered deterministically so all
         # ranks act on swarms in the same sequence.
@@ -6590,7 +6590,7 @@ class Mesh(Stateful, uw_object):
         """
         # A swarm proxy reaches the file from its own vector, refreshed by
         # nothing on the way out: bring every stale one up to date first, on
-        # every rank together (UNFILED 171; .sym does not refresh).
+        # every rank together (.sym does not refresh).
         self.update_lvec()
 
         if create_xdmf:
@@ -6859,7 +6859,7 @@ class Mesh(Stateful, uw_object):
         """
         # A swarm proxy reaches the file from its own vector, refreshed by
         # nothing on the way out: bring every stale one up to date first, on
-        # every rank together (UNFILED 171; .sym does not refresh).
+        # every rank together (.sym does not refresh).
         self.update_lvec()
 
         import warnings

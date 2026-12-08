@@ -3,7 +3,7 @@
 The write marks the proxy stale on rank 0 only. ``.sym`` used to refresh on
 the rank's own flag, and the refresh writes the proxy mesh variable, which is
 collective: rank 0 entered it alone and hung, at the next ``.sym`` or inside
-``evaluate`` (confirmed at np 2 and 3 on development, UNFILED 171). ``.sym``
+``evaluate`` (confirmed at np 2 and 3 on development). ``.sym``
 now returns the symbol only, and every reader refreshes first, agreed over the
 ranks. Each case writes on rank 0 only, reads on every rank, and then checks
 that every rank's proxy is fresh. The values themselves are checked serially,
