@@ -1252,6 +1252,26 @@ class NDArray_With_Callback(np.ndarray):
 
         return global_arr
 
+    def _owned_values(self):
+        """This rank's values for a global reduction: a slice of a mesh
+        variable's ``.array`` carries the variable and its row key, and a
+        node shared by several ranks (a ghost on all but its owner) is
+        counted once, on its owner (UNFILED 164: a field of ones summed to
+        56 at np 2 for 49 nodes). Collective (the ownership comes from the
+        variable's sub-DM): call it only from a global reduction, which every
+        rank calls. Anything else: the values as they are."""
+        values = np.asarray(self)
+        owner = getattr(self, "_row_owner", None)
+        if owner is None:
+            return values
+        var = owner[0]()
+        if var is None:
+            return values
+        mask = np.atleast_1d(var._owned_row_mask()[owner[1]])
+        if values.ndim == 0 or mask.ndim != 1 or mask.shape[0] != values.shape[0]:
+            return values
+        return values[mask]
+
     def global_sum(self, axis=None, dtype=None, out=None, keepdims=False):
         """
         Return sum across all MPI ranks.
@@ -1283,7 +1303,7 @@ class NDArray_With_Callback(np.ndarray):
         except (ImportError, AttributeError):
             comm = MPI.COMM_WORLD
 
-        local_sum = np.asarray(self).sum(axis=axis, dtype=dtype, out=out, keepdims=keepdims)
+        local_sum = self._owned_values().sum(axis=axis, dtype=dtype, out=out, keepdims=keepdims)
 
         # Scalar result
         if axis is None and not keepdims:
@@ -1335,12 +1355,13 @@ class NDArray_With_Callback(np.ndarray):
             comm = MPI.COMM_WORLD
 
         # Get local count
+        owned = self._owned_values()             # a shared node counts once
         if axis is None:
-            local_count = self.size
+            local_count = owned.size
         elif isinstance(axis, int):
-            local_count = self.shape[axis]
+            local_count = owned.shape[axis]
         else:
-            local_count = np.prod([self.shape[ax] for ax in axis])
+            local_count = np.prod([owned.shape[ax] for ax in axis])
 
         # Get global sum and count
         global_sum = self.global_sum(axis=axis, dtype=dtype, keepdims=keepdims)
@@ -1371,7 +1392,7 @@ class NDArray_With_Callback(np.ndarray):
         except (ImportError, AttributeError):
             comm = MPI.COMM_WORLD
 
-        return comm.allreduce(self.size, op=MPI.SUM)
+        return comm.allreduce(self._owned_values().size, op=MPI.SUM)
 
     def global_norm(self, ord=None):
         """
@@ -1403,7 +1424,7 @@ class NDArray_With_Callback(np.ndarray):
             )
 
         # Compute local sum of squares
-        local_arr = np.asarray(self)
+        local_arr = self._owned_values()
         local_sq_sum = np.sum(local_arr**2)
 
         # Global sum of squares

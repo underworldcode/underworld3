@@ -200,69 +200,91 @@ def gather_data(val, bcast=False, dtype="float64", strip_nan=False):
     Parameters
     ----------
     val : array-like or scalar
-        This rank's contribution. Ranks may contribute different lengths
-        (including zero rows).
+        This rank's contribution: a 1-D array of values, or an array of rows
+        (``(k, ...)``, gathered row by row). Ranks may contribute different
+        numbers of rows, zero included; the trailing shape and the dtype must
+        be the same on every rank (an empty contribution takes them from the
+        others). A scalar is one value of ``dtype``.
     bcast : bool, default False
         Make the combined array available on every rank rather than root only.
     dtype : str, default "float64"
-        dtype of the combined array.
+        dtype of a scalar contribution. An array keeps its own dtype (int64
+        stays int64: it was read as float64 bits, UNFILED 163).
     strip_nan : bool, default False
-        Drop NaN entries from the combined array. **Off by default and
-        rarely what you want**: one row per rank is the usual contract, and
-        silently dropping a rank's NaN row shifts every later row up so the
-        table index no longer equals the rank that contributed it. That
-        renumbering was the mechanism behind the nearest-centroid particle
-        mis-route on starved ranks (issues #399, #405). Pass ``True`` only
-        where the result is an unordered bag of values and NaN means "no
-        contribution".
+        Drop NaN entries (for rows: rows holding a NaN) from the combined
+        array. **Off by default and rarely what you want**: one row per rank is
+        the usual contract, and silently dropping a rank's NaN row shifts every
+        later row up so the table index no longer equals the rank that
+        contributed it. That renumbering was the mechanism behind the
+        nearest-centroid particle mis-route on starved ranks (issues #399,
+        #405). Pass ``True`` only where the result is an unordered bag of
+        values and NaN means "no contribution".
 
     Returns
     -------
-    numpy.ndarray
-        The concatenated contributions from all ranks, in rank order.
+    numpy.ndarray or None
+        The contributions in rank order, ``(sum of k, ...)``, on root (every
+        rank with ``bcast=True``); None on the other ranks.
+
+    Raises
+    ------
+    ValueError
+        On EVERY rank, before any exchange, when the ranks' contributions do
+        not agree in trailing shape or dtype, or a dtype is not numeric (one
+        rank raising while the others waited at a barrier hung the run).
     """
 
     comm = uw.mpi.comm
     rank = uw.mpi.rank
-    size = uw.mpi.size
 
-    ### make sure all data comes in the same order
-    with uw.mpi.call_pattern(pattern="sequential"):
-        if isinstance(val, np.ndarray):
-            val_local = np.ascontiguousarray(val.copy())
-        else:
-            val_local = np.array([val], dtype=dtype)
+    if isinstance(val, np.ndarray):
+        local = np.ascontiguousarray(val)
+    elif np.ndim(val) == 0:
+        local = np.array([val], dtype=dtype)
+    else:
+        local = np.ascontiguousarray(np.asarray(val))
+    if local.ndim == 0:
+        local = local.reshape(1)
 
-    comm.barrier()
+    # Agree on the trailing shape and the dtype, on every rank, before any
+    # exchange: a bad input raises everywhere instead of hanging the others.
+    described = comm.allgather((local.shape[1:], local.dtype.str, local.size == 0))
+    given = [(shape, kind) for shape, kind, empty in described if not empty]
+    trailing, kind = given[0] if given else (local.shape[1:], local.dtype.str)
+    problems = [r for r, (shape, k, empty) in enumerate(described)
+                if not empty and (shape != trailing or k != kind)]
+    if problems:
+        raise ValueError(
+            f"gather_data: every rank must contribute rows of one shape and dtype; rank "
+            f"{problems[0]} gives {described[problems[0]][0]} {np.dtype(described[problems[0]][1])}, "
+            f"rank {[r for r, d in enumerate(described) if not d[2]][0]} gives {trailing} "
+            f"{np.dtype(kind)}")
+    if np.dtype(kind).kind not in "biufc":
+        raise ValueError(f"gather_data: a {np.dtype(kind)} contribution is not numeric")
+    if local.size == 0:
+        local = np.zeros((0,) + tuple(trailing), dtype=np.dtype(kind))
 
-    ### Collect local array sizes using the high-level mpi4py gather
-    sendcounts = np.array(comm.gather(len(val_local), root=0))
+    # elements, not rows: a (k, 2) contribution is 2k values
+    counts = np.array(comm.allgather(local.size))
+    if rank == 0:
+        combined = np.empty(int(counts.sum()), dtype=np.dtype(kind))
+        recv = (combined, counts)
+    else:
+        combined, recv = None, None
+    comm.Gatherv(sendbuf=local.ravel(), recvbuf=recv, root=0)
 
     if rank == 0:
-        val_global = np.zeros((sum(sendcounts)), dtype=dtype)
+        combined = combined.reshape((-1,) + tuple(trailing))
+        if strip_nan and combined.dtype.kind in "fc":
+            bad = np.isnan(combined)
+            if combined.ndim > 1:
+                bad = bad.reshape(combined.shape[0], -1).any(axis=1)
+            combined = combined[~bad]
 
-    else:
-        val_global = None
+    if bcast:
+        combined = comm.bcast(combined, root=0)
 
-    comm.barrier()
-
-    ## gather x values, can't do them together
-    comm.Gatherv(sendbuf=val_local, recvbuf=(val_global, sendcounts), root=0)
-
-    comm.barrier()
-
-    if strip_nan and uw.mpi.rank == 0:
-        val_global = val_global[~np.isnan(val_global)]
-
-    comm.barrier()
-
-    if bcast == True:
-        #### make available on all processors
-        val_global = comm.bcast(val_global, root=0)
-
-    comm.barrier()
-
-    return val_global
+    return combined
 
 
 import requests

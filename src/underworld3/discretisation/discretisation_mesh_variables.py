@@ -259,6 +259,45 @@ def _a_stored_view(var, reshaped, units):
     return _StoredView(reshaped, units=units, owner=var, callback=_mark_a_view_write)
 
 
+def _with_row_owner(result, var, key):
+    """Tag a slice of ``var.array[key]`` with the variable and the row part of
+    the key, so its global reductions count each node once (UNFILED 164).
+    A single row (an integer) is left untagged."""
+    import weakref
+    if not isinstance(result, numpy.ndarray) or numpy.ndim(result) == 0:
+        return result
+    row = key[0] if isinstance(key, tuple) and key else key
+    if row is Ellipsis or (isinstance(key, tuple) and not key):
+        row = slice(None)
+    if isinstance(row, (int, numpy.integer)) and not isinstance(row, bool):
+        return result
+    try:
+        result._row_owner = (weakref.ref(var), row)
+    except AttributeError:
+        pass                                 # a plain ndarray: no tag, counted as is
+    return result
+
+
+def _view_global(view, name):
+    """``view.global_<name>()``: per shown entry (a scalar for one component,
+    a tuple in row-major order otherwise), over every node of the mesh,
+    each counted once. Collective."""
+    import itertools
+    from ..utilities import NDArray_With_Callback
+
+    def component(entry):
+        key = (slice(None),) + entry
+        values = view[key]
+        if not hasattr(values, f"global_{name}"):
+            # a plain array (a tensor view's unpacked values without units)
+            values = _with_row_owner(NDArray_With_Callback(numpy.asarray(values)), view.parent, key)
+        return values
+
+    entries = list(itertools.product(*(range(n) for n in view.parent.shape)))
+    results = [getattr(component(entry), f"global_{name}")() for entry in entries]
+    return results[0] if len(results) == 1 else tuple(results)
+
+
 def _storage_owner(array):
     """The object that owns an array's memory, by numpy's ``.base`` chain."""
     while isinstance(array, numpy.ndarray) and array.base is not None:
@@ -2922,6 +2961,40 @@ class _BaseMeshVariable(Stateful, uw_object):
 
         return self._lvec
 
+    def _owned_row_mask(self):
+        """Which local rows (nodes) of ``.data`` / ``.array`` this rank owns:
+        False for a ghost, a copy of a node another rank owns (the point SF's
+        leaves). A global reduction counts each node once, on its owner
+        (UNFILED 164). Collective (the sub-DM), cached until the local
+        vector is rebuilt."""
+        import numpy as np
+        cached = getattr(self, "_owned_row_mask_cache", None)
+        if cached is not None and cached[0] == id(self._lvec):
+            return cached[1]
+        indexset, subdm = self.mesh.dm.createSubDM(self.field_id)
+        try:
+            section = subdm.getLocalSection()
+            ncomp = self.num_components
+            rows = numpy.asarray(self.data).shape[0]
+            mask = np.ones(rows, dtype=bool)
+            import underworld3 as uw
+            # one rank: no ghosts (and the point SF has no graph to ask)
+            leaves = self.mesh.dm.getPointSF().getGraph()[1] if uw.mpi.size > 1 else None
+            if leaves is not None:
+                start, end = section.getChart()
+                for point in np.asarray(leaves):
+                    if not (start <= point < end):
+                        continue
+                    dof = section.getDof(int(point))
+                    if dof:
+                        offset = section.getOffset(int(point))
+                        mask[offset // ncomp:(offset + dof) // ncomp] = False
+        finally:
+            indexset.destroy()
+            subdm.destroy()
+        self._owned_row_mask_cache = (id(self._lvec), mask)
+        return mask
+
     def _sync_lvec_to_gvec(self):
         """Ensure the global vector reflects the current local vector.
 
@@ -3099,7 +3172,7 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def __getitem__(self, key):
                 whole = self._get_array_data()
-                return _read_only_slice(whole[key], whole)
+                return _with_row_owner(_read_only_slice(whole[key], whole), self.parent, key)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3316,12 +3389,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # Apply the ufunc to the converted inputs
                 return ufunc(*converted_inputs, **kwargs)
 
-            def max(self):
+            def max(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global maximum value.
+                Local maximum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_max()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.max(T.array, axis=...)``) it is
+                numpy's max of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.max(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar (reshape to handle (N,1,1) → scalar)
                     return float(np.max(data))
@@ -3331,12 +3411,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.max(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def min(self):
+            def min(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global minimum value.
+                Local minimum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_min()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.min(T.array, axis=...)``) it is
+                numpy's min of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.min(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.min(data))
@@ -3346,12 +3433,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.min(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def mean(self):
+            def mean(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global mean value.
+                Local mean: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_mean()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.mean(T.array, axis=...)``) it is
+                numpy's mean of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.mean(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.mean(data))
@@ -3361,12 +3455,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.mean(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def sum(self):
+            def sum(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global sum.
+                Local sum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_sum()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.sum(T.array, axis=...)``) it is
+                numpy's sum of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.sum(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.sum(data))
@@ -3376,12 +3477,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.sum(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def std(self):
+            def std(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global standard deviation.
+                Local standard deviation: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use the global reductions.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.std(T.array, axis=...)``) it is
+                numpy's std of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.std(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.std(data))
@@ -3390,6 +3498,26 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return tuple(
                         [float(np.std(data[..., i])) for i in range(self.parent.num_components)]
                     )
+
+
+            def global_min(self):
+                """Minimum over every node of the mesh (collective). A scalar for
+                one component, a tuple per shown entry otherwise (UNFILED 161)."""
+                return _view_global(self, "min")
+
+            def global_max(self):
+                """Maximum over every node of the mesh (collective)."""
+                return _view_global(self, "max")
+
+            def global_sum(self):
+                """Sum over every node of the mesh, each counted once (collective;
+                UNFILED 161, 164)."""
+                return _view_global(self, "sum")
+
+            def global_mean(self):
+                """Mean over every node of the mesh, each counted once (collective;
+                UNFILED 161, 164)."""
+                return _view_global(self, "mean")
 
         return SimpleMeshArrayView(self)
 
@@ -3451,7 +3579,7 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def __getitem__(self, key):
                 whole = self._get_array_data()
-                return _read_only_slice(whole[key], whole)
+                return _with_row_owner(_read_only_slice(whole[key], whole), self.parent, key)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -3701,12 +3829,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # Apply the ufunc to the converted inputs
                 return ufunc(*converted_inputs, **kwargs)
 
-            def max(self):
+            def max(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global maximum value.
+                Local maximum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_max()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.max(T.array, axis=...)``) it is
+                numpy's max of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.max(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.max(data))
@@ -3716,12 +3851,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.max(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def min(self):
+            def min(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global minimum value.
+                Local minimum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_min()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.min(T.array, axis=...)``) it is
+                numpy's min of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.min(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.min(data))
@@ -3731,12 +3873,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.min(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def mean(self):
+            def mean(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global mean value.
+                Local mean: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_mean()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.mean(T.array, axis=...)``) it is
+                numpy's mean of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.mean(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.mean(data))
@@ -3746,12 +3895,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.mean(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def sum(self):
+            def sum(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global sum.
+                Local sum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use ``global_sum()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.sum(T.array, axis=...)``) it is
+                numpy's sum of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.sum(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.sum(data))
@@ -3761,12 +3917,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.sum(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def std(self):
+            def std(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global standard deviation.
+                Local standard deviation: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (UNFILED 161: it was documented as global). For the whole mesh
+                use the global reductions.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.std(T.array, axis=...)``) it is
+                numpy's std of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.std(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.std(data))
@@ -3775,6 +3938,26 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return tuple(
                         [float(np.std(data[..., i])) for i in range(self.parent.num_components)]
                     )
+
+
+            def global_min(self):
+                """Minimum over every node of the mesh (collective). A scalar for
+                one component, a tuple per shown entry otherwise (UNFILED 161)."""
+                return _view_global(self, "min")
+
+            def global_max(self):
+                """Maximum over every node of the mesh (collective)."""
+                return _view_global(self, "max")
+
+            def global_sum(self):
+                """Sum over every node of the mesh, each counted once (collective;
+                UNFILED 161, 164)."""
+                return _view_global(self, "sum")
+
+            def global_mean(self):
+                """Mean over every node of the mesh, each counted once (collective;
+                UNFILED 161, 164)."""
+                return _view_global(self, "mean")
 
         return TensorMeshArrayView(self)
 

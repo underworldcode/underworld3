@@ -945,6 +945,12 @@ class UnitAwareArray(NDArray_With_Callback):
         NotImplementedError
             If called on tensor data (ndim > 2)
         """
+        if getattr(self, "_row_owner", None) is not None:
+            # a slice of a mesh variable's .array: the owned nodes, once each
+            # (UNFILED 164); the copy carries no owner, so this runs once
+            owned = UnitAwareArray(self._owned_values(), units=self._units)
+            return owned.global_var(axis=axis, dtype=dtype, ddof=ddof, keepdims=keepdims)
+
         import underworld3 as uw
         from mpi4py import MPI
 
