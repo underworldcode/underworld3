@@ -401,6 +401,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1106_fac_cover_partition_parallel.py
   # So is the static mark of a moved base finest (#919).
   batch 3 tests/parallel/test_1132_addon_partition_static_mark_parallel.py
+  # So is a fault cut into an adapt child: every add-on level split, straight or curved, through the add-on partition.
+  batch 3 tests/parallel/test_0913_addon_replay_splits_the_levels_parallel.py
   # So is the FAC patch summary, the same on every rank (test_1133).
   batch 3 tests/parallel/test_1133_fac_patch_summary_parallel.py
   # So is the serial reference child's environment (#922).
