@@ -3888,6 +3888,9 @@ class Swarm(Stateful, uw_object):
         """
         Assign swarm to a new mesh with dimensional validation and proxy updates.
 
+        Collective: every rank sets it, together, because the proxy mesh
+        variables are made again on the new mesh.
+
         Parameters
         ----------
         new_mesh : uw.discretisation.Mesh
@@ -4303,9 +4306,10 @@ class Swarm(Stateful, uw_object):
         """
         Context manager to control particle migration behavior.
 
-        Collective: every rank enters and leaves it together, because the exit
-        decides over the ranks whether to migrate, then migrates on every rank
-        or on none.
+        Collective with ``disable=False`` (the default): every rank enters and
+        leaves it together, because the exit decides over the ranks whether to
+        migrate, then migrates on every rank or on none. With ``disable=True``
+        the exit only packs the writes made inside it, on each rank.
 
         Parameters
         ----------
@@ -4382,8 +4386,8 @@ class Swarm(Stateful, uw_object):
         """
         Populate the swarm with particles throughout the domain.
 
-        Collective: every rank calls it, together, because it ends in a
-        particle migration.
+        Collective: every rank calls it, together, including a rank whose part
+        of the mesh holds no cells.
 
         Parameters
         ----------
@@ -4466,8 +4470,6 @@ class Swarm(Stateful, uw_object):
         Implementation note:
             We retained (above) the name `DMSwarmPIC_coor` for the particle field to allow this routine to be inherited by a PIC swarm
             which has this field pre-defined. (We'd need to add a cellid field as well, and re-compute it upon landing)
-
-        Note: This is a COLLECTIVE operation - all MPI ranks must call it.
         """
 
         if self._migration_disabled:
@@ -4766,7 +4768,6 @@ class Swarm(Stateful, uw_object):
         return npoints
 
     @timing.routine_timer_decorator
-    @uw.collective_operation
     def add_particles_with_global_coordinates(
         self,
         globalCoordinatesArray,
@@ -4775,10 +4776,12 @@ class Swarm(Stateful, uw_object):
     ) -> int:
         """Insert the full coordinate array on every rank (low-level primitive).
 
-        Collective: every rank calls it, together, because it ends in a
-        particle migration. A rank with nothing to add passes an empty ``(0,
-        dim)`` array; a call on some ranks only (for example under
-        ``if len(points):``) hangs.
+        Collective with ``migrate=True`` (the default): every rank calls it,
+        together, because it ends in a particle migration. A rank with nothing
+        to add passes an empty ``(0, dim)`` array; a call on some ranks only
+        (for example under ``if len(points):``) hangs. With ``migrate=False``
+        the insertion is rank-local, and the migration that must follow it is
+        collective.
 
         Every rank inserts **all** supplied points into its local swarm.
         There is no locality filtering and no deduplication: migration is a
@@ -4882,7 +4885,8 @@ class Swarm(Stateful, uw_object):
         Save the swarm coordinates to a h5 file.
 
         Collective: every rank calls it, together, because the file is written
-        with parallel HDF5. A rank that holds no particles still calls it.
+        with parallel HDF5, or rank by rank between barriers without it. A
+        rank that holds no particles still calls it.
 
         Parameters
         ----------
@@ -5108,6 +5112,7 @@ class Swarm(Stateful, uw_object):
         return
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def add_variable(
         self,
         name,
@@ -5118,6 +5123,10 @@ class Swarm(Stateful, uw_object):
     ):
         """
         Add a variable to the swarm.
+
+        Collective: every rank calls it, together, because the variable is
+        registered on every rank's swarm and its proxy mesh variable
+        (``proxy_degree > 0``) is created on the mesh.
 
         Variables must be created before the swarm is populated with particles.
         Once swarm.populate() or similar methods are called, PETSc finalizes
@@ -5193,8 +5202,8 @@ class Swarm(Stateful, uw_object):
         Save the swarm and its variables to h5 files with an XDMF file,
         ``{outputPath}{swarmName}_{index:05d}.xmf``, that points at them.
 
-        Collective: every rank calls it, together, because PETSc writes the
-        file from every rank.
+        Collective: every rank calls it, together, because it writes through
+        :meth:`write_timestep`.
 
         The data is written by :meth:`write_timestep`, with ``swarmName`` as
         both its file name and swarm name, so
@@ -5438,8 +5447,13 @@ class Swarm(Stateful, uw_object):
             "characteristics": trace._step_state() if trace is not None else None,
         }
 
+    @uw.collective_operation
     def apply_snapshot_payload(self, payload: dict) -> None:
         """Rebuild this swarm's local particle population from a payload.
+
+        Collective: every rank calls it, together, because a rank that
+        restores no particle into a fresh swarm is agreed into an empty rank,
+        and the variable writes refresh their proxies.
 
         Algorithm:
 
@@ -5660,8 +5674,8 @@ class Swarm(Stateful, uw_object):
         """Add particles to cells that hold too few, remove from cells that hold
         too many, so every cell can support a well-posed fit of its particles.
 
-        Collective: every rank calls it, together, because it ends in a
-        particle migration.
+        Collective: every rank calls it, together, because the new particles
+        are located over the ranks.
 
         The trigger is the per-cell census (owning cells from the strict
         locator). A starved cell is filled from its own lattice, the points
@@ -6392,6 +6406,7 @@ class NodalPointSwarm(Swarm):
         return
 
     @timing.routine_timer_decorator
+    @uw.collective_operation
     def advection(
         self,
         V_fn,
@@ -6403,6 +6418,9 @@ class NodalPointSwarm(Swarm):
         step_limit=True,
     ):
         """Advect the nodal-point swarm one timestep (semi-Lagrangian sweep).
+
+        Collective: every rank calls it, together, including ranks holding no
+        points.
 
         Records each particle's launch point (its home mesh node) and
         origin rank, then delegates to :meth:`Swarm.advection`. The
