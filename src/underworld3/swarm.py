@@ -5034,7 +5034,6 @@ class Swarm(Stateful, uw_object):
         return
 
     @timing.routine_timer_decorator
-    @uw.collective_operation
     def read_timestep(
         self,
         base_filename: str,
@@ -5045,8 +5044,11 @@ class Swarm(Stateful, uw_object):
     ):
         """Restore the swarm's particle coordinates from a saved timestep.
 
-        Collective: every rank calls it, together, because the particles read
-        are placed by a collective add and migration.
+        Collective with ``migrate=True`` (the default): every rank calls it,
+        together, because the particles read are placed by a collective add
+        and migration. With ``migrate=False`` every rank inserts the saved
+        particles on its own, and the migration that must follow it is
+        collective.
 
         Adds particles at the coordinates saved by
         ``Swarm.write_timestep``; call this on a freshly-built swarm

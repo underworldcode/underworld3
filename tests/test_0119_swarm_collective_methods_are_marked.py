@@ -9,8 +9,9 @@ docstrings, and those that are collective whatever their arguments carry
 that leaves a rank out. A plain ``if`` cannot be caught, so the docstrings
 carry the rule.
 
-``add_particles_with_global_coordinates`` is collective only with its default
-``migrate=True``, so it says so and is not marked. The context managers that
+``add_particles_with_global_coordinates`` and ``Swarm.read_timestep`` are
+collective only with their default ``migrate=True``, so they say so and are not
+marked. The context managers that
 migrate on exit, the ``mesh`` setter and ``MaterialSwarm.populate`` say so.
 
 Run: pixi run python -m pytest tests/test_0119_swarm_collective_methods_are_marked.py -v
@@ -28,11 +29,12 @@ Swarm = uw.swarm.Swarm
 
 MARKED = [(Swarm, name) for name in
           ["populate", "repopulate", "migrate", "add_particles_with_coordinates",
-           "advection", "estimate_dt", "save", "write_timestep", "read_timestep",
+           "advection", "estimate_dt", "save", "write_timestep",
            "petsc_save_checkpoint", "add_variable", "apply_snapshot_payload"]]
 MARKED.append((uw.swarm.NodalPointSwarm, "advection"))
 
-DOCUMENTED = [Swarm.add_particles_with_global_coordinates, Swarm.migration_control,
+DOCUMENTED = [Swarm.add_particles_with_global_coordinates, Swarm.read_timestep,
+              Swarm.migration_control,
               Swarm.dont_clip_to_mesh, Swarm.mesh.fset, uw.swarm.MaterialSwarm.populate]
 
 
@@ -59,3 +61,10 @@ def test_a_marked_method_keeps_its_signature():
     params = inspect.signature(Swarm.add_particles_with_coordinates).parameters
     assert list(params) == ["self", "coordinatesArray"], list(params)
     assert Swarm.migrate.__qualname__ == "Swarm.migrate"
+
+
+@pytest.mark.parametrize("name", ["add_particles_with_global_coordinates", "read_timestep"])
+def test_a_method_rank_local_with_migrate_false_is_not_marked(name):
+    # with migrate=False each rank inserts on its own, so a call on some
+    # ranks only (inside selective_ranks) is legitimate and must not be refused
+    assert not getattr(getattr(Swarm, name), "_is_collective", False)
