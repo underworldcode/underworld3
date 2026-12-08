@@ -52,6 +52,8 @@ READERS = {
     "evaluate rbf": lambda mesh, swarm, s: uw.function.evaluate(s.sym[0], POINTS, rbf=True),
     "evaluate evalf": lambda mesh, swarm, s: uw.function.evaluate(s.sym[0], POINTS, evalf=True),
     "global_evaluate": lambda mesh, swarm, s: uw.function.global_evaluate(s.sym[0], POINTS),
+    "global_evaluate rbf": lambda mesh, swarm, s: uw.function.global_evaluate(
+        s.sym[0], POINTS, rbf=True),
     "derivative fast": lambda mesh, swarm, s: uw.function.evaluate(
         s.sym[0].diff(mesh.N.base_scalars()[0]), POINTS, rbf=True),
     "collective refresh": lambda mesh, swarm, s: s._refresh_proxy_collective(),

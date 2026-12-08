@@ -59,12 +59,14 @@ def test_sym_returns_the_symbol_and_leaves_the_proxy_stale():
     assert s._proxy_stale
 
 
-@pytest.mark.parametrize("mode", ["default", "rbf", "evalf", "global"])
+@pytest.mark.parametrize("mode", ["default", "rbf", "evalf", "global", "global rbf"])
 def test_evaluate_reads_the_written_values(mode):
     _mesh, swarm, s = _fresh_swarm()
     _write_linear(swarm, s)
     if mode == "global":
         got = uw.function.global_evaluate(s.sym[0], POINTS)
+    elif mode == "global rbf":
+        got = uw.function.global_evaluate(s.sym[0], POINTS, rbf=True)
     elif mode == "rbf":
         got = uw.function.evaluate(s.sym[0], POINTS, rbf=True)
     elif mode == "evalf":
@@ -74,7 +76,7 @@ def test_evaluate_reads_the_written_values(mode):
     # the rbf and evalf modes interpolate the proxy's nodes by distance
     # weights, which are not exact for a linear field (1.5 % here); a stale
     # proxy reads 0, so the band still tells fresh from stale
-    atol = 0.05 if mode in ("rbf", "evalf") else 1e-6
+    atol = 0.05 if mode in ("rbf", "evalf", "global rbf") else 1e-6
     assert np.allclose(_value(got), _linear(POINTS), atol=atol)
     assert not s._proxy_stale
 

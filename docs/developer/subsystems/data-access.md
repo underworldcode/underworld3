@@ -131,7 +131,9 @@ The refresh writes the proxy mesh variable, which is collective, so it runs only
 
 Read swarm data through the swarm variable (`swarm_var.array`, `uw.function.evaluate(swarm_var.sym, ...)`), not through its proxy. The proxy mesh variable (`swarm_var._meshVar`) is private, and its numbers are current only after one of the readers above. Library code that reads them directly calls `swarm_var._refresh_proxy_collective()` first, on every rank.
 
-Inside `swarm.migration_control()` or `swarm.migration_disabled()`, a write is deferred, not stale: it reaches the particles' PETSc fields, and so the proxy, at the exit. A solve or `evaluate` inside the context sees the values from before it, and the values written inside it only after the exit. One refresh waits for the exit as well: while a coordinate write is pending on any rank, a stale proxy is left as it is, because the refresh would pair the new positions with the old values.
+Inside `swarm.migration_control()` or `swarm.migration_disabled()`, a `SwarmVariable` write is deferred, not stale: it reaches the particles' PETSc fields, and so the proxy, at the exit. A solve or `evaluate` inside the context sees the values from before it, and the values written inside it only after the exit. An `IndexSwarmVariable` differs: its proxies are fitted from its own array, which holds the writes at once.
+
+Because a read refreshes, `uw.function.evaluate` and `global_evaluate` of an expression holding a swarm variable are collective in every mode, `rbf=True` and `evalf=True` included, and the read may run a migration that was pending. One refresh waits for the exit as well: while a coordinate write is pending on any rank, a stale proxy is left as it is, because the refresh would pair the new positions with the old values.
 
 The interpolation itself — which fields the proxy transfer reproduces exactly,
 how to choose `nnn`, and when boundedness matters more than accuracy — is
