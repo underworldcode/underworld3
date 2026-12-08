@@ -13,9 +13,12 @@ made it only on the ranks that had points:
   collective too. A rank holding no cells skipped both.
 
 Both now make the calls on every rank, with an empty point set where a rank has
-none, and only the local arithmetic depends on the points.
+none, and only the local arithmetic depends on the points. The traction
+integral also refused a vector ``fn`` from the evaluated values, on the ranks
+holding wall nodes only, so the rank off the wall waited in the reduction; it
+now refuses from ``fn`` itself, on every rank.
 
-Run: mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_1361_a_collective_evaluate_is_made_on_every_rank_parallel.py
+Run: mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_1362_a_collective_evaluate_is_made_on_every_rank_parallel.py
 """
 import numpy as np
 import pytest
@@ -66,6 +69,15 @@ def test_the_traction_integral_of_a_mesh_variable_with_a_rank_off_the_wall():
     from_formula = float(stokes.boundary_normal_traction_integral("Left", 1.0 + y))
     assert from_variable == pytest.approx(from_formula, rel=1e-6)
     assert len(set(uw.mpi.comm.allgather(from_variable))) == 1
+
+
+def test_a_vector_fn_is_refused_on_every_rank_with_a_rank_off_the_wall():
+    # the refusal came from the evaluated values, on the ranks holding wall
+    # nodes only, while the rank off the wall waited in the reduction
+    mesh, stokes, T = _box_stokes_with_a_rank_off_the_left_wall()
+    y = mesh.X[1]
+    with pytest.raises(ValueError, match="must be a scalar"):
+        stokes.boundary_normal_traction_integral("Left", sympy.Matrix([[y, y]]))
 
 
 def test_the_accuracy_time_step_on_a_mesh_with_an_empty_rank():

@@ -770,7 +770,7 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # The advective-rate estimate on a rank without cells: the fixture keeps a
     # rank empty beside populated ones from np 3 only.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
-      tests/parallel/test_1361_a_collective_evaluate_is_made_on_every_rank_parallel.py || status=1
+      tests/parallel/test_1362_a_collective_evaluate_is_made_on_every_rank_parallel.py || status=1
 
     # Four ranks give a rank that shares an interface vertex and holds none of the
     # interface's facets, which the pressure split must still be told about: with
