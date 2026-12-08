@@ -46,6 +46,13 @@ def _straight(angle_deg, offset, spacing, length=0.6):
 CASES = [(angle, offset) for angle in (5.0, 10.0, 15.0, 20.0) for offset in (0.0, 0.013)]
 
 
+# split_tail_levels takes its levels as the add-on partition left them
+# (partition=False): this plain box is not, so at np > 1 its trace crosses an
+# ordinary rank seam and the replay is refused there by design. The parallel
+# route, through add_fault's partition, is
+# tests/parallel/test_0913_addon_replay_splits_the_levels_parallel.py.
+@pytest.mark.skipif(uw.mpi.size > 1, reason="the level is not add-on partitioned; "
+                    "see test_0913_addon_replay_splits_the_levels_parallel")
 def test_a_straight_trace_sampled_at_half_a_cell_is_split_on_the_level(level):
     welded = []
     for angle, offset in CASES:
