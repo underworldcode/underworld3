@@ -1701,6 +1701,15 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 "remove it",
                 DeprecationWarning, stacklevel=3)
 
+    def _refuse_rows_on_a_never_populated_swarm(self, rows):
+        """A swarm with no particle yet holds no values: writing none is a
+        no-op, and writing some is an error that says why (#702)."""
+        if rows.shape[0] > 0:
+            raise RuntimeError(
+                f"Cannot write {rows.shape[0]} value(s) to swarm variable "
+                f"'{self.name}': its swarm has never been populated (no particles "
+                f"were added on this rank). Populate the swarm first.")
+
     def pack_uw_data_to_petsc(self, data_array, sync=None):
         """
         Enhanced pack method that directly accesses PETSc field without access() context.
@@ -1716,6 +1725,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._warn_deprecated_sync(sync)
         shape = self.shape
         data_array_3d = data_array.reshape(-1, *self.shape)
+
+        if self.swarm._never_populated:
+            self._refuse_rows_on_a_never_populated_swarm(data_array_3d)
+            return
 
         # Direct PETSc field access without context manager
         petsc_data = self.swarm.dm.getField(self.clean_name).reshape((-1, self.num_components))
@@ -1775,6 +1788,12 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._warn_deprecated_sync(sync)
         shape = self.shape
 
+        if self.swarm._never_populated:
+            # no particle here, and the field cannot be read yet (#702): the
+            # empty array an empty rank gives, in the field's own dtype
+            data_array_3d = np.zeros((0, *shape), dtype=self._petsc_dtype)
+            return data_array_3d.squeeze() if squeeze else data_array_3d
+
         # Direct PETSc field access without context manager
         petsc_data = self.swarm.dm.getField(self.clean_name).reshape((-1, self.num_components))
 
@@ -1818,6 +1837,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             raise ValueError(
                 f"Data array must have shape (-1, {self.num_components}), got {data_array.shape}"
             )
+
+        if self.swarm._never_populated:
+            self._refuse_rows_on_a_never_populated_swarm(data_array)
+            return
 
         # Direct PETSc field access without context manager
         petsc_data = self.swarm.dm.getField(self.clean_name).reshape((-1, self.num_components))
@@ -3833,6 +3856,9 @@ class Swarm(Stateful, uw_object):
         query coordinates to converge on the same rank without relying on
         PETSc's DOF distribution.
         """
+        # collective: a swarm no rank has populated has nothing to route
+        if self._agree_never_populated():
+            return
         centroids = self.mesh._get_domain_centroids()
         centroid_kdt = uw.kdtree.KDTree(centroids)
 
@@ -3938,13 +3964,44 @@ class Swarm(Stateful, uw_object):
         Returns
         -------
         int
-            Local particle count.
+            Local particle count. A swarm that has never been populated
+            holds none: 0, never PETSc's -1 for that state (see
+            :attr:`_never_populated`).
 
         See Also
         --------
         dm.getLocalSize : Underlying PETSc method.
         """
-        return self.dm.getLocalSize()
+        return max(self.dm.getLocalSize(), 0)
+
+    @property
+    def _never_populated(self):
+        """True while no particle has been added to this swarm on this rank.
+
+        PETSc reports the local size as -1 until the first add, and
+        ``DMSwarm.getField`` cannot be read in that state (#702). RANK-LOCAL:
+        every rank is in it until the first add, but an add on some ranks
+        only leaves the others in it, so a collective path must not branch
+        on it rank by rank (:meth:`migrate` agrees it over the ranks)."""
+        return self.dm.getLocalSize() < 0
+
+    def _agree_never_populated(self):
+        """COLLECTIVE: whether no rank has ever added a particle to this swarm.
+
+        When some rank has, a rank still never populated (an add made on some
+        ranks only) is given a local size of 0, as an add of no particles
+        gives it, so it takes part in the collective that follows as any
+        empty rank does, and every rank takes the same branch."""
+        never = self._never_populated
+        n_never = int(uw.mpi.comm.allreduce(int(never), op=uw.MPI.SUM))
+        if n_never == uw.mpi.size:
+            return True
+        if never:
+            # as add_particles_with_coordinates sizes a first add of no points
+            npoints = 1 if PETSc.Sys.getVersion() < (3, 24, 0) else 0
+            self.dm.finalizeFieldRegister()
+            self.dm.addNPoints(npoints=npoints)
+        return False
 
     # We could probably use a global_size property too
 
@@ -3993,9 +4050,13 @@ class Swarm(Stateful, uw_object):
             stacklevel=2,
         )
 
-        # Current coordinates from PETSc (model coordinates)
-        model_coords = (self.dm.getField("DMSwarmPIC_coor").reshape((-1, self.cdim))).copy()
-        self.dm.restoreField("DMSwarmPIC_coor")
+        # Current coordinates from PETSc (model coordinates); none on a swarm
+        # never populated, whose field cannot be read (#702)
+        if self._never_populated:
+            model_coords = np.zeros((0, self.cdim))
+        else:
+            model_coords = (self.dm.getField("DMSwarmPIC_coor").reshape((-1, self.cdim))).copy()
+            self.dm.restoreField("DMSwarmPIC_coor")
 
         # Scale model coordinates to physical coordinates
         if hasattr(self.mesh.CoordinateSystem, "_scaled") and self.mesh.CoordinateSystem._scaled:
@@ -4397,6 +4458,16 @@ class Swarm(Stateful, uw_object):
         # from it below (no-op unless a migration-suppressed context left
         # pending packs behind, SWARM-04).
         self._flush_pending_petsc_sync()
+
+        # No rank has ever added a particle: nothing to move, and the
+        # coordinate field cannot be read in that state (it raised "negative
+        # dimensions are not allowed"). Agreed over the ranks; a rank left
+        # unpopulated by an add on the others is sized 0 and migrates empty.
+        if self._agree_never_populated():
+            self._invalidate_canonical_data()
+            self._needs_migration = False
+            self._deferred_migration_suspended = False
+            return
 
         # Informational: migration may move or drop particles. Bump
         # unconditionally; restore is not gated on this counter so a
@@ -5294,11 +5365,15 @@ class Swarm(Stateful, uw_object):
         contents either come from the captured coords or are
         regenerated on the next solve.
         """
-        coord_field = self.dm.getField("DMSwarmPIC_coor").reshape(
-            (-1, self.dim)
-        )
-        coords = np.asarray(coord_field).copy()
-        self.dm.restoreField("DMSwarmPIC_coor")
+        if self._never_populated:
+            # no particle here yet, and the field cannot be read (#702)
+            coords = np.zeros((0, self.dim))
+        else:
+            coord_field = self.dm.getField("DMSwarmPIC_coor").reshape(
+                (-1, self.dim)
+            )
+            coords = np.asarray(coord_field).copy()
+            self.dm.restoreField("DMSwarmPIC_coor")
 
         var_arrays: dict = {}
         for var in list(self._vars.values()):
@@ -5818,9 +5893,10 @@ class Swarm(Stateful, uw_object):
             substep). Default ``False`` here; note
             :meth:`NodalPointSwarm.advection` defaults it to ``True``.
         """
-        if self.local_size < 0:
+        if self._agree_never_populated():
             # DMSwarm reports -1 until particles have been added on some rank (#702);
             # an EMPTY rank of a populated swarm is size 0 and is handled below.
+            # Agreed over the ranks, so every rank raises or none does.
             raise RuntimeError(
                 "This swarm has never been populated (no particles were added on any "
                 "rank): call populate() or add_particles_with_coordinates() before advection."

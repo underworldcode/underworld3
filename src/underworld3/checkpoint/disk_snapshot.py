@@ -656,11 +656,15 @@ def _write_swarm_to_sidecar(swarm, sidecar_path: str) -> dict:
     """
     import h5py
 
-    coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
-        (-1, swarm.dim)
-    )
-    coords = np.asarray(coord_field).copy()
-    swarm.dm.restoreField("DMSwarmPIC_coor")
+    if swarm._never_populated:
+        # no particle here yet, and the field cannot be read (#702)
+        coords = np.zeros((0, swarm.dim))
+    else:
+        coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
+            (-1, swarm.dim)
+        )
+        coords = np.asarray(coord_field).copy()
+        swarm.dm.restoreField("DMSwarmPIC_coor")
 
     var_records: list[dict] = []
     with h5py.File(sidecar_path, "w") as f:
