@@ -223,3 +223,62 @@ def test_deferred_writes_that_no_longer_fit_on_one_rank():
                 swarm.dm.addNPoints(1)
 
     _raised_everywhere(_call, RuntimeError, "Cannot flush deferred writes")
+
+
+def test_variable_read_timestep_needs_the_files_on_the_reader_only(tmp_path, monkeypatch):
+    # rank 0 alone reads: a file the other ranks cannot see is no refusal
+    out = MPI.COMM_WORLD.bcast(str(tmp_path), root=0)
+    _mesh_, swarm, s = _populated_swarm()
+    s.array[...] = 2.0
+    swarm.write_timestep("t0120n", "swarm", 0, swarmVars=[s], outputPath=out)
+    s.array[...] = 0.0
+    _absent_on(LAST, monkeypatch, "isfile", os.path.join(out, "t0120n.swarm.00000.h5"))
+    raised = None
+    try:
+        s.read_timestep("t0120n", "swarm", "s", 0, outputPath=out)
+    except Exception as err:
+        raised = f"{type(err).__name__}: {err}"
+    raised = uw.mpi.comm.allgather(raised)
+    assert raised == [None] * uw.mpi.size, raised
+    restored = uw.mpi.comm.allgather(bool(np.all(s.array[...] == 2.0)))
+    assert all(restored), restored
+
+
+def test_variable_read_timestep_whose_read_fails_on_the_reader(tmp_path, monkeypatch):
+    # the files exist, but rank 0's read of them fails
+    out = MPI.COMM_WORLD.bcast(str(tmp_path), root=0)
+    _mesh_, swarm, s = _populated_swarm()
+    swarm.write_timestep("t0120f", "swarm", 0, swarmVars=[s], outputPath=out)
+    real = h5py.File
+
+    def _file(name, *args, **kwargs):
+        if str(name).endswith("t0120f.swarm.s.00000.h5"):
+            raise OSError("unable to open file (truncated)")
+        return real(name, *args, **kwargs)
+
+    _on_rank(0, monkeypatch, h5py, "File", _file)
+    _raised_everywhere(lambda: s.read_timestep("t0120f", "swarm", "s", 0, outputPath=out),
+                       OSError, "truncated")
+
+
+def test_a_flat_empty_array_in_the_migrating_global_add():
+    mesh = _mesh()
+    swarm = uw.swarm.Swarm(mesh)
+    _s = uw.swarm.SwarmVariable("s", swarm, 1)
+    pts = _rank_0_points(mesh)          # collective (cell sizes): every rank
+    if uw.mpi.rank != 0:
+        pts = np.array([])
+    _raised_everywhere(lambda: swarm.add_particles_with_global_coordinates(pts, migrate=True),
+                       ValueError, "two dimensional")
+
+
+def test_mesh_payload_coordinates_that_do_not_fit_on_one_rank():
+    mesh = _mesh()
+    _T = uw.discretisation.MeshVariable("T", mesh, 1)
+    payload = mesh.snapshot_payload()
+    payload["captured_mesh_version"] = payload["mesh_version"]
+    if uw.mpi.rank == LAST:
+        coords = np.asarray(payload["coords"])
+        payload["coords"] = np.zeros((coords.shape[0] + 1, *coords.shape[1:]))
+    _raised_everywhere(lambda: mesh.apply_snapshot_payload(payload),
+                       SnapshotInvalidatedError, "coordinate shape changed")

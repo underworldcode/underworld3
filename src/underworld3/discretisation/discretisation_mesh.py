@@ -7031,8 +7031,9 @@ class Mesh(Stateful, uw_object):
             with self._coord_mutation():
                 self._deform_mesh(coords)
 
-        # Every variable is synced and checked before any is written, and the
-        # first problem agreed over the ranks: the shapes are per rank, and
+        # Every variable is synced and checked before any is written (the
+        # coordinates above have already moved), and the first problem agreed
+        # over the ranks: the shapes are per rank, and
         # the sync and the scatter below are collective, so no rank may leave
         # the loop early.
         current_vars = {var.clean_name: var for var in self.vars.values()}

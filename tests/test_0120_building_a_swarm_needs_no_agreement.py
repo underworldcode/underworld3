@@ -3,9 +3,10 @@
 The "already populated" refusal in ``SwarmVariable`` is agreed over the ranks
 (``uw.mpi.collective_raise``), which makes creating a variable collective.
 ``Swarm.__init__`` creates its own coordinate variables the same way, but on a
-swarm no rank can have populated yet, so it skips the agreement: a swarm built
-on some ranks only (a throwaway swarm under ``if uw.mpi.rank == 0:``) must not
-wait for the others.
+swarm no rank can have populated yet, so it skips the agreement: building a
+swarm makes no exchange between ranks. (That does not make a swarm built on
+some ranks only safe to keep: it is registered with the model, and numbered,
+on those ranks only.)
 
 Run: pixi run python -m pytest tests/test_0120_building_a_swarm_needs_no_agreement.py -v
 """

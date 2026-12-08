@@ -2610,7 +2610,9 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         * this variable's data:
           ``{outputPath}/{data_filename}.{swarmID}.{data_name}.{index:05}.h5``
 
-        Both files must exist (``RuntimeError`` otherwise).
+        Rank 0 reads both files, so they must exist and be readable there
+        (``RuntimeError`` when missing, the read's own error class otherwise),
+        and every rank raises the same error.
 
         Parameters
         ----------
@@ -2681,17 +2683,20 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                         h5py.File(f"{swarmFilename}", "r") as h5f_swarm,
                     ):
                         file_dtype = h5f_data["data"].dtype
-                        if self.dtype != file_dtype:
-                            warnings.warn(
-                                f"{os.path.basename(filename)} dtype ({file_dtype}) "
-                                f"does not match {self.name} swarm variable dtype "
-                                f"({self.dtype}) which may result in a loss of data.",
-                                stacklevel=2,
-                            )
                         X_chunk = h5f_swarm["coordinates"][()].reshape(-1, dim)
                         D_chunk = h5f_data["data"][()].reshape(-1, n_components)
                 except Exception as err:
                     problem, error = _read_failure(err, swarmFilename, filename)
+                else:
+                    # outside the read's try, so an error-filter warning is not
+                    # reported as a read failure
+                    if self.dtype != file_dtype:
+                        warnings.warn(
+                            f"{os.path.basename(filename)} dtype ({file_dtype}) "
+                            f"does not match {self.name} swarm variable dtype "
+                            f"({self.dtype}) which may result in a loss of data.",
+                            stacklevel=2,
+                        )
         uw.mpi.collective_raise(problem, error=error)
 
         tmp_swarm = uw.swarm.Swarm(self.swarm.mesh)

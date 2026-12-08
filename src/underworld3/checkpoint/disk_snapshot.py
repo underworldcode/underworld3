@@ -505,15 +505,17 @@ def read_snapshot(model, path: str) -> None:
             error(problem)
         except Exception:
             error = RuntimeError
+    if problem is None:
+        # read per rank, so agreed with the read
+        write_size = int(md.get("mpi_ranks_at_write", 1))
+        if write_size != int(uw.mpi.size):
+            problem, error = (
+                f"snapshot at {path} was written on {write_size} MPI rank(s); "
+                f"this run uses {uw.mpi.size}. Exact disk restart requires the "
+                "same rank count; use mesh.write_timestep/read_timestep for "
+                "coordinate-remapped field transfer."
+            ), ValueError
     uw.mpi.collective_raise(problem, error=error)
-    write_size = int(md.get("mpi_ranks_at_write", 1))
-    if write_size != int(uw.mpi.size):
-        raise ValueError(
-            f"snapshot at {path} was written on {write_size} MPI rank(s); "
-            f"this run uses {uw.mpi.size}. Exact disk restart requires the "
-            "same rank count; use mesh.write_timestep/read_timestep for "
-            "coordinate-remapped field transfer."
-        )
 
     bulk_dir = _bulk_dir_for(path)
     # agreed over the ranks: a file system that is not shared can differ from
