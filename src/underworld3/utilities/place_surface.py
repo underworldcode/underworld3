@@ -478,7 +478,30 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
     """
     import gmsh
 
-    ring = [int(v) for v in ring]
+    # gmsh's fill depends on the order its input arrives in: where the ring
+    # starts, and the order of the nodes it is given. The caller's order comes
+    # from the gathered rank's local numbering, which depends on the partition,
+    # so every loop starts at its lexicographically smallest (x, y), keeping
+    # its orientation, and the loose nodes are tagged in coordinate order
+    # (UNFILED 155: a ring started 113 vertices further on moved seven fill
+    # points by up to 1.1 km at two ranks). Exact comparison is right here:
+    # the gathered coordinates are the same bits at every rank count, which is
+    # what makes the smallest one the same vertex.
+    def lowest_first(loop):
+        loop = [int(v) for v in loop]
+        if not loop:
+            return loop
+        k = int(np.lexsort((Xall[loop, 1], Xall[loop, 0]))[0])
+        return loop[k:] + loop[:k]
+
+    def in_coordinate_order(verts):
+        verts = [int(v) for v in verts]
+        if not verts:
+            return verts
+        order = np.lexsort((Xall[verts, 1], Xall[verts, 0]))
+        return [verts[i] for i in order]
+
+    ring = lowest_first(ring)
     if chain is None or not len(chain):
         chains = []
     elif isinstance(chain[0], (list, tuple, np.ndarray)):
@@ -486,7 +509,8 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
     else:
         chains = [[int(v) for v in chain]]
     flat_chain = [v for c in chains for v in c]
-    holes = [[int(v) for v in loop] for loop in holes]
+    holes = [lowest_first(loop) for loop in holes]
+    holes.sort(key=lambda loop: (Xall[loop[0], 0], Xall[loop[0], 1]))
     if len(set(flat_chain)) != len(flat_chain):
         raise RuntimeError("the surface's chain repeats a vertex")
     tag_of = {v: i + 1 for i, v in enumerate(ring)}
@@ -500,7 +524,7 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
             tag_of[v] = nxt
             hole_nodes.append(v)
             nxt += 1
-    interior = [v for v in flat_chain if v not in tag_of]
+    interior = in_coordinate_order(v for v in flat_chain if v not in tag_of)
     for v in interior:
         tag_of[v] = nxt
         nxt += 1
