@@ -2137,6 +2137,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         """
         Set variable data through the view's write path, as MeshVariable does.
 
+        For an :class:`IndexSwarmVariable` the write is collective (it
+        refreshes the mask proxies): every rank makes it, outside
+        ``swarm.migration_control()``; see the class docstring.
+
         The view's ``__setitem__`` converts units and packs tensor layouts.
         Writing the magnitude straight into ``.data`` stored a dimensional
         number as non-dimensional (#993).
@@ -2701,6 +2705,14 @@ class IndexSwarmVariable(SwarmVariable):
     used for tracking distinct material types. It automatically generates
     symbolic mask expressions for each material index, enabling material-
     dependent properties in constitutive models.
+
+    Collective writes: a write to ``.array`` refreshes the mask proxies, which
+    is collective, so every rank makes the write, together, even a rank whose
+    selection is empty (``material.array[mask] = 1`` with ``mask`` all False is
+    fine; the same write under ``if uw.mpi.rank == 0:`` hangs). Inside
+    ``swarm.migration_control()`` the writes are deferred to its exit, which
+    every rank leaves together, so there the ranks may write unevenly. This is
+    the rule mesh-variable writes follow with ``uw.synchronised_array_update()``.
 
     Parameters
     ----------
