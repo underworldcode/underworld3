@@ -121,6 +121,62 @@ def evaluate_gradient(scalar_var, coords, method="interpolant", component=None):
         )
 
 
+def _clement_source(var, component, mesh, prefix):
+    """The scalar field a Clement recovery differentiates: a scratch DM
+    holding one component of ``var``, its FE, and its local vector.
+
+    A continuous field is sampled at the mesh vertices and recovered as P1,
+    as before. A discontinuous field stores every dof on its cells, so it has
+    no vertex values to sample (the first ``n_vertices`` dofs of its vector
+    are the first cells' dofs, and recovering from them returned noise,
+    #1363): it is handed to PETSc on a discontinuous element of its own
+    degree, whose cell gradients the recovery averages at each vertex.
+
+    Returns ``(scratch_dm, fe, lvec)``; the caller destroys all three.
+    """
+    num_components = var.num_components
+    field_degree = var.degree
+    options = PETSc.Options()
+
+    continuous = getattr(var, "continuous", True)
+    if continuous:
+        if field_degree == 1 and num_components == 1:
+            values = var._lvec.getArray().copy()
+        else:
+            values = _evaluate_field_at_vertices(var, component, mesh)
+        options.setValue(f"{prefix}petscspace_degree", 1)
+        options.setValue(f"{prefix}petscdualspace_lagrange_continuity", True)
+    else:
+        # the components of each dof are interleaved, as for any Plex field
+        values = var._lvec.getArray().reshape(-1, num_components)[
+            :, 0 if component is None else component].copy()
+        options.setValue(f"{prefix}petscspace_degree", field_degree)
+        options.setValue(f"{prefix}petscdualspace_lagrange_continuity", False)
+        # the variable's own element sets this (only active if discontinuous)
+        options.setValue(f"{prefix}petscdualspace_lagrange_node_endpoints", False)
+
+    scratch_dm = mesh.dm.clone()
+    fe = PETSc.FE().createDefault(
+        mesh.dim, 1, mesh.isSimplex, mesh.qdegree, prefix, PETSc.COMM_SELF,
+    )
+    scratch_dm.addField(fe)
+    scratch_dm.createDS()
+
+    lvec = scratch_dm.createLocalVec()
+    expected_size = lvec.getLocalSize()
+    if len(values) != expected_size:
+        lvec.destroy()
+        scratch_dm.destroy()
+        fe.destroy()
+        raise ValueError(
+            f"Size mismatch: the Clement source has {len(values)} entries, "
+            f"expected {expected_size}. Field degree={field_degree}, "
+            f"num_components={num_components}, continuous={continuous}"
+        )
+    lvec.setArray(values)
+    return scratch_dm, fe, lvec
+
+
 def _evaluate_gradient_interpolant(scalar_var, coords, component=None):
     """
     Evaluate gradient via Clement interpolant (fast, O(h) accurate).
@@ -177,48 +233,8 @@ def _evaluate_gradient_interpolant(scalar_var, coords, component=None):
     vertex_coords = mesh.X.coords
     n_vertices = vertex_coords.shape[0]
 
-    # Check if field is P1 scalar - can use data directly
-    field_degree = scalar_var.degree
-    is_p1_scalar = (field_degree == 1 and num_components == 1)
-
-    if is_p1_scalar:
-        vertex_values = scalar_var._lvec.getArray().copy()
-    else:
-        vertex_values = _evaluate_field_at_vertices(scalar_var, component, mesh)
-
-    # Create scratch DM with P1 scalar field for Clement computation
-    scalar_scratch_dm = dm.clone()
-
-    options = PETSc.Options()
-    options.setValue("_scratch_scalar_petscspace_degree", 1)
-    options.setValue("_scratch_scalar_petscdualspace_lagrange_continuity", True)
-
-    scalar_fe = PETSc.FE().createDefault(
-        mesh.dim,
-        1,
-        mesh.isSimplex,
-        mesh.qdegree,
-        "_scratch_scalar_",
-        PETSc.COMM_SELF,
-    )
-
-    scalar_scratch_dm.addField(scalar_fe)
-    scalar_scratch_dm.createDS()
-
-    scalar_lvec = scalar_scratch_dm.createLocalVec()
-    expected_size = scalar_lvec.getLocalSize()
-
-    if len(vertex_values) != expected_size:
-        scalar_lvec.destroy()
-        scalar_scratch_dm.destroy()
-        scalar_fe.destroy()
-        raise ValueError(
-            f"Size mismatch: vertex_values has {len(vertex_values)} entries, "
-            f"expected {expected_size} for P1 scalar field. "
-            f"Field degree={field_degree}, num_components={num_components}"
-        )
-
-    scalar_lvec.setArray(vertex_values)
+    scalar_scratch_dm, scalar_fe, scalar_lvec = _clement_source(
+        scalar_var, component, mesh, "_scratch_scalar_")
 
     # Compute Clement gradient at mesh nodes
     cdm = scalar_scratch_dm.getCoordinateDM()
@@ -633,51 +649,9 @@ def compute_clement_gradient_at_nodes(var, component=None):
     vertex_coords = mesh.X.coords
     n_vertices = vertex_coords.shape[0]
 
-    # Get field values at P1 vertex locations
-    field_degree = var.degree
-    is_p1_scalar = (field_degree == 1 and num_components == 1)
-
-    if is_p1_scalar:
-        # P1 scalar field - use data directly
-        vertex_values = var._lvec.getArray().copy()
-    else:
-        # Need to sample the field at vertex locations
-        vertex_values = _evaluate_field_at_vertices(var, component, mesh)
-
-    # Create scratch DM with single scalar field for Clement computation
-    scalar_scratch_dm = dm.clone()
-
-    options = PETSc.Options()
-    options.setValue("_scratch_clement_petscspace_degree", 1)
-    options.setValue("_scratch_clement_petscdualspace_lagrange_continuity", True)
-
-    scalar_fe = PETSc.FE().createDefault(
-        mesh.dim,
-        1,  # scalar field
-        mesh.isSimplex,
-        mesh.qdegree,
-        "_scratch_clement_",
-        PETSc.COMM_SELF,
-    )
-
-    scalar_scratch_dm.addField(scalar_fe)
-    scalar_scratch_dm.createDS()
-
-    # Populate scratch vector with vertex values
-    scalar_lvec = scalar_scratch_dm.createLocalVec()
-    expected_size = scalar_lvec.getLocalSize()
-
-    if len(vertex_values) != expected_size:
-        scalar_lvec.destroy()
-        scalar_scratch_dm.destroy()
-        scalar_fe.destroy()
-        raise ValueError(
-            f"Size mismatch: vertex_values has {len(vertex_values)} entries, "
-            f"expected {expected_size} for P1 scalar field. "
-            f"Field degree={field_degree}, num_components={num_components}"
-        )
-
-    scalar_lvec.setArray(vertex_values)
+    # The field (one component of it) on a scratch DM, the recovery's input
+    scalar_scratch_dm, scalar_fe, scalar_lvec = _clement_source(
+        var, component, mesh, "_scratch_clement_")
 
     # Compute Clement gradient
     cdm = scalar_scratch_dm.getCoordinateDM()
