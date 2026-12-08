@@ -13,9 +13,13 @@ on the add-on level (about twice as coarse) it is sampled at under a cell: the
 case the resampling fixes. This test asserts that every add-on level comes
 back split, with no "could not be carried" warning, for seven straight
 traces (four shallow angles, two offsets) and for a circular arc. Before the
-resampling, five of the eight were left welded, serially. On an arc the resampled chord leaves the trace by its sag,
-h^2 / (8 R), about 1e-4 here: far inside the marked band of one cell
-diameter, so a curved trace is not refused at the seam at np > 1 for that.
+resampling, five of the eight were left welded, serially.
+
+On an arc the resampled chord leaves the trace by its sag,
+h^2 / (8 R), about 1e-4 here. A cell the chord crosses has its corners within
+a cell diameter plus that sag of the trace; ``mark_polylines`` marks one
+diameter, and the partition grows the marked star by a layer of cells
+(``layers=1``), which holds the rest.
 
 Two fixtures are left out because the snapping inverts a cell, a separate
 cause: at 20 degrees with the offset the finest cut itself, and on an arc of
