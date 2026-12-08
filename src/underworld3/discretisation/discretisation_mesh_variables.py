@@ -273,38 +273,43 @@ class _HeldSliceMixin:
         if root is not None:
             root._refresh(keep_pending=True)
 
-    def _before_write(self):
-        """The root's values before a write, when the write's store is deferred
-        (inside uw.synchronised_array_update); else None."""
-        from ..utilities.nd_array_callback import _delayed_callback_manager
+    def _trigger_callback(self, operation, indices=None, old_value=None, new_value=None,
+                          data_has_changed=True):
+        """Every write into a held slice (setitem, an in-place operator,
+        out=, fill, sort, put) stores at once, inside
+        uw.synchronised_array_update as outside it: the store is rank-local
+        (no collective; the variable is marked for the next canonical point),
+        so nothing waits for the context exit, and writes land in the order
+        they are made (two slices, a direct write, a write back to an old
+        value; a write in an aborted context stays with the slice that shows
+        it)."""
         root = self._root
-        if root is None or not _delayed_callback_manager.is_delaying():
-            return None
-        return numpy.asarray(root).copy()
-
-    def _after_write(self, before):
-        if before is not None:
-            self._root._record_stored_at_write(before)
-
-    def __setitem__(self, key, value):
-        before = self._before_write()
-        super().__setitem__(key, value)
-        self._after_write(before)
+        if root is None or not data_has_changed:
+            return
+        root._write_through_now(indices if self is root and operation == "setitem" else None)
 
     def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
         # an in-place operation (out= a held slice) starts from the stored
         # values, as on a numpy view: a slice held across a change made
         # through the variable is refreshed first
-        befores = []
         if out is not None:
             for target in out:
                 if isinstance(target, _HeldSliceMixin):
                     target._refresh_root()
-                    befores.append((target, target._before_write()))
-        result = super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
-        for target, before in befores:
-            target._after_write(before)
-        return result
+        return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+
+    def put(self, indices, values, mode="raise"):
+        numpy.ndarray.put(self, indices, values, mode=mode)
+        self._trigger_callback("put")
+
+    def partition(self, kth, axis=-1, kind="introselect", order=None):
+        numpy.ndarray.partition(self, kth, axis=axis, kind=kind, order=order)
+        self._trigger_callback("partition")
+
+    def resize(self, *args, **kwargs):
+        raise ValueError(
+            "resize of a held slice of a variable's .array is refused: its shape is "
+            "the shape of that part of the variable")
 
     def __array_function__(self, func, types, args, kwargs):
         from ..utilities.unit_aware_array import _write_targets
@@ -330,15 +335,7 @@ def _held_tensor_slice(view, part, key):
     held._key = key
     held._snapshot = numpy.asarray(held).copy()
 
-    def write_through(array, change_context):
-        if not change_context.get("data_has_changed", True):
-            return
-        indices = None
-        if change_context.get("operation") == "setitem" and array is held:
-            indices = change_context.get("indices")
-        held._write_through_now(indices)
-
-    held._callbacks = [write_through]
+    held._callbacks = []          # its writes store through _HeldSliceMixin._trigger_callback
     return held
 
 
@@ -372,27 +369,6 @@ class _HeldSliceStore:
         plain[...] = fresh
         self._snapshot = numpy.asarray(self).copy()
 
-    def _record_stored_at_write(self, before):
-        """Inside uw.synchronised_array_update the store of a write waits for
-        the context exit, after any direct write made later in the context.
-        Record, for the elements this write changed, the value stored when it
-        was made; the store at the exit takes an element only where the
-        stored value is still that one (the last write wins)."""
-        now = numpy.asarray(self)
-        changed = now != before
-        if numpy.issubdtype(now.dtype, numpy.floating):
-            changed &= ~(numpy.isnan(now) & numpy.isnan(before))
-        if not changed.any():
-            return
-        stored = numpy.asarray(self._view._get_array_data(sync=False)[self._key])
-        if getattr(self, "_stored_at_write", None) is None:
-            self._stored_at_write = numpy.zeros(now.shape, dtype=stored.dtype)
-            self._recorded = numpy.zeros(now.shape, dtype=bool)
-        # the slice's latest write to an element counts: a direct write
-        # between two slice writes is overtaken by the second
-        self._stored_at_write[changed] = stored[changed]
-        self._recorded |= changed
-
     def _write_through_now(self, indices=None):
         now = numpy.asarray(self).copy()
         touched = self._pending()
@@ -402,17 +378,9 @@ class _HeldSliceStore:
             mark = numpy.zeros(now.shape, dtype=bool)
             mark[indices] = True
             touched |= mark
-        stored = numpy.asarray(self._view._get_array_data(sync=False)[self._key]).copy()
-        recorded = getattr(self, "_recorded", None)
-        if recorded is not None:
-            # a deferred store: an element changed in storage since the slice
-            # wrote it was written later, directly; that write wins
-            overtaken = recorded & (stored != self._stored_at_write)
-            touched &= ~overtaken
-            self._stored_at_write = self._recorded = None
         if not touched.any():
-            self._refresh()
             return
+        stored = numpy.asarray(self._view._get_array_data(sync=False)[self._key]).copy()
         stored[touched] = now[touched]
         units = getattr(self, "_units", None)
         if units is not None:

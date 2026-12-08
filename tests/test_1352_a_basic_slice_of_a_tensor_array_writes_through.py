@@ -352,3 +352,63 @@ def test_inside_the_context_a_slice_write_after_a_direct_write_after_a_slice_wri
         S.array[0, 0, 0] = _v(S, 9.0)
         s[0, 0, 0] = _v(S, 5.0)                 # the newest write
     assert _shown(S)[0, 0, 0] == pytest.approx(5.0)
+
+
+# --- review: two held slices, other mutators, a write back to the old value -------
+# Inside the context the store of a held slice waited for the exit and compared
+# stored values: a[0] = 2; b[0] = 3 through two slices ended at 2 (b's store
+# saw a's value and took itself as overtaken), and fill / put were not
+# recorded at all. A held slice's store is rank-local, so it now happens at
+# once, inside the context as outside it: writes land in the order made.
+
+@pytest.mark.parametrize("order", ["a-then-b", "b-then-a"])
+def test_inside_the_context_two_held_slices_the_last_write_wins(tensor, order):
+    S = tensor
+    with uw.synchronised_array_update():
+        a, b = S.array[0:2], S.array[0:3]
+        first, second = (a, b) if order == "a-then-b" else (b, a)
+        first[0, 0, 0] = _v(S, 2.0)
+        second[0, 0, 0] = _v(S, 3.0)
+    assert _shown(S)[0, 0, 0] == pytest.approx(3.0)
+    np.testing.assert_allclose(_shown(S)[3:], 1.0)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda s, S: s.fill(_v(S, 2.0)),
+    lambda s, S: np.copyto(s, 2.0) if S.units is None else s.fill(_v(S, 2.0)),
+    lambda s, S: s.put([0], 2.0) if S.units is None else s.fill(_v(S, 2.0)),
+], ids=["fill", "copyto", "put"])
+def test_inside_the_context_other_mutators_then_a_direct_write(tensor, mutate):
+    S = tensor
+    with uw.synchronised_array_update():
+        s = S.array[0:2]
+        mutate(s, S)
+        S.array[0, 0, 0] = _v(S, 9.0)
+    assert _shown(S)[0, 0, 0] == pytest.approx(9.0)
+
+
+def test_inside_the_context_a_direct_write_back_to_the_old_value_wins(tensor):
+    S = tensor
+    with uw.synchronised_array_update():
+        s = S.array[0:2]
+        s[0, 0, 0] = _v(S, 2.0)
+        S.array[0, 0, 0] = _v(S, 1.0)              # the value the element had before
+    assert _shown(S)[0, 0, 0] == pytest.approx(1.0)
+
+
+def test_a_slice_write_in_an_aborted_context_is_stored(tensor):
+    """The slice shows the write; the variable keeps it too."""
+    S = tensor
+    with pytest.raises(RuntimeError):
+        with uw.synchronised_array_update():
+            s = S.array[0:2]
+            s[0, 0, 0] = _v(S, 2.0)
+            raise RuntimeError("abort")
+    assert _shown(S)[0, 0, 0] == pytest.approx(2.0)
+
+
+def test_resizing_a_held_slice_is_refused(tensor):
+    S = tensor
+    s = S.array[0:2]
+    with pytest.raises(ValueError, match="resize"):
+        s.resize((1,) + s.shape[1:], refcheck=False)
