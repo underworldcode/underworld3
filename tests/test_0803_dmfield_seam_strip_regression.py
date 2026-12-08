@@ -65,6 +65,8 @@ def periodic_box():
     uw.reset_default_model()
 
 
+# strict=False on purpose: this records a gap in PETSc, so it must XPASS (not
+# fail) on the day the reference-coordinate solve reads the localized chart.
 @pytest.mark.xfail(
     strict=False,
     reason="DMFieldEvaluate's reference-coordinate solve reads the raw vertex "

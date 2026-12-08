@@ -40,7 +40,15 @@ from petsc4py import PETSc
 
 import underworld3 as uw
 
-pytestmark = [pytest.mark.level_1, pytest.mark.tier_b]
+# Serial only: the assertions below read the mesh's global vertex extent and
+# expect every query point in this rank's domain. The np 2 property — including
+# the collective calls that deadlocked when they lived on a rank-dependent path
+# — is tests/parallel/test_1347_periodic_seam_parallel.py.
+pytestmark = [
+    pytest.mark.level_1,
+    pytest.mark.tier_b,
+    pytest.mark.skipif(uw.mpi.size > 1, reason="serial geometric assertions"),
+]
 
 Lx, H, NX, NY = 2.0, 1.0, 40, 20
 DX = Lx / NX
@@ -51,18 +59,26 @@ class PeriodicBdry(Enum):
     Top = 3
 
 
-@pytest.fixture(scope="module")
-def periodic_box():
+def build_periodic_box(origin=(0.0, 0.0), scale=1.0):
+    """The Couette box, optionally translated and/or scaled."""
     uw.reset_default_model()
+    ox, oy = origin
     dm = PETSc.DMPlex().createBoxMesh(
-        faces=[NX, NY], lower=[0.0, 0.0], upper=[Lx, H],
+        faces=[NX, NY],
+        lower=[ox, oy],
+        upper=[ox + scale * Lx, oy + scale * H],
         simplex=False, periodic=[True, False], interpolate=True,
     )
-    mesh = uw.discretisation.Mesh(
+    return uw.discretisation.Mesh(
         dm, degree=1, boundaries=PeriodicBdry,
         coordinate_system_type=uw.coordinates.CoordinateSystemType.CARTESIAN,
         qdegree=3,
     )
+
+
+@pytest.fixture(scope="module")
+def periodic_box():
+    mesh = build_periodic_box()
     yield mesh
     uw.reset_default_model()
 
@@ -130,9 +146,10 @@ def test_the_last_normal_cell_keeps_its_own_points(periodic_box):
     assert cells[0] != cells[1]
 
 
-def test_markers_seed_and_survive_in_the_strip(periodic_box):
-    mesh = periodic_box
-    mesh.return_coords_to_bounds = None
+def test_markers_seed_and_survive_in_the_strip():
+    # Own mesh: the module fixture must not carry this test's wrap hook into
+    # its neighbours.
+    mesh = build_periodic_box()
     swarm = uw.swarm.Swarm(mesh)
     seeds = np.column_stack([[Lx - DX - 1e-3, Lx - DX + 1e-3, Lx - 1e-3],
                              [0.21, 0.22, 0.23]])
@@ -201,4 +218,117 @@ def test_the_fix_reaches_a_three_dimensional_box():
         bound = 0.5 * np.pi**2 * offset * (dx3 - offset)
         assert abs(value - np.cos(np.pi * x)) <= bound + 1e-4, (
             f"x = {x}: {value} vs {np.cos(np.pi * x)}, bound {bound}")
+    uw.reset_default_model()
+
+
+@pytest.mark.parametrize(
+    "origin, scale",
+    [
+        ((0.0, 0.0), 1.0),
+        ((1.0e6, 1.0e9), 1.0),
+        ((0.0, 0.0), 1.0e-3),
+    ],
+    ids=["origin", "translated", "scaled"],
+)
+def test_the_fix_survives_a_translated_or_scaled_domain(origin, scale):
+    """Tolerances scale with the cell, not with the coordinate magnitude.
+
+    A relative-to-|x| chart comparison calls the seam's 2.0 displacement "no
+    change" at x ~ 1e6, and an absolute Newton tolerance is larger than a 0.05
+    cell at y ~ 1e9; either one puts the strip back to exterior and the values
+    back to the x = Lx - dx vertex (#1347 review).
+    """
+    mesh = build_periodic_box(origin, scale)
+    ox, oy = origin
+    dx = scale * DX
+    seam = ox + scale * Lx - dx
+    strip = np.column_stack(
+        [[seam + 1e-3 * scale, seam + dx / 2, ox + scale * Lx],
+         np.full(3, oy + 0.5123 * scale)]
+    )
+
+    assert np.all(mesh.points_in_domain(strip, strict_validation=True))
+    cells = mesh._robust_owning_cells(strip)
+    assert cells[0] >= 0 and len(set(cells.tolist())) == 1
+
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.add_particles_with_coordinates(np.column_stack([
+        [ox + scale * (Lx - DX - 1e-3), seam + 1e-3 * scale],
+        [oy + 0.21 * scale, oy + 0.22 * scale],
+    ]))
+    assert _total(swarm) == 2, "a marker must seed inside the strip"
+    swarm.migrate()
+    assert _total(swarm) == 2, "and survive migration"
+
+    field = uw.discretisation.MeshVariable("seam_f_t", mesh, 1, degree=1)
+    field.array[:, 0, 0] = np.cos(
+        np.pi * (np.asarray(mesh._coords)[:, 0] - ox) / scale)
+    xs = np.array([Lx - DX + 4e-3, Lx - 1e-2, Lx])
+    pts = np.column_stack([ox + scale * xs, np.full(3, oy + 0.5123 * scale)])
+    values = np.asarray(uw.function.global_evaluate(field.sym, pts)).ravel()
+    for x, value in zip(xs, values):
+        offset = (x - (Lx - DX)) % DX
+        bound = 0.5 * np.pi**2 * offset * (DX - offset)
+        assert abs(value - np.cos(np.pi * x)) <= bound + 1e-4, (
+            f"x = {x} (origin {origin}, scale {scale}): {value} vs "
+            f"{np.cos(np.pi * x)}, bound {bound}")
+    uw.reset_default_model()
+
+
+def test_a_full_deform_falls_back_to_the_raw_chart(capsys):
+    """After a deform the chart describes the old geometry; both readers fall back.
+
+    PETSc does not refresh the cell-wise copy on ``DMSetCoordinates``. A chart
+    is usable only while every vertex displacement is zero or a whole period;
+    once the coordinates move, the locator and the interpolator must both
+    answer from the raw chart, and say so once (#1347 review).
+    """
+    mesh = build_periodic_box()
+    strip = np.column_stack([[Lx - DX + 1e-3], [0.5123]])
+    seam_cell = int(mesh._robust_owning_cells(strip)[0])
+    assert seam_cell >= 0, "precondition: the strip is claimed before the deform"
+
+    moved = np.array(mesh.X.coords, dtype=float)
+    moved[:, 1] += 0.02
+    mesh.deform(moved)
+
+    after = strip + np.array([[0.0, 0.02]])
+    assert not np.any(mesh.points_in_domain(after, strict_validation=True)), (
+        "the locator answered from a stale chart")
+
+    cell_index = uw.discretisation.MeshVariable(
+        "seam_cell_full", mesh, 1, degree=0, continuous=False)
+    cell_index.array[:, 0, 0] = np.arange(cell_index.array.shape[0], dtype=float)
+    value = float(np.asarray(
+        uw.function.global_evaluate(cell_index.sym, after)).ravel()[0])
+    assert value != float(seam_cell), (
+        "the interpolator still answered from the seam cell's stale chart")
+
+    assert "periodic cell chart" in capsys.readouterr().out, (
+        "the fallback must announce itself")
+    uw.reset_default_model()
+
+
+def test_a_partial_deform_does_not_leave_a_stale_chart(capsys):
+    """Only the top wall moves: the seam cell's other vertices stay put.
+
+    A chart test that accepts a cell when ANY vertex still matches the raw
+    coordinates passes here and the locator then answers from pre-deform
+    geometry. Every vertex must be zero or a whole period, so this deform is
+    stale too (#1347 review).
+    """
+    mesh = build_periodic_box()
+    top_strip = np.column_stack([[Lx - DX + 1e-3], [0.98]])
+    assert np.all(mesh.points_in_domain(top_strip, strict_validation=True))
+
+    moved = np.array(mesh.X.coords, dtype=float)
+    top = moved[:, 1] > H - 1e-9
+    moved[top, 1] += 0.02
+    mesh.deform(moved)
+
+    after = top_strip + np.array([[0.0, 0.02]])
+    assert not np.any(mesh.points_in_domain(after, strict_validation=True)), (
+        "the top seam cell's bottom vertices are unchanged, but its top ones "
+        "moved: the chart is stale and must not be used")
+    assert "periodic cell chart" in capsys.readouterr().out
     uw.reset_default_model()
