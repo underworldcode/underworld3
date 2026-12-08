@@ -1240,6 +1240,48 @@ def _assemble_owned_rows(nodes, Wall, Call, l2g_f, fstart, fend, cstart, cend,
 # --------------------------------------------------------------------------- #
 #  Splitting the add-on levels
 # --------------------------------------------------------------------------- #
+def _resample_for_level(dm, P):
+    """The 2-D trace ``P`` resampled at the cell size of the level ``dm``.
+
+    ``add_fault`` pulls a vertex onto every sample of a 2-D trace. The finest
+    trace is sampled at about the finest cell, so on a coarser level two or
+    three vertices of one cell were pulled onto the line: the cell went flat,
+    or the snapping inverted cells, and the level stayed welded.
+    Here each piece of the trace between kept points (the tips, and the turns
+    of more than 45 degrees that ``add_fault`` keeps a vertex on) gets
+    ``floor(L / h)`` equal steps along its arc length ``L``, at least one,
+    where ``h`` is the level's cell size along the piece (the median of
+    :func:`fault_split._base_cell_size` at its samples): no two samples closer
+    than the level's cell. The kept points are the trace's own, exactly, and
+    every new sample lies on the trace. A piece sampled no finer than that is
+    left as it is, so a trace no finer than the level comes back unchanged
+    (the same object). COLLECTIVE (the cell size is agreed over the ranks).
+    """
+    from underworld3.utilities.fault_split import _base_cell_size, _turns
+
+    P = np.asarray(P, dtype=float)
+    if len(P) < 3:
+        return P
+    h = _base_cell_size(dm, P)
+    keep = _turns(P)
+    keep[[0, -1]] = True
+    anchors = np.flatnonzero(keep)
+    out = [P[:1]]
+    changed = False
+    for a, b in zip(anchors[:-1], anchors[1:]):
+        piece = P[a:b + 1]
+        s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(piece, axis=0), axis=1))])
+        n = max(1, int(np.floor(s[-1] / float(np.median(h[a:b + 1])))))
+        if n >= len(piece) - 1:
+            out.append(piece[1:])
+            continue
+        changed = True
+        t = np.linspace(0.0, s[-1], n + 1)[1:-1]
+        inner = np.column_stack([np.interp(t, s, piece[:, d]) for d in range(P.shape[1])])
+        out.append(np.vstack([inner, piece[-1:]]))
+    return np.vstack(out) if changed else P
+
+
 def split_tail_levels(levels, fault_specs, verbose=False):
     """Replay the finest mesh's faults on each add-on level; return the levels
     (same order), split where the replay succeeds.
@@ -1259,6 +1301,11 @@ def split_tail_levels(levels, fault_specs, verbose=False):
     hand the welded level's single trace node one side's value). The hierarchy
     then has split levels down to the finest coarsening the geometry allows,
     and a warning says where the replay stopped and why.
+
+    A 2-D trace is replayed resampled at each level's own cell size
+    (:func:`_resample_for_level`: its tips and turns kept), not at the finest
+    level's sampling, which pulled several vertices of one coarse cell onto
+    the line and left a straight fault welded.
     """
     import warnings
 
@@ -1276,12 +1323,18 @@ def split_tail_levels(levels, fault_specs, verbose=False):
     for k in range(len(levels) - 1, -1, -1):
         level = levels[k]
         problem = None
+        # a 2-D trace at this level's own cell size; collective, so before the
+        # try, on every rank alike
+        here = [(entry[0], _resample_for_level(level.dm, entry[1]))
+                if spec[0] == "line" else entry
+                for spec, entry in zip(fault_specs, entries)]
         try:
             # the level arrives partitioned with the finest (the add-on
             # partition ran once, for every level): no second partition
-            # the fine trace is sampled finer than this level: control points
-            # sharing a vertex are expected, recorded on the level, not warned
-            split = add_fault(level, entries, verbose=verbose, partition=False,
+            # the trace may still be sampled finer than this level where its
+            # turns are close: control points sharing a vertex are recorded
+            # on the level, not warned
+            split = add_fault(level, here, verbose=verbose, partition=False,
                               on_shared="note", **kwargs)
         except Exception as exc:   # sanctioned: agreed below, the level stays welded
             problem = f"{type(exc).__name__}: {exc}"

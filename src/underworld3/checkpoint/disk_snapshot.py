@@ -656,11 +656,15 @@ def _write_swarm_to_sidecar(swarm, sidecar_path: str) -> dict:
     """
     import h5py
 
-    coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
-        (-1, swarm.dim)
-    )
-    coords = np.asarray(coord_field).copy()
-    swarm.dm.restoreField("DMSwarmPIC_coor")
+    if swarm._never_populated:
+        # no particle here yet, and the field cannot be read (#702)
+        coords = np.zeros((0, swarm.dim))
+    else:
+        coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
+            (-1, swarm.dim)
+        )
+        coords = np.asarray(coord_field).copy()
+        swarm.dm.restoreField("DMSwarmPIC_coor")
 
     var_records: list[dict] = []
     with h5py.File(sidecar_path, "w") as f:
@@ -837,6 +841,11 @@ def _apply_swarm_sidecar(swarm, payload) -> None:
         rank_field = swarm.dm.getField("DMSwarm_rank")
         rank_field[...] = uw.mpi.rank
         swarm.dm.restoreField("DMSwarm_rank")
+
+    # a rank that restored no particle into a fresh swarm is still never
+    # populated while the others are not: it becomes an empty rank, so the
+    # variable writes below (and their proxy updates) run alike
+    swarm._agree_never_populated()
 
     # Invalidate canonical-data caches so subsequent var.data reads
     # re-resolve to the rebuilt PETSc fields.
