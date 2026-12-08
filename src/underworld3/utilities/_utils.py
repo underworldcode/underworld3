@@ -259,8 +259,10 @@ def gather_data(val, bcast=False, dtype="float64", strip_nan=False):
             f"{problems[0]} gives {described[problems[0]][0]} {np.dtype(described[problems[0]][1])}, "
             f"rank {[r for r, d in enumerate(described) if not d[2]][0]} gives {trailing} "
             f"{np.dtype(kind)}")
-    if np.dtype(kind).kind not in "biufc":
-        raise ValueError(f"gather_data: a {np.dtype(kind)} contribution is not numeric")
+    if np.dtype(kind).kind not in "iufc":
+        raise ValueError(
+            f"gather_data: a {np.dtype(kind)} contribution is not supported (numbers "
+            f"only; gather a bool array as integers, e.g. values.astype(np.int8))")
     if local.size == 0:
         local = np.zeros((0,) + tuple(trailing), dtype=np.dtype(kind))
 

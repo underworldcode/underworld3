@@ -272,7 +272,7 @@ def _with_row_owner(result, var, key):
     if isinstance(row, (int, numpy.integer)) and not isinstance(row, bool):
         return result
     try:
-        result._row_owner = (weakref.ref(var), row)
+        result._row_owner = (weakref.ref(var), (row,))
     except AttributeError:
         pass                                 # a plain ndarray: no tag, counted as is
     return result
@@ -4041,6 +4041,10 @@ class _BaseMeshVariable(Stateful, uw_object):
         # Create NDArray_With_Callback with proper shape and data
         from underworld3.utilities import NDArray_With_Callback
         array_obj = NDArray_With_Callback(flat_petsc_data, owner=self)
+        # its rows are the variable's nodes, ghosts included: a global
+        # reduction counts each on its owner (UNFILED 164)
+        import weakref
+        array_obj._row_owner = (weakref.ref(self), (slice(None),))
 
         # Single canonical callback for PETSc synchronization. The
         # add_canonical_callback dispatch guarantees `array` IS the canonical

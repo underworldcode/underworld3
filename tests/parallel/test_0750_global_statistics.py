@@ -286,28 +286,24 @@ def test_global_operations_on_mesh_coords(setup_model_with_units):
     coords = mesh.X.coords
     y_coord = coords[:, 1]
 
-    # Get all global statistics
+    # The bounding box: global_min / global_max of coordinates are right on
+    # any number of ranks
     g_max = y_coord.global_max()
     g_min = y_coord.global_min()
-    g_mean = y_coord.global_mean()
-    g_sum = y_coord.global_sum()
-    g_norm = y_coord.global_norm()
-    g_rms = y_coord.global_rms()
-    g_size = y_coord.global_size()
-
-    # All should have units (length dimension)
-    for stat in [g_max, g_min, g_mean, g_sum, g_norm, g_rms]:
+    for stat in [g_max, g_min]:
         assert hasattr(stat, "units"), f"Statistic should have units"
         assert stat.dimensionality == {"[length]": 1}, f"Expected length dimension, got {stat.dimensionality}"
-
-    # Size should be dimensionless
-    assert isinstance(g_size, int), f"global_size should return int, got {type(g_size)}"
-
-    # Physical constraints for this mesh
     if uw.mpi.rank == 0:
         assert abs(float(g_max) - 2900.0) < 1.0, f"Max y should be ~2900, got {float(g_max)}"
         assert abs(float(g_min) - 0.0) < 1.0, f"Min y should be ~0, got {float(g_min)}"
-        assert g_size > 0, f"Should have particles, got {g_size}"
+
+    # A vertex on a partition boundary is on every rank that shares it, so a
+    # sum, mean, size, norm, rms or variance of the coordinates would count it
+    # more than once: refused at more than one rank (UNFILED 164)
+    for name in ("global_mean", "global_sum", "global_norm", "global_rms",
+                 "global_size", "global_var"):
+        with pytest.raises(ValueError, match="coordinates"):
+            getattr(y_coord, name)()
 
 
 @pytest.mark.mpi(min_size=2)

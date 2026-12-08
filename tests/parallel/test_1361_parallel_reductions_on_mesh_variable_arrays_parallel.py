@@ -165,3 +165,79 @@ def test_gather_data_on_root_only():
         np.testing.assert_array_equal(got, np.repeat(np.arange(size, dtype=float), 2))
     else:
         assert got is None
+
+
+# --- review: arrays derived from a slice keep counting each node once --------------
+# A sub-slice of a slice, arithmetic on a slice and T.data lost the slice's tag
+# but kept global_*, so they counted the ghosts again (48 for 35 nodes, 98 for
+# 72, 49 at np > 1 for T.data). The tag now follows basic slicing and
+# shape-preserving elementwise arithmetic, and T.data carries it; any other
+# array with no tag refuses a global sum / mean / size / norm / rms / var at
+# np > 1 (min and max are unaffected by ghosts and stay allowed).
+
+def _owned_count(var, rows=slice(None)):
+    held = var.mesh.vars[var.name]                 # the variable the mesh holds
+    mask = np.asarray(held._owned_row_mask())[rows]
+    return uw.mpi.comm.allreduce(int(np.count_nonzero(mask)))
+
+
+def test_a_sub_slice_of_a_slice_counts_each_node_once(fields):
+    T, ONE, V = fields
+    s = ONE.array[:, 0, 0]
+    assert _value(s[1:].global_sum()) == pytest.approx(_owned_count(ONE, slice(1, None)))
+    assert _value(s[::2].global_mean()) == pytest.approx(1.0)
+
+
+def test_arithmetic_on_a_slice_counts_each_node_once(fields):
+    T, ONE, V = fields
+    n = _nodes(ONE)
+    s = ONE.array[:, 0, 0]
+    doubled, summed = s * 2, s + s
+    if not hasattr(doubled, "global_sum"):
+        # without units the result is a plain numpy array: no global
+        # reduction to count wrongly
+        return
+    assert _value(doubled.global_sum()) == pytest.approx(2 * n)
+    assert _value(summed.global_mean()) == pytest.approx(2.0)
+
+
+def test_the_data_array_counts_each_node_once(fields):
+    T, ONE, V = fields
+    n = _nodes(ONE)
+    assert _value(ONE.data.global_sum()) == pytest.approx(n)
+    assert _value(ONE.data[:, 0].global_mean()) == pytest.approx(1.0)
+
+
+def test_an_array_of_this_ranks_own_values_reduces_as_before(fields):
+    """An array never taken from a mesh variable: its rows are taken as this
+    rank's own, as before."""
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    local = UnitAwareArray(np.full(rank + 2, 1.0), units="m")
+    assert _value(local.global_sum()) == pytest.approx(sum(r + 2 for r in range(size)))
+    assert _value(local.global_mean()) == pytest.approx(1.0)
+
+
+def test_a_reshaped_slice_refuses_a_counting_reduction(fields):
+    T, ONE, V = fields
+    lost = ONE.data.reshape(1, -1)                       # the rows are gone
+    if size == 1:
+        assert float(lost.global_sum()) == pytest.approx(_nodes(ONE))
+        return
+    with pytest.raises(ValueError, match=r"\.array"):
+        lost.global_sum()
+    assert float(lost.global_max()) == pytest.approx(1.0)          # min / max: allowed
+    uw.mpi.comm.barrier()
+
+
+def test_re_wrapping_a_variables_values_keeps_their_rows(fields):
+    T, ONE, V = fields
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    n = _nodes(ONE)
+    assert _value(UnitAwareArray(ONE.data, units="K").global_sum()) == pytest.approx(n)
+    assert _value(UnitAwareArray(ONE.array[:, 0, 0], units="K").global_sum()) == pytest.approx(n)
+
+
+def test_gather_data_refuses_bool_input_in_its_own_words():
+    with pytest.raises(ValueError, match="gather_data"):
+        uw.utilities.gather_data(np.array([True, False]), bcast=True)
+    uw.mpi.comm.barrier()

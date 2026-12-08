@@ -1954,7 +1954,13 @@ class CoordinateSystem:
             # Coordinates are scaled to SI base units (meters), not the reference unit
             # The scale factor (self._length_scale) converts dimensionless (0-1) to meters
             # So we label the result as "meter" regardless of the original reference unit
-            return UnitAwareArray(coords, units="meter")
+            from underworld3.utilities.nd_array_callback import SHARED_VERTICES
+            wrapped = UnitAwareArray(coords, units="meter")
+            # a vertex on a partition boundary is on several ranks: global
+            # sum / mean / size / norm / rms / var refuse at more than one
+            # rank; global_min / global_max (a bounding box) are unaffected
+            wrapped._row_owner = SHARED_VERTICES
+            return wrapped
 
         return coords
 
