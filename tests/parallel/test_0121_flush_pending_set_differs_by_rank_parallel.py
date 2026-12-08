@@ -17,7 +17,9 @@ in one order, so every rank enters each refresh.
 The fail-first cases are the ``migration_control`` ones. The others pin the
 contract and pass on both sides: the rank-uniform form of a write outside a
 context and inside ``migration_disabled()``, and a plain ``SwarmVariable``
-written on one rank only (its write only marks the proxy stale).
+(whose write only marks the proxy stale, on the writing ranks, while the next
+``.sym`` refresh is collective) written on every rank, or unevenly inside
+``migration_control()``, then read symbolically on every rank.
 
 Run: mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0121_flush_pending_set_differs_by_rank_parallel.py
 """
@@ -74,13 +76,31 @@ def test_an_index_write_every_rank_makes_with_an_empty_selection(context, proxy_
     _rank_0_holds_ones(swarm, material)
 
 
-def test_a_plain_swarm_variable_write_on_rank_0_only():
+def _plain_swarm_variable():
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.25)
     swarm = uw.swarm.Swarm(mesh)
     s = uw.swarm.SwarmVariable("s", swarm, 1, proxy_degree=1)
     swarm.populate(fill_param=2)
     s.array[...] = 0.0
-    if uw.mpi.rank == 0:
-        s.array[...] = 1.0
+    s.sym          # every proxy fresh, on every rank
+    return mesh, swarm, s
+
+
+def test_a_plain_swarm_variable_written_by_every_rank_then_read_symbolically():
+    # the contract's form: every rank writes, so every rank's proxy is stale,
+    # and the next .sym refreshes on every rank together
+    _mesh, swarm, s = _plain_swarm_variable()
+    mask = np.full(s.array.shape[0], uw.mpi.rank == 0)
+    s.array[mask] = 1.0
+    s.sym
+    _rank_0_holds_ones(swarm, s)
+
+
+def test_a_plain_swarm_variable_written_unevenly_inside_migration_control():
+    _mesh, swarm, s = _plain_swarm_variable()
+    with swarm.migration_control():
+        if uw.mpi.rank == 0:
+            s.array[...] = 1.0
+    s.sym          # stale alike on every rank after the agreed exit
     _rank_0_holds_ones(swarm, s)

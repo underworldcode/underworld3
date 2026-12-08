@@ -59,13 +59,15 @@ This defers PETSc synchronization until all assignments complete, ensuring atomi
 
 ### Writes in Parallel
 
-A write that synchronises at once is collective when its synchronisation is, so every rank makes it, including a rank whose selection is empty. A write deferred to the exit of a collective context may differ from rank to rank, because the exit synchronises every variable that any rank wrote.
+A write that synchronises at once is collective when its synchronisation is, so every rank makes it, including a rank whose selection is empty. A write deferred to the exit of a collective context may differ from rank to rank when that exit synchronises every variable that any rank wrote. Each kind of variable has its own such context.
 
 | Variable | Write outside a context | Context where ranks may write unevenly |
 |---|---|---|
 | `MeshVariable` | collective (the pack into the PETSc vectors) | `uw.synchronised_array_update()` |
 | `IndexSwarmVariable` | collective (the mask proxies are refreshed) | `swarm.migration_control()` |
-| other `SwarmVariable` | rank-local (the proxy is only marked stale) | not needed |
+| other `SwarmVariable` | the write is rank-local, but it marks the proxy stale on the writing ranks only, and the next `.sym` refresh is collective, so write on every rank | `swarm.migration_control()` |
+
+`uw.synchronised_array_update()` does not cover swarm variables: each rank synchronises only the swarm variables it wrote.
 
 ```python
 # Safe: every rank writes; on some ranks the mask selects nothing
@@ -81,7 +83,7 @@ with swarm.migration_control():
         material.array[...] = 1
 ```
 
-`swarm.migration_disabled()` (`migration_control(disable=True)`) does not count: it need not be entered on every rank, so its exit synchronises each rank's own writes only.
+`swarm.migration_disabled()` (`migration_control(disable=True)`) does not count: it need not be entered on every rank, so its exit synchronises each rank's own writes only. For the same reason a `migration_control()` nested inside `migration_disabled()` loses the promise. The inner exit leaves its writes to the outer one, which synchronises them rank by rank.
 
 ### Solver Integration
 

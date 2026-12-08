@@ -2763,8 +2763,10 @@ class IndexSwarmVariable(SwarmVariable):
     selection is empty (``material.array[mask] = 1`` with ``mask`` all False is
     fine; the same write under ``if uw.mpi.rank == 0:`` hangs). Inside
     ``swarm.migration_control()`` the writes are deferred to its exit, which
-    every rank leaves together, so there the ranks may write unevenly. This is
-    the rule mesh-variable writes follow with ``uw.synchronised_array_update()``.
+    every rank leaves together, so there the ranks may write unevenly (not
+    when nested inside ``migration_disabled()``, whose exit is rank-local).
+    This is the rule mesh-variable writes follow with
+    ``uw.synchronised_array_update()``, which does not cover swarm variables.
 
     Parameters
     ----------
@@ -4468,7 +4470,8 @@ class Swarm(Stateful, uw_object):
                 if not self.swarm._migration_disabled:
                     # disable=True is not agreed on purpose: that context need not be
                     # collective, and under the collective-write contract its pending
-                    # names are the same on every rank (#1355; data-access.md)
+                    # names are the same on every rank (#1355; data-access.md, which
+                    # also says a migration_control() nested in it loses the promise)
                     self.swarm._flush_pending_petsc_sync(agree=not self.disable)
 
                 # Perform deferred migration if not disabled and not still blocked

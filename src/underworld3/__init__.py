@@ -736,10 +736,14 @@ def synchronised_array_update(context_info="user operations"):
 
     Writes made inside the context land in the local arrays immediately;
     the parallel synchronisation of each touched variable happens once, at
-    context exit, in the same order on every rank. Ranks do not need to
-    make the same writes — one rank updating a masked subset while others
-    write nothing is safe — but every rank must enter and leave the
-    context together (it is a collective operation, like a solve).
+    context exit, in the same order on every rank. For mesh variables the
+    ranks do not need to make the same writes — one rank updating a masked
+    subset while others write nothing is safe — but every rank must enter
+    and leave the context together (it is a collective operation, like a
+    solve). Swarm variables are not covered: each rank synchronises only the
+    swarm variables it wrote, and a swarm proxy refresh is collective, so a
+    swarm variable is written on every rank here, or unevenly only inside
+    ``swarm.migration_control()``.
 
     If the context body raises, the deferred synchronisation is skipped
     (ranks unwind exceptions asymmetrically); the written values remain in
