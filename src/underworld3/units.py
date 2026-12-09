@@ -704,7 +704,7 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
         return None
 
     # Without reference quantities an expression of quantities reduces to its SI
-    # value (unwrap, evaluate; UNFILED 103), so its units are the SI units of
+    # value (unwrap, evaluate; #1325), so its units are the SI units of
     # that value: a named 1 km is 1000 m, 9 delta_degF is 5 K, 1 km times x is
     # 1000*x m. The declared unit with the SI number (1000 km) was a wrong pair
     # for anyone joining them (a plot, a later .to). Objects that hold their own
@@ -738,9 +738,9 @@ def _has_reference_scales(model) -> bool:
 def _si_base_magnitude(value):
     """A quantity's value in SI base units, as a plain number or array: what a
     quantity stands for in a model with no reference quantities, whose numbers
-    are SI (UNFILED 103). An offset temperature (degC) is stored in kelvin as
+    are SI (#1325). An offset temperature (degC) is stored in kelvin as
     its absolute temperature, and a ``delta_`` unit reduces to kelvin as a
-    difference, so both follow the offset-temperature rules (UNFILED 69, 74).
+    difference, so both follow the offset-temperature rules (#1376).
     Accepts a UWQuantity, a raw pint quantity, or a unit-aware array."""
     import numpy as np
     pint_qty = getattr(value, "_pint_qty", None)
@@ -821,7 +821,7 @@ def non_dimensionalise(expression, model=None) -> Any:
         # Get appropriate scale from model
         if not _has_reference_scales(model):
             # No reference quantities: the model's numbers are SI, so a quantity
-            # is its SI base value, not its magnitude in its own units (UNFILED 103)
+            # is its SI base value, not its magnitude in its own units (#1325)
             return float(_si_base_magnitude(expression)) if np.ndim(expression.value) == 0 \
                 else _si_base_magnitude(expression)
 
@@ -898,7 +898,7 @@ def non_dimensionalise(expression, model=None) -> Any:
 
         # Get scale for this dimensionality
         if not _has_reference_scales(model):
-            # No reference quantities: SI base values (UNFILED 103)
+            # No reference quantities: SI base values (#1325)
             return np.asarray(_si_base_magnitude(expression))
 
         try:
@@ -971,7 +971,7 @@ def non_dimensionalise(expression, model=None) -> Any:
 
             # Get scale from model
             if not _has_reference_scales(model):
-                return expression.to_base_units().magnitude     # SI (UNFILED 103)
+                return expression.to_base_units().magnitude     # SI (#1325)
 
             try:
                 scale = model.get_scale_for_dimensionality(dimensionality)

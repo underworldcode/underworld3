@@ -502,7 +502,7 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
     @f.setter
     def f(self, value):
-        # a quantity (raw pint too) is converted by its own dimension (UNFILED 35, 53)
+        # a quantity (raw pint too) is converted by its own dimension (#1306)
         from .solvers import _source_term_in_model_units
         self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
         self._needs_function_rewire = True

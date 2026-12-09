@@ -105,7 +105,7 @@ def _move(case, out):
     metric = 1.0 + 4.0 * sympy.exp(-sum((X[i] - centre[i]) ** 2 for i in range(dim)) / 0.04)
     sides = ("Top", "Bottom", "Left", "Right") + (("Front", "Back") if dim == 3 else ())
     # verbose: the mover's rank-0 progress line per outer step, a heartbeat
-    # for the supervisor's 120 s silence window (UNFILED 145)
+    # for the supervisor's 120 s silence window (#1329)
     mesh.redistribute_nodes(metric, pinned_labels=sides, slip_surfaces=True, verbose=True,
                             method_kwargs=dict(n_outer=10 if dim == 2 else 5,
                                                metric_eval="sympy"))

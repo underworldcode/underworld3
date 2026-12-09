@@ -22,6 +22,12 @@ on ``src/`` (and, for ``field-number`` alone, on ``tests/`` and ``docs/``):
   Not flagged, because they stay on the mesh DM:
   ``mesh.dm.createSubDM([p.field_id])`` and the auxiliary offsets in
   ``_jitextension.py``.
+- ``internal-label`` (public text): a working list's row label, the word
+  UNFILED followed by a number, in any tracked text under ``src/``,
+  ``tests/``, ``docs/``, ``scripts/``, ``.github/`` or a top-level file.
+  Code, docstrings and docs are public: cite the GitHub issue or PR instead.
+  Comments are scanned too, and a label broken across a line end is seen.
+  Never allowlisted.
 
 Detection is line-based and deliberately simple so any contributor can read
 this file and predict what it flags:
@@ -75,6 +81,18 @@ SOURCE_SUFFIXES = {".py", ".pyx"}
 DOCS_SUFFIXES = {".py", ".md", ".ipynb"}
 
 CHARTER = "docs/developer/UW3_STYLE_CHARTER.md"
+
+# internal-label: scanned over whole files, comments included
+INTERNAL_LABEL_RE = re.compile(r"\bUNFILED\s+(?:item\s+)?\d")
+INTERNAL_LABEL_ROOTS = ("src", "tests", "docs", "scripts", ".github")
+INTERNAL_LABEL_SUFFIXES = {
+    ".py", ".pyx", ".pxd", ".md", ".rst", ".ipynb", ".sh", ".txt", ".typ",
+    ".toml", ".yml", ".yaml", ".cfg", ".json",
+}
+INTERNAL_LABEL_GUIDANCE = (
+    "public text",
+    "cite the GitHub issue or PR (#NNNN), or file an issue for open work",
+)
 
 # pattern-id -> (compiled regex, Charter section, replacement guidance)
 LINE_PATTERNS = {
@@ -188,6 +206,37 @@ def collect_files(roots, suffixes):
     return files
 
 
+def scan_internal_labels(path):
+    """Return (pattern_id, line_number, line_text) for each internal row label
+    in one file, comments included; a label broken across a line end counts."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"WARNING: could not read {path}: {exc}", file=sys.stderr)
+        return []
+    lines = text.splitlines()
+    hits = []
+    for match in INTERNAL_LABEL_RE.finditer(text):
+        lineno = text.count("\n", 0, match.start()) + 1
+        hits.append(("internal-label", lineno, lines[lineno - 1].strip()))
+    return hits
+
+
+def internal_label_files(roots):
+    """The tracked-text files the internal-label check reads: every file with a
+    text suffix under ``roots`` (default: the public trees and the top-level
+    files), skipping environments and build output."""
+    if not roots:
+        roots = [REPO_ROOT / name for name in INTERNAL_LABEL_ROOTS]
+        roots += [p for p in sorted(REPO_ROOT.iterdir())
+                  if p.is_file() and p.suffix in INTERNAL_LABEL_SUFFIXES]
+    skipped = {".pixi", "build", "_build", "__pycache__", ".git", "node_modules"}
+    return [p for p in collect_files([r for r in roots if r.exists()],
+                                     INTERNAL_LABEL_SUFFIXES)
+            if not skipped.intersection(p.relative_to(REPO_ROOT).parts
+                                        if p.is_relative_to(REPO_ROOT) else ())]
+
+
 def load_allowlist(path):
     """Return the set of allowed `path:pattern-id` keys."""
     allowed = set()
@@ -211,6 +260,11 @@ def relative_key(path):
 def report_hits(all_hits, header):
     print(header)
     for file_key, pattern_id, lineno, text in all_hits:
+        if pattern_id == "internal-label":
+            section, fix = INTERNAL_LABEL_GUIDANCE
+            print(f"  {file_key}:{lineno}: [{pattern_id}] {text}")
+            print(f"      {section}: {fix}")
+            continue
         _regex, section, fix = LINE_PATTERNS.get(
             pattern_id, (None, "S4", "state the sanctioned failure mode in a comment")
         )
@@ -258,6 +312,12 @@ def main(argv=None):
 
     allowed = set() if args.no_allowlist else load_allowlist(args.allowlist)
     blocked = [h for h in hits if f"{h[0]}:{h[1]}" not in allowed]
+
+    # internal labels: gated everywhere, never allowlisted
+    for path in internal_label_files(args.paths):
+        file_key = relative_key(path)
+        for pattern_id, lineno, text in scan_internal_labels(path):
+            blocked.append((file_key, pattern_id, lineno, text))
     # Stale-entry accounting only makes sense for the default full-src scan;
     # a partial scan would misreport everything unscanned as stale.
     if args.paths:

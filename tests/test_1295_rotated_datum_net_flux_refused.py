@@ -1,4 +1,4 @@
-"""A wall-normal datum's net flux through a boundary declared enclosed (UNFILED 36).
+"""A wall-normal datum's net flux through a boundary declared enclosed (#1296).
 
 With the pressure null space declared (``petsc_use_pressure_nullspace``) the user
 says the domain is enclosed, so the datum g = u.n must carry no net flux. The

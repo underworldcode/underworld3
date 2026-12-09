@@ -1,4 +1,4 @@
-"""Mesh generators take the refinement they are given (UNFILED 28's class).
+"""Mesh generators take the refinement they are given (#1197's class).
 
 A sweep of every generator in uw.meshing, each called with its defaults and
 with refinement=1 (W1, 2026-11-21), found two that did not:

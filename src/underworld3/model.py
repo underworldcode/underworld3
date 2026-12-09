@@ -3681,7 +3681,7 @@ class Model(PintNativeModelMixin, BaseModel):
                 # Raising here sent every caller to a raw-number fallback, so an
                 # activation energy over the gas constant (J/mol over
                 # J/(mol K)) never met the temperature reference: 1000 times
-                # too large against 1000 K (UNFILED item 17).
+                # too large against 1000 K (#1284).
                 result = result * (ureg.Quantity(1.0, _SI_BASE_UNITS[scale_key]) ** power)
             else:
                 available = list(scales.keys())

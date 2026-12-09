@@ -100,7 +100,7 @@ def _move_annulus(out, slip=False):
     before = np.asarray(mesh.X.coords).copy()
     # verbose: one line per outer iteration, from rank 0, as a heartbeat. The
     # supervisor kills a run silent for 120 s; under suite load the np 5 run
-    # was slow but healthy and was killed (UNFILED 145). A real hang is still
+    # was slow but healthy and was killed (#1329). A real hang is still
     # silent and still caught.
     uw.meshing.node_redistribution(mesh, 1 + 20.0 * sympy.exp(-d2 / 0.15**2),
                                    slip_surfaces=slip, verbose=True,

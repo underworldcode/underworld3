@@ -1,4 +1,4 @@
-"""UnitAwareArray: the known refusals and limits left by #1333 (UNFILED 151).
+"""UnitAwareArray: the known refusals and limits left by #1333 (#1339).
 
 * joins (concatenate, stack, vstack, hstack, column_stack, dstack) of
   compatible units were refused ([m, km]); they convert to the first array's

@@ -1,5 +1,5 @@
 """``uw.function.evaluate`` on a rank with no cells returns NaN for its points
-(UNFILED 140).
+(#1335).
 
 ``evaluate`` is rank-local: a point this rank cannot locate is flagged and
 answered by extrapolation, with a warning. A rank that holds cells extrapolates

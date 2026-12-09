@@ -263,7 +263,7 @@ def _from_plexh5(
         try:
             sf0 = h5plex.topologyLoad(viewer)
             # the file whose point numbering sf0 maps from: read_checkpoint
-            # checks a variable file against it (UNFILED 48)
+            # checks a variable file against it (#1310)
             sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
             # DMPlexCoordinatesLoad restores the coordinates with their stored
@@ -5180,7 +5180,7 @@ class Mesh(Stateful, uw_object):
                 _refresh_surface_proxies(self)
             finally:
                 self._swarm_sync_in_progress = False
-            # Writes through views of the stored numbers (UNFILED 148) are
+            # Writes through views of the stored numbers (#1335) are
             # synchronised here, on the all-ranks path only: one reduction
             # agrees which variables any rank wrote, then each runs its
             # ordinary pack-and-synchronise once, on every rank.
@@ -5226,7 +5226,7 @@ class Mesh(Stateful, uw_object):
             self._stale_lvec = False
 
     def _synchronise_view_writes(self):
-        """Agree and synchronise the variables written through views (UNFILED 148).
+        """Agree and synchronise the variables written through views (#1335).
 
         A write through a view of a variable's stored numbers lands in the
         writing rank's local values and marks the variable, rank-locally. Here,
@@ -6352,7 +6352,7 @@ class Mesh(Stateful, uw_object):
 
         # Wrap with unit-aware array if units are specified. A vertex on a
         # partition boundary is on several ranks: the counting global
-        # reductions refuse at more than one rank, min / max stay (UNFILED 164)
+        # reductions refuse at more than one rank, min / max stay (#1374)
         from underworld3.utilities.nd_array_callback import shared_vertex_coordinates
         if self.units is not None:
             from underworld3.utilities.unit_aware_array import UnitAwareArray
@@ -6806,7 +6806,7 @@ class Mesh(Stateful, uw_object):
                 uw.mpi.barrier()
                 # this mesh, in this layout, wrote the file: read_checkpoint on
                 # it may read it back directly (same_layout) when its own point
-                # map is for another file (UNFILED 48)
+                # map is for another file (#1310)
                 written = getattr(self, "_petsc_reload_written", None)
                 if written is None:
                     written = self._petsc_reload_written = {}
@@ -8783,7 +8783,7 @@ class Mesh(Stateful, uw_object):
         # A point no local cell contains keeps today's claim: the face
         # tolerance below decides whether this rank answers for it. The set of
         # points a rank claims is unchanged; only which cell holds a contained
-        # point is decided exactly (the locator rework, register row 14).
+        # point is decided exactly (the locator rework, #1175).
         # A point beyond every local cell's reach is not handed to the face
         # tolerance either: that pass rejects it by the same reach test, after
         # a kd-tree query and a containment test it does not need.
@@ -9383,7 +9383,7 @@ class Mesh(Stateful, uw_object):
         level. A level whose cells all sit on one rank reads as not distributed
         (``DMPlexIsDistributed``), and the constructor would distribute it
         afresh, so that the add-on levels are no longer co-partitioned
-        (UNFILED 44)."""
+        (#1307)."""
         return Mesh(
             dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11516,7 +11516,7 @@ class Mesh(Stateful, uw_object):
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
         # With every cell on one rank the DM reads as not distributed and the
         # constructor would distribute it afresh, unnesting it from its
-        # levels (UNFILED 44): the partition is kept.
+        # levels (#1307): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),

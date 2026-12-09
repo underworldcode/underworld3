@@ -1,4 +1,4 @@
-"""Parallel reductions on a mesh variable's ``.array`` (UNFILED 161, 163, 164).
+"""Parallel reductions on a mesh variable's ``.array`` (#1374).
 
 161: the view's ``.min() / .max() / .mean() / .sum()`` are rank-local (they were
      documented as global) and stay so: no collective, so a call from code that

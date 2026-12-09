@@ -4,7 +4,7 @@ Without a registered hierarchy the rotated solve's velocity block falls back to
 GAMG, and the solver warns. On an annulus with a wall-normal datum that fallback
 was measured to stall near 1e-10 relative (4e-10 at cell size 0.2, 1.2e-10 at
 0.1), where a registered hierarchy (custom FMG) reaches about 2e-12; asked for
-less, it ran to its iteration cap and then failed (UNFILED 36). With a requested
+less, it ran to its iteration cap and then failed (#1296). With a requested
 tolerance below 1e-9 and a nonzero datum, the warning says so. Otherwise the
 warning is as before.
 """

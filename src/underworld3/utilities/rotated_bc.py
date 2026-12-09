@@ -105,7 +105,7 @@ _PRESSURE_FIELD = 1
 # below this.
 _ROTATION_MODE_TOL = 1e-8
 # Largest condition number of (I - Mᵀ Z), taken against the identity's scale as
-# max(1, σ_max) / σ_min, that the rotation-gauge correction accepts (row 33). The
+# max(1, σ_max) / σ_min, that the rotation-gauge correction accepts (#1338). The
 # correction's error is at most this factor times the loop's own target (the
 # correction solves are held to it), so 1e2 costs at most two digits of the solve's
 # tolerance. Above it the gauge is removed along the modes instead, with a warning.
@@ -133,7 +133,7 @@ def _point_coord(dm, dim, cvec, csec, v0, v1, q):
 
 # The datum's net flux through a boundary declared enclosed, relative to its
 # scale: F = ∫ g ds and S = ∫ |g| ds over the walls that carry a datum, by facet
-# quadrature at the mesh's qdegree (UNFILED 36). Measured (annuli and a box,
+# quadrature at the mesh's qdegree (#1296). Measured (annuli and a box,
 # h 0.2 and 0.1): a flux-free datum on walls whose nodes slid along the circle
 # gives F/S = 5e-4 at h 0.2, falling as h^2 (discretisation); walls whose shape
 # moved give a real flux, 7e-3 to 5e-2; a datum with a net flux into a closed
@@ -165,7 +165,7 @@ def _refuse_a_field_normal(normal, boundary):
     """Refuse a ``normal=`` that holds a field. It takes an expression of the
     mesh coordinates, evaluated at each wall node; a mesh variable's ``.sym`` is a
     function of the coordinates, passes the check for stray symbols, and failed
-    inside ``lambdify`` with a SyntaxError (UNFILED 37). The expression is the
+    inside ``lambdify`` with a SyntaxError (#1263). The expression is the
     same on every rank, so every rank refuses alike."""
     if not isinstance(normal, sympy.MatrixBase):
         return
@@ -1335,8 +1335,8 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
             # on a faceted shell the declared rotations are not null vectors of Â
             # (‖Â m‖ a few parts in a thousand of the velocity diagonal). Removing
             # the gauge along m left a warm and a fresh solve of the same shell
-            # 1e-2 apart (UNFILED 99); along Â⁻¹m every solve lands on the one
-            # state orthogonal to the modes (row 33).
+            # 1e-2 apart (#1338); along Â⁻¹m every solve lands on the one
+            # state orthogonal to the modes (#1338).
             gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
                 U, ortho, inexact_flags, Q, normal_rows, solve_constrained)
             gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
@@ -1350,7 +1350,7 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
                 # no constrained solve to hand (an exit before any operator was
                 # built, or a direct solve that cannot take exact modes as well),
                 # or (I - Mᵀ Z) too ill-conditioned to trust: the gauge is removed
-                # along the modes, as before row 33
+                # along the modes, as before #1338
                 gauge["along_constrained_modes_skipped"] = True
                 condition = getattr(solve_constrained, "condition", None)
                 gauge["correction_condition"] = condition
@@ -1361,7 +1361,7 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
                         f"{_GAUGE_CORRECTION_MAX_CONDITION:.0e} (the correction could cost more "
                         f"than two digits of the solve's tolerance): the directions the "
                         f"solve leaves free are not resolved from the declared modes, "
-                        f"so the gauge is removed along the modes instead (row 33). "
+                        f"so the gauge is removed along the modes instead (#1338). "
                         f"The answer can then depend on the initial guess along "
                         f"those directions.")
             for q in ortho:
@@ -2032,7 +2032,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # residual for singular systems. The Cartesian reaction stash is UNPROJECTED
     # (σ_nn reads velocity rows only).
     use_pnull = has_pressure and bool(getattr(solver, "_petsc_use_pressure_nullspace", False))
-    # the datum's net flux, when the domain is declared enclosed (UNFILED 36)
+    # the datum's net flux, when the domain is declared enclosed (#1296)
     datum_flux = _datum_net_flux(solver, datum_specs) if (use_pnull and datum_specs) else None
     datum_flux_ratio = (abs(datum_flux[0]) / datum_flux[1]
                         if datum_flux and datum_flux[1] > 0.0 else 0.0)
@@ -2313,7 +2313,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             lifted.destroy()
             # A declared pressure null space says the domain is enclosed, so the
             # datum's net normal flux must vanish: one with a real net flux has no
-            # solution, and was only warned about after the solve (UNFILED 36).
+            # solution, and was only warned about after the solve (#1296).
             # F/S is the datum's own surface integral against its scale, the same
             # on every rank (collective quadrature), so every rank refuses alike.
             if datum_flux_ratio > _NET_FLUX_REFUSE:
@@ -2851,7 +2851,7 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
 
 
 def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained):
-    """Give the rotated adjoint the gauge the forward solve took (row 33).
+    """Give the rotated adjoint the gauge the forward solve took (#1338).
 
     Where an admitted declared mode is inexact (a faceted shell), the forward answer
     is the state orthogonal to the modes ``M`` that satisfies the equations the solve
@@ -2931,7 +2931,7 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
                           "adapt() so a coarse tail rides through, and register it "
                           f"with custom_mg.set_custom_fmg(solver, levels{field}).")
             # A tight datum solve on the fallback asks for less than it can give
-            # (UNFILED 36): measured, not a law, so it is said only then.
+            # (#1296): measured, not a law, so it is said only then.
             floor = ""
             if (float(solver.tolerance) < 1.0e-9
                     and getattr(solver, "_rotated_freeslip_datum", None)):
@@ -3025,7 +3025,7 @@ def _pressure_mass_schur_pmat(solver):
 
 
 def _sum_abs_deterministic(values):
-    """sum |values|, the same bits wherever ``values`` sits in memory (UNFILED 89).
+    """sum |values|, the same bits wherever ``values`` sits in memory (#1341).
 
     ``math.fsum`` rounds once, from the exact sum, so neither the summation order
     nor the array's alignment can move it. BLAS dasum (PETSc's ``NORM_1``) can:
@@ -3046,7 +3046,7 @@ def _velocity_diag_scale(Ahat, solver):
     for constraint rows (see the zeroRowsColumns call sites). Collective on
     ``Ahat``'s communicator.
 
-    Deterministic from run to run at a given rank count (UNFILED 89): each rank's
+    Deterministic from run to run at a given rank count (#1341): each rank's
     sum is :func:`_sum_abs_deterministic`, and the ranks' sums are gathered on the
     operator's communicator and summed the same way. (fsum of per-rank fsums,
     divided by n, rounds more than once, so it is reproducible, not the correctly
