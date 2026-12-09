@@ -12451,8 +12451,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 fns_jacobian.append(self._pp_J_G1)
             if dPF0_dp != 0:
                 # a saddle_preconditioner given as a 1x1 matrix is its element
-                pp_base = (self._pp_G0[0, 0] if isinstance(self._pp_G0, sympy.MatrixBase)
-                           else self._pp_G0)
+                if isinstance(self._pp_G0, sympy.MatrixBase):
+                    if self._pp_G0.shape != (1, 1):
+                        raise ValueError(
+                            f"saddle_preconditioner is a {self._pp_G0.shape} matrix; the "
+                            "pressure is a scalar, so it is a scalar or a 1x1 matrix.")
+                    pp_base = self._pp_G0[0, 0]
+                else:
+                    pp_base = self._pp_G0
                 self._pp_P_G0 = pp_base + sympy.Abs(dPF0_dp)
                 fns_jacobian.append(self._pp_P_G0)
 

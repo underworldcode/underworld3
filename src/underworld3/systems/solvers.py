@@ -3035,8 +3035,11 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """Set the constraint equation (e.g., incompressibility)."""
         # the constraint is compiled into the residual and the tangent: a new
         # one rebuilds them (``_is_setup`` alone was read by nothing, and a solve
-        # after the assignment kept the old constraint)
+        # after the assignment kept the old constraint). An adjoint installed for
+        # the old constraint is no longer about the state the forward solve left:
+        # the next adjoint needs a forward solve first.
         self._needs_function_rewire = True
+        self._adjoint_kernel_installed = False
         self._is_setup = False
         symval = sympify(constraints_matrix)
         self._constraints = symval
@@ -6489,8 +6492,10 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @constraints.setter
     def constraints(self, constraints_matrix):
         """Set the constraint equation."""
-        # compiled into the residual and the tangent: a new one rebuilds them
+        # compiled into the residual and the tangent: a new one rebuilds them,
+        # and an adjoint needs a forward solve of the new one first
         self._needs_function_rewire = True
+        self._adjoint_kernel_installed = False
         self._is_setup = False
         symval = sympify(constraints_matrix)
         self._constraints = symval

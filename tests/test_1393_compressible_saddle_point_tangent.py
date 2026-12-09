@@ -148,3 +148,29 @@ def test_a_constraint_on_the_pressure_gradient_gets_that_tangent_too():
     stokes.solve(zero_init_guess=True)
     assert stokes.snes.getConvergedReason() > 0
     assert stokes.snes.getIterationNumber() == 1
+
+
+@pytest.mark.tier_b
+def test_the_adjoint_kernels_transpose_the_pressure_gradient_term():
+    """The adjoint's operator is assembled from transposed kernels. The (1,1)
+    block's pressure-gradient term is g1 in the forward operator and must be g2
+    in the adjoint: with it, the adjoint kernels give the transpose to round-off;
+    with g1 left in place the (1,1) block would not be transposed."""
+    from test_0022_adjoint_operator_from_kernels import _adjoint_versus_transpose
+
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=1 / 6, qdegree=3)
+    x, y = mesh.X
+    stokes = uw.systems.Stokes(mesh, degree=2)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.bodyforce = sympy.Matrix([[0, -sympy.sin(3 * x)]])
+    p = stokes.p.sym[0]
+    stokes.constraints = sympy.Matrix([stokes.div_u + p / 2 + 0.3 * p.diff(x)])
+    stokes.add_essential_bc((0.0, 0.0), "Bottom")
+    stokes.add_essential_bc((0.5, None), "Left")
+    stokes.add_essential_bc((-0.5, None), "Right")
+    stokes.solve(zero_init_guess=True)
+    error, asymmetry = _adjoint_versus_transpose(stokes)
+    assert asymmetry > 1e-3
+    assert error < 1e-12
