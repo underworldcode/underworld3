@@ -107,10 +107,13 @@ def test_a_saddle_preconditioner_given_as_a_matrix_takes_the_compressible_term()
 
 @pytest.mark.tier_b
 def test_the_preconditioner_carries_the_compressible_term_under_variable_viscosity():
-    """Viscosity across three decades, :math:`\\lambda = 1`: with the term in the
-    pressure preconditioner the inner pressure solve takes about 11 iterations;
-    with :math:`1/\\mu` alone it hits its cap of 200 and Newton needs a second
-    step (measured 2026-12-10). One Newton step is the contract."""
+    """Viscosity across three decades, :math:`\\lambda = 1`. Measured 2026-12-10, the
+    inner pressure solve's iterations at its last application: 11 with
+    :math:`1/\\mu + |\\partial h_0/\\partial p|` in the pressure preconditioner; 41
+    with the term's sign flipped, :math:`1/\\mu - \\partial h_0/\\partial p` (Newton
+    still takes one step); its cap of 200 with :math:`1/\\mu` alone (Newton takes
+    two). One Newton step, and at most 20 pressure iterations, are the
+    contract."""
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=1 / 16, qdegree=3)
     x, y = mesh.X
@@ -125,6 +128,8 @@ def test_the_preconditioner_carries_the_compressible_term_under_variable_viscosi
     stokes.solve(zero_init_guess=True)
     assert stokes.snes.getConvergedReason() > 0
     assert stokes.snes.getIterationNumber() == 1
+    pressure_solve = stokes.snes.getKSP().getPC().getFieldSplitSubKSP()[1]
+    assert pressure_solve.getIterationNumber() <= 20
 
 
 @pytest.mark.tier_b

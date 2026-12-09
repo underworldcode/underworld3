@@ -3020,8 +3020,12 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         compressible problem converges in one Newton step, with the row written
         in either sign. With a nonzero :attr:`penalty`, write the constraint in
         the mechanical pressure, :math:`p - \lambda\mu\nabla\cdot\mathbf u`,
-        which is the pressure the stress carries. Assigning a new constraint
-        rebuilds the forms, after a solve as before one.
+        which is the pressure the stress carries. Under the Picard tangent
+        (``consistent_jacobian=False``) write the pressure bare, not inside a
+        ``uw.expression``: a named expression is frozen in that tangent, so its
+        pressure dependence is not seen and the term is not assembled.
+        Assigning a new constraint rebuilds the forms, after a solve as before
+        one.
 
         Returns
         -------
