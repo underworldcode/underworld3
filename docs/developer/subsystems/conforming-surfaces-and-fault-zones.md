@@ -199,13 +199,24 @@ that fails is passed over and the next nearest is tried.
 
 Any other target takes the nearest corner of its cell unless that would
 invert a cell or leave one flat by the measure the cut refuses (area below
-1e-9 of the longest edge squared). The next nearest corner is then tried,
-and the nearest is taken when every corner would. At one sample per cell,
-three samples of a straight trace took the three corners of one cell and the
-cut refused the flat cell it left; on an arc the pull inverted a cell, on the
-finest level and on the coarse add-on levels' replay (#1352). A placement
-the cut accepted before is unchanged. `min_quality=None` turns off both
-tests.
+1e-9 of the longest edge squared, and below its present value). The next
+nearest corner is then tried, held to `min_quality` if a boundary corner of
+the cell is nearer than it, and the nearest is taken when every corner is
+passed over. At one sample per cell, three samples of a straight trace took
+the three corners of one cell and the cut refused the flat cell it left; on
+an arc the pull inverted a cell, on the finest level and on the coarse add-on
+levels' replay (#1352). `min_quality=None` turns off both tests.
+
+The test reads the mesh as the earlier targets of the call left it, and a
+later target can undo an inversion by moving another corner of the cell. Over
+3495 random straight and arc traces at 0.5 to 1.6 cells per sample, on
+a regular and an irregular 1/12 box: 3184 gave the same mesh as before, 307
+that the cut refused are now cut, 3 the cut accepted before gave a different
+mesh (each as good or better: smallest angle 4.1 against 16.5 degrees, 4.15
+against 4.15, 2.1 against 14.0), and none the cut accepted before is refused
+now. A sample that loses its corner can be left without a vertex (#559): in
+130 of 1556 traces one to three more samples were, and the warning that names
+them is expected at one sample per cell.
 
 - A cell with an edge on the boundary has one interior corner, and refuses a
   target closer to that edge than a twentieth to a tenth of the cell's height.
@@ -220,9 +231,9 @@ tests.
 
 `min_quality` applies to an interior corner taken in place of a nearer boundary
 corner, and to nothing else. A target whose nearest corner is interior takes
-that corner untested, as before, so the floor is not a floor on the mesh
-returned. Of some 2800 accepted pulls of random targets in cells touching the
-boundary of a regular 1/12 box, 10 to 14 left a cell below 0.1, each by the
+that corner unless it would invert a cell or leave one flat, so the floor is
+not a floor on the mesh returned. Of some 2800 accepted pulls of random
+targets in cells touching the boundary of a regular 1/12 box, 10 to 14 left a cell below 0.1, each by the
 nearest corner; the worst was at 0.02 in one sample and 0.047 in another. An
 irregular 1/12 box and an annulus of cell size 0.1 gave none.
 

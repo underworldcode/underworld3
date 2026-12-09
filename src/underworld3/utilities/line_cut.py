@@ -1276,13 +1276,19 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         Such a corner is passed over when it would invert a cell or leave one
         below the floor (or below its present quality, when that is already
         lower), and the next nearest interior corner of the cell is tried;
-        the call raises when none is left. Any other target takes its nearest
-        corner unless that would invert a cell or leave one flat by the
-        measure the cut refuses (area below ``_DEGENERATE_AREA_FRACTION`` of
-        its longest edge squared, and below its present value); the next
-        nearest corner is then tried, and when every corner would, the
-        nearest is taken (#1352). So a placement the cut accepted before is
-        unchanged. ``None`` disables both tests.
+        the call raises when none is left. Any other corner is passed over
+        only when it would invert a cell or leave one flat by the measure the
+        cut refuses (area below ``_DEGENERATE_AREA_FRACTION`` of its longest
+        edge squared, and below its present value), and the next nearest is
+        tried; when every corner is passed over the nearest is taken (#1352).
+        The test reads the mesh as the earlier targets of the call left it.
+        A later target can move a corner of the same cell and undo the
+        inversion, so a mesh the cut accepted before can change: 3 of 3495
+        random traces at 0.5 to 1.6 cells per sample changed, none to a
+        mesh the cut refuses, and 307 the cut refused are now cut. A target
+        that loses its corner this way can be left without a vertex (#559),
+        more often than before at one sample per cell. ``None`` disables both
+        tests.
     on_shared : {"warn", "note"}
         What to say when a later target takes the vertex an earlier target of
         the call was put on, leaving the earlier one without (the trace is
@@ -1486,7 +1492,9 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         #    0  the target is held and a corner may take it. The note is 0
         #       when that corner is interior and a boundary corner of the
         #       face is strictly nearer: it stands in for the boundary corner.
-        #       It is 1 when the corner is the nearest of its face. Two ranks
+        #       It is 1 when no boundary corner of the face is nearer: the
+        #       nearest corner, or the next one when the nearest was passed
+        #       over (#1352) and no boundary corner is nearer. Two ranks
         #       can read the face differently within the containment
         #       tolerance, and MIN then keeps the reading that is tested.
         #    1  the target is held and every corner of its face is on the
@@ -1521,10 +1529,14 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
                     >= 1e-12 * scale]
             if candidates.size:
                 d = np.linalg.norm(X[candidates] - t, axis=1)
-                nearest = np.linalg.norm(X[face] - t, axis=1).min() if held else d.min()
+                # the nearest boundary corner of the face: a candidate further
+                # away than one stands in for it
+                walls = face[on_wall[face]] if held else face[:0]
+                nearest_wall = (np.linalg.norm(X[walls] - t, axis=1).min()
+                                if walls.size else np.inf)
                 local = (0 if held else 2, float(d.min()),
                          *X[candidates[int(d.argmin())]],
-                         int(d.min() <= nearest + 1e-12 * scale))
+                         int(d.min() <= nearest_wall + 1e-12 * scale))
             elif held:
                 d = np.linalg.norm(X[face] - t, axis=1)
                 local = (1, float(d.min()), *X[face[int(d.argmin())]], 0)
@@ -1533,13 +1545,13 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             flag, distance, *where, is_nearest = uw.mpi.comm.allreduce(
                 local, op=MPI.MIN)
             where = np.array(where)
-            if not refused:
-                # an interior corner taken in place of a nearer boundary
-                # corner is held to min_quality; any other target only to
-                # leaving no cell inverted or flat (#1352)
-                standing_in = flag == 0 and not is_nearest
-                if flag == 0 and is_nearest:
-                    nearest_first = where
+            # a corner taken in place of a nearer boundary corner is held to
+            # min_quality; any other only to leaving no cell inverted or flat
+            # (#1352). Read on every pass: the corner tried after the nearest
+            # is passed over can be further away than a boundary corner.
+            standing_in = flag == 0 and not is_nearest
+            if not refused and flag == 0 and is_nearest:
+                nearest_first = where
             if refused and flag != 0 and nearest_first is not None:
                 # every corner of the cell would ruin one: take the nearest,
                 # the placement before the test applied to it (#1352)
@@ -1603,10 +1615,8 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             if standing_in:
                 worse = after < np.minimum(min_quality, before)
             else:
-                # the nearest corner, or the next one when the nearest is
-                # passed over: refused only where the cut would refuse the
-                # cell (flat, by the cut's own measure), so a placement that
-                # cut before is the same placement now
+                # refused only where the cut would refuse the cell at this
+                # step (inverted, or flat by the cut's own measure)
                 worse = (_flatness(moved, cell_verts)
                          < np.minimum(_DEGENERATE_AREA_FRACTION,
                                       _flatness(arr, cell_verts)))
