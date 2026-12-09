@@ -238,8 +238,25 @@ def _boundary_field_nodes(solver, boundary, field_id=0):
                     f"Field {field_id} carries {fdof} DOFs at point {q} with "
                     f"{ncomp} components — not a nodal (Lagrange) layout.")
             points.append((q, fdof // ncomp))
-    nnodes_max = dm.comm.tompi4py().allreduce(
-        max((m for _q, m in points), default=1), op=MPI.MAX)
+    # Only mesh edges get per-node coordinates (the map below is keyed by edge
+    # point), so a multi-node point that is not an edge (the interior nodes of
+    # a Q3 or P4 face in 3D) is refused. Whether a rank holds one is agreed on
+    # the reduction that already runs here, and every rank raises together: a
+    # rank holding none of the wall's facets otherwise went on into the
+    # recovery's gather and waited there (#1360).
+    e_start, e_end = dm.getDepthStratum(1)
+    local = np.array([max((m for _q, m in points), default=1),
+                      int(any(m >= 2 and not e_start <= q < e_end for q, m in points))],
+                     dtype=np.int64)
+    agreed = np.zeros_like(local)
+    dm.comm.tompi4py().Allreduce(local, agreed, op=MPI.MAX)
+    nnodes_max = int(agreed[0])
+    if agreed[1]:
+        raise NotImplementedError(
+            f"Boundary {boundary!r} carries points with more than one "
+            "interpolation node that are not mesh edges (the interior nodes of "
+            "a face); only edge-interior nodes have per-node coordinates "
+            "(issue #459).")
     interior = _trace_interior_coords(solver, nnodes_max + 1) if nnodes_max >= 2 else {}
     out = []
     for q, m in points:
@@ -354,19 +371,21 @@ def _desmear(solver, boundary, xs, R, mass, remove_mean, partial_reaction=True,
         def coord(q):
             return _point_coord(dm, dim, cvec, csec, v0, v1, q)
 
-        nodeR = _node_reactions(xs, R, dim, boundary)
         sis = _boundary_stratum_is(dm, solver.mesh, boundary)
         facets = [] if not (sis and sis.getSize() > 0) else [
             int(q) for q in sis.getIndices() if f0 <= int(q) < f1
         ]
         local_elements = []
-        # A facet this recovery cannot take is refused on every rank: the
+        # A facet this recovery cannot take (or any other error in reading
+        # this rank's part of the wall) is refused on every rank: the
         # refusal goes to rank 0 with the gather below and comes back to all
         # of them with its bcast. Raised here, it stopped only the ranks that
         # hold the wall's facets, and a rank holding none waited in the
         # gather (#1360).
         local_refusal = None
+        nodeR = {}
         try:
+            nodeR = _node_reactions(xs, R, dim, boundary)
             for facet in facets:
                 closure = [int(q) for q in dm.getTransitiveClosure(facet)[0]]
                 vertices = [q for q in closure if v0 <= q < v1]
@@ -420,7 +439,7 @@ def _desmear(solver, boundary, xs, R, mass, remove_mean, partial_reaction=True,
                         area,
                     )
                 )
-        except NotImplementedError as error:
+        except Exception as error:      # any error, so that no rank stops alone
             local_refusal = (type(error).__name__, str(error))
             local_elements = []
 
