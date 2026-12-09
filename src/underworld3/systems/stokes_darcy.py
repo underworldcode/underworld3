@@ -375,10 +375,21 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         r"""Pin a single scalar dof at the mesh vertex nearest ``at``.
 
         A field that enters the equations only through its gradient is determined
-        only up to an additive constant. Pinning one vertex removes that null
-        space without over-constraining the field. In the total-pressure mode this
-        is the pressure gauge; in the compaction mode the solid pressure is fixed
-        by the divergence and no pin is required.
+        only up to an additive constant. Pinning one vertex fixes that level
+        without over-constraining the field. Which field carries the null space
+        depends on the mode. In ``total`` mode the two pressures appear only as
+        ``grad(p_t + p_f)``, so a common shift of both is free and a pin on
+        either field fixes it; the default ``field_id=1`` pins the solid
+        pressure. In ``compaction`` mode the mass row ties the solid pressure to
+        ``div(u_s)`` and the free mode is a shift of the fluid pressure alone, so
+        the pin belongs on ``field_id=2`` -- on the default the system stays
+        singular and the solve fails. The pin fixes the level, not the
+        factorisation's rank: a direct solve may still want a small
+        ``pc_factor_shift_type`` (``test_1148`` uses one).
+
+        This method is collective: it gathers candidate vertices from every rank,
+        so it must be called by all of them. Calling it under ``if rank == 0``
+        deadlocks.
 
         A field may be pinned at several vertices: each pin gets its own boundary
         label and its own label value (``1200 + field_id`` for the first pin on

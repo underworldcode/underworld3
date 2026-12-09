@@ -12639,9 +12639,15 @@ class SNES_MixedField(SolverBaseClass):
     The full ``G0``--``G3`` Jacobian is differentiated from the residuals by
     default. Explicit ``jacobian_blocks`` may override selected row/column
     pairs. Essential boundary conditions are registered against the selected
-    field ID. This first implementation supports volume fields and essential
-    BCs; natural/point BCs and specialised fieldsplit/nullspace policies are
-    intentionally left to model-specific solvers.
+    field ID, and ``add_natural_bc`` adds a flux (or traction) term to the weak
+    form of one row rather than constraining a value.
+
+    Fields that enter their equations only through a gradient -- a pressure in a
+    Stokes system, say -- carry a constant null space. This class does not attach
+    a PETSc null space or gauge the system for you, so provide a Dirichlet datum
+    on such a field, or pin one vertex as ``TwoPhaseStokesDarcy.pin_field_at_point``
+    does, before handing the system to an iterative solver. Point conditions are
+    otherwise a model-specific concern and live on the subclass.
 
     Parameters
     ----------
@@ -12659,6 +12665,8 @@ class SNES_MixedField(SolverBaseClass):
     field_names : sequence of str, optional
         Names used in the PetscDS/field decomposition. Defaults to
         ``field_0``, ``field_1``, ... .
+    verbose : bool, default=False
+        Print solver setup messages.
     """
 
     def __init__(self, mesh, fields, residuals, jacobian_blocks=None,
@@ -12853,7 +12861,16 @@ class SNES_MixedField(SolverBaseClass):
         return tuple(sympy.ImmutableDenseMatrix(block) for block in (G0, G1, G2, G3))
 
     def _check_expression_meshes(self):
-        """Reject residual or BC symbols that reference another mesh."""
+        """Reject residual and essential-BC symbols from another mesh.
+
+        Narrower than ``SolverBaseClass._check_expression_meshes``: natural-BC
+        expressions, ``jacobian_blocks`` overrides and constitutive-model
+        parameters are not inspected here, so a foreign mesh reaching the
+        solver through one of those still surfaces as a JIT failure. The
+        residuals checked are the ones already in ``_row_residuals``, which a
+        subclass that rebuilds them inside ``_setup_pointwise_functions``
+        refreshes after this point.
+        """
         from underworld3.function.expressions import extract_meshes
 
         expressions = [expression for pair in self._row_residuals for expression in pair]
