@@ -2382,23 +2382,25 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                 return False
         def given_with_units(c):
             # Units, zero, or a symbolic expression (read in model units).
-            return (c is None or is_quantity(c) or is_zero(c)
+            return (is_quantity(c) or is_zero(c)
                     or (isinstance(c, sympy.Basic) and not c.is_number))
         # a value that is not a real number, a boolean, a string or a float
         # infinity is refused in every model, as in add_condition (UNFILED 90)
         from underworld3.cython.generic_solvers import _not_real
         for index, c in enumerate(entries):
+            where = f"add_basal_traction on '{boundary}' component {index}"
             if c is None:
-                continue                                 # a free component (below)
+                # a traction, as any natural condition, has no free component
+                # (#1309); None raised a TypeError that named nothing
+                raise ValueError(f"{where}: None is not a traction. A traction has "
+                                 f"no free component: give 0.0 for no traction in it.")
             if isinstance(c, np.ndarray) and c.ndim == 0:
                 c = c.item()                             # a 0-d array is its number
-            where = f"add_basal_traction on '{boundary}' component {index}"
             if isinstance(c, (bool, np.bool_, str)):
                 kind = "a str" if isinstance(c, str) else "a boolean"
                 raise ValueError(f"{where}: the value {c!r} is {kind}, not a number.")
             if isinstance(c, (float, np.floating)) and np.isinf(c):
-                raise ValueError(f"{where}: the value {c} is not finite. Mark a free "
-                                 f"component with None (or sympy.oo).")
+                raise ValueError(f"{where}: the value {c} is not finite.")
             why = _not_real(c)
             if why is not None:
                 raise ValueError(f"{where}: the value {c} {why}.")
@@ -2430,9 +2432,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                 f"add_basal_traction on '{boundary}': {len(entries)} entr"
                 f"{'y' if len(entries) == 1 else 'ies'} for a traction on a {dim}-D "
                 f"mesh. Give one entry per component, {dim} in all.")
-        # None is a free component, as in add_natural_bc: no traction is applied
-        # in it (it raised a TypeError that named nothing)
-        row = _nondimensional_row([sympy.oo if c is None else c for c in entries], dim)
+        row = _nondimensional_row(list(entries), dim)
         return row, entries, given_with_units
 
     # ----- DEVSS: stabilising a discontinuous elastic stress -----

@@ -78,11 +78,12 @@ def test_a_complex_with_no_imaginary_part_meets_the_plain_number_refusal(units_m
 @pytest.mark.parametrize("value", [sympy.oo, (None,), (sympy.oo,), (-sympy.oo,)],
                          ids=["lone-oo", "None-tuple", "oo-tuple", "minus-oo-tuple"])
 def test_every_component_free_is_refused(no_references, value):
+    """As an all-free condition (#1309): it constrains nothing."""
     _mesh_, poisson = _poisson()
-    with pytest.raises(ValueError, match="frees every component"):
+    with pytest.raises(ValueError, match="constrains nothing"):
         poisson.add_dirichlet_bc(value, "Left")
     _mesh_, st = _stokes()
-    with pytest.raises(ValueError, match="frees every component"):
+    with pytest.raises(ValueError, match="constrains nothing"):
         st.add_dirichlet_bc((None, sympy.oo), "Left")
     st.add_dirichlet_bc((None, 0.0), "Left")                 # one free component is fine
 
@@ -147,19 +148,22 @@ def test_a_quantity_without_units_is_its_number(no_references):
     assert [float(bc.fn[0]) for bc in poisson.essential_bcs] == [0.5, 0.5]
 
 
-def test_none_in_a_basal_traction_is_a_free_component(no_references):
-    """As in add_natural_bc: no traction in that component (it raised a TypeError
-    that named nothing)."""
+def test_none_in_a_basal_traction_is_refused(no_references):
+    """A traction, like any natural condition, has no free component (#1309):
+    None in a basal traction is refused, naming add_basal_traction and what to
+    give instead (it raised a TypeError that named nothing). 0.0 is taken."""
     _mesh_, st = _stokes()
-    st.add_basal_traction([0.5, None], "Bottom")
-    bc = st.natural_bcs[-1]
-    assert list(bc.components) == [0]
-    assert float(bc.fn_f[0]) == -0.5
+    with pytest.raises(ValueError, match=r"add_basal_traction on 'Bottom' component 1: "
+                                         r"None is not a traction.*0\.0"):
+        st.add_basal_traction([0.5, None], "Bottom")
+    assert not st.natural_bcs
+    st.add_basal_traction([0.5, 0.0], "Bottom")
+    assert float(st.natural_bcs[-1].fn_f[0]) == -0.5
 
 
 @pytest.mark.parametrize("given, text", [
     ((0.0, True), r"component 1: the value True is a boolean"),
-    ((0.0, float("inf")), r"component 1: the value inf is not finite\. Mark a free component with None"),
+    ((0.0, float("inf")), r"component 1: the value inf is not finite\.$"),
     ((0.0, "abc"), r"component 1: the value 'abc' is a str"),
 ], ids=["boolean", "inf", "string"])
 def test_a_basal_traction_meets_the_same_refusals(no_references, given, text):
@@ -187,6 +191,6 @@ def test_an_expression_holding_an_infinity_is_refused(no_references):
 
 def test_the_all_free_message_is_on_one_line(no_references):
     _mesh_, st = _stokes()
-    with pytest.raises(ValueError, match="frees every component") as refused:
+    with pytest.raises(ValueError, match="None is not a traction") as refused:
         st.add_basal_traction([None, None], "Bottom")
     assert "\n" not in str(refused.value)

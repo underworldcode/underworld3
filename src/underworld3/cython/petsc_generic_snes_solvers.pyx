@@ -5850,12 +5850,7 @@ class SolverBaseClass(uw_object):
                 if fn != sympy.oo and fn != -sympy.oo:
                     cpts_list.append(i)
 
-            if not cpts_list:
-                raise ValueError(
-                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
-                    f"condition on '{label}': every entry of {tuple(conds)} is free (None or an "
-                    f"infinity), so it frees every component and prescribes nothing. Give a "
-                    f"value for at least one component.")
+            # none left: refused below, as an all-free condition (#1309)
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
         else:
             raise TypeError("Unsupported BC 'components' argument")
