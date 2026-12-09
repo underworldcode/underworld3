@@ -4634,15 +4634,20 @@ class SolverBaseClass(uw_object):
         # the standard unwrap() pipeline during JIT compilation.
         # ======================================================================
         if uw.is_nondimensional_scaling_active():
-            # Get the field variable for this f_id
+            # Get the field variable for this f_id.  Mixed-field solvers name
+            # their fields positionally in ``mixed_fields`` and set only
+            # ``Unknowns.u``, so the ``Unknowns.p`` branch below cannot reach
+            # their second and later rows: a pressure Dirichlet value would be
+            # applied unscaled while velocity was scaled.
             field_var = None
             if f_id == 0:
                 field_var = self.Unknowns.u
             elif f_id == 1 and hasattr(self.Unknowns, 'p'):
                 field_var = self.Unknowns.p
             else:
-                # For other field IDs, try to get from Unknowns (future-proofing)
-                pass
+                mixed_fields = getattr(self, 'mixed_fields', None)
+                if mixed_fields is not None and 0 <= f_id < len(mixed_fields):
+                    field_var = mixed_fields[f_id]
 
             # If we have a field variable with a scaling coefficient, scale numeric BCs
             if field_var is not None and hasattr(field_var, 'scaling_coefficient'):

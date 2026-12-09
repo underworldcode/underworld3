@@ -143,3 +143,53 @@ def test_point_pin_removes_constant_null_space():
     values = np.asarray(p_t.array)[:, 0, 0]
     nearest = np.argmin(np.sum((coordinates - np.array([0.0, 0.0])) ** 2, axis=1))
     assert values[nearest] == pytest.approx(pinned_value, abs=1.0e-8)
+
+
+@pytest.mark.tier_a
+def test_pressure_dirichlet_values_are_scaled_by_their_own_field():
+    """A pressure condition is nondimensionalised by the pressure scale.
+
+    ``SNES_MixedField`` names its rows positionally, but the scaling step in
+    ``add_condition`` looks the field up through ``Unknowns.u`` and
+    ``Unknowns.p``; the mixed solver sets only the former, so a pressure value
+    was stored raw while the velocity value beside it was divided by its scale.
+    On a scaled problem the boundary pressure was then six orders out.
+
+    Both conditions below are written as quantities with a known scale, so the
+    stored values have to be 1.0. The scales are also asserted to differ from 1,
+    which is what makes the comparison mean anything.
+    """
+    uw.reset_default_model()
+    model = uw.get_default_model()
+    model.set_scaling_mode("exact")
+    model.set_reference_quantities(
+        length=uw.quantity(10, "km"),
+        velocity=uw.quantity(5, "mm/year"),
+        pressure=uw.quantity(2, "MPa"),
+    )
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("scaled_u_s", mesh, mesh.dim, degree=2, continuous=True,
+                   units="mm/year")
+    p_t = variable("scaled_p_t", mesh, 1, degree=1, continuous=True, units="MPa")
+    p_f = variable("scaled_p_f", mesh, 1, degree=1, continuous=True, units="MPa")
+
+    assert u_s.scaling_coefficient != 1.0
+    assert p_t.scaling_coefficient != 1.0
+
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_t, p_f, xi_inv=1.0, lambda_inv=1.0, pressure_mode="total"
+    )
+    solver.add_dirichlet_bc((uw.quantity(5, "mm/year"), 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc(uw.quantity(2, "MPa"), "Top", field_id=2)
+
+    stored = {bc.f_id: bc.fn for bc in solver.essential_bcs}
+    print(
+        f"scales: velocity {u_s.scaling_coefficient:.3e}, "
+        f"pressure {p_t.scaling_coefficient:.3e}; "
+        f"stored velocity {stored[0][0, 0]}, pressure {stored[2][0, 0]}"
+    )
+    assert float(stored[0][0, 0]) == pytest.approx(1.0, rel=1.0e-9)
+    assert float(stored[2][0, 0]) == pytest.approx(1.0, rel=1.0e-9)
