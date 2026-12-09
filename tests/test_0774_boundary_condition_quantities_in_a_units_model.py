@@ -399,6 +399,33 @@ def test_a_rotated_free_slip_datum_meets_the_plain_number_rule(units_model):
         st.add_rotated_freeslip_bc(zero, "Bottom")
 
 
+@pytest.mark.parametrize("make", [lambda: uw.quantity(5, "mm/yr"),
+                                  lambda: 5 * uw.units("mm/yr")],
+                         ids=["uw.quantity", "pint"])
+def test_a_rotated_free_slip_datum_given_as_a_quantity_is_taken(units_model, make):
+    """The refusal of a plain datum hints uw.quantity(2, "<units>"); that form
+    raised a bare SympifyError. A quantity is recorded in model units: 5 mm/yr
+    on a 10 mm/yr velocity scale is 0.5. A length is refused."""
+    st = _stokes()
+    st.add_rotated_freeslip_bc(make(), "Top")
+    assert float(st._rotated_freeslip_datum["Top"]) == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="is in kilometer"):
+        st.add_rotated_freeslip_bc(uw.quantity(5, "km"), "Bottom")
+
+
+def test_a_rotated_free_slip_datum_quantity_without_references_is_si():
+    uw.reset_default_model()
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(False)
+    try:
+        st = _stokes()
+        st.add_rotated_freeslip_bc(uw.quantity(5, "mm/yr"), "Top")
+        assert float(st._rotated_freeslip_datum["Top"]) == pytest.approx(5e-3 / _YEAR)
+    finally:
+        uw.reset_default_model()
+        uw.use_strict_units(strict)
+
+
 def test_a_nitsche_datum_meets_the_plain_number_rule_and_is_dimension_checked(units_model):
     st = _stokes()
     with pytest.raises(ValueError, match=r"plain number 2 .* uw.quantity\(2, "):
