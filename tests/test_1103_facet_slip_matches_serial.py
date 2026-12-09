@@ -41,7 +41,7 @@ CASES = {
     "facet_2d_scattered": (2, 0.25, (3,), True),
     "facet_3d": (3, 0.35, (2, 3), False),
     # an internal surface: no boundary facets in serial, so its vertices are
-    # pinned; a partition seam along it must not give it any (H1, #1109)
+    # pinned; a partition seam along it must not give it any (#1109)
     "internal_2d": (2, None, (2, 3), False),
     "internal_2d_scattered": (2, None, (3,), True),
     # the 3-D seam test: a tet facet's point is its vertices' FULL join

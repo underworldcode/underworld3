@@ -740,7 +740,7 @@ def _si_base_magnitude(value):
     quantity stands for in a model with no reference quantities, whose numbers
     are SI (#1325). An offset temperature (degC) is stored in kelvin as
     its absolute temperature, and a ``delta_`` unit reduces to kelvin as a
-    difference, so both follow the offset-temperature rules (#1376).
+    difference, so both follow pint's offset-temperature rules.
     Accepts a UWQuantity, a raw pint quantity, or a unit-aware array."""
     import numpy as np
     pint_qty = getattr(value, "_pint_qty", None)

@@ -14,7 +14,7 @@ sides. Issue #616; the corner reaction of #608 is the same node.
 
 Serial only. The corner tests read the velocity at the lid's ends with a
 rank-local ``evaluate``, so under ``mpirun`` a rank that does not hold an end
-fails them (H7's review of #1263); the serial batch is where they run.
+fails them (the review of #1263); the serial batch is where they run.
 
 Run: pixi run python -m pytest tests/test_1066_rotated_meets_essential.py -v
 """
@@ -224,7 +224,7 @@ def test_a_fixed_pinned_value_keeps_the_cached_rotation(capsys):
     """u_z = 1/20 on Left, a number, solved three times on one solver: the second
     and third solves reuse the cached rotation, and the corner keeps the pin
     (u_x = -1/15) in each. The rotation was rebuilt at every solve for any nonzero
-    pin, 0.04 to 0.11 s a solve (H7's review of #1263); only a pin that can change
+    pin, 0.04 to 0.11 s a solve (the review of #1263); only a pin that can change
     between solves (the clock, a named expression, a field) needs that."""
     reused = []
     warnings, at_each = _lid_against_a_pinned_wall((None, 0.05), capsys,

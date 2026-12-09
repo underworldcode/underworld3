@@ -154,7 +154,7 @@ def _datum_net_flux(solver, datum_specs):
     for boundary, g in (datum_specs or {}).items():
         # F and S on one footing: the datum unwrapped once to its non-dimensional
         # form, then integrated as it is and as its modulus. A dimensional datum
-        # integrated as given and under Abs came back at two scales (H7's review).
+        # integrated as given and under Abs came back at two scales (a review).
         g = sympy.sympify(unwrap_expression(g, mode="nondimensional"))
         F += float(uw.maths.BdIntegral(solver.mesh, g, boundary).evaluate())
         S += float(uw.maths.BdIntegral(solver.mesh, sympy.Abs(g), boundary).evaluate())
@@ -1335,8 +1335,8 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
             # on a faceted shell the declared rotations are not null vectors of Â
             # (‖Â m‖ a few parts in a thousand of the velocity diagonal). Removing
             # the gauge along m left a warm and a fresh solve of the same shell
-            # 1e-2 apart (#1338); along Â⁻¹m every solve lands on the one
-            # state orthogonal to the modes (#1338).
+            # 1e-2 apart; along Â⁻¹m every solve lands on the one state orthogonal
+            # to the modes (#1338).
             gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
                 U, ortho, inexact_flags, Q, normal_rows, solve_constrained)
             gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
@@ -2931,7 +2931,7 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
                           "adapt() so a coarse tail rides through, and register it "
                           f"with custom_mg.set_custom_fmg(solver, levels{field}).")
             # A tight datum solve on the fallback asks for less than it can give
-            # (#1296): measured, not a law, so it is said only then.
+            # (#1301): measured, not a law, so it is said only then.
             floor = ""
             if (float(solver.tolerance) < 1.0e-9
                     and getattr(solver, "_rotated_freeslip_datum", None)):
@@ -3099,7 +3099,7 @@ def _destroy_rotated_ksp_ctx(ctx):
 
 # A Schur right-hand side within this many machine epsilons of the round-off of its own
 # terms carries nothing to solve for (#910). Measured as r0 / (eps ||A10| |x_u||) at
-# pressure iteration 0 (hyperion's review records and wombat, 833 decisions):
+# pressure iteration 0 (the records of a review and of a second machine, 833 decisions):
 #   - cold solves: 5.7e9 (test_1018's late Newton increments) to 2e15, about 6.7e14
 #     on the annulus; never fired (forcing 1e3 to 1e10, mu 1e-8 to 1e2);
 #   - genuine warm corrections: 1.8e8 at mu 1, down to 1.45e6 (test_1157 at mu 1e-4)
@@ -3353,7 +3353,7 @@ def _set_absolute_target(ksp, abs_target, bhat, ctx):
     the fraction. An absolute tolerance on them, in the outer residual's units, was
     the first form: the pressure solve then stopped at 6 iterations in place of 15
     on test_1087's single increment, and the fault slip moved 2.2e-4 at tolerance
-    1e-6 (hyperion's review, H1). Scaled this way an increment whose residual is far
+    1e-6 (a review). Scaled this way an increment whose residual is far
     above the target, a first increment above all, is solved as before, and only the
     last increments of a tight solve relax (#911).
 

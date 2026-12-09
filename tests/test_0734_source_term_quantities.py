@@ -1,4 +1,4 @@
-r"""A source term given as a quantity (#1306; #1306).
+r"""A source term given as a quantity (#1306).
 
 ``Poisson.f = uw.quantity(2, "K/s")`` took the value in its own units and divided
 it by the field's scaling coefficient. A source term's dimension is not its

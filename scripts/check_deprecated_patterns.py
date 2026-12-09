@@ -22,12 +22,15 @@ on ``src/`` (and, for ``field-number`` alone, on ``tests/`` and ``docs/``):
   Not flagged, because they stay on the mesh DM:
   ``mesh.dm.createSubDM([p.field_id])`` and the auxiliary offsets in
   ``_jitextension.py``.
-- ``internal-label`` (public text): a working list's row label, the word
-  UNFILED followed by a number, in any tracked text under ``src/``,
-  ``tests/``, ``docs/``, ``scripts/``, ``.github/`` or a top-level file.
-  Code, docstrings and docs are public: cite the GitHub issue or PR instead.
-  Comments are scanned too, and a label broken across a line end is seen.
-  Never allowlisted.
+- ``internal-label`` (public text, not a Charter clause): a working list's
+  row label, the word UNFILED in any case followed by a number (also with
+  ``item``/``row`` or a ``#``, ``_``, ``-`` or ``:`` between), in any text file
+  git tracks under ``src/``, ``tests/``, ``docs/``, ``scripts/``,
+  ``.github/`` or at the top level. Code, docstrings and docs are public:
+  cite the GitHub issue or PR instead. Comments are scanned too, and a label
+  broken across a line end is seen. Never allowlisted. Session codes are a
+  review rule, not checked here: their patterns collide with mathematics
+  (a Sobolev space, a continuity class, a parameter name).
 
 Detection is line-based and deliberately simple so any contributor can read
 this file and predict what it flags:
@@ -83,7 +86,9 @@ DOCS_SUFFIXES = {".py", ".md", ".ipynb"}
 CHARTER = "docs/developer/UW3_STYLE_CHARTER.md"
 
 # internal-label: scanned over whole files, comments included
-INTERNAL_LABEL_RE = re.compile(r"\bUNFILED\s+(?:item\s+)?\d")
+INTERNAL_LABEL_RE = re.compile(
+    r"\bunfiled[\s_#:-]*(?:(?:items?|rows?)\s+)?#?\d", re.IGNORECASE
+)
 INTERNAL_LABEL_ROOTS = ("src", "tests", "docs", "scripts", ".github")
 INTERNAL_LABEL_SUFFIXES = {
     ".py", ".pyx", ".pxd", ".md", ".rst", ".ipynb", ".sh", ".txt", ".typ",
@@ -214,7 +219,7 @@ def scan_internal_labels(path):
     except OSError as exc:
         print(f"WARNING: could not read {path}: {exc}", file=sys.stderr)
         return []
-    lines = text.splitlines()
+    lines = text.split("\n")      # the line count below counts "\n" only
     hits = []
     for match in INTERNAL_LABEL_RE.finditer(text):
         lineno = text.count("\n", 0, match.start()) + 1
@@ -223,18 +228,30 @@ def scan_internal_labels(path):
 
 
 def internal_label_files(roots):
-    """The tracked-text files the internal-label check reads: every file with a
-    text suffix under ``roots`` (default: the public trees and the top-level
-    files), skipping environments and build output."""
+    """The text files the internal-label check reads. By default, the files git
+    tracks under the public trees and at the top level; given ``roots``, every
+    text file under them. Environments and build output are skipped."""
+    import subprocess
+
     if not roots:
-        roots = [REPO_ROOT / name for name in INTERNAL_LABEL_ROOTS]
-        roots += [p for p in sorted(REPO_ROOT.iterdir())
-                  if p.is_file() and p.suffix in INTERNAL_LABEL_SUFFIXES]
-    skipped = {".pixi", "build", "_build", "__pycache__", ".git", "node_modules"}
+        try:
+            listed = subprocess.run(
+                ["git", "ls-files", "-z", "--", *INTERNAL_LABEL_ROOTS, ":(glob)*"],
+                cwd=REPO_ROOT, capture_output=True, check=True,
+            ).stdout.decode("utf-8", "replace").split("\0")
+            return [REPO_ROOT / name for name in listed
+                    if name and Path(name).suffix in INTERNAL_LABEL_SUFFIXES
+                    and (REPO_ROOT / name).is_file()]
+        except (OSError, subprocess.CalledProcessError):
+            roots = [REPO_ROOT / name for name in INTERNAL_LABEL_ROOTS]
+            roots += [p for p in sorted(REPO_ROOT.iterdir())
+                      if p.is_file() and p.suffix in INTERNAL_LABEL_SUFFIXES]
+    skipped = {".pixi", "build", "_build", "__pycache__", ".git", "node_modules",
+               "site-packages"}
+    roots = [Path(r).resolve() for r in roots]
     return [p for p in collect_files([r for r in roots if r.exists()],
                                      INTERNAL_LABEL_SUFFIXES)
-            if not skipped.intersection(p.relative_to(REPO_ROOT).parts
-                                        if p.is_relative_to(REPO_ROOT) else ())]
+            if not skipped.intersection(p.parts)]
 
 
 def load_allowlist(path):
@@ -314,10 +331,11 @@ def main(argv=None):
     blocked = [h for h in hits if f"{h[0]}:{h[1]}" not in allowed]
 
     # internal labels: gated everywhere, never allowlisted
+    labels = []
     for path in internal_label_files(args.paths):
         file_key = relative_key(path)
         for pattern_id, lineno, text in scan_internal_labels(path):
-            blocked.append((file_key, pattern_id, lineno, text))
+            labels.append((file_key, pattern_id, lineno, text))
     # Stale-entry accounting only makes sense for the default full-src scan;
     # a partial scan would misreport everything unscanned as stale.
     if args.paths:
@@ -344,6 +362,16 @@ def main(argv=None):
         for entry in stale:
             print(f"  {entry}")
 
+    print()
+    if labels:
+        report_hits(labels, "Internal row labels in public text:")
+        print()
+        print(f"FAIL: {len(labels)} internal label(s) across "
+              f"{len({h[0] for h in labels})} file(s). Cite the GitHub issue or PR")
+        print("(#NNNN) instead; for open work without one, file an issue.")
+    else:
+        print("OK: no internal row labels in public text.")
+
     if args.include_docs:
         docs_files = collect_files([REPO_ROOT / "docs"], DOCS_SUFFIXES)
         docs_hits = []
@@ -358,7 +386,7 @@ def main(argv=None):
         else:
             print("docs/ report: clean.")
 
-    return 1 if blocked else 0
+    return 1 if blocked or labels else 0
 
 
 if __name__ == "__main__":

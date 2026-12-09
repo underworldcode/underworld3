@@ -861,7 +861,7 @@ class FreeSurface:
                     # No swallow: a check that can fail silently is not a check.
                     # In a units model a constant unwraps to a plain number,
                     # which has nothing to rebind, so only an expression is
-                    # rebound (H1's review of #1205).
+                    # rebound (the review of #1205).
                     expected = _comparable(getattr(free_params, attr), unwrap, rebind)
                     actual = _comparable(getattr(their_params, attr), unwrap, None)
                     note(name, f"Parameters.{attr}", expected, actual)
@@ -1805,7 +1805,7 @@ class FreeSurface:
         # relative residual (measured, power-law annulus acceptance run).
         # A raw variable-to-variable copy inside the non-dimensional boundary:
         # .data on both sides. Through .array a velocity with units (cm/yr) went
-        # into a field without them and was stored 100 times too large (H1's
+        # into a field without them and was stored 100 times too large (the
         # review of #1205); ddt.py copies histories the same way.
         self.consistent.u.data[...] = self.free.u.data
         self.consistent.p.data[...] = self.free.p.data

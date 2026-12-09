@@ -45,7 +45,7 @@ from underworld3.utilities.place_surface import (_conform_fill_loops_2d,
 
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_b]
 
-# rank 1's fill ring and the band's skin from the hang (H1, campaigns 35e32c5)
+# rank 1's fill ring and the band's skin from the hang (campaigns 35e32c5)
 RING = np.array([
     [0.4562106545337385, 0.8898718102569032],
     [0.4320053900932673, 0.75733803892744],

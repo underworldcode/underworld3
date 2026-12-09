@@ -167,7 +167,7 @@ def test_a_plain_number_and_an_si_quantity_are_bit_identical(name, run, plain, s
 
 def test_a_temperature_parameter_is_its_absolute_or_difference_value():
     """An offset temperature is a point, read as its absolute temperature; a
-    difference is a difference (the offset-temperature rules of #1376), never a bare 20."""
+    difference is a difference (pint's offset-temperature rules), never a bare 20."""
     assert _evaluate(_expr("T20c", q(20.0, "degC")))[0] == pytest.approx(293.15)
     assert _evaluate(_expr("T68f", q(68.0, "degF")))[0] == pytest.approx(293.15)
     assert _evaluate(_expr("dT5", q(5.0, "delta_degC")))[0] == pytest.approx(5.0)

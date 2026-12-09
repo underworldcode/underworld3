@@ -13,7 +13,7 @@ directions: measured 3e-5 relative on this case, against a finite-difference spr
 of 2.4e-6 between its two step sizes.
 
 Both rotated routes are checked: the iterative one and the direct-LU one, each
-against finite differences through its own forward solve. Before row 33 the iterative
+against finite differences through its own forward solve. Before #1338 the iterative
 route was already consistent (its forward and adjoint both took the modes as the
 gauge: 6.2e-6), while the direct-LU route was not (1.4e-3): its forward removed the
 gauge along the modes and its adjoint, with no null space, solved the unbordered

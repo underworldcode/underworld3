@@ -3,7 +3,8 @@
 ``normal=`` takes an expression of the mesh coordinates (or a constant), which
 the rotation evaluates at each wall node. A mesh variable's ``.sym`` passed the
 check for stray symbols, since a field is a function of the coordinates, and
-then failed inside ``lambdify`` with "SyntaxError: invalid syntax" (#1263). It is now refused where the condition is added, with a message saying what
+then failed inside ``lambdify`` with "SyntaxError: invalid syntax" (#1263).
+It is now refused where the condition is added, with a message saying what
 ``normal=`` takes.
 """
 import pytest

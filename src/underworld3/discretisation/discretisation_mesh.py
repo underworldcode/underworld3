@@ -8705,7 +8705,7 @@ class Mesh(Stateful, uw_object):
     # units) counts as in that cell. It admits points genuinely on a face or
     # edge, and rejects points well inside a different cell. It does NOT make
     # ownership unique: a point within the slab of a partition seam is claimed
-    # by the ranks on both sides (measured by H1 on #1175: 30 to 2,690 points
+    # by the ranks on both sides (measured on #1175: 30 to 2,690 points
     # per run claimed twice), and the rank that does not contain it evaluates
     # it in a cell that does not (up to 2.8e-4 off, 1e-5 typical).
     # global_evaluate therefore hands each point it holds without containing it
@@ -11516,7 +11516,7 @@ class Mesh(Stateful, uw_object):
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
         # With every cell on one rank the DM reads as not distributed and the
         # constructor would distribute it afresh, unnesting it from its
-        # levels (#1307): the partition is kept.
+        # levels (#1319): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),

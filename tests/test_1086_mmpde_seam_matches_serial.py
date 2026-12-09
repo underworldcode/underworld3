@@ -13,7 +13,7 @@ redistribution path were read from those cells alone:
   off the domain (by up to 0.37 with ``slip_surfaces=True``).
 
 Both are now combined over every rank holding the vertex. The cases are
-boxes in 2D and 3D, pinned and slipping, and H1's cavity annulus (a
+boxes in 2D and 3D, pinned and slipping, and a cavity annulus (a
 refinement-2 annulus moved towards a fault trace at metric amplitude 20) at
 np 2, 3, 4 and 5. Each case runs
 ``Mesh.redistribute_nodes`` serially and in parallel, in subprocesses
@@ -77,7 +77,7 @@ def _scatter_cells(dmod, seed=1086):
 
 
 def _move_annulus(out, slip=False):
-    """H1's cavity case (#1086): a refinement-2 annulus moved by node
+    """The cavity case (#1086): a refinement-2 annulus moved by node
     redistribution towards a dipping fault trace, metric amplitude 20. The
     metric is read exactly (``metric_eval="sympy"``): the default frozen read
     goes through ``global_evaluate``, which is partition-dependent at seams

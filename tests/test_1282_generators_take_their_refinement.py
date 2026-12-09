@@ -1,7 +1,7 @@
-"""Mesh generators take the refinement they are given (#1197's class).
+"""Mesh generators take the refinement they are given (the class of #1283).
 
 A sweep of every generator in uw.meshing, each called with its defaults and
-with refinement=1 (W1, 2026-11-21), found two that did not:
+with refinement=1 (2026-11-21), found two that did not:
 
 * DiscInternalBoundaries passed refinement=refinement, with a refinement
   callback, to Mesh, but had no refinement parameter: every call raised

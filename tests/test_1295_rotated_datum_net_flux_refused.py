@@ -128,7 +128,7 @@ def test_a_dimensional_datum_is_judged_on_the_same_footing(off, refused, capsys)
     """In a units model, u.n = 1 cm/yr cos 2θ: F and S are taken from the datum
     unwrapped once to its non-dimensional form. Integrated as given and under
     Abs they came back at two scales (F/S 6.9e-5 for the far case at 4.8e-2,
-    H7's review), so the far case was not refused and the near one not warned."""
+    a review), so the far case was not refused and the near one not warned."""
     uw.reset_default_model()
     uw.get_default_model().set_reference_quantities(
         length=uw.quantity(1000, "km"), viscosity=uw.quantity(1e21, "Pa*s"),

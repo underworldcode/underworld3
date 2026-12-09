@@ -9,7 +9,7 @@ state free along the three directions ``Â⁻¹ m``; Krylov history and the init
 guess decide where a solve lands along them. Removing the gauge along ``m`` itself
 then leaves that difference in the answer: a warm re-solve and a fresh solve of the
 same problem disagreed by 1e-2 (velocity, modulo the rotations), at a solve
-tolerance of 1e-8 (#1338). Removing it along ``Â⁻¹ m`` puts every solve on the
+tolerance of 1e-8. Removing it along ``Â⁻¹ m`` puts every solve on the
 one state that satisfies the remaining equations and is orthogonal to the declared
 modes (#1338).
 
