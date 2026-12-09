@@ -4226,14 +4226,23 @@ def boundary_normal_traction_integral(solver, boundary, solve_result, fn,
     import underworld3 as uw
 
     fn = sympy.sympify(fn)
+    # refused from fn itself, the same on every rank: a refusal from the
+    # evaluated values was raised only by the ranks holding wall nodes, and
+    # the others waited in the reduction below
+    if isinstance(fn, sympy.MatrixBase) and fn.shape != (1, 1):
+        raise ValueError(
+            f"fn must be a scalar, one value per boundary node; got a matrix of "
+            f"shape {fn.shape}.")
     comm = solver.dm.comm.tompi4py()
     # each node counted once, on its owner; the loads are boundary_normal_traction's
     xs, loads, owned = _wall_normal_loads(solver, boundary, solve_result)
     owned_reactions = loads[owned]
 
+    # evaluate is collective when fn reads a mesh variable: every rank makes
+    # the call, a rank owning no node on the wall with no points
+    coords = np.ascontiguousarray(xs[owned], dtype=float).reshape(-1, solver.mesh.cdim)
+    weights = np.asarray(uw.function.evaluate(fn, coords), dtype=float).reshape(-1)
     if owned_reactions.size:
-        coords = np.ascontiguousarray(xs[owned], dtype=float)
-        weights = np.asarray(uw.function.evaluate(fn, coords), dtype=float).reshape(-1)
         if weights.size == 1 and len(owned_reactions) != 1:
             weights = np.full(len(owned_reactions), float(weights[0]))
         if weights.size != len(owned_reactions):
