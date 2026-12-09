@@ -39,6 +39,40 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
     well-posedness. This differs from total mode, where the algebraic
     :math:`\xi_e^{-1}p_f` term supplies a pressure level.
 
+    In **total mode** the two scalar rows anchor the pressure level rather than
+    conserve the mixture exactly. Writing :math:`p_t=p_c+p_f`, the sum of the
+    mass and Darcy rows is
+
+        div(u_s) + div(q) = -(xi_e^-1 - xi^-1) p_f - lambda^-1 p_t,
+
+    so the mixture is divergence-free only in the limit
+    :math:`\lambda^{-1}\to0`, :math:`e\to0`. The :math:`\lambda^{-1}p_t` term is
+    what removes the common-mode null space
+    :math:`(p_t,p_f)\to(p_t+C,p_f+C)`; it is a pressure-level (gauge) term, not
+    a mass-conservation penalty, and it buys the gauge at the price of that
+    residual. Choose :math:`\lambda^{-1}` so that :math:`\lambda^{-1}|p_t|` is
+    small against the divergence you care about.
+    ``tests/test_1160_pressure_gauge_mass_balance.py`` measures the cost: with
+    :math:`\xi^{-1}=0` the gauge term is the only thing that can move the
+    matrix, and the column's velocity is proportional to :math:`\lambda^{-1}`
+    and zero when it is zero. A Dirichlet value on :math:`p_f` fixes the level
+    too, and can be used instead.
+
+    **Buoyancy enters both phases and both are required.** Put the *mixture*
+    weight in ``bodyforce``, :math:`f=(\phi\rho_f+(1-\phi)\rho_s)g`, and the
+    *fluid* weight in ``fluid_model.Parameters.s``, :math:`s=\rho_f g`. The
+    momentum row then carries the whole column and the Darcy row only the
+    fluid's own weight, so the segregation drive is their difference,
+    :math:`(1-\phi)(\rho_s-\rho_f)g`. Setting ``bodyforce`` alone leaves no
+    drive at all; setting both to the fluid weight solves a single-phase
+    column that looks plausible and segregates nothing.
+
+    For **absolute** rather than deviation pressures, the static overburden
+    :math:`S=(\rho_{\rm bulk}-\rho_f)g\,d` must be removed inside both scalar
+    rows, with opposite signs in ``continuity_source`` and ``darcy_source`` so
+    that the mixture balance above is preserved. ``tests/test_1151`` shows the
+    corrected state and what the uncorrected one does.
+
     For pressure-dependent viscoplastic (Drucker--Prager / Terzaghi) solid
     rheologies, ``pressure_mode="compaction"`` is strongly preferred whenever a
     Dirichlet or volume constraint on :math:`p_f` is available. Because the
@@ -72,13 +106,17 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         Inverse compaction-viscosity coupling coefficient. No default is
         provided so the user must select the compaction law.
     lambda_inv : scalar, SymPy expression, or None, optional
-        Mass-conservation penalty used only in total mode. It is required in
-        total mode and ignored in compaction mode.
+        Pressure-level (gauge) term used only in total mode. It removes the
+        common-mode null space of the two pressure rows at the cost of a
+        mixture-divergence residual :math:`\lambda^{-1}p_t`; see the class
+        docstring. Required in total mode and ignored in compaction mode.
     v_Field : MeshVariable, optional
         Target field for the projected physical Darcy velocity. If omitted,
         a vector field is created at degree ``p_f.degree - 1``.
     e : scalar, default=1e-10
-        Regularisation in :math:`\xi_e^{-1}=\sqrt{(\xi^{-1})^2+e^2}`.
+        Regularisation in :math:`\xi_e^{-1}=\sqrt{(\xi^{-1})^2+e^2}`. It also
+        perturbs the mixture balance, by
+        :math:`(\xi_e^{-1}-\xi^{-1})p_f`, and is ignored in compaction mode.
     c : scalar or SymPy expression, default=2/3
         Divergence correction in the momentum stress.
     pressure_mode : {"total", "compaction"}, default="total"
@@ -112,7 +150,10 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         if xi_inv is None:
             raise ValueError("xi_inv is required; choose and pass the compaction law")
         if lambda_inv is None and pressure_mode == "total":
-            raise ValueError("lambda_inv is required when no intrinsic eta is supplied")
+            raise ValueError(
+                "lambda_inv is required in total pressure mode; pass the "
+                "pressure-level (gauge) term, or use pressure_mode='compaction'"
+            )
         if any(field.mesh is not mesh for field in (u_s, p_t, p_f)):
             raise ValueError("u_s, p_t, and p_f must be MeshVariables on the solver mesh")
         if u_s.num_components != mesh.dim:
