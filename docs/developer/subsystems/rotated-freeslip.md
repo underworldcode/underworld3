@@ -349,7 +349,7 @@ or more then classed a faceted rotation as exact and projected it, at 2 to 4 tim
 the cost (#964, round 3).
 
 The threshold follows the tolerance because what projecting a near-null mode costs
-does (#964, round 4, hyperion). On walls slid along their circles, at tol 1e-9 and
+does (#964, round 4, a Linux workstation). On walls slid along their circles, at tol 1e-9 and
 np 2:
 - projecting paid at 62 tol: 19464 GMRES orthogonalisations against 140115 left
   unprojected;

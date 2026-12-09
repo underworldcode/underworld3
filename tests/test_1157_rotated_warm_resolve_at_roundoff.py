@@ -103,6 +103,6 @@ def test_a_cold_solve_at_a_large_forcing_is_untouched():
     a, b = np.asarray(v.array).ravel(), np.asarray(v_lu.array).ravel()
     err = np.sqrt(uw.mpi.comm.allreduce(float(((a - b) ** 2).sum()))
                   / uw.mpi.comm.allreduce(float((b ** 2).sum())))
-    # the reference-scaled floor: 9.3e-7; development and this test: 1.2e-8 (wombat)
+    # the reference-scaled floor: 9.3e-7; development and this test: 1.2e-8 (a laptop, Apple M4 Max)
     assert err < 5.0e-8, err
     assert stokes._rotated_linear_cache["ctx"]["schur_roundoff"].fired == 0

@@ -639,7 +639,7 @@ def _fac_patch_summary(patch_rows, comm):
     block), and a rank holding no part of a zone carries an empty pair. A
     caller that sums it itself must make the same collectives on every rank
     whatever its own entry is. One that loops a reduction over its own blocks
-    hangs, as the add-on matrix's row 5 driver did at np 4.
+    hangs, as the driver of the add-on matrix's TI-band case (a TI band keyed beside a split fault) did at np 4.
 
     Parameters
     ----------
@@ -1744,7 +1744,7 @@ def _configure_pcmg(pc, Ps, coarse="redundant", smoother="robust", owned=None,
             # cuts it 25-58 times and makes it nearly the same at any rank count
             # (4.1e8 at np 8 and 16); the block's triangular solves, which every
             # smoother application pays, ran 3.5-6 times faster and the solve
-            # 2.3-4 times, with the same iterations and slip (kaiju, #895; rcm was
+            # 2.3-4 times, with the same iterations and slip (an HPC cluster, #895; rcm was
             # worse than nd). On blocks that are not bands it cost nothing: 1.2 to
             # 3 times less fill on every block measured (a review).
             # An ordering already in the database (the user's) is left in place,
@@ -1830,8 +1830,8 @@ def _release_fac_keys(solver, force=False):
     no members (PETSc error 73). Not collective.
 
     After the drop, a ``setFromOptions`` on the FAC level's own smoother KSP takes it
-    back to the default smoother: the composite is gone from the database (hyperion
-    measured 3 to 5 iterations). No library path makes that call."""
+    back to the default smoother: the composite is gone from the database (measured on a
+    Linux workstation: 3 to 5 iterations). No library path makes that call."""
     names = getattr(solver, "_custom_mg_fac_keys", None)
     if not names:
         return
@@ -2644,7 +2644,7 @@ class CustomMGHierarchy:
         accuracy"). Its blocks are the masked cells' rows, which a node move leaves in
         place: a mover changes coordinates, not the cells, their DOF numbering or the
         partition, and the patch is only a preconditioner, so a stale one could cost
-        iterations but not change the solution. Hyperion measured 2-3 velocity
+        iterations but not change the solution. Measured on a Linux workstation: 2-3 velocity
         iterations at every one of 6 MMPDE moves at np 1, 2 and 4 with the patch kept,
         the same as a fresh registration with the zone recomputed, and 14-28 with it
         killed. What a move still kills on a zone-keyed level is what the coincidence
@@ -2658,7 +2658,7 @@ class CustomMGHierarchy:
         ``_move_version``, which every committed move bumps (``mesh.deform`` and every
         mover) and a trial move inside ``ephemeral_coords`` does not. Nor does a
         snapshot restore: it puts the coarse levels back with the fine mesh, and the
-        patch built before the move applies again (hyperion measured 3 iterations kept
+        patch built before the move applies again (measured on a Linux workstation: 3 iterations kept
         against 6 killed on the fault fixture, 2 against 15 on a zone patch, with the
         same solution). Collective: a mover's no-move test is rank-local, so a version
         could move on some ranks only, and the verdict is taken over all of them."""

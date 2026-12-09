@@ -9,7 +9,7 @@ In parallel each rank built its blocks from its own cells: its part of the zone,
 with the ghost rows of its masked cells, segmented on its own, and its own
 structural rows as one block. A row on a partition seam then sat in blocks on two
 ranks, and rank boundaries cut both the zone and the structural block. On the
-add-on matrix's row 5 (a TI band keyed beside a split fault, n_rungs 80) the
+add-on matrix's TI-band case (a TI band keyed beside a split fault, n_rungs 80) the
 velocity solve took 4 iterations serially, 118 at np 2 and more than 200 at
 np 4; at n_rungs 320 the outer solve never finished its first iteration at
 np 4. Removing the rows held twice was not enough: the solve converged in
@@ -203,7 +203,7 @@ def test_the_structural_patch_alone_takes_the_serial_iterations(structural_alone
     info = stokes._rotated_freeslip_info
     assert info["converged"]
     its = max(info["vel_its_last"])
-    # 3 measured at np 1, 2 and 4 (kaiju) and np 1 (macOS); one block per rank
+    # 3 measured at np 1, 2 and 4 (an HPC cluster) and np 1 (macOS); one block per rank
     # took 4 at np 2 and 6 at np 4
     assert its <= 3, f"np {uw.mpi.size}: the velocity solve took {its} iterations (#925)"
 

@@ -8,7 +8,7 @@ the right-hand side and the solution, not from those directions, so the inner FG
 floored near 1e-7 against its 3.3e-11 and the outer FGMRES restarted it until the CI
 supervisor killed the job (test_1064's annulus_fmg case, every CI run from eddab707).
 Whether rounding put the floor above the tolerance depended on the OpenBLAS kernel
-(hyperion, Linux): SkylakeX finished, Zen and Haswell stalled at np 2, Nehalem and
+(a Linux workstation): SkylakeX finished, Zen and Haswell stalled at np 2, Nehalem and
 Sandybridge at np 1, Core2 and Prescott at both.
 
 The velocity preconditioner is now ``z = P M (P r)`` with ``P`` projecting out the exact
@@ -17,7 +17,7 @@ modes, and the answer is unchanged to 13 digits.
 - The analytic-normal annulus projects one mode, its inner velocity solve converges in
   a few cycles, and it gives the recorded answer. Without the projection the inner solve
   ran to its cap of 200 on macOS arm64, where the outer solve happened to converge anyway,
-  and on most x86 kernels; under SkylakeX it took 4 (hyperion). So this bound catches a
+  and on most x86 kernels; under SkylakeX it took 4 (a Linux workstation). So this bound catches a
   regression on arm64 and those kernels, and the forced-kernel child below catches it on
   any x86 host.
 - These wrapped meshes declare no rotation, so under the default (facet-averaged)
@@ -57,7 +57,7 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 
 RI, RO = 0.5, 1.0
 # the velocity L2 of the analytic-normal solve: 0.0190696175990617 on macOS arm64 and
-# 0.01906961745108 on Linux (hyperion, every kernel), whose gmsh builds a slightly
+# 0.01906961745108 on Linux (a workstation, every kernel), whose gmsh builds a slightly
 # different annulus; the band is centred between them
 L2_ANALYTIC = 0.019069617525
 
@@ -126,7 +126,7 @@ def test_an_undeclared_rotation_under_the_default_normal_is_neither_admitted_nor
 def test_the_projection_releases_the_multigrid_it_wraps():
     # the sub-KSP gives up the multigrid when the projection takes its place, so the
     # projection must destroy it: at np 2, where petsc4py defers destruction, the whole
-    # hierarchy outlived every solve, 19 MB an adjoint solve (hyperion)
+    # hierarchy outlived every solve, 19 MB an adjoint solve (a Linux workstation)
     _info, _L2, s = _annulus_fmg("1142r", radial=True)
     ctx = s._rotated_linear_cache["ctx"]
     inner = ctx["pc"].getFieldSplitSubKSP()[0].getPC().getPythonContext().inner
@@ -204,7 +204,7 @@ def test_the_threshold_follows_the_tolerance():
     assert threshold(1.0e-14) == 1.0e-10        # floored: a mode exact to rounding (4e-11)
 
 
-# slid 1e-5 and 3e-5 rad: 6.2e-8 and 1.8e-7 (macOS arm64 and hyperion agree to 3 digits)
+# slid 1e-5 and 3e-5 rad: 6.2e-8 and 1.8e-7 (macOS arm64 and a Linux workstation agree to 3 digits)
 @pytest.mark.parametrize("slide, projected, band", [(1.0e-5, 1, (3.0e-8, 1.0e-7)),
                                                     (3.0e-5, 0, (1.0e-7, 4.0e-7))],
                          ids=["slide1e-05", "slide3e-05"])
@@ -239,7 +239,7 @@ def test_a_converged_re_solve_at_a_new_tolerance_keeps_the_geometry():
     # warm and already inside the looser tolerance, the re-solve builds no KSP. The
     # rotation, the operator and the prolongation stay for the next solve: dropping
     # them and rebuilding the prolongation grew RSS by about 10 MB a re-solve at np 2
-    # (hyperion, round 5)
+    # (a Linux workstation, round 5)
     s = _slid_annulus_fmg("1142k", 3.0e-5, 1.0, tolerance=1.0e-9, solve=False)
     s.solve()
     Q = s._rotated_linear_cache["Q"]
