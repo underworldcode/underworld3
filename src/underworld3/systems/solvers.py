@@ -2364,6 +2364,18 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # Units, zero, or a symbolic expression (read in model units).
             return (c is None or is_quantity(c) or is_zero(c)
                     or (isinstance(c, sympy.Basic) and not c.is_number))
+        # a value that is not a real number is refused in every model, on every
+        # rank together (UNFILED 90)
+        from underworld3.cython.generic_solvers import _not_real, _refuse_on_every_rank
+        refusal = None
+        for index, c in enumerate(entries):
+            if isinstance(c, np.ndarray) and c.ndim == 0:
+                c = c.item()                             # a 0-d array is its number
+            why = _not_real(c)
+            if why is not None and refusal is None:
+                refusal = (f"add_basal_traction on '{boundary}' component {index}: the "
+                           f"value {c} {why}.")
+        _refuse_on_every_rank(refusal)
         if uw.get_default_model().has_units():
             stress = (1 * uw.units("Pa")).dimensionality
             for index, c in enumerate(entries):
