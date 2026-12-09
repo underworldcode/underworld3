@@ -11776,15 +11776,14 @@ class Mesh(Stateful, uw_object):
         # Store old state for transfer
         old_dm = self.dm
 
-        # Notify surfaces to mark their distance fields as stale
-        # Surface distance variables are just regular MeshVariables with lazy
-        # recomputation - they get reinitialized along with all other variables
+        # Notify surfaces (their variable proxies go stale); their distance
+        # fields are reinitialized with all other variables and refilled below
         for surface_ref in list(self._registered_surfaces):
             surface = surface_ref() if callable(surface_ref) else surface_ref
             if surface is not None:
                 if hasattr(surface, '_on_mesh_adapted'):
                     if verbose:
-                        print(f"[{uw.mpi.rank}] Notifying surface '{surface.name}' (marking distance stale)...", flush=True)
+                        print(f"[{uw.mpi.rank}] Notifying surface '{surface.name}' (marking proxies stale)...", flush=True)
                     surface._on_mesh_adapted(self)
 
         # Capture all user-supplied variables for reinitialization on the new mesh.

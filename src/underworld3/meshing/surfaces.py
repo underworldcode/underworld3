@@ -17,7 +17,8 @@ Surfaces can represent:
 Key features:
 - pyvista PolyData as the storage backend (geometry + variable data)
 - SurfaceVariable for per-vertex data with .sym access for expressions
-- Lazy evaluation via stale flags (distance field, proxy MeshVariables)
+- Distance fields filled at discretize() and at every change of geometry or mesh;
+  variable proxies refilled where their numbers are read
 - VTK I/O with automatic inclusion of all variable data
 - Global/redundant storage (all ranks have full copy, ~10 MB for 100k vertices)
 
@@ -377,22 +378,26 @@ def _compute_trace_perpendicular(
     return perp
 
 
-def _free_variable_name(mesh, name: str) -> str:
-    """``name``, or ``name_1``, ``name_2``, ... if the mesh already has it.
+class _FieldOwner:
+    """Owns a surface's distance fields under one symbol (a symbol change
+    replaces it, since a field cannot be re-declared with another symbol)."""
 
-    The mesh hands back an existing variable of the same name (and refuses a
-    re-declaration with another symbol), so a surface's fields need a name of
-    their own: two surfaces may share a name, and a field made again after a
-    symbol change meets its old self. Deterministic: every rank holds the
-    same variables.
+
+def _surface_field(mesh, name: str, owner, **declaration):
+    """A mesh variable for a surface field, named and marked as ``owner``'s.
+
+    The mesh hands back an existing variable of the same name, so a field
+    takes its plain name only when no other owner holds it (two surfaces may
+    share a name): see ``_owned_name``. Its owner gets the same field back
+    when it returns to a mesh, and expressions built from it stay live.
     """
-    from underworld3.discretisation.discretisation_mesh_variables import _clean_name
+    from underworld3.discretisation.discretisation_mesh_variables import (
+        _mark_made_by, _owned_name)
 
-    candidate, suffix = name, 0
-    while _clean_name(candidate) in mesh.vars:
-        suffix += 1
-        candidate = f"{name}_{suffix}"
-    return candidate
+    variable = uw.discretisation.MeshVariable(
+        _owned_name(mesh, name, lambda k: f"{name}_{k}", owner), mesh, **declaration)
+    _mark_made_by(variable, owner)
+    return variable
 
 
 class SurfaceVariable:
@@ -415,6 +420,7 @@ class SurfaceVariable:
         units: Optional units for this variable (e.g., "Pa", "m/s")
 
     Example:
+        >>> surface.discretize()  # every rank: fills the distance the mask reads
         >>> friction = surface.add_variable("friction", size=1, mask_width=0.1)
         >>> friction.data[:] = 0.6  # Set values on surface vertices
         >>> friction.data[weak_mask] = 0.3  # Set weak zone values
@@ -559,12 +565,9 @@ class SurfaceVariable:
         mesh = self.surface.mesh
         self._proxy = None
         if mesh is not None:
-            self._proxy = uw.discretisation.MeshVariable(
-                _free_variable_name(mesh, f"surf_{self.surface.name}_{self.name}"),
-                mesh,
-                self.size,
-                degree=self._proxy_degree,
-            )
+            self._proxy = _surface_field(
+                mesh, f"surf_{self.surface.name}_{self.name}", self,
+                num_components=self.size, degree=self._proxy_degree)
             # held strongly, in creation order (the same on every rank): the
             # agreed refresh walks this list, so it must not depend on when
             # each rank's garbage collector frees a dropped surface
@@ -585,7 +588,10 @@ class SurfaceVariable:
         Raises:
             ValueError: If mask_width was not set in add_variable()
 
+        Reads :attr:`abs_distance`, so the surface must be discretised first.
+
         Example:
+            >>> surface.discretize()  # every rank
             >>> friction = surface.add_variable("friction", mask_width=0.1)
             >>> friction.data[:] = 0.6
             >>> eta = friction.sym[0] * friction.mask  # Masked value
@@ -741,6 +747,7 @@ class Surface:
         # refilled at every later change of geometry or mesh (see distance)
         self._distance_enabled = False
         self._discretize_args = {}
+        self._field_owner = _FieldOwner()
         # registers with the mesh for adaptation notifications and refreshes
         self.mesh = mesh
 
@@ -824,10 +831,12 @@ class Surface:
 
     @symbol.setter
     def symbol(self, value: str) -> None:
-        """Set the math symbol. Marks distance field as stale if changed."""
+        """Set the math symbol. Collective: the distance fields carry it and are made again."""
         if value != self._symbol:
             self._symbol = value
-            # the distance fields carry the symbol: made again, on every rank
+            # the distance fields carry the symbol: made again under a new
+            # owner (and so new names), on every rank
+            self._field_owner = _FieldOwner()
             if self._distance_var is not None:
                 self._distance_var = None
                 self._abs_distance_var = None
@@ -872,7 +881,11 @@ class Surface:
         return self._dimensionalise_coords(np.array(self._control_points))
 
     def set_control_points(self, points: np.ndarray) -> None:
-        """Set control points and mark discretization as stale.
+        """Set control points.
+
+        Once :meth:`discretize` has been called, this discretises again with
+        the same arguments and refills the distance fields: collective, call
+        it on every rank.
 
         Coordinates are stored internally in model (non-dimensional) space,
         matching the mesh's internal coordinate representation (``mesh._coords``).
@@ -1056,10 +1069,13 @@ class Surface:
     def discretize(self, offset: float = 0.01, n_segments: int = None) -> None:
         """Discretise the control points and fill the distance fields.
 
-        Call it on every rank: on a surface with a mesh it fills
-        :attr:`distance` and :attr:`abs_distance`, which is collective. From
-        then on they are refilled at every change of the geometry or the
-        mesh, with the same ``offset`` and ``n_segments``.
+        Call it on every rank: on a surface with a mesh it makes and fills
+        :attr:`distance` and :attr:`abs_distance`, which is collective. The two
+        fields live as long as the mesh. From then on they are refilled at
+        every change of the geometry or the mesh, with the same ``offset`` and
+        ``n_segments``. A surface used for its geometry only
+        (``refinement_metric_function``, ``signed_distance``) needs no call:
+        its geometry is discretised when first needed, and no field is made.
 
         For 3D surfaces: Uses pyvista delaunay_2d to create a triangulated mesh.
         For 2D surfaces: Uses scipy to fit a spline and create a polyline.
@@ -1189,8 +1205,6 @@ class Surface:
         # Store vertex normals in point_data (since compute_normals doesn't work for lines)
         self._pv_mesh.point_data["Normals"] = vertex_normals_3d
 
-        # Store 2D vertices for distance computation (avoid z=0 overhead)
-        self._vertices_2d = vertices_2d
 
     def deform_vertices(self, displacement: np.ndarray) -> None:
         """Deform surface vertices in-place (no re-discretization).
@@ -1218,9 +1232,6 @@ class Surface:
             )
 
         self._pv_mesh.points += displacement
-        if self.is_2d:
-            # the 2-D distance reads this polyline (same vertex order)
-            self._vertices_2d = self._vertices_2d + displacement[:, :2]
         self._pv_mesh.compute_normals(inplace=True)
         self._mark_all_proxies_stale()
         self._distance_changed()
@@ -1336,10 +1347,8 @@ class Surface:
             )
 
             coords_2d = coords[:, :2]
-            if hasattr(self, "_vertices_2d") and self._vertices_2d is not None:
-                vertices_2d = self._vertices_2d
-            else:
-                vertices_2d = self._pv_mesh.points[:, :2]
+            # the polyline as it stands (deform_vertices moves these points)
+            vertices_2d = np.asarray(self._pv_mesh.points)[:, :2]
             return signed_distance_pointcloud_polyline_2d(coords_2d, vertices_2d)
 
         # 3D: pyvista implicit distance to the surface polydata
@@ -1437,10 +1446,9 @@ class Surface:
         if self._distance_var is None:
             # Use varsymbol for clean LaTeX display: d_{F} instead of {surf_fault_distance}
             # Always wrap symbol in braces for proper LaTeX grouping (e.g., d_{F_1} not d_F_1)
-            self._distance_var = uw.discretisation.MeshVariable(
-                _free_variable_name(self.mesh, f"surf_{self.name}_distance"),
-                self.mesh,
-                1,
+            self._distance_var = _surface_field(
+                self.mesh, f"surf_{self.name}_distance", self._field_owner,
+                num_components=1,
                 degree=self.mesh.degree,
                 varsymbol=f"d_{{{self._symbol}}}",
                 units=self.mesh.units,
@@ -1471,10 +1479,9 @@ class Surface:
         # so its interpolant never crosses zero there. influence_function()
         # therefore uses this field, not Abs(signed).
         if self._abs_distance_var is None:
-            self._abs_distance_var = uw.discretisation.MeshVariable(
-                _free_variable_name(self.mesh, f"surf_{self.name}_absdistance"),
-                self.mesh,
-                1,
+            self._abs_distance_var = _surface_field(
+                self.mesh, f"surf_{self.name}_absdistance", self._field_owner,
+                num_components=1,
                 degree=self.mesh.degree,
                 varsymbol=f"|d_{{{self._symbol}}}|",
                 units=self.mesh.units,
@@ -1521,6 +1528,9 @@ class Surface:
         -------
         sympy.Expr
             Expression that can be used in Underworld equations.
+
+        Reads :attr:`abs_distance`, so call :meth:`discretize` (on every rank)
+        first.
 
         Examples
         --------
@@ -1600,7 +1610,8 @@ class Surface:
             SurfaceVariable that can be modified via .data and used via .sym
 
         Example:
-            >>> # Variable with units and mask
+            >>> # Variable with units and mask (the mask reads the distance)
+            >>> surface.discretize()  # every rank
             >>> friction = surface.add_variable("friction", size=1, mask_width=0.1)
             >>> friction.data[:] = 0.6
             >>>
@@ -1697,9 +1708,9 @@ class Surface:
         self._mesh = new_mesh
         if new_mesh is not None:
             new_mesh.register_surface(self)
-        # fields bound to the old mesh are dropped (the geometry is
-        # mesh-independent); the distance fields rebuild on the new mesh's
-        # nodes when next read, and the variable proxies move now
+        # the fields follow the mesh (the geometry is mesh-independent): the
+        # variable proxies move, and the distance fields are made and filled
+        # on the new mesh once the surface is discretised
         self._dim = None
         self._distance_var = None
         self._abs_distance_var = None
@@ -1712,9 +1723,9 @@ class Surface:
 
         The surface **geometry** (control points, polyline/polydata vertices) is
         unchanged — only the mesh its *fields* are computed against changes.
-        Cached distance fields (which were bound to the old mesh) are dropped so
-        they recompute, at **exact** distance, on the new mesh's nodes on next
-        access.
+        The distance fields move to the new mesh and, once :meth:`discretize`
+        has been called, are filled there at **exact** distance (collective:
+        call it on every rank).
 
         This is the companion to :meth:`Mesh.adapt` for the nested (child-
         returning) engines (``engine="sbr"``/``"nvb"``): ``adapt`` leaves the
@@ -1964,6 +1975,10 @@ class Surface:
         symbol: str = None,
     ) -> "Surface":
         """Create a surface by extruding a polyline trace to depth.
+
+        The surface is built whole, as :meth:`discretize` would build it, so
+        with a mesh its distance fields are filled here: collective, call it
+        on every rank.
 
         This is the recommended way to create fault surfaces from map-view
         trace data.  The trace polyline is optionally interpolated to a
@@ -2217,6 +2232,10 @@ class Surface:
         name: str = None,
     ) -> "Surface":
         """Load surface from VTK file.
+
+        The surface is read whole, as :meth:`discretize` would build it, so
+        with a mesh its distance fields are filled here: collective, call it
+        on every rank.
 
         All point_data arrays in the VTK file are automatically wrapped
         as SurfaceVariables.

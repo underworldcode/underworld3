@@ -10,12 +10,15 @@ the reading side:
 - an expression built before the geometry moves reads the new distances,
   signed and unsigned, after ``set_control_points`` and after
   ``deform_vertices``;
-- the getter's data hold the new distances (a direct read of the field);
+- the field read directly holds them too (a contract of the new design:
+  before, the getter recomputed, so this alone did not fail);
+- a surface read from VTK and deformed keeps a distance that follows it;
 - in 2-D, ``deform_vertices`` moves the distance itself (``signed_distance``
   read the undeformed polyline);
 - before the first ``discretize()`` the getters are refused: filling is
   collective, and a getter can be read on one rank alone;
-- a symbol set after ``discretize()`` gives fields with the new symbol, and
+- a symbol set once the fields exist gives fields with the new symbol (it
+  re-declared the field before), and
   two surfaces of one name keep their own distance fields.
 
 The parallel side is
@@ -65,15 +68,23 @@ def test_an_expression_built_before_a_move_reads_the_new_distances(how):
     assert np.allclose(after, exact, rtol=0, atol=1e-12)
     after_abs = np.asarray(uw.function.evaluate(unsigned, nodes)).reshape(-1)
     assert np.allclose(after_abs, np.abs(exact), rtol=0, atol=1e-12)
+    # and the field read directly, with no evaluate: the getter does no work
+    assert np.allclose(fault.distance.array[:, 0, 0], exact, rtol=0, atol=1e-12)
 
 
-@pytest.mark.parametrize("how", ["set_control_points", "deform_vertices"])
-def test_the_field_read_directly_holds_the_new_distances(how):
+def test_a_surface_read_from_vtk_can_be_deformed(tmp_path):
     mesh, fault = _setup()
-    _move(fault, how)
-    nodes = np.asarray(fault.distance.coords)
-    assert np.allclose(fault.distance.array[:, 0, 0], fault.signed_distance(nodes),
+    fault.save(str(tmp_path / "f1368.vtk"))
+    loaded = uw.meshing.Surface.from_vtk(str(tmp_path / "f1368.vtk"), mesh)
+    shift = np.zeros((loaded.n_vertices, 3))
+    shift[:, 1] = 0.15
+    loaded.deform_vertices(shift)
+    nodes = np.asarray(mesh.X.coords)
+    assert np.allclose(loaded.distance.array[:, 0, 0], loaded.signed_distance(nodes),
                        rtol=0, atol=1e-12)
+    expected = 0.15 * np.cos(np.arctan2(0.4, 0.6))
+    assert np.allclose(np.abs(loaded.signed_distance(np.array([[0.5, 0.5]]))), expected,
+                       rtol=0, atol=1e-9)
 
 
 def test_deform_vertices_moves_the_2d_distance():
@@ -97,8 +108,9 @@ def test_a_getter_before_discretize_is_refused(getter):
         getattr(fault, getter)
 
 
-def test_a_symbol_set_after_discretize():
+def test_a_symbol_set_after_the_fields_exist():
     mesh, fault = _setup()
+    fault.distance.sym          # the fields exist (before, a read made them)
     fault.symbol = "G"
     assert "d_{G}" in str(fault.distance.sym)
     nodes = np.asarray(mesh.X.coords)
@@ -118,3 +130,16 @@ def test_two_surfaces_of_one_name_keep_their_own_distance():
     for fault in (first, second):
         result = np.asarray(uw.function.evaluate(fault.distance.sym[0], nodes)).reshape(-1)
         assert np.allclose(result, fault.signed_distance(nodes), rtol=0, atol=1e-12)
+
+
+def test_remap_and_back_keeps_the_field_expressions_read():
+    mesh, fault = _setup()
+    other = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                              cellSize=0.07)
+    signed = fault.distance.sym[0]          # built on the first mesh
+    fault.remap_to(other)
+    fault.set_control_points(MOVED)
+    fault.remap_to(mesh)
+    nodes = np.asarray(mesh.X.coords)
+    result = np.asarray(uw.function.evaluate(signed, nodes)).reshape(-1)
+    assert np.allclose(result, fault.signed_distance(nodes), rtol=0, atol=1e-12)
