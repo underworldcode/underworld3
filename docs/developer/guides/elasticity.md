@@ -75,8 +75,10 @@ expressions. It is part of the stress, so a body whose initial stress is not
 balanced by its boundary tractions and body force deforms until it is. A rupture
 problem is posed this way: a prestress, and a perturbation. A prestress in
 equilibrium with its loads (lithostatic under gravity, or balanced by its face
-tractions) leaves the body at rest, and the solve converges: its convergence is
-measured against the loads taken separately, not against their vanishing sum.
+tractions) leaves the body at rest, and the solve converges: where the loads
+cancel, the convergence target is floored at their round-off rather than at their
+vanishing sum. A perturbation on such a prestress, a rupture problem's load, is
+solved to the solver's tolerance relative to itself.
 
 ## Units
 
@@ -91,7 +93,9 @@ uw.get_default_model().set_reference_quantities(
     loading_time=uw.quantity(1, "kyr"))
 u = uw.discretisation.MeshVariable("u", mesh, mesh.dim, degree=2, units="m")
 solver = uw.systems.Elasticity(mesh, displacementField=u)
+solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
 solver.constitutive_model.Parameters.shear_modulus = uw.quantity(30, "GPa")
+solver.constitutive_model.Parameters.bulk_modulus = uw.quantity(50, "GPa")
 solver.initial_stress = [[uw.quantity(-100, "MPa"), 0], [0, uw.quantity(-100, "MPa")]]
 ```
 

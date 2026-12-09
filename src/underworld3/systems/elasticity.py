@@ -35,6 +35,7 @@ boundary is therefore :math:`p\,\hat{\mathbf n}`.
 
 from typing import Optional
 
+import numpy as np
 import sympy
 
 import underworld3 as uw
@@ -162,8 +163,8 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             if law_class is solid:
                 reason = "SolidLaw is the family's base; choose a law, e.g. LinearElastic"
             elif issubclass(law_class, uw.constitutive_models.Constitutive_Model):
-                reason = (f"{law_class.__name__} is a flow law, written in strain rate, and "
-                          "would read the strain as a strain rate")
+                reason = (f"{law_class.__name__} is not one; it is written for the flow and "
+                          "transport solvers, whose unknown is not a displacement")
             else:
                 reason = f"{model_or_class!r} is not a constitutive law"
             raise TypeError(
@@ -224,7 +225,7 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             entries = []
             for item in row:
                 item = uw.function.quantities.from_raw_pint(item)
-                _refuse_a_stress_of_another_dimension(item)
+                _refuse_a_stress_of_another_dimension(item, self.Unknowns.u)
                 _refuse_a_plain_body_force(item, self.Unknowns.u, owner="Elasticity.initial_stress",
                                            unknown="displacement", example_units="Pa")
                 entries.append(item)
@@ -277,16 +278,24 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     # convergence
     # ------------------------------------------------------------------
 
+    #: The round-off of a residual assembled from loads of a given size, as a
+    #: fraction of that size. Below it, :math:`F(0)` cannot be told from zero.
+    _ROUNDOFF_OF_THE_LOADS = 1.0e3 * np.finfo(float).eps
+
     def _reference_residual(self, gvec):
-        r"""The norm a stationary solve measures its convergence against: the
-        larger of :math:`\lVert F(0)\rVert` and the same with the initial stress
-        left out.
+        r"""The norm a stationary solve measures its convergence against:
+        :math:`\lVert F(0)\rVert`, floored where the loads cancel.
 
         An initial stress in equilibrium with the body force and the boundary
         tractions (a lithostatic state, a prestress balanced on its faces) makes
         :math:`F(0)` vanish to round-off, although each load is finite, and a
-        solve measured against it cannot converge. The loads without the initial
-        stress have the size of the initial stress's own term then. Assembled by
+        solve measured against it cannot converge. So the target the reference
+        sets, ``rtol`` times it, is floored at the round-off of the loads taken
+        separately, :attr:`_ROUNDOFF_OF_THE_LOADS` times the norm of
+        :math:`F(0)` without the initial stress. Anything above round-off, such as
+        a small perturbation of a balanced prestress (a rupture problem's load),
+        keeps :math:`\lVert F(0)\rVert` as its reference and is solved to the
+        solver's tolerance. The loads without the initial stress are assembled by
         setting the initial stress's weight, a run-time constant, to zero: one
         more residual evaluation, only when there is an initial stress.
         COLLECTIVE, like the base method."""
@@ -307,7 +316,8 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             self._update_constants()
             zero.destroy()
             F.destroy()
-        return max(reference, without)
+        rtol = self.snes.getTolerances()[0]
+        return max(reference, self._ROUNDOFF_OF_THE_LOADS * without / rtol)
 
     # ------------------------------------------------------------------
     # boundary conditions
@@ -345,15 +355,28 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     )
 
 
-def _refuse_a_stress_of_another_dimension(value):
-    """Raise if ``value``, an initial-stress entry, is a constant carrying units
-    whose dimension is not a pressure. A dimensionless one is taken as a number,
-    as for a body force."""
+def _refuse_a_stress_of_another_dimension(value, displacement):
+    """Raise if ``value``, an initial-stress entry, carries units whose dimension
+    is not a pressure: a constant, a field or an expression with units. A
+    quantity without units is refused in a model with reference quantities when
+    the displacement has units, as a plain number is; an expression without
+    units is taken in model units."""
     dimensionality = _constant_dimensionality(value)
-    if dimensionality is None:
-        return
+    if dimensionality is None and not isinstance(value, uw.function.quantities.UWQuantity):
+        units = uw.get_units(value)
+        dimensionality = None if units is None else uw.units(str(units)).dimensionality
     expected = uw.units("Pa").dimensionality
-    if dimensionality == uw.units("").dimensionality or dimensionality == expected:
+    if dimensionality == expected:
+        return
+    dimensionless = uw.units("").dimensionality
+    if dimensionality is None or dimensionality == dimensionless:
+        unitless_quantity = isinstance(value, uw.function.quantities.UWQuantity)
+        if (unitless_quantity and getattr(displacement, "units", None) is not None
+                and uw.get_default_model().has_units()):
+            raise ValueError(
+                f"Elasticity.initial_stress: the quantity {value} has no units, in a model "
+                "with reference quantities: give it the dimension of a stress, e.g. "
+                'uw.quantity(value, "MPa").')
         return
     raise ValueError(
         f"The initial stress entry {value} has the dimension {dimensionality}; a "

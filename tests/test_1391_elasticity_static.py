@@ -245,10 +245,11 @@ def _converged_at_rest(solver, load_scale):
 
 @pytest.mark.tier_b
 def test_an_initial_stress_balanced_by_its_tractions_converges_at_rest():
-    """A uniform prestress whose faces carry its own traction is in equilibrium:
+    r"""A uniform prestress whose faces carry its own traction is in equilibrium:
     :math:`F(0)` vanishes to round-off although each load is finite. The solve
     must converge to :math:`\mathbf u = 0`, not report divergence measured against
-    a zero reference (it did, before the reference took the loads separately)."""
+    a zero reference (it did, before the target was floored at the round-off of
+    the loads taken separately)."""
     sigma0 = sympy.Matrix([[0.3, 0.2], [0.2, -0.5]])
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.25)
@@ -267,7 +268,7 @@ def test_an_initial_stress_balanced_by_its_tractions_converges_at_rest():
 
 @pytest.mark.tier_b
 def test_a_lithostatic_initial_stress_under_gravity_converges_at_rest():
-    """:math:`\boldsymbol\sigma_0 = -\rho g (H - y)\mathbf I` balances the body force
+    r""":math:`\boldsymbol\sigma_0 = -\rho g (H - y)\mathbf I` balances the body force
     :math:`-\rho g\hat{\mathbf y}` with a free top, rollers on the sides and a fixed
     base: the body stays at rest, and the solve converges at its default
     tolerance."""
@@ -286,3 +287,43 @@ def test_a_lithostatic_initial_stress_under_gravity_converges_at_rest():
     solver.add_essential_bc([0.0, None], "Right")
     solver.solve()
     _converged_at_rest(solver, rho_g * H**2 / MU)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("eps", [1.0e-2, 1.0e-4, 1.0e-6])
+def test_a_small_load_on_a_balanced_prestress_is_solved_to_the_tolerance(eps):
+    r"""A rupture problem's load: a perturbation on a prestress in equilibrium. The
+    lithostatic block of the test above, with a pressure :math:`\epsilon\rho g H` on
+    its top. Solved at the default tolerance, the displacement must agree with a
+    solve at 1e-12 to within the default tolerance, relative to itself. A
+    reference taken from the separate loads (the larger of the prestress's and
+    the body force's) lost the perturbation: 1.3e-3 relative at eps = 1e-2, all
+    of it at eps = 1e-4 (measured 2026-12-10)."""
+    H, rho_g = 1.0, 2.0
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, H),
+                                             cellSize=0.25)
+    y = mesh.X[1]
+
+    def solve(tolerance):
+        solver = uw.systems.Elasticity(mesh, degree=2)
+        solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+        solver.constitutive_model.Parameters.shear_modulus = MU
+        solver.constitutive_model.Parameters.bulk_modulus = K
+        solver.initial_stress = -rho_g * (H - y) * sympy.eye(2)
+        solver.bodyforce = [0.0, -rho_g]
+        solver.add_essential_bc([0.0, 0.0], "Bottom")
+        solver.add_essential_bc([0.0, None], "Left")
+        solver.add_essential_bc([0.0, None], "Right")
+        # a pressure on the top, outward normal +y: p n
+        solver.add_natural_bc([0.0, eps * rho_g * H], "Top")
+        if tolerance is not None:
+            solver.tolerance = tolerance
+        solver.solve()
+        assert solver.snes.getConvergedReason() > 0
+        return np.asarray(solver.u.array).copy(), solver.tolerance
+
+    u_default, tolerance = solve(None)
+    u_tight, _ = solve(1.0e-12)
+    scale = np.abs(u_tight).max()
+    assert scale > 0.1 * eps * rho_g * H**2 / MU
+    assert np.abs(u_default - u_tight).max() < tolerance * scale

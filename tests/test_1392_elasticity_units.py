@@ -206,3 +206,16 @@ def test_a_modulus_without_units_is_refused_with_reference_quantities():
     solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
     with pytest.raises(ValueError, match="dimension"):
         solver.constitutive_model.Parameters.shear_modulus = uw.quantity(3.0e10)
+
+
+@pytest.mark.tier_b
+def test_an_initial_stress_field_of_another_dimension_is_refused():
+    """A stress field held in a mesh variable in Pa s is refused, as a constant
+    in Pa s is."""
+    _references()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+    solver = uw.systems.Elasticity(mesh, degree=1)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    eta = uw.discretisation.MeshVariable("eta_wrong", mesh, 1, degree=1, units="Pa*s")
+    with pytest.raises(ValueError, match="dimension"):
+        solver.initial_stress = [[eta.sym[0], 0.0], [0.0, eta.sym[0]]]
