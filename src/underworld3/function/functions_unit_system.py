@@ -261,6 +261,13 @@ def _evaluate_impl(
     scaling_is_active = uw.is_nondimensional_scaling_active()
     expr_unwrapped, result_dimensionality = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)
 
+    # A swarm proxy the expression reads is refreshed here, on every rank
+    # together, for every mode: .sym does not refresh, and the
+    # rbf, evalf and derivative paths read the proxy before, or without, the
+    # update_lvec of the default path.
+    from underworld3.swarm import _sync_swarms_read_by
+    _sync_swarms_read_by(expr_unwrapped)
+
     # Step 2: Convert dimensional coordinates to non-dimensional [0-1] form
     # Internal mesh KDTrees are built with non-dimensional [0-1] coordinates from PETSc
     # User-facing var.coords properties may have dimensional units (meters)
@@ -554,6 +561,9 @@ def _global_evaluate_impl(
     # reduced form: the Cython path lambdifies it as given, and a named
     # constant's symbol was not defined there (NameError; UNFILED 105).
     from .expressions import mesh_vars_in_expression, unwrap
+    # the agreed refresh of any swarm proxy read, as in evaluate
+    from underworld3.swarm import _sync_swarms_read_by
+    _sync_swarms_read_by(unwrap(_as_symbolic(expr)))
     expr_for_nd = expr
     if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
         expr_for_nd = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)[0]
@@ -1307,6 +1317,14 @@ def evaluate(
     (dimensional coordinates in, unit-aware results out) happens
     automatically. With the default ``monotone=False`` the result is
     bit-identical to the historical ``evaluate``.
+
+    .. note::
+       The answer is rank-local (below), but the call is collective: every
+       rank makes it, together, when the expression reads mesh data in the
+       default mode, and in every mode (``rbf=True`` and ``evalf=True``
+       included) when it reads a swarm variable. A swarm variable's proxy is
+       refreshed here, agreed over the ranks, and a migration that was
+       pending runs first (see ``docs/developer/subsystems/data-access.md``).
 
     .. warning::
        **This is RANK-LOCAL.** It answers from this rank's portion of the

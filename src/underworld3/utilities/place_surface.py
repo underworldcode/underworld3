@@ -481,8 +481,8 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
     # gmsh's fill depends on the order its input arrives in: where each loop
     # starts, and the order and direction of the curves. The caller's order
     # comes from the gathered rank's local numbering, which depends on the
-    # partition (UNFILED 155: a ring started 113 vertices further on moved
-    # seven fill points by up to 1.1 km at two ranks). So every loop starts at
+    # partition (a ring started 113 vertices further on moved seven fill
+    # points by up to 1.1 km at two ranks). So every loop starts at
     # its lexicographically smallest (x, y), keeping its orientation; every
     # chain runs from its lower end; and the chains and the holes are taken in
     # the order of those points. Exact comparison is right here: the gathered

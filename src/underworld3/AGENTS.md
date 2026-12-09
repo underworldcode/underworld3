@@ -21,7 +21,8 @@ and `uw.selective_ranks()`: a user never sees an MPI call.
 
 **Swarms.** Migration moves particles between processes automatically; batch moves with
 `migration_disabled()`. A swarm variable with `proxy_degree > 0` carries a proxy mesh
-variable that must be refreshed (`swarmVar._update()`) when its data or the particle
+variable that is refreshed where its numbers are read (a solve, `evaluate`, a write), on every
+rank together; `.sym` does not refresh. Mark it stale (`swarmVar._update()`) when its data or the particle
 positions change. Governing doc:
 [`subsystems/swarm-system.md`](../../docs/developer/subsystems/swarm-system.md).
 
