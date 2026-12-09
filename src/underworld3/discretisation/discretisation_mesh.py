@@ -6350,13 +6350,16 @@ class Mesh(Stateful, uw_object):
         else:
             coords = model_coords
 
-        # Wrap with unit-aware array if units are specified
+        # Wrap with unit-aware array if units are specified. A vertex on a
+        # partition boundary is on several ranks: the counting global
+        # reductions refuse at more than one rank, min / max stay (UNFILED 164)
+        from underworld3.utilities.nd_array_callback import shared_vertex_coordinates
         if self.units is not None:
             from underworld3.utilities.unit_aware_array import UnitAwareArray
 
-            return UnitAwareArray(coords, units=self.units)
+            return shared_vertex_coordinates(UnitAwareArray(coords, units=self.units))
 
-        return coords
+        return shared_vertex_coordinates(coords)
 
     @points.setter
     def points(self, value):

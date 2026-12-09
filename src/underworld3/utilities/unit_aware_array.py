@@ -517,12 +517,14 @@ class UnitAwareArray(NDArray_With_Callback):
             return np.asarray(result)
 
         # Preserve as UnitAwareArray with units
-        return UnitAwareArray(
+        wrapped = UnitAwareArray(
             result,
             units=final_units,
             unit_checking=self._unit_checking,
             auto_convert=self._auto_convert,
         )
+        _carry_row_owner(wrapped, (self,))
+        return wrapped
 
     # === REDUCTION OPERATIONS ===
     # Override reduction methods to preserve units in scalar results
@@ -945,6 +947,13 @@ class UnitAwareArray(NDArray_With_Callback):
         NotImplementedError
             If called on tensor data (ndim > 2)
         """
+        self._reducible("global_var")
+        if isinstance(getattr(self, "_row_owner", None), tuple):
+            # a slice of a mesh variable's .array: the owned nodes, once each
+            # (UNFILED 164), on an untagged copy (rows on one rank each)
+            owned = UnitAwareArray(np.array(self._owned_values()), units=self._units)
+            return owned.global_var(axis=axis, dtype=dtype, ddof=ddof, keepdims=keepdims)
+
         import underworld3 as uw
         from mpi4py import MPI
 
@@ -1559,6 +1568,15 @@ class UnitAwareArray(NDArray_With_Callback):
         "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
 
     def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        result = self._array_ufunc_with_units(ufunc, method, *inputs, out=out, **kwargs)
+        if out is None:
+            if method == "__call__":
+                _carry_row_owner(result, inputs)
+            else:
+                _lose_row_owner(result, inputs)
+        return result
+
+    def _array_ufunc_with_units(self, ufunc, method, *inputs, out=None, **kwargs):
         name = ufunc.__name__
         # the ufuncs not handled here (the operators' own arithmetic among them)
         # pay one set lookup; the arithmetic is handled only when it writes into
@@ -1889,10 +1907,11 @@ class UnitAwareArray(NDArray_With_Callback):
             runs as on plain arrays when no operand has units, and is refused
             (TypeError) when one does.
         """
-        # the units table (UNFILED 147) first; see _ARRAY_FUNCTION_UNITS
+        # the units table (UNFILED 147) first; see _ARRAY_FUNCTION_UNITS. A
+        # numpy function of a mesh variable's values loses their rows
         handler = _ARRAY_FUNCTION_UNITS.get(func)
         if handler is not None:
-            return handler(func, args, kwargs)
+            return _lose_row_owner(handler(func, args, kwargs), args)
 
         # Supported numpy functions with unit handling
         HANDLED_FUNCTIONS = {}
@@ -2128,7 +2147,14 @@ class UnitAwareArray(NDArray_With_Callback):
         if func not in HANDLED_FUNCTIONS:
             return _af_unhandled(func, args, kwargs)
 
-        return HANDLED_FUNCTIONS[func](*args, **kwargs)
+        result = HANDLED_FUNCTIONS[func](*args, **kwargs)
+        # a join, a product, a stack of a mesh variable's values no longer has
+        # its rows: the counting global reductions refuse (UNFILED 164). A copy
+        # of the same shape (np.array) keeps them.
+        if func is np.array:
+            _carry_row_owner(result, args[:1])
+            return result
+        return _lose_row_owner(result, args)
 
 
 # Convenience functions for creating unit-aware arrays
@@ -2153,6 +2179,47 @@ class UnitAwareArray(NDArray_With_Callback):
 # number is the mislabelling this table removes, and because a refusal is what
 # NumPy gave before (no code that runs today changes). On an array without
 # units, every function runs as on a plain array.
+
+def _lose_row_owner(result, operands):
+    """A result computed from a mesh variable's values (a numpy function, a
+    reduction along some axes) no longer knows their rows: mark it, so its
+    counting global reductions refuse rather than count ghosts."""
+    from .nd_array_callback import _ROWS_LOST
+
+    def tagged(x):
+        if isinstance(x, (list, tuple)):
+            return any(map(tagged, x))
+        return getattr(x, "_row_owner", None) is not None
+    if isinstance(result, np.ndarray) and result.ndim > 0 and tagged(list(operands)):
+        try:
+            result._row_owner = _ROWS_LOST
+        except AttributeError:
+            pass                                 # a plain ndarray: no global reductions
+    return result
+
+
+def _carry_row_owner(result, operands):
+    """Elementwise arithmetic keeps the rows: a result of the same shape as
+    its tagged operands, all with one tag, takes that tag (a slice of a mesh
+    variable's .array times 2 still counts each node once, UNFILED 164). A
+    result derived from a tagged operand any other way is marked as having
+    lost its rows, and its counting global reductions refuse."""
+    from .nd_array_callback import _ROWS_LOST
+    if not isinstance(result, np.ndarray) or result.ndim == 0:
+        return
+    tags = [getattr(x, "_row_owner", None) for x in operands if isinstance(x, np.ndarray)]
+    tagged = [(x, t) for x, t in zip([x for x in operands if isinstance(x, np.ndarray)], tags)
+              if t is not None]
+    if not tagged:
+        return
+    first = tagged[0][1]
+    same = all(t == first for _, t in tagged) and isinstance(first, tuple)
+    tag = first if same and all(np.shape(x) == result.shape for x, _ in tagged) else _ROWS_LOST
+    try:
+        result._row_owner = tag
+    except AttributeError:
+        pass                     # a plain ndarray (a comparison): no global reductions
+
 
 def _is_offset_unit(units, _cache={}):
     """An offset unit (degC, degF): pint's non-multiplicative units."""
