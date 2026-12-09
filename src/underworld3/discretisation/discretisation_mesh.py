@@ -252,6 +252,9 @@ def _from_plexh5(
     if comm == None:
         comm = PETSc.COMM_WORLD
 
+    # resolved before _short_io_path changes into the file's directory: a
+    # relative path resolved inside it names a file that does not exist
+    source_file = os.path.realpath(filename)
     with _short_io_path(filename) as io_filename:
         viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=comm)
         h5plex = PETSc.DMPlex().create(comm=comm)
@@ -259,6 +262,9 @@ def _from_plexh5(
         viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
         try:
             sf0 = h5plex.topologyLoad(viewer)
+            # the file whose point numbering sf0 maps from: read_checkpoint
+            # checks a variable file against it (UNFILED 48)
+            sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
             # DMPlexCoordinatesLoad restores the coordinates with their stored
             # block size but leaves the embedding dimension at the topological
@@ -1186,6 +1192,9 @@ class Mesh(Stateful, uw_object):
             self.sf = self.sf0.compose(self.sf1)
         else:
             self.sf = self.sf0  # could be None !
+        if not hasattr(self, "_sf_source_file"):
+            self._sf_source_file = (None if self.sf0 is None
+                                    else self.sf0.getAttr("_uw_source_file"))
 
         if self.name is None:
             self.name = "mesh"
@@ -1785,6 +1794,8 @@ class Mesh(Stateful, uw_object):
 
         # The matched SF replaces sf0 (which maps the file to the loaded DM,
         # now discarded); there is no later distribute to compose with.
+        # (it maps the same file's points, so the source recorded at load stands)
+        self._sf_source_file = (None if sf0 is None else sf0.getAttr("_uw_source_file"))
         self.sf0, self.sf1 = sf, None
 
         # Defer the deformed-coordinate stamp: the hierarchy and working dm
@@ -2629,7 +2640,11 @@ class Mesh(Stateful, uw_object):
         # ranks' tag counters drift apart, and a later two-sided exchange on it
         # (the next mesh load's label read) waits on messages under a tag the
         # other ranks never use. The field is created here, where every rank
-        # clones.
+        # clones. dm_force_coordinate_field also strips every label but depth
+        # and celltype from the clone's coordinate DM. On a refined mesh the
+        # levels' coordinate DMs carry the boundary labels, so the clones lose
+        # them; the solver reads its labels from the clone itself, not from its
+        # coordinate DM (#96).
         new_dm_hierarchy = []
         for dm in dm_hierarchy:
             clone = dm.clone()
@@ -5142,9 +5157,9 @@ class Mesh(Stateful, uw_object):
         # Swarm dependencies first (issues #215 Bug 3 / #289): run any
         # deferred particle migration and refresh stale swarm-variable
         # proxies BEFORE the staleness check below — the refresh writes
-        # proxy MeshVariable data, which is what sets _stale_lvec. Solvers
-        # read the proxy DM directly, so the lazy `.sym` refresh alone
-        # cannot guarantee freshness at assembly. Collective; flag-guarded
+        # proxy MeshVariable data, which is what sets _stale_lvec. This is
+        # where a proxy is refreshed (`.sym` does not refresh);
+        # solvers read the proxy DM directly. Collective; flag-guarded
         # no-op when nothing changed. Ordered deterministically so all
         # ranks act on swarms in the same sequence.
         if swarm_sync and not getattr(self, "_swarm_sync_in_progress", False):
@@ -5157,6 +5172,11 @@ class Mesh(Stateful, uw_object):
                     swarm._sync_before_assembly()
             finally:
                 self._swarm_sync_in_progress = False
+            # Writes through views of the stored numbers (UNFILED 148) are
+            # synchronised here, on the all-ranks path only: one reduction
+            # agrees which variables any rank wrote, then each runs its
+            # ordinary pack-and-synchronise once, on every rank.
+            self._synchronise_view_writes()
 
         if self._stale_lvec:
             if not self._lvec:
@@ -5196,6 +5216,38 @@ class Mesh(Stateful, uw_object):
             self.dm.globalToLocal(a_global, self._lvec)
             self.dm.restoreGlobalVec(a_global)
             self._stale_lvec = False
+
+    def _synchronise_view_writes(self):
+        """Agree and synchronise the variables written through views (UNFILED 148).
+
+        A write through a view of a variable's stored numbers lands in the
+        writing rank's local values and marks the variable, rank-locally. Here,
+        on every rank, one ``MPI_MAX`` reduction over a flag per DM field
+        agrees which variables any rank marked, whatever the number of writes
+        on each rank (none included); each agreed variable is then packed and
+        synchronised once, in field order, as a direct write would have done.
+        All ranks hold the same variables, as the field loop in
+        ``update_lvec`` already assumes.
+        """
+        from mpi4py import MPI
+        import underworld3 as uw
+
+        by_field = {}
+        for var in list(self.vars.values()):
+            if var is not None:
+                by_field[var.field_id] = var
+        nfields = self.dm.getNumFields()
+        marked = numpy.zeros(nfields, dtype=numpy.int32)
+        for field_id, var in by_field.items():
+            if getattr(var, "_view_writes_pending", False) and 0 <= field_id < nfields:
+                marked[field_id] = 1
+        agreed = numpy.zeros_like(marked)
+        uw.mpi.comm.Allreduce(marked, agreed, op=MPI.MAX)
+        for field_id in numpy.flatnonzero(agreed):
+            var = by_field.get(int(field_id))
+            if var is None:
+                continue
+            var._flush_canonical_to_petsc(var.data)      # clears the mark
 
     @property
     def lvec(self) -> PETSc.Vec:
@@ -5532,8 +5584,10 @@ class Mesh(Stateful, uw_object):
     def _rebuild_level_coordinate_field(self, level):
         """Rebuild the coordinate field (cell geometry, quadrature Jacobians) of a
         hierarchy level whose coordinates were just set, the way
-        ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s: a solver's clone of
-        the level inherits it."""
+        ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s. A solver's clone of
+        the level does not inherit the field (``DMClone`` copies the coordinates,
+        not the ``DMField`` over them): ``clone_dm_hierarchy`` creates the
+        clone's own, on every rank (#1271)."""
         if PETSc.Sys.getVersion() <= (3, 20, 5) and PETSc.Sys.getVersionInfo()["release"] == True:
             level.projectCoordinates(self.petsc_fe)
         elif hasattr(level, "createCoordinateSpace"):
@@ -6534,6 +6588,11 @@ class Mesh(Stateful, uw_object):
         time scale or FreeSurface time metadata.
 
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (.sym does not refresh).
+        self.update_lvec()
+
         if create_xdmf:
             for var in meshVars or []:
                 if getattr(var, "is_integration_point", False):
@@ -6693,11 +6752,29 @@ class Mesh(Stateful, uw_object):
             iset.destroy()
             subdm.destroy()
 
+    def _petsc_layout_token(self):
+        """This rank's part of the mesh's parallel layout: the chart, the cell
+        count and the point SF's graph. Adding a variable rebuilds the DM but
+        keeps these, and so does moving the mesh. The same token on every rank
+        at a read means a vector this mesh wrote loads directly. Rank-local."""
+        import hashlib
+        pS, pE = self.dm.getChart()
+        cS, cE = self.dm.getHeightStratum(0)
+        digest = hashlib.sha1()
+        if uw.mpi.size > 1:
+            _nroots, leaves, remotes = self.dm.getPointSF().getGraph()
+            for arr in (leaves, remotes):
+                if arr is not None:
+                    digest.update(numpy.ascontiguousarray(arr).tobytes())
+        return (uw.mpi.size, int(pS), int(pE), int(cE - cS), digest.hexdigest())
+
     def _write_petsc_reload_file(self, checkpoint_file, variables, mode="w"):
         """Write compact DMPlex reload metadata and native global vectors."""
 
         old_dm_name = self.dm.getName()
         self.dm.setName("uw_mesh")
+        # resolved before _short_io_path changes directory (see _from_plexh5)
+        written_key = os.path.realpath(checkpoint_file)
 
         with _short_io_path(checkpoint_file) as io_filename:
             viewer = PETSc.ViewerHDF5().create(
@@ -6716,6 +6793,13 @@ class Mesh(Stateful, uw_object):
                     self._write_petsc_reload_variable(viewer, var)
 
                 uw.mpi.barrier()
+                # this mesh, in this layout, wrote the file: read_checkpoint on
+                # it may read it back directly (same_layout) when its own point
+                # map is for another file (UNFILED 48)
+                written = getattr(self, "_petsc_reload_written", None)
+                if written is None:
+                    written = self._petsc_reload_written = {}
+                written[written_key] = self._petsc_layout_token()
             finally:
                 viewer.popGroup()
                 viewer.popFormat()
@@ -6773,6 +6857,11 @@ class Mesh(Stateful, uw_object):
             convention ``<base>.mesh.<variable>.<index>.h5``. This mode does
             not support ``unique_id=True`` or ``separate_variable_files=False``.
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (.sym does not refresh).
+        self.update_lvec()
+
         import warnings
 
         warnings.warn(
@@ -6931,12 +7020,15 @@ class Mesh(Stateful, uw_object):
 
         coords = numpy.asarray(payload["coords"])
         expected_shape = numpy.asarray(self._coords).shape
+        # the shapes are per rank and the move below is collective: agreed
+        problem = None
         if coords.shape != expected_shape:
-            raise SnapshotInvalidatedError(
+            problem = (
                 f"mesh {self.name!r}: coordinate shape changed "
                 f"({coords.shape} vs current {expected_shape}); programming "
                 f"error since _mesh_version matched"
             )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
         # Snapshot restore: variables are reloaded just below, so this is a
         # sanctioned internal coordinate move (no live-state transfer needed).
         # Only when the geometry actually moved: a move bumps the mesh version
@@ -6949,22 +7041,33 @@ class Mesh(Stateful, uw_object):
             with self._coord_mutation():
                 self._deform_mesh(coords)
 
+        # Every variable is synced and checked before any is written (the
+        # coordinates above have already moved), and the first problem agreed
+        # over the ranks: the shapes are per rank, and
+        # the sync and the scatter below are collective, so no rank may leave
+        # the loop early.
         current_vars = {var.clean_name: var for var in self.vars.values()}
+        problem = None
         for var_clean_name, saved_array in payload["vars"].items():
             var = current_vars.get(var_clean_name)
             if var is None:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} "
                     f"from snapshot is no longer present"
                 )
+                continue
             var._sync_lvec_to_gvec()
             current_shape = numpy.asarray(var._gvec.array).shape
             if saved_array.shape != current_shape:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} gvec "
                     f"shape changed ({saved_array.shape} vs current "
                     f"{current_shape})"
                 )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
+
+        for var_clean_name, saved_array in payload["vars"].items():
+            var = current_vars[var_clean_name]
             var._gvec.array[...] = saved_array
             iset, subdm = self.dm.createSubDM(var.field_id)
             subdm.globalToLocal(var._gvec, var._lvec, addv=False)
@@ -9263,7 +9366,13 @@ class Mesh(Stateful, uw_object):
     @timing.routine_timer_decorator
     def _wrap_coarse_level(self, dm):
         """Wrap a (static) coarse-hierarchy DM as a UW Mesh carrying this mesh's
-        boundary labels — a coarse level for the custom-P geometric-MG hierarchy."""
+        boundary labels — a coarse level for the custom-P geometric-MG hierarchy.
+
+        The wrap keeps the partition the level has: it nests under the finer
+        level. A level whose cells all sit on one rank reads as not distributed
+        (``DMPlexIsDistributed``), and the constructor would distribute it
+        afresh, so that the add-on levels are no longer co-partitioned
+        (UNFILED 44)."""
         return Mesh(
             dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -9271,6 +9380,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
     def _cached_finest_wrap_is_stale(self, wrap):
@@ -10238,6 +10348,13 @@ class Mesh(Stateful, uw_object):
         if repair:
             cut_dm, info = self._repair_cut(cut_dm, lines, info, repair_reach,
                                             verbose)
+        # a cut that labelled nothing, or only part of the surface, is refused
+        # rather than handed on
+        from underworld3.utilities.fault_split import _refuse_an_empty_or_partial_cut
+        for line in lines:
+            _refuse_an_empty_or_partial_cut(cut_dm, name, value, line,
+                                            caller="add_conforming_surface",
+                                            domain=self, base_dm=dm)
         earlier = (None if tracked is None
                    else _carried_fault_records(cut_dm, tracked, [name]))
         if verbose:
@@ -11386,6 +11503,9 @@ class Mesh(Stateful, uw_object):
                          f"({len(markers_per_level)} {engine} level(s))")
 
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
+        # With every cell on one rank the DM reads as not distributed and the
+        # constructor would distribute it afresh, unnesting it from its
+        # levels (UNFILED 44): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11393,6 +11513,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
         if _relax_mode == "end":
@@ -11675,6 +11796,12 @@ class Mesh(Stateful, uw_object):
         if self.regions is not None:
             depth_label = self.dm.getLabel("depth")
             cell_is = depth_label.getStratumIS(self.dim)
+            # TODO(BUG): rank-local. A rank holding no cells skips this branch,
+            # so it neither creates _CellRegions_ nor sets rgLabel_name, while
+            # the others pass rgLabel="_CellRegions_" to adaptMetric. It matters
+            # only once a parallel remesher is in the build (none of ours adapts
+            # on more than one rank); the label and the name must then be made
+            # on every rank (review of #1287).
             if cell_is:
                 cells = cell_is.getIndices()
                 self.dm.createLabel("_CellRegions_")

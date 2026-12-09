@@ -136,8 +136,67 @@ def test_a_constant_not_known_to_be_real_is_refused_with_evalf_named():
 @pytest.mark.parametrize("value", [float("inf"), np.float32("inf"), -np.float64("inf")],
                          ids=["float", "float32", "minus-float64"])
 def test_a_lone_infinity_is_refused(value):
-    """It freed every component, and the solve failed with an IndexError."""
+    """It freed every component, and the solve failed with an IndexError. It is
+    refused as an all-free condition (#1309)."""
     uw.reset_default_model()
     _mesh, poisson = _poisson()
     with pytest.raises(ValueError, match="is not finite"):
         poisson.add_dirichlet_bc(value, "Left")
+
+
+# --- the scalar wall datum of a rotated free-slip wall and of a Nitsche condition --
+
+_WALL_NOT_REAL = [float("nan"), np.float64("nan"), sympy.nan, sympy.zoo, sympy.I, 2j,
+                  np.complex128(2j), np.array(float("nan"))]
+_WALL_IDS = ["float-nan", "float64-nan", "sympy-nan", "zoo", "I", "complex",
+             "numpy-complex", "0d-nan"]
+
+
+def _stokes(velocity_units=None):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    v = uw.discretisation.MeshVariable("v_wall", mesh, 2, degree=2, units=velocity_units)
+    p = uw.discretisation.MeshVariable("p_wall", mesh, 1, degree=1)
+    st = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    st.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    return st
+
+
+@pytest.mark.parametrize("method", ["add_rotated_freeslip_bc", "add_nitsche_bc"])
+@pytest.mark.parametrize("value", _WALL_NOT_REAL, ids=_WALL_IDS)
+@pytest.mark.parametrize("references", [False, True],
+                         ids=["without references", "with references"])
+def test_a_wall_datum_that_is_not_real_is_refused(method, value, references):
+    """The wall datum u.n (rotated free slip) or u.d (Nitsche) skipped the check:
+    without reference quantities nan, complex and zoo were taken; with them nan
+    was called a plain number, a complex was taken, and zoo raised a TypeError."""
+    uw.reset_default_model()
+    strict = uw.is_strict_units_active()
+    try:
+        if references:
+            uw.get_default_model().set_reference_quantities(
+                length=uw.quantity(10, "km"), viscosity=uw.quantity(1e21, "Pa*s"),
+                velocity=uw.quantity(10, "mm/yr"))
+            st = _stokes("mm/yr")
+        else:
+            uw.use_strict_units(False)
+            st = _stokes()
+        with pytest.raises(ValueError, match="not a real number"):
+            getattr(st, method)(value, "Top")
+        assert not getattr(st, "_rotated_freeslip_datum", {})
+    finally:
+        uw.reset_default_model()
+        uw.use_strict_units(strict)
+
+
+def test_a_wall_datum_quantity_of_nan_is_refused():
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(10, "km"), viscosity=uw.quantity(1e21, "Pa*s"),
+        velocity=uw.quantity(10, "mm/yr"))
+    try:
+        st = _stokes("mm/yr")
+        with pytest.raises(ValueError, match="not a real number"):
+            st.add_rotated_freeslip_bc(uw.quantity(float("nan"), "mm/yr"), "Top")
+    finally:
+        uw.reset_default_model()

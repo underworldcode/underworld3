@@ -384,3 +384,74 @@ def test_a_coordinate_profile_is_refused_on_a_dimensionless_field(units_model):
     for value in (x, 1 - y):
         with pytest.raises(ValueError, match="field's units"):
             poisson.add_dirichlet_bc(value, "Left")
+
+
+# --- The full review of #1312 at 1cee2404 ----------------------------------
+
+
+def test_a_rotated_free_slip_datum_meets_the_plain_number_rule(units_model):
+    """The wall-normal datum u.n of a rotated free-slip wall is a velocity: a
+    plain nonzero number is ambiguous there too; zero is taken."""
+    st = _stokes()
+    with pytest.raises(ValueError, match=r"plain number 2 .* uw.quantity\(2, "):
+        st.add_rotated_freeslip_bc(2.0, "Top")
+    for zero in (0, 0.0, sympy.S.Zero, np.float64(0.0)):
+        st.add_rotated_freeslip_bc(zero, "Bottom")
+
+
+@pytest.mark.parametrize("make", [lambda: uw.quantity(5, "mm/yr"),
+                                  lambda: 5 * uw.units("mm/yr")],
+                         ids=["uw.quantity", "pint"])
+def test_a_rotated_free_slip_datum_given_as_a_quantity_is_taken(units_model, make):
+    """The refusal of a plain datum hints uw.quantity(2, "<units>"); that form
+    raised a bare SympifyError. A quantity is recorded in model units: 5 mm/yr
+    on a 10 mm/yr velocity scale is 0.5. A length is refused."""
+    st = _stokes()
+    st.add_rotated_freeslip_bc(make(), "Top")
+    assert float(st._rotated_freeslip_datum["Top"]) == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="is in kilometer"):
+        st.add_rotated_freeslip_bc(uw.quantity(5, "km"), "Bottom")
+
+
+def test_a_rotated_free_slip_datum_quantity_without_references_is_si():
+    uw.reset_default_model()
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(False)
+    try:
+        st = _stokes()
+        st.add_rotated_freeslip_bc(uw.quantity(5, "mm/yr"), "Top")
+        assert float(st._rotated_freeslip_datum["Top"]) == pytest.approx(5e-3 / _YEAR)
+    finally:
+        uw.reset_default_model()
+        uw.use_strict_units(strict)
+
+
+def test_a_nitsche_datum_meets_the_plain_number_rule_and_is_dimension_checked(units_model):
+    st = _stokes()
+    with pytest.raises(ValueError, match=r"plain number 2 .* uw.quantity\(2, "):
+        st.add_nitsche_bc(2.0, "Top")
+    with pytest.raises(ValueError, match="is in kilometer"):
+        st.add_nitsche_bc(uw.quantity(5, "km"), "Top")
+    st.add_nitsche_bc(0.0, "Top")
+
+
+@pytest.mark.parametrize("make, where", [
+    (lambda: (uw.expression("a_pn", 2.0, "a plain two"), None), "velocity"),
+    (lambda: uw.expression("T_pn", 300.0, "a plain 300"), "temperature"),
+], ids=["named-in-a-tuple", "named-lone-value"])
+def test_a_named_plain_number_meets_the_plain_number_rule(units_model, make, where):
+    """A uw.expression holding a plain number, without units, is that number:
+    it is refused as one, rather than taken unread (2 meant 20 mm/yr, 300
+    meant 300,000 K)."""
+    if where == "velocity":
+        st = _stokes()
+        with pytest.raises(ValueError, match="plain number 2"):
+            st.add_essential_bc(make(), "Left")
+        st.add_essential_bc((uw.expression("z_pn", 0.0, "zero"), None), "Left")
+    else:
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.25)
+        T = uw.discretisation.MeshVariable("T_pn", mesh, 1, degree=1, units="K")
+        poisson = uw.systems.Poisson(mesh, u_Field=T)
+        with pytest.raises(ValueError, match="plain number 300"):
+            poisson.add_dirichlet_bc(make(), "Left")

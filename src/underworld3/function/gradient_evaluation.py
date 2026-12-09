@@ -146,6 +146,10 @@ def _evaluate_gradient_interpolant(scalar_var, coords, component=None):
     import underworld3 as uw
 
     mesh = scalar_var.mesh
+    # a swarm proxy is refreshed here, on every rank together: this reads
+    # its vector directly (.sym does not refresh)
+    from underworld3.swarm import _sync_swarms_holding
+    _sync_swarms_holding(mesh, [scalar_var])
     dm = mesh.dm
 
     # Handle multi-component fields
@@ -293,6 +297,10 @@ def _evaluate_gradient_projection(scalar_var, coords, component=None):
     import underworld3 as uw
 
     mesh = scalar_var.mesh
+    # a swarm proxy is refreshed here, on every rank together: this reads
+    # its vector directly (.sym does not refresh)
+    from underworld3.swarm import _sync_swarms_holding
+    _sync_swarms_holding(mesh, [scalar_var])
     dim = mesh.dim
 
     # Handle multi-component fields
@@ -364,9 +372,11 @@ def _evaluate_gradient_projection(scalar_var, coords, component=None):
 
     cache = mesh._gradient_cache[cache_name]
 
-    # Solve projections (warm-start from previous solution)
+    # Solve projections cold: the gradient must not depend on what an earlier
+    # call left in the cached projector (#1298's increment rule stops a warm
+    # projection on its own increment from that state)
     for proj_var, projector in cache['projectors']:
-        projector.solve(zero_init_guess=False)
+        projector.solve(zero_init_guess=True)
 
     # Evaluate gradient components at coordinates
     result = np.zeros((n_points, dim), dtype=np.float64)
@@ -612,6 +622,10 @@ def compute_clement_gradient_at_nodes(var, component=None):
     >>> grad_vx = compute_clement_gradient_at_nodes(v, component=0)
     """
     mesh = var.mesh
+    # a swarm proxy is refreshed here, on every rank together: this reads
+    # its vector directly (.sym does not refresh)
+    from underworld3.swarm import _sync_swarms_holding
+    _sync_swarms_holding(mesh, [var])
     dm = mesh.dm
 
     # Handle multi-component fields
