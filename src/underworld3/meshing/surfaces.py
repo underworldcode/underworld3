@@ -1079,6 +1079,11 @@ class Surface:
         pyvista's ``compute_normals`` leaves an existing ``Normals`` array as
         it is, so the old arrays are removed first.
         """
+        if len(self._pv_mesh.faces) == 0:
+            raise RuntimeError(
+                f"Surface {self.name!r} has no triangles, so it has no 3-D normals. "
+                "A polyline is a 2-D surface: read it with a 2-D mesh."
+            )
         for data in (self._pv_mesh.point_data, self._pv_mesh.cell_data):
             if "Normals" in data:
                 data.remove("Normals")
@@ -2344,6 +2349,9 @@ class Surface:
 
         surface = cls(name, mesh)
         surface._pv_mesh = pv.read(str(filepath))
+        if mesh is None and len(surface._pv_mesh.faces) == 0 \
+                and surface._pv_mesh.n_lines > 0:
+            surface._dim = 2      # a polyline with no mesh to say otherwise
         surface._discretization_stale = False
         # read whole, as discretize() would build it: the distance is in use
         surface._distance_enabled = True
@@ -2359,17 +2367,20 @@ class Surface:
                 surface._normal_orientation = cls._orientation_against(
                     stored, surface._line_normals()[1])
             surface._store_line_normals()
+        elif len(surface._pv_mesh.faces) > 0:
+            # 3-D: point and cell normals are recomputed from the triangles,
+            # with the orientation the stored ones show
+            if stored is not None:
+                fresh = surface._pv_mesh.copy(deep=True)
+                for data in (fresh.point_data, fresh.cell_data):
+                    if "Normals" in data:
+                        data.remove("Normals")
+                fresh.compute_normals(inplace=True)
+                surface._normal_orientation = cls._orientation_against(
+                    stored, fresh.point_data["Normals"])
+            surface._store_triangle_normals()
         elif stored is None:
             surface._pv_mesh.compute_normals(inplace=True)
-        elif len(surface._pv_mesh.faces) > 0:
-            # 3-D: the stored normals are kept as read
-            fresh = surface._pv_mesh.copy(deep=True)
-            for data in (fresh.point_data, fresh.cell_data):
-                if "Normals" in data:
-                    data.remove("Normals")
-            fresh.compute_normals(inplace=True)
-            surface._normal_orientation = cls._orientation_against(
-                stored, fresh.point_data["Normals"])
 
         # Wrap existing point_data as SurfaceVariables
         for data_name in surface._pv_mesh.point_data.keys():
@@ -2418,23 +2429,11 @@ class Surface:
             self._store_line_normals()
             self._mark_all_proxies_stale()
         elif self._pv_mesh is not None:
+            # point and cell normals together, recomputed with the new
+            # orientation (pyvista would otherwise compute missing cell
+            # normals unflipped)
             self._normal_orientation = -self._normal_orientation
-            # Ensure normals are computed
-            if "Normals" not in self._pv_mesh.point_data:
-                self._pv_mesh.compute_normals(inplace=True)
-
-            # Directly negate the point normals
-            if "Normals" in self._pv_mesh.point_data:
-                self._pv_mesh.point_data["Normals"] = (
-                    -self._pv_mesh.point_data["Normals"]
-                )
-
-            # Also negate cell normals if present
-            if "Normals" in self._pv_mesh.cell_data:
-                self._pv_mesh.cell_data["Normals"] = (
-                    -self._pv_mesh.cell_data["Normals"]
-                )
-
+            self._store_triangle_normals()
             self._mark_all_proxies_stale()
 
     # --- Representation ---

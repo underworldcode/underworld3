@@ -158,11 +158,14 @@ def test_3d_normals_follow_deform_vertices():
 def test_3d_flip_holds_through_deformation_and_compute_normals():
     sheet = _sheet_3d()
     sheet.flip_normals()
-    sheet.compute_normals()
-    assert _all_equal_to(sheet.normals, -FLAT, atol=1e-6)
     _tilt(sheet)
     assert _all_equal_to(sheet.normals, -TILTED, atol=1e-6)
     assert _all_equal_to(sheet.face_normals, -TILTED, atol=1e-6)
+    # points moved without deform_vertices: compute_normals() recomputes
+    sheet._pv_mesh.points[:, 2] -= 0.5 * np.asarray(sheet._pv_mesh.points)[:, 0]
+    sheet.compute_normals()
+    assert _all_equal_to(sheet.normals, -FLAT, atol=1e-6)
+    assert _all_equal_to(sheet.face_normals, -FLAT, atol=1e-6)
 
 
 def test_3d_flipped_surface_read_back_keeps_the_flip_when_deformed(tmp_path):
@@ -173,3 +176,32 @@ def test_3d_flipped_surface_read_back_keeps_the_flip_when_deformed(tmp_path):
     assert _all_equal_to(loaded.normals, -FLAT, atol=1e-6)
     _tilt(loaded)
     assert _all_equal_to(loaded.normals, -TILTED, atol=1e-6)
+
+
+def test_3d_file_with_point_normals_only_flips_vertex_and_face_normals(tmp_path):
+    """A file from another tool: point Normals only, against the winding."""
+    import pyvista as pv
+
+    x, y = np.meshgrid(np.linspace(0.1, 0.9, 4), np.linspace(0.1, 0.9, 4))
+    sheet = pv.PolyData(np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 0.5)]))
+    sheet = sheet.delaunay_2d()
+    sheet.point_data["Normals"] = np.tile(-FLAT, (sheet.n_points, 1))
+    sheet.save(str(tmp_path / "foreign.vtk"))
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0, 0.0),
+                                             maxCoords=(1.0, 1.0, 1.0), cellSize=0.34)
+    loaded = uw.meshing.Surface.from_vtk(str(tmp_path / "foreign.vtk"), mesh)
+    assert _all_equal_to(loaded.normals, -FLAT, atol=1e-6)
+    assert _all_equal_to(loaded.face_normals, -FLAT, atol=1e-6)
+    loaded.flip_normals()
+    assert _all_equal_to(loaded.normals, FLAT, atol=1e-6)
+    assert _all_equal_to(loaded.face_normals, FLAT, atol=1e-6)
+
+
+def test_a_polyline_read_without_a_mesh_is_2d(tmp_path):
+    import pyvista as pv
+
+    pv.lines_from_points(np.column_stack([TRACE, np.zeros(3)])).save(str(tmp_path / "p.vtk"))
+    trace = uw.meshing.Surface.from_vtk(str(tmp_path / "p.vtk"))
+    assert trace.is_2d
+    _rotate(trace)
+    assert _all_equal_to(trace.normals, AFTER)
