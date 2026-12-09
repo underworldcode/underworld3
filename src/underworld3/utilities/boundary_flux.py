@@ -360,73 +360,85 @@ def _desmear(solver, boundary, xs, R, mass, remove_mean, partial_reaction=True,
             int(q) for q in sis.getIndices() if f0 <= int(q) < f1
         ]
         local_elements = []
-
-        for facet in facets:
-            closure = [int(q) for q in dm.getTransitiveClosure(facet)[0]]
-            vertices = [q for q in closure if v0 <= q < v1]
-            edges = [q for q in closure if e0 <= q < e1]
-            if len(vertices) != 3:
-                raise NotImplementedError(
-                    "3D boundary-flux recovery currently requires triangular facets."
-                )
-            if lsec.getFieldDof(facet, 0) > 0:
-                raise NotImplementedError(
-                    "3D boundary-flux recovery supports P1 or P2 triangular traces."
-                )
-
-            vertex_coords = [np.asarray(coord(q), dtype=float) for q in vertices]
-            vertex_keys = [_key(value, dim) for value in vertex_coords]
-            edge_midpoints = {}
-            for edge in edges:
-                edge_dof = lsec.getFieldDof(edge, 0)
-                if edge_dof <= 0:
-                    continue
-                if edge_dof != ncomp:
+        # A facet this recovery cannot take is refused on every rank: the
+        # refusal goes to rank 0 with the gather below and comes back to all
+        # of them with its bcast. Raised here, it stopped only the ranks that
+        # hold the wall's facets, and a rank holding none waited in the
+        # gather (#1360).
+        local_refusal = None
+        try:
+            for facet in facets:
+                closure = [int(q) for q in dm.getTransitiveClosure(facet)[0]]
+                vertices = [q for q in closure if v0 <= q < v1]
+                edges = [q for q in closure if e0 <= q < e1]
+                if len(vertices) != 3:
+                    raise NotImplementedError(
+                        "3D boundary-flux recovery currently requires triangular facets."
+                    )
+                if lsec.getFieldDof(facet, 0) > 0:
                     raise NotImplementedError(
                         "3D boundary-flux recovery supports P1 or P2 triangular traces."
                     )
-                edge_vertices = [
-                    int(q)
-                    for q in dm.getTransitiveClosure(edge)[0]
-                    if v0 <= int(q) < v1
-                ]
-                if len(edge_vertices) == 2:
-                    edge_key = frozenset(_key(coord(q), dim) for q in edge_vertices)
-                    edge_midpoints[edge_key] = _key(coord(edge), dim)
 
-            a, b, c = vertex_coords
-            area = 0.5 * float(np.linalg.norm(np.cross(b - a, c - a)))
-            if not edge_midpoints:
-                local_elements.append((1, tuple(vertex_keys), area))
-                continue
-            if len(edge_midpoints) != 3:
-                raise NotImplementedError(
-                    "3D boundary-flux recovery supports P1 or complete P2 triangular traces."
-                )
+                vertex_coords = [np.asarray(coord(q), dtype=float) for q in vertices]
+                vertex_keys = [_key(value, dim) for value in vertex_coords]
+                edge_midpoints = {}
+                for edge in edges:
+                    edge_dof = lsec.getFieldDof(edge, 0)
+                    if edge_dof <= 0:
+                        continue
+                    if edge_dof != ncomp:
+                        raise NotImplementedError(
+                            "3D boundary-flux recovery supports P1 or P2 triangular traces."
+                        )
+                    edge_vertices = [
+                        int(q)
+                        for q in dm.getTransitiveClosure(edge)[0]
+                        if v0 <= int(q) < v1
+                    ]
+                    if len(edge_vertices) == 2:
+                        edge_key = frozenset(_key(coord(q), dim) for q in edge_vertices)
+                        edge_midpoints[edge_key] = _key(coord(edge), dim)
 
-            m01 = edge_midpoints[frozenset((vertex_keys[0], vertex_keys[1]))]
-            m12 = edge_midpoints[frozenset((vertex_keys[1], vertex_keys[2]))]
-            m20 = edge_midpoints[frozenset((vertex_keys[2], vertex_keys[0]))]
-            local_elements.append(
-                (
-                    2,
-                    tuple(vertex_keys) + (m01, m12, m20),
-                    area,
+                a, b, c = vertex_coords
+                area = 0.5 * float(np.linalg.norm(np.cross(b - a, c - a)))
+                if not edge_midpoints:
+                    local_elements.append((1, tuple(vertex_keys), area))
+                    continue
+                if len(edge_midpoints) != 3:
+                    raise NotImplementedError(
+                        "3D boundary-flux recovery supports P1 or complete P2 triangular traces."
+                    )
+
+                m01 = edge_midpoints[frozenset((vertex_keys[0], vertex_keys[1]))]
+                m12 = edge_midpoints[frozenset((vertex_keys[1], vertex_keys[2]))]
+                m20 = edge_midpoints[frozenset((vertex_keys[2], vertex_keys[0]))]
+                local_elements.append(
+                    (
+                        2,
+                        tuple(vertex_keys) + (m01, m12, m20),
+                        area,
+                    )
                 )
-            )
+        except NotImplementedError as error:
+            local_refusal = (type(error).__name__, str(error))
+            local_elements = []
 
         local_keys = [_key(x, dim) for x in xs]
-        gathered = comm.gather((nodeR, local_elements, local_keys), root=0)
+        gathered = comm.gather((nodeR, local_elements, local_keys, local_refusal), root=0)
         flux_by_rank = None
         root_error = None
 
         if comm.rank == 0:
+            # the lowest rank's refusal, if any rank refused
+            root_error = next((entry[3] for entry in gathered if entry[3] is not None), None)
+        if comm.rank == 0 and root_error is None:
             try:
-                requested_keys = [rank_keys for _rank_r, _rank_e, rank_keys in gathered]
+                requested_keys = [rank_keys for _rank_r, _rank_e, rank_keys, _refusal in gathered]
 
                 R_by = {}
                 elements = {}
-                for rank_values, rank_elements, _rank_keys in gathered:
+                for rank_values, rank_elements, _rank_keys, _refusal in gathered:
                     for key, value in rank_values.items():
                         R_by[key] = R_by.get(key, 0.0) + value if partial_reaction else value
                     for order, nodes, area in rank_elements:
