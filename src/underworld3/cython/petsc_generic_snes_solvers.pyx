@@ -368,6 +368,60 @@ def _jacobian_unwrap(expr, route=None):
 include "petsc_extras.pxi"
 
 
+cdef PetscInt _add_boundary(DM cdm, DMBoundaryConditionType bc_type, bytes name, bytes label_name,
+                            PetscInt field, PetscInt n_components, const PetscInt *components,
+                            void (*bc_fn)() noexcept, void (*bc_fn_t)() noexcept,
+                            PetscInt n_ids, const PetscInt *ids) except? -1:
+    """Add one boundary condition to ``cdm`` and return its PETSc index.
+
+    One rule for every condition, essential or natural, whatever label it is
+    keyed on: it is refused here, naming what is wrong, when
+
+    - no rank holds its label (#1138: it would go in on a null label, which
+      ends the process at the solve);
+    - its label values mark no point on any rank (a boundary the mesh lists
+      but has no faces for: the condition would go in on nothing and the solve
+      would run without it, silently);
+    - its field is not one of the solver's DM fields (found in the review of
+      PR #1170: DMAddBoundary refused it and the refusal was discarded).
+
+    Each test is decided over every rank before any rank refuses. A label made
+    after distribution exists only on the ranks that hold its points; the C
+    wrapper gives the other ranks an empty one, so every rank adds the
+    condition.
+    """
+    cdef PetscInt bd = -1
+    cdef PetscInt i
+    comm = cdm.getComm().tompi4py()
+    label = label_name.decode()
+    condition = name.decode()
+    here = cdm.getLabel(label) if cdm.hasLabel(label) else None
+    if not comm.allreduce(here is not None, op=uw.MPI.LOR):
+        # Each rank holds its own labels; the message names all of them, so it
+        # is the same text on every rank.
+        held = {cdm.getLabelName(k) for k in range(cdm.getNumLabels())}
+        labels = sorted(set().union(*comm.allgather(held)))
+        raise ValueError(
+            f"The boundary condition '{condition}' names the label '{label}', which "
+            f"this mesh's DM does not hold. Its labels are: {', '.join(labels)}.")
+    values = [ids[i] for i in range(n_ids)]
+    marked = sum(here.getStratumSize(v) for v in values) if here is not None else 0
+    if comm.allreduce(int(marked), op=uw.MPI.SUM) == 0:
+        raise ValueError(
+            f"The boundary condition '{condition}' is on label '{label}' with value(s) "
+            f"{values}, which mark no point of this mesh: the mesh lists the boundary "
+            f"but has no faces for it, and the condition would act on nothing.")
+    n_fields = cdm.getNumFields()
+    if not 0 <= field < n_fields:
+        raise ValueError(
+            f"The boundary condition '{condition}' is on field {field}, and the solver's "
+            f"DM has fields 0 to {n_fields - 1}. A solver's field numbers are its own "
+            f"(velocity 0, pressure 1, multipliers from 2), not a variable's field_id.")
+    CHKERRQ(PetscDSAddBoundary_UW(cdm.dm, bc_type, name, label_name, field, n_components,
+                                  <PetscInt *> components, bc_fn, bc_fn_t, n_ids, ids, NULL, &bd))
+    return bd
+
+
 def _discard_preconditioner_setup(pc):
     """Make ``pc`` build itself afresh on its next setup, as it would in a new run.
 
@@ -430,6 +484,204 @@ def _drop_solver_options(prefix, token):
                 opts.delValue(name)
     except Exception:
         pass
+
+
+class SolverReset:
+    """Scoped resets of a solver (``solver.reset``).
+
+    Each scope clears exactly what it names, is idempotent, and changes only
+    Python state that is the same on every rank, so it is safe to call on every
+    rank (a rank without cells included) and takes no collective. The solver's
+    CONFIGURATION is never reset by any scope: its constitutive model and
+    parameters, tolerances, PETSc options, preconditioner choice and nullspace
+    settings stay. Fields keep their values.
+
+    Scopes (``scopes`` lists the ones this solver has):
+
+    ``conditions``
+        Every registered boundary condition: essential, natural (Nitsche
+        included), rotated free slip and, on the Stokes family, the constraint
+        conditions with their multipliers. The discretisation is rebuilt on the
+        next solve, since the conditions are compiled into it.
+    ``nullspace`` (Stokes family)
+        The nullspace objects built on the current discretisation's numbering;
+        they are rebuilt from the nullspace settings on the next solve.
+    ``discretisation``
+        The DM, its hierarchy and the SNES; rebuilt on the next solve. The
+        nullspace objects are numbered on the DM, so they go with it (and
+        with ``conditions``, which drops the DM too). The registered
+        conditions are kept.
+    ``all``
+        All of the above: a new boundary-value problem on the same solver and
+        fields.
+    """
+
+    def __init__(self, solver):
+        self._solver = solver
+
+    @property
+    def scopes(self):
+        """The names of the scopes this solver has, ``all`` last."""
+        names = ["conditions", "discretisation"]
+        if hasattr(self._solver, "_reset_stokes_nullspace"):
+            names.insert(1, "nullspace")
+        return tuple(names + ["all"])
+
+    def conditions(self):
+        """Forget every registered boundary condition (see the class docstring)."""
+        s = self._solver
+        s.essential_bcs = []
+        s.natural_bcs = []
+        if getattr(s, "_rotated_freeslip_bcs", None):
+            s._rotated_freeslip_bcs = []
+        if getattr(s, "_block_constraint_bcs", None):
+            for h in s._multipliers:
+                s.fields.pop(getattr(h, "_solver_field_name", None), None)
+            s._multipliers = []
+            s._multiplier_screening = []
+            s._block_constraint_bcs = []
+            s._needs_function_rewire = True
+        # the conditions are compiled into the discretisation
+        s._reset_discretisation()
+
+    def nullspace(self):
+        """Forget the built nullspace objects (Stokes family; no-op elsewhere)."""
+        s = self._solver
+        if hasattr(s, "_reset_stokes_nullspace"):
+            s._reset_stokes_nullspace()
+            s.is_setup = False
+
+    def discretisation(self):
+        """Drop the DM, its hierarchy and the SNES; keep the conditions."""
+        self._solver._reset_discretisation()
+
+    def all(self):
+        """A new boundary-value problem: conditions, nullspace and discretisation."""
+        self.conditions()
+        self.nullspace()
+        self.discretisation()
+
+
+#: PETSc's default zero-pivot tolerance for LU and ILU in double precision: a
+#: pivot below it is treated as zero (#1059).
+_PETSC_ZERO_PIVOT = 2.22045e-14
+
+#: How far above that tolerance a pressure block's smallest diagonal entry may
+#: lie and still be blamed for a failed factorisation (#1059). ILU pivots can fall
+#: a little below the diagonal they start from; a hundredfold is a wide margin.
+_PIVOT_SUSPECT = 100.0
+
+#: The widest span of a pressure block's diagonal that one rescaling of the
+#: viscosity brings into range (#1059). Measured on a unit box (cell size 0.1, P2/P1)
+#: with the viscosity centred on one: a viscosity contrast of 1e8 (diagonal span
+#: 4.4e8) solves by default, 1e9 does not. Within it a model whose pivots fail is too
+#: viscous as a whole (reference quantities fix it); beyond it, the contrast is the
+#: problem.
+_RESCALABLE_SPAN = 1.0e8
+
+
+def _not_real(val):
+    """Why a boundary value is not a usable real number, or None (#1350).
+
+    nan (a float's, numpy's or sympy's), zoo, and a complex constant (sympy's,
+    Python's or numpy's, with a nonzero imaginary part) are not real. A sympy
+    constant whose realness sympy cannot decide (exp(I/7) + exp(-I/7), an
+    unevaluated Integral) is not known to be real. A symbolic value (a field, a
+    coordinate) is not judged here."""
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        val = val.item()
+    if isinstance(val, sympy.Basic) and not val.is_number:
+        # a named expression is judged by what it holds; a value with fields or
+        # coordinates in it, by its form with them as nonzero real symbols
+        # (I*x is not real wherever x is not 0)
+        from underworld3.function.expressions import unwrap
+        try:
+            val = sympy.sympify(unwrap(val, keep_constants=False))
+        except (TypeError, ValueError, AttributeError, sympy.SympifyError):
+            return None                      # not reduced here: not judged
+        if val in (sympy.oo, -sympy.oo):         # zoo is refused below, as not real
+            return ("holds an infinity, which is not a value; use sympy.oo or None "
+                    "directly as the free marker")
+        if not val.is_number:
+            leaves = {a: sympy.Dummy(real=True, nonzero=True)
+                      for a in val.atoms(sympy.core.function.AppliedUndef)}
+            leaves.update({x: sympy.Dummy(real=True, nonzero=True) for x in val.free_symbols})
+            return ("is not a real number"
+                    if val.xreplace(leaves).is_extended_real is False else None)
+    if isinstance(val, (complex, np.complexfloating)):
+        if val.imag != 0:
+            return "is not a real number"
+        val = val.real
+    if isinstance(val, (float, np.floating)):
+        return "is not a real number" if val != val else None
+    if isinstance(val, sympy.Basic) and val.is_number:
+        real = val.is_extended_real
+        if real is False or val is sympy.nan:
+            return "is not a real number"
+        if real is None:
+            return ("is not known to be real. If it is, give its value: "
+                    "value.evalf(chop=True)")
+    return None
+
+
+def _refuse_on_every_rank(error):
+    """Raise on every rank if any rank has a refusal (#1350).
+
+    ``error`` is this rank's refusal: an exception, a message (a ValueError), or
+    None. A boundary value can differ by rank (computed from rank-local data); a
+    refusal on one rank alone left the others in the solve's collectives, and
+    the run hung. Every rank raises the first refusing rank's error, with the
+    refusing ranks named on its first line. It keeps its type if that is a
+    ValueError or TypeError (or a subclass), or one of underworld3's own;
+    anything else (an OverflowError from float()) is a ValueError that names
+    the original type. Collective: every rank calls it, refused or not."""
+    if isinstance(error, str):
+        error = ValueError(error)
+    mine = None
+    if error is not None:
+        cls = type(error)
+        mine = (cls.__module__, cls.__qualname__, str(error))
+    comm = uw.mpi.comm
+    refusals = comm.allgather(mine) if comm.size > 1 else [mine]
+    ranks = [r for r, m in enumerate(refusals) if m is not None]
+    if not ranks:
+        return
+    module, qualname, text = refusals[ranks[0]]
+    if len(ranks) < len(refusals):
+        first, _, rest = text.partition("\n")
+        suffix = f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
+        text = first + suffix + ("\n" + rest if rest else "")
+    raise _rebuilt_refusal(module, qualname, text) from error
+
+
+def _rebuilt_refusal(module, qualname, text):
+    """The exception to raise for a refusal of type ``module.qualname``.
+
+    The type is looked up, never imported (an import on another rank could fail
+    or have effects, and break the error path itself): a builtin exception, or
+    one of underworld3's own from a module already loaded. It is kept if it is a
+    ValueError or TypeError (or a subclass) or underworld3's own, and can be made
+    from the message alone. Anything else is a ValueError with the original
+    type's name as its prefix."""
+    import builtins
+    import sys
+    if module == "builtins":
+        owner = builtins
+    elif module.split(".")[0] == "underworld3":
+        owner = sys.modules.get(module)
+    else:
+        owner = None
+    cls = owner
+    for part in qualname.split(".") if owner is not None else ():
+        cls = getattr(cls, part, None)
+    if isinstance(cls, type) and issubclass(cls, Exception) and (
+            issubclass(cls, (ValueError, TypeError)) or module.split(".")[0] == "underworld3"):
+        try:
+            return cls(text)
+        except TypeError:                   # its constructor wants more than a message
+            pass
+    return ValueError(f"{qualname}: {text}")
+
 
 
 class SolverBaseClass(uw_object):
@@ -1455,9 +1707,10 @@ class SolverBaseClass(uw_object):
         # time with err62 "Could not locate matching functional for injection"
         # on the common curved-shell cases (issue #276) as well as some flat
         # high-degree ones. The Stokes velocity sub-block (prefix
-        # "fieldsplit_velocity_") is the validated, robust native-FMG path and is
-        # unaffected. So a single-field solver never routes to NATIVE FMG. Two
-        # routes instead (#478):
+        # "fieldsplit_velocity_") is the validated, robust native-FMG path for a
+        # P2 velocity; a velocity of degree 3 or more cannot take it either, and
+        # is gated below (#821). So a single-field solver never routes to NATIVE
+        # FMG. Two routes instead (#478):
         #  * explicit `preconditioner="fmg"` is honoured via custom-P transfers
         #    over the mesh's own dm_hierarchy (no DMCreateInjection anywhere, so
         #    the err62 failure mode cannot arise). The options DB deliberately
@@ -1494,6 +1747,33 @@ class SolverBaseClass(uw_object):
                     reason="declined",
                     detail="single-field native FMG is fragile (#276); "
                            "auto never routes there")
+            want_fmg = False
+
+        # PETSc cannot inject a Lagrange space of degree 3 or more between the
+        # levels of a refined DMPlex: DMCreateInjection fails with error 62 ("Could
+        # not locate matching functional for injection") on simplices and quads,
+        # whatever the node placement, so a P3 velocity on the native route failed
+        # at its first solve (#821). The custom-P transfers need no injection and
+        # converge on the same hierarchy, so a P3+ velocity takes them, as an
+        # explicit single-field "fmg" does: GAMG stays the base configuration, the
+        # custom-P PCMG is installed at the first solve, and a failed transfer
+        # build degrades to GAMG, recorded. This is not a new default for any
+        # discretisation that worked: the native route raised for these.
+        velocity_degree = getattr(getattr(self, "u", None), "degree", 0) or 0
+        if want_fmg and prefix == "fieldsplit_velocity_" and velocity_degree >= 3:
+            self._pc_single_field_geo_requested = True
+            # an explicit set_custom_fmg already owns the block: nothing was declined
+            if getattr(self, "_custom_mg", None) is None:
+                self._record_pc_fallback(
+                  "high_degree_velocity_gate",
+                  requested=f"native geometric FMG (preconditioner={self._preconditioner!r})",
+                  installed="custom-P geometric MG (resolved at first solve)",
+                  reason="declined",
+                  detail=f"native FMG needs DMCreateInjection, which PETSc cannot build "
+                         f"for a degree-{velocity_degree} velocity on a refined DMPlex "
+                         f"(#821); the velocity block takes custom-P transfers over the "
+                         f"mesh hierarchy instead, degrading to GAMG (recorded) if the "
+                         f"transfer build fails")
             want_fmg = False
 
         # The option VALUES live in utilities.multigrid_options, which is the
@@ -3511,11 +3791,31 @@ class SolverBaseClass(uw_object):
             from underworld3.utilities.rotated_bc import _destroy_rotated_linear_cache
             _destroy_rotated_linear_cache(cache)
 
-    def _reset(self):
+    @property
+    def reset(self):
+        """Scoped resets of this solver: ``solver.reset.conditions()``,
+        ``.nullspace()`` (Stokes family), ``.discretisation()`` and ``.all()``.
+        ``solver.reset.scopes`` lists them. See :class:`SolverReset`."""
+        return SolverReset(self)
 
+    def _reset(self):
+        """Deprecated: use ``solver.reset.all()`` (or a narrower scope).
+
+        Kept as an alias of ``reset.all()``: what its callers mean, a new
+        boundary-value problem on the same solver and fields. It used to clear
+        only the essential and natural conditions and the discretisation, and
+        kept the rotated and constraint conditions and the Stokes nullspace
+        objects of the problem it tore down (#1169)."""
+        import warnings
+        warnings.warn(
+            "solver._reset() is deprecated: use solver.reset.all() to pose a new "
+            "problem, or a narrower scope (solver.reset.scopes lists them)",
+            FutureWarning, stacklevel=2)
+        self.reset.all()
+
+    def _reset_discretisation(self):
+        """Drop the DM, its hierarchy and the SNES; the next solve rebuilds them."""
         self._reset_rotated_solver_cache()
-        self.natural_bcs = []
-        self.essential_bcs = []
         # A teardown means the next solve is a different discrete problem: a resume
         # anchor from the old problem's ||F0|| must not survive into it.
         self._resume_abs_target = None
@@ -3529,15 +3829,28 @@ class SolverBaseClass(uw_object):
             self.snes = None
 
         if self.dm is not None:
+            # The field split's index sets and sub-DMs are the old DM's.
+            for is_set, subdm in (getattr(self, "_subdict", None) or {}).values():
+                is_set.destroy()
+                subdm.destroy()
+            self._subdict = {}
+
             for coarse_dm in self.dm_hierarchy:
                 coarse_dm.destroy()
 
             self.dm = None
             self.dm_hierarchy = [None]
 
-        self.is_setup = False
+        # The nullspace objects are numbered on the DM just dropped. _build forgets
+        # them only when it finds a DM to tear down, which after this it does not,
+        # so a solve through conditions() or discretisation() used them on the new
+        # numbering: #1169 again (reason -6, PETSc error 75, a hang at np 3).
+        if hasattr(self, "_reset_stokes_nullspace"):
+            self._reset_stokes_nullspace()
+        if hasattr(self, "_constant_nullspace_obj"):
+            self._constant_nullspace_obj = None
 
-        return
+        self.is_setup = False
 
     @property
     def solve_report(self):
@@ -4283,6 +4596,107 @@ class SolverBaseClass(uw_object):
                         f"slowly; one that stagnates needs a better preconditioner "
                         f"(#585, #625).", RuntimeWarning)
 
+    def _warn_on_capped_rotated_sub_solves(self, info):
+        """The rotated free-slip loop's counterpart of
+        :meth:`_warn_on_capped_sub_solves` (#625). The loop solves its own
+        fieldsplit-Schur KSP, and counts the applications of each sub-solve that
+        stopped at its cap over the whole solve (``info["sub_capped"]``). One
+        warning per capped block, attributed to the user's ``solve()`` line. Rank 0
+        warns; the counts are the same on every rank, and nothing is collective."""
+        capped = (info or {}).get("sub_capped") or {}
+        for block, count in capped.items():
+            if not count:
+                continue
+            with uw.selective_ranks(0) as selected:
+                if selected:
+                    _warn_from_caller(
+                        f"{type(self).__name__}: the rotated free-slip {block} sub-solve "
+                        f"stopped at its iteration cap without converging, in {count} "
+                        f"application(s), so the solve's convergence does not mean that "
+                        f"block solved. Counts in _rotated_freeslip_info['sub_capped'] "
+                        f"(#625).", RuntimeWarning)
+
+    def _refuse_unfactorable_pressure_preconditioner(self):
+        """Raise on every rank when the solve failed because the pressure block's
+        preconditioner hit a zero pivot (#1059); and make the next solve rebuild a
+        preconditioner that failed.
+
+        The pressure block's preconditioner matrix is the pressure mass matrix
+        divided by the viscosity, so its entries scale as element size over
+        viscosity. PETSc's LU and ILU treat a pivot below an ABSOLUTE tolerance
+        (``_PETSC_ZERO_PIVOT``) as zero: with the viscosity large everywhere (a model
+        in raw SI units) or across a large contrast, the factorisation fails, the
+        solve stops, and the fields look like a solution. A warning is not enough.
+
+        Only a failure the matrix explains is refused: the pressure PC failed with a
+        zero pivot, or with a sub-preconditioner error (GASM reports its ILU blocks'
+        zero pivots that way) while its smallest diagonal entry is within
+        ``_PIVOT_SUSPECT`` of the tolerance. Any other failure keeps the diverged-solve
+        warning. Collective: reached on every rank, since the SNES reason is global;
+        the flags are reduced and the diagonal extremes are global reductions."""
+        if self.snes.getConvergedReason() >= 0:
+            return
+        from petsc4py import PETSc
+        ksp = self.snes.getKSP()
+        # A PC that failed keeps its failed state: the next solve on this solver
+        # failed again at iteration 0 with a healthy matrix, until a setup was
+        # forced. The KSP reason is global, so every rank sets the flag alike.
+        if ksp.getConvergedReason() == PETSc.KSP.ConvergedReason.DIVERGED_PCSETUP_FAILED:
+            self._rebuild_after_pc_failure = True
+        zero_pivot = (PETSc.PC.FailedReason.FACTOR_STRUCT_ZEROPIVOT,
+                      PETSc.PC.FailedReason.FACTOR_NUMERIC_ZEROPIVOT,
+                      PETSc.PC.FailedReason.SUBPC_ERROR)
+        pressure = None
+        try:
+            for sub in ksp.getPC().getFieldSplitSubKSP():
+                if (sub.getOptionsPrefix() or "").endswith("fieldsplit_pressure_"):
+                    pressure = sub
+        except Exception:
+            pressure = None
+        failed = int(pressure is not None
+                     and pressure.getPC().getFailedReason() in zero_pivot)
+        if not uw.mpi.comm.allreduce(failed, op=uw.MPI.MAX):
+            return
+        # Every rank has the same split, so either every rank found the pressure
+        # block or none did; then the reductions below are skipped everywhere.
+        if not uw.mpi.comm.allreduce(int(pressure is not None), op=uw.MPI.MIN):
+            return
+        diagonal = pressure.getOperators()[1].getDiagonal()
+        diagonal.abs()
+        smallest = diagonal.min()[1]
+        largest = diagonal.max()[1]
+        if smallest > _PIVOT_SUSPECT * _PETSC_ZERO_PIVOT:
+            return                  # not the matrix's scale: the warning stands
+        iterations = self.snes.getIterationNumber()
+        held = "the initial guess" if iterations == 0 else "the last iterate"
+        head = (
+            f"{type(self).__name__}: the pressure block's preconditioner could not be "
+            f"factored (a zero pivot), so the solve stopped at iteration {iterations} "
+            f"and the fields hold {held}. That matrix is the pressure mass matrix "
+            f"divided by the viscosity, and PETSc's factorisation treats pivots below "
+            f"{_PETSC_ZERO_PIVOT:.2g} as zero; its diagonal runs from {smallest:.3g} to "
+            f"{largest:.3g}. Where the limit falls depends on the element size as well "
+            f"as the viscosity. ")
+        if largest <= _RESCALABLE_SPAN * smallest:
+            remedy = (
+                f"The entries span a factor of {largest / smallest:.2g}, which one "
+                f"rescaling brings into range: the viscosity is too large as a whole, "
+                f"as in a model in raw SI units. Give the model reference quantities "
+                f"(uw.get_default_model().set_reference_quantities(...), see the "
+                f"units-system guide), so the viscosity it solves with is of order one.")
+        else:
+            remedy = (
+                f"The entries span a factor of {largest / smallest:.2g}: a viscosity "
+                f"contrast wider than one rescaling brings into range, which reference "
+                f"quantities cannot remove, since they rescale every viscosity together. Setting solver.petsc_options["
+                f"'fieldsplit_pressure_sub_pc_factor_zeropivot'] = 0 lets this "
+                f"factorisation through, but a contrast this large can then defeat the "
+                f"velocity multigrid as well (1e12 on a unit box needed a direct "
+                f"velocity solve, fieldsplit_velocity_pc_type = 'lu'); a smaller "
+                f"contrast is the robust remedy. Whether these should be defaults is "
+                f"open.")
+        raise RuntimeError(head + remedy + " (#1059)")
+
     def _warn_on_diverged_solve(self):
         """Warn when the solve diverged (#1059). The printed notice of
         ``_warn_on_divergence`` is easy to miss in a run's output, and a script carries
@@ -4380,7 +4794,7 @@ class SolverBaseClass(uw_object):
         is a number is held as a symbol of its own before the term is unwrapped, so a
         lid ramped up from zero, or a Robin ambient set later, counts from the start
         (the value can change without a rebuild; read by value, a datum that was zero
-        when first read stayed "no datum": hyperion's review, M1). An expression whose
+        when first read stayed "no datum"). An expression whose
         value at rest cannot be decided counts too. Read once per set of boundary
         terms, keyed on the terms' hashes: an expression re-pointed in place between
         the unknown and a constant (``E.sym = ...``) keeps its hash, so the verdict is
@@ -4548,8 +4962,8 @@ class SolverBaseClass(uw_object):
             # A preconditioned norm is scaled by its first ratio to ||b||, which need
             # not hold as the iteration goes; the true residual decides. Stopping on
             # the estimate alone left the true residual above the floor and cost
-            # Newton a step (test_0009, a warm nonlinear Poisson: hyperion's review,
-            # M2). Every rank reaches this test with the same rnorm. COLLECTIVE.
+            # Newton a step (test_0009, a warm nonlinear
+            # Poisson). Every rank reaches this test with the same rnorm. COLLECTIVE.
             r = ksp.buildResidual()
             true = r.norm()
             r.destroy()
@@ -5243,73 +5657,179 @@ class SolverBaseClass(uw_object):
         label: string
             The label name to apply the BC. To find a label/boundary name run something like
             mesh.view()
+        A quantity in an essential condition on a field with units must have the
+        field's dimension, or it is refused; on a field without units it is not
+        checked, and is converted to model units.
         components: array_like, single int value or None.
             (optional) tuple, or int of active conds components to use. Use 'None' for all conds to be used.
             If 'None' and components in 'cond' equal sympy.oo or -sympy.oo those components won't be used.
             eg. For the 3D example cond = (2, 5, 1.2), components = (1,2) the x components is ignored and uncontrainted.
+
+        A value that is refused on any rank is refused on every rank, with the
+        same message, before anything is recorded: a value computed from
+        rank-local data can differ by rank, and a refusal on one rank alone left
+        the others in the solve's collectives (#1350).
         """
+        try:
+            record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
+                                                         components), None
+        except Exception as refused:        # agreed below and raised on every rank
+            record, error = None, refused
+        _refuse_on_every_rank(error)
+        bcs, bc = record
+        bcs.append(bc)
+        # a condition was added: the solver rebuilds (a refused call above
+        # leaves it as it was)
+        self.is_setup = False
+
+    def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
+        """``add_condition`` on this rank: the list to record in, and the condition,
+        or the refusal. Not collective."""
         if not isinstance(f_id, int):
             raise TypeError("Error: f_id argument must be of type 'int' representing the solver's fields")
 
         if c_type not in ['dirichlet', 'neumann']:
             raise ValueError("'c_type' unknown. Value must be either 'dirichlet' or 'neumann'")
 
-        self.is_setup = False
+        written = conds                 # as the caller wrote it, for the messages
         import numpy as np
         import underworld3 as uw
 
         # process conds and error check
+        #
+        # A quantity (uw.quantity, or a pint Quantity) is a number with units.
+        # In a model with reference quantities the condition is applied in
+        # model units, so the quantity is non-dimensionalised, as the body force
+        # is: 5 mm/yr against a 10 mm/yr reference is 0.5. Its SI magnitude
+        # (1.6e-10 m/s) read as a model value was 3e9 off (#1238). Without
+        # reference quantities, or in a dimension the model has no reference
+        # for, the model works in SI, and the SI magnitude is the value.
+        units_model = uw.get_default_model().has_units()
+        components_given = components is not None   # the deprecated components= form
+        from_quantity = set()       # entries given as quantities: not plain numbers
+        n_values = len(conds) if isinstance(conds, (tuple, list)) else 1
+
+        def quantity_value(q, index):
+            import pint
+            if isinstance(q, pint.Quantity):
+                q = uw.quantity(q.magnitude, str(q.units))
+            si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and np.isinf(si.magnitude):
+                # uw.quantity(inf, "m/s") is not finite; it was a free marker
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not finite. Mark a "
+                    f"free component with None (or sympy.oo).")
+            if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
+                # uw.quantity(nan, "K") (#1350); add_condition agrees it
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not a real number.")
+            from_quantity.add(index)
+            if c_type == 'dirichlet':
+                # The value of an essential condition is a value of the field: on
+                # a field with units its dimension must be the field's. 1 MPa on
+                # a velocity wall is refused, not converted to a believable
+                # number (0.0316) in the wrong units.
+                field = (self.Unknowns.u if f_id == 0
+                         else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+                field_units = getattr(field, "units", None)
+                if field_units is not None:
+                    # the unit itself, not 1 * unit: an offset unit (degC)
+                    # cannot be multiplied
+                    field_dim = uw.units(str(field_units)).dimensionality
+                    if si.dimensionality != field_dim:
+                        where = (f" component {index}" if n_values > 1 else "")
+                        # the field's dimension after its units, unless they read
+                        # alike ("dimensionless, dimensionless")
+                        field_is = (f"{field_units}" if str(field_dim) == str(field_units)
+                                    else f"{field_units}, {field_dim}")
+                        raise ValueError(
+                            f"essential (Dirichlet) condition on '{label}'{where}: the "
+                            f"value {q} has the dimension {si.dimensionality}, and the "
+                            f"field '{getattr(field, 'name', field)}' is in {field_is}. "
+                            f"Give the value in the field's units.")
+            if not units_model or not uw.is_nondimensional_scaling_active():
+                # without reference quantities, or with the model's scaling
+                # switched off (uw.use_nondimensional_scaling(False)), fields run
+                # unscaled, in SI, and the SI magnitude is the model value
+                return si.magnitude
+            try:
+                uw.get_default_model().get_scale_for_dimensionality(si.dimensionality)
+            except ValueError:
+                # The model has no reference for this dimension (a temperature
+                # with only length, mass and time given): a field in it runs at
+                # scaling coefficient 1, in SI (it warns when made), so the SI
+                # magnitude is the model value, as before.
+                return si.magnitude
+            nd = uw.non_dimensionalise(q)
+            return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
+        def is_quantity(x):
+            # a quantity with units (uw.quantity(0.5) has none: it is its number)
+            import pint
+            return (isinstance(x, pint.Quantity)
+                    or (isinstance(x, uw.function.quantities.UWQuantity)
+                        and getattr(x, "_pint_qty", None) is not None))
+
+        def not_a_number(x, where):
+            """True (np.bool_) and a string are not numbers; True was taken as 1,
+            and a string failed only when the JIT compiled. A float or numpy
+            infinity is not finite: it was read as a free component, silently
+            ((0, float('inf'))). The free markers are None and sympy.oo."""
+            if isinstance(x, np.ndarray) and x.ndim == 0:
+                x = x.item()
+            if isinstance(x, (float, np.floating)) and np.isinf(x):
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x} is not finite. Mark a free "
+                    f"component with None (or sympy.oo).")
+            if isinstance(x, (bool, np.bool_)) or isinstance(x, str):
+                kind = "a boolean" if not isinstance(x, str) else "a str"
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x!r} is {kind}, not a number.")
+
+        if not isinstance(conds, (tuple, list, str)):
+            not_a_number(conds, "")         # a lone string meets "Unsupported BC conds"
         if isinstance(conds, (tuple, list)):
-            # remove all None for sympy.oo, and handle UWQuantity/Pint Quantity objects
+            # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
-            for x in conds:
+            for index, x in enumerate(conds):
+                not_a_number(x, f" component {index}" if n_values > 1 else "")
+                if isinstance(x, (complex, np.complexfloating)) and x.imag == 0:
+                    x = float(x.real)                # 1+0j is 1: it meets the checks below
                 if x is None:
                     processed_conds.append(sympy.oo)
+                elif is_quantity(x):
+                    processed_conds.append(quantity_value(x, index))
                 elif isinstance(x, uw.function.quantities.UWQuantity):
-                    # Convert UWQuantity to SI base units (dimensionless number)
-                    if hasattr(x, '_pint_qty'):
-                        # Use Pint to convert to base units (m, s, kg, etc.)
-                        base_qty = x._pint_qty.to_base_units()
-                        processed_conds.append(base_qty.magnitude)
-                    else:
-                        # Fallback: use the value as-is
-                        processed_conds.append(x.value)
-                elif hasattr(x, 'magnitude') and hasattr(x, 'units'):
-                    # Direct Pint Quantity (from 300 * uw.units("K"))
-                    import pint
-                    if isinstance(x, pint.Quantity):
-                        base_qty = x.to_base_units()
-                        processed_conds.append(base_qty.magnitude)
-                    else:
-                        processed_conds.append(x)
+                    processed_conds.append(x.value)
                 else:
                     processed_conds.append(x)
             conds = processed_conds
-        elif isinstance(conds, float):
+        elif isinstance(conds, (float, int, np.floating, np.integer)):
             conds = (conds,)
-        elif isinstance(conds, int):
-            conds = (conds,)
+        elif isinstance(conds, np.ndarray) and conds.ndim == 0:
+            conds = (conds.item(),)         # a 0-d array is its number
+        elif isinstance(conds, (complex, np.complexfloating)) and conds.imag == 0:
+            conds = (float(conds.real),)    # 1+0j is 1, as in a tuple
+        elif is_quantity(conds):
+            conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
-            # Single UWQuantity value
-            if hasattr(conds, '_pint_qty'):
-                # Use Pint to convert to base units
-                base_qty = conds._pint_qty.to_base_units()
-                conds = (base_qty.magnitude,)
-            else:
-                # Fallback: use the value as-is
-                conds = (conds.value,)
+            conds = (conds.value,)
+        elif isinstance(conds, sympy.Basic) and not isinstance(conds, sympy.MatrixBase):
+            # a lone value given as an expression (a uw.expression, or sin(x)):
+            # one entry, as a lone number is (#1312)
+            conds = (conds,)
         elif hasattr(conds, 'magnitude') and hasattr(conds, 'units'):
-            # Single Pint Quantity (from 300 * uw.units("K"))
-            import pint
-            if isinstance(conds, pint.Quantity):
-                base_qty = conds.to_base_units()
-                conds = (base_qty.magnitude,)
-            else:
-                raise ValueError(f"Unknown quantity type: {type(conds)}")
+            raise ValueError(f"Unknown quantity type: {type(conds)}")
         elif isinstance(conds, sympy.Matrix):
             conds = conds.T
         else:
-            raise ValueError("Unsupported BC conds: \n" +
+            raise ValueError(f"Unsupported BC conds {conds!r} (a {type(conds).__name__}). Give one of:\n" +
                   "array_like,   i.e. conds = [None, 5, 1.2]\n" +
                   "UWQuantity,   i.e. conds = uw.quantity(10, 'metre')\n" +
                   "Pint Quantity, i.e. conds = 10*uw.units('metre')\n" +
@@ -5330,9 +5850,58 @@ class SolverBaseClass(uw_object):
                 if fn != sympy.oo and fn != -sympy.oo:
                     cpts_list.append(i)
 
+            # none left: refused below, as an all-free condition (#1309)
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
         else:
             raise TypeError("Unsupported BC 'components' argument")
+
+        # A natural condition is a traction (a flux) on every component: it has
+        # no free component. (None, 1.0) on a natural condition solved to NaN
+        # (SNES reason -4); (0.0, 1.0) is what it means. Every free entry of a
+        # natural condition is refused, the all-free one included.
+        def _is_free(value):
+            return value is sympy.oo or value is -sympy.oo or value == sympy.oo \
+                or value == -sympy.oo
+
+        n_given = len(conds) if hasattr(conds, "__len__") else 1
+        # an example for this field's component count: 0.0, (0.0, 1.0), ...
+        example = ("0.0" if n_given == 1 else
+                   "(" + ", ".join(["0.0"] * (n_given - 1) + ["1.0"]) + ")")
+        if c_type == 'neumann' and any(_is_free(conds[i]) for i in range(n_given)):
+            raise ValueError(
+                f"the natural condition on {label!r} has a free (None) component "
+                f"({written!r}). A natural condition sets a traction (a flux) on "
+                f"every component, so none is free: give 0.0 for no traction on "
+                f"a component, e.g. {example}; or drop the condition to leave "
+                f"{label!r} traction-free.")
+
+        # An essential condition with every component free constrains nothing.
+        # It failed later, inside the discretisation set-up, with an IndexError
+        # (#1309): it is refused here, where the call is named.
+        if components.size == 0:
+            if c_type == 'neumann':
+                raise ValueError(
+                    f"the natural condition on {label!r} sets no component "
+                    f"({written!r}, components=[]). A natural condition sets every "
+                    f"component: drop components= (deprecated), e.g. {example}; or "
+                    f"drop the condition to leave {label!r} traction-free.")
+            raise ValueError(
+                f"the essential condition on {label!r} leaves every component "
+                f"free ({written!r}), so it constrains nothing. It must fix at "
+                f"least one component: give that component a value, e.g. "
+                f"(None, 0.0) to fix only the second; or drop the condition to "
+                f"leave {label!r} free.")
+
+        # A component named by components= must have a value: one whose value
+        # is None (oo) was accepted and solved to NaN (SNES reason -4).
+        named_free = [int(c) for c in components
+                      if int(c) < n_given and _is_free(conds[int(c)])]
+        if named_free:
+            raise ValueError(
+                f"the condition on {label!r} names component(s) {named_free} in "
+                f"components=, but gives them no value ({written!r}). Give each "
+                f"named component a value, or leave it out of components= (or, "
+                f"better, drop components= and write None for the free ones).")
 
         # The value holds one entry per field component, the free ones None:
         # a component named by `components` must have its entry. A shorter
@@ -5373,54 +5942,119 @@ class SolverBaseClass(uw_object):
                 f"entry per field component, None for the free ones{example}, "
                 f"rather than a short value with components=.")
 
-        # ======================================================================
-        # Apply non-dimensional scaling to BC values if ND is enabled
-        # IMPORTANT: Only scale numeric values (floats, UWQuantity), NOT symbolic
-        # expressions. Symbolic expressions (like Gamma_N, v_soln.sym) go through
-        # the standard unwrap() pipeline during JIT compilation.
-        # ======================================================================
-        if uw.is_nondimensional_scaling_active():
-            # Get the field variable for this f_id
-            field_var = None
-            if f_id == 0:
-                field_var = self.Unknowns.u
-            elif f_id == 1 and hasattr(self.Unknowns, 'p'):
-                field_var = self.Unknowns.p
-            else:
-                # For other field IDs, try to get from Unknowns (future-proofing)
-                pass
+        # A value that is not a real number (nan, zoo, a complex constant) is
+        # refused in every model, with or without units (a value that frees every
+        # component is refused above). add_condition agrees the refusal on every
+        # rank (#1350).
+        kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        refusal = None
+        for index, val in enumerate(list(conds)):
+            if refusal is not None:
+                break
+            if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
+                continue
+            why = _not_real(val)
+            if why is not None:
+                where = f" component {index}" if len(conds) > 1 else ""
+                refusal = f"{kind_nr} condition on '{label}'{where}: the value {val} {why}."
+        if refusal is not None:
+            raise ValueError(refusal)
 
-            # If we have a field variable with a scaling coefficient, scale numeric BCs
-            if field_var is not None and hasattr(field_var, 'scaling_coefficient'):
-                scale = field_var.scaling_coefficient
-                if scale != 1.0 and scale != 0.0:
-                    # Scale ONLY numeric values: dimensional → ND by dividing by scale
-                    # This converts e.g. T=1000K to T*=1000/1000=1.0 (ND)
-                    # Symbolic expressions are left unchanged - they go through unwrap()
-                    def is_numeric_only(val):
-                        """Check if value is a pure number (no symbols)."""
-                        if val == sympy.oo or val == -sympy.oo:
-                            return False  # Don't scale infinity
-                        if isinstance(val, (int, float)):
-                            return True
-                        if isinstance(val, sympy.Basic):
-                            # Check if it has any free symbols (i.e., is it symbolic?)
-                            # Pure numbers like sympy.Float(1.0) have no free_symbols
-                            return len(val.free_symbols) == 0
-                        return False
-
-                    scaled_conds = []
-                    for val in conds:
-                        if val == sympy.oo or val == -sympy.oo:
-                            # Don't scale infinity (unconstrained components)
-                            scaled_conds.append(val)
-                        elif is_numeric_only(val):
-                            # Scale only pure numeric values
-                            scaled_conds.append(val / scale)
-                        else:
-                            # Symbolic expression - leave unchanged, will go through unwrap()
-                            scaled_conds.append(val)
-                    conds = scaled_conds
+        # A nonzero plain number on a field with units, in a model with
+        # reference quantities, is ambiguous (metres or model lengths?) and is
+        # refused, as a bare number for a dimensional parameter is (ruling,
+        # 2026-11-14, extended to boundary values). Zero means the same in any
+        # units, and a field without units keeps its plain numbers. The older
+        # path that divided plain numbers by the field's scaling coefficient is
+        # gone with it: on a field with units it no longer receives one, and on
+        # a field without units its coefficient is 1.
+        from underworld3.function import functions_unit_system as _fus
+        field = (self.Unknowns.u if f_id == 0
+                 else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+        field_units = getattr(field, "units", None)
+        n_field = getattr(field, "num_components", 1) or 1
+        kind = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        if (not components_given and n_field > 1 and len(conds) < n_field
+                and not _fus._internal_resampling_depth):
+            # Fewer values than the field has components set only the first ones,
+            # silently (a lone 0.0, or (0.0,), on a velocity fixed x only). This
+            # holds in every model, with or without units.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} value(s) for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} components. "
+                f"Give one entry per component, None for a free one, e.g. "
+                f"({', '.join(['value'] + ['None'] * (n_field - 1))}).")
+        if (not components_given and field is not None and len(conds) > n_field
+                and not _fus._internal_resampling_depth):
+            # More values than components: the extra ones were dropped, silently.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} values for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} "
+                f"component{'s' if n_field > 1 else ''}. Give one entry per component.")
+        # A plain zero means the same in any units, except as a value of a field
+        # in an offset unit (degC, degF), where 0 is not 0 K; a zero flux is zero
+        # in any units.
+        offset_unit = False
+        if c_type == 'dirichlet' and field_units is not None:
+            try:
+                1 * uw.units(str(field_units))
+            except Exception:
+                offset_unit = True      # degC, degF
+        if (units_model and field_units is not None
+                and not _fus._internal_resampling_depth):
+            # The symbolic check below holds on any field with units, a
+            # dimensionless one included (an expression in K is refused there, as
+            # a bare quantity in K is); the plain-number refusal only on a field
+            # whose units have a dimension.
+            field_dim = uw.units(str(field_units)).dimensionality
+            field_dimensional = bool(dict(field_dim))
+            entries = list(conds)
+            for index, val in enumerate(entries):
+                if index in from_quantity or val in (sympy.oo, -sympy.oo):
+                    continue
+                where = f" component {index}" if len(entries) > 1 else ""
+                if isinstance(val, np.ndarray) and val.ndim == 0:
+                    val = val.item()        # a 0-d array is its number
+                if (isinstance(val, sympy.Basic) and not val.is_number
+                        and uw.get_units(val) is None):
+                    # a named expression holding a plain number, without units,
+                    # is that number: reduced, it meets the plain-number rule
+                    reduced = sympy.sympify(uw.unwrap(val, keep_constants=False))
+                    if reduced.is_number:
+                        val = reduced
+                if ((isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real)
+                        or (isinstance(val, (float, np.floating)) and val != val)):
+                    # a complex value, zoo, or nan (sympy's or a float's)
+                    raise ValueError(f"{kind} condition on '{label}'{where}: the value "
+                                     f"{val} is not a real number.")
+                # A symbolic value (a field, a coordinate, an expression) is checked
+                # for dimension when it has one, in a lone value and in a tuple alike:
+                # an essential value of another dimension than the field's is refused
+                # (1 - y on a K field). One with no units, or dimensionless, is taken.
+                if (c_type == 'dirichlet' and isinstance(val, sympy.Basic)
+                        and not val.is_number):
+                    given = uw.get_units(val)
+                    if given is not None and bool(dict(uw.units(str(given)).dimensionality)) \
+                            and uw.units(str(given)).dimensionality != field_dim:
+                        raise ValueError(
+                            f"{kind} condition on '{label}'{where}: the value {val} is in "
+                            f"{given}, and the field '{getattr(field, 'name', field)}' is in "
+                            f"{field_units}. Give the value in the field's units.")
+                    continue
+                # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
+                plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+                    isinstance(val, sympy.Basic) and val.is_number)
+                if plain and field_dimensional and (float(val) != 0.0 or offset_unit):
+                    shown = (f"uw.quantity({float(val):g}, \"{field_units}\")"
+                             if c_type == 'dirichlet'
+                             else f"uw.quantity({float(val):g}, <the flux's units>)")
+                    raise ValueError(
+                        f"{kind} condition on '{label}'{where}: the plain number "
+                        f"{float(val):g} on the field '{getattr(field, 'name', field)}', "
+                        f"which is in {field_units}, in a model with reference quantities, "
+                        f"is ambiguous: {float(val):g} of what? Give it units, e.g. "
+                        f"{shown}. Zero needs none, except as a value of a field in an "
+                        "offset unit such as degC, where 0 is not 0 K.")
 
         sympy_fn = sympy.Matrix(conds).as_immutable()
 
@@ -5434,11 +6068,79 @@ class SolverBaseClass(uw_object):
                 self.mesh._resolve_boundary_normals(sympy_fn, label)
             ).as_immutable()
             BC = namedtuple('NaturalBC', ['f_id', 'components', 'fn_f', 'fn_F', 'fn_p', 'boundary', 'boundary_label_val', 'type', 'PETScID', 'fns'])
-            self.natural_bcs.append(BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {}))
+            return self.natural_bcs, BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {})
         elif c_type == 'dirichlet':
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
-            self.essential_bcs.append(BC(f_id, components,sympy_fn, label, -1,  'essential', -1))
+            return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
+
+    def _wall_datum_in_model_units(self, value):
+        """A scalar wall datum given as a quantity, as the number the solver
+        uses: non-dimensionalised in a model with reference quantities, its SI
+        magnitude without them. The rotated free-slip datum is stored and
+        sympified as it is, so a quantity there raised a bare SympifyError,
+        although the plain-number refusal hints uw.quantity(v, "<units>").
+        Anything else is returned unchanged."""
+        if not (isinstance(value, uw.function.quantities.UWQuantity)
+                and getattr(value, "_pint_qty", None) is not None):
+            return value
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
+    def _check_a_scalar_wall_datum(self, value, label, method):
+        """The plain-number rule, and a dimension check, for the scalar wall
+        datum of a rotated free-slip wall (u.n) or a Nitsche condition (u.d):
+        in a model with reference quantities, on a velocity with units, a
+        plain nonzero number is ambiguous and is refused (zero is taken), and a
+        value with units of another dimension than the field's is refused (a
+        length on a velocity). A value of the field's dimension, or a symbolic
+        one without units, is taken as before. Library-internal work is not
+        checked. In every model, a value that is not a real number (nan, zoo, a
+        complex) is refused, on every rank alike (#1350)."""
+        from underworld3.function import functions_unit_system as _fus
+        if value is None or _fus._internal_resampling_depth:
+            return
+        number = value
+        if isinstance(number, uw.function.quantities.UWQuantity):
+            number = getattr(number, "value", number)
+        why = _not_real(number)
+        _refuse_on_every_rank(
+            None if why is None else f"{method} on '{label}': the value {value} {why}.")
+        if not uw.get_default_model().has_units():
+            return
+        field = getattr(getattr(self, "Unknowns", None), "u", None)
+        field_units = getattr(field, "units", None)
+        if field_units is None:
+            return
+        field_dim = uw.units(str(field_units)).dimensionality
+        if not bool(dict(field_dim)):
+            return
+        val = value
+        if isinstance(val, np.ndarray) and val.ndim == 0:
+            val = val.item()
+        given = uw.get_units(val)
+        if given is not None and bool(dict(uw.units(str(given)).dimensionality)):
+            if uw.units(str(given)).dimensionality != field_dim:
+                raise ValueError(
+                    f"{method} on '{label}': the value {val} is in {given}, and the "
+                    f"field '{getattr(field, 'name', field)}' is in {field_units}. "
+                    f"Give the value in the field's units.")
+            return
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            val = sympy.sympify(uw.unwrap(val, keep_constants=False))
+            if not val.is_number:
+                return                  # symbolic, without units: taken
+        plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+            isinstance(val, sympy.Basic) and val.is_number)
+        if plain and float(val) != 0.0:
+            raise ValueError(
+                f"{method} on '{label}': the plain number {float(val):g} on the "
+                f"field '{getattr(field, 'name', field)}', which is in {field_units}, "
+                f"in a model with reference quantities, is ambiguous: {float(val):g} "
+                f"of what? Give it units, e.g. uw.quantity({float(val):g}, "
+                f"\"{field_units}\"). Zero needs none.")
 
     def _value_first_bc_args(self, method, conds, boundary, alias=None,
                              alias_name="g"):
@@ -5506,6 +6208,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components.
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -5549,12 +6256,14 @@ class SolverBaseClass(uw_object):
         ----------
         conds : array-like, float, or sympy.Matrix
             Boundary condition values representing flux (scalar problems)
-            or traction (vector problems).
+            or traction (vector problems): one value per component, every
+            component set. A natural condition has no free component: give
+            ``0.0`` for no traction on a component; ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
         components : array-like or None, optional
-            Deprecated. Use ``None`` in ``conds`` for unconstrained components.
+            Deprecated. A natural condition sets every component; leave it out.
 
         Examples
         --------
@@ -5608,6 +6317,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components (partial Dirichlet conditions).
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -6314,6 +7028,12 @@ class SolverBaseClass(uw_object):
         cdef DM _time_dm
         if not (self._rotated_freeslip_bcs or self._fault_contact_faults):
             return False
+        # every solver's rotated path passes here (a vector projection with a
+        # law included); the check reads registrations only, the same on every
+        # rank (#940)
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults)
+        refuse_essential_conditions_on_law_faults(self)
         # Rotated strong free-slip: delegate to the rotated_bc module (per-node DOF
         # rotation + strong v_n=0 + reaction=sigma_nn). Handles the whole assemble/
         # solve/rotate-back/gauge-removal; stashes info for boundary_normal_traction.
@@ -6364,6 +7084,7 @@ class SolverBaseClass(uw_object):
         # The warm-start flag must follow the rotated solve's own verdict — the SNES
         # was never run, so the generic reader would latch a stale reason.
         self._record_convergence_status(converged=_rotated_report.converged)
+        self._warn_on_capped_rotated_sub_solves(self._rotated_freeslip_info)
         # raised after the result and the convergence status are recorded, so a
         # caller that catches it reads a failed solve (#907)
         if self._rotated_freeslip_info.get("linear_failure"):
@@ -6519,16 +7240,24 @@ class SolverBaseClass(uw_object):
                 f"add_rotated_freeslip_bc(): the mesh holds no boundary labelled "
                 f"{boundary!r}; the boundaries it holds are {held}")
         if conds is not None:
+            if isinstance(conds, np.ndarray) and conds.ndim == 0:
+                conds = conds.item()        # a 0-d array is its number
             if isinstance(conds, (sympy.MatrixBase, list, tuple, np.ndarray)):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
+            # a raw pint quantity is taken as a uw.quantity is (#1306)
+            conds = uw.function.quantities.from_raw_pint(conds)
+            self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
+            conds = self._wall_datum_in_model_units(conds)
             # Value comparison, not sympy's structural ==: Float(0.0) != Integer(0)
             # structurally, but both are zero data (the free-slip member of the
             # family). is_zero is True only when sympy can PROVE zero, so a
             # symbolic datum (field read, expression) is correctly kept.
             if sympy.sympify(conds).is_zero is not True:
                 self._rotated_freeslip_datum[boundary] = conds
+        from underworld3.utilities.rotated_bc import _refuse_a_field_normal
+        _refuse_a_field_normal(normal, boundary)
         self._rotated_freeslip_bcs.append((boundary, normal))
         self.is_setup = False
         return
@@ -7093,7 +7822,7 @@ class SNES_Scalar(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),   # consolidated boundary label
@@ -7103,8 +7832,7 @@ class SNES_Scalar(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=ind)
 
@@ -7130,7 +7858,7 @@ class SNES_Scalar(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 str(boundary).encode('utf8'),
@@ -7140,8 +7868,7 @@ class SNES_Scalar(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -7266,9 +7993,14 @@ class SNES_Scalar(SolverBaseClass):
                 
                 bd_F0  = sympy.Array(bc.fn_f)
                 bc.fns["u_f0"] = sympy.ImmutableDenseMatrix(bd_F0)
-                
-                G0 = derive_by_array_wrt_field(bd_F0, U)
-                G1 = derive_by_array_wrt_field(bd_F0, L)
+
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_F0_jac = self._jacobian_source(bd_F0)
+                G0 = derive_by_array_wrt_field(bd_F0_jac, U)
+                G1 = derive_by_array_wrt_field(bd_F0_jac, L)
 
                 bc.fns["uu_G0"] = sympy.ImmutableMatrix(G0.reshape(1, 1)) 
                 bc.fns["uu_G1"] = sympy.ImmutableMatrix(G1.reshape(dim, 1))
@@ -7369,19 +8101,19 @@ class SNES_Scalar(SolverBaseClass):
 
             if bc.fn_f is not None:
 
-                UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 0, 0,
                                 ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                 NULL,
-                                )
+                                ))
 
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 0, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                 NULL,
                                 NULL,
-                                )
+                                ))
 
                 # no UW_PetscDSSetBdJacobianPreconditioner: the Jacobian and the
                 # preconditioner are one matrix here, and a boundary preconditioner
@@ -7894,6 +8626,7 @@ class SNES_Vector(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         if mask is not None:
             raise NotImplementedError(
@@ -8093,7 +8826,7 @@ class SNES_Vector(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),   # was: str(boundary)
@@ -8103,8 +8836,7 @@ class SNES_Vector(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=ind)
 
@@ -8128,7 +8860,7 @@ class SNES_Vector(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),   # was: str(boundary)
@@ -8138,8 +8870,7 @@ class SNES_Vector(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -8319,11 +9050,16 @@ class SNES_Vector(SolverBaseClass):
                 # BC G1[fc*Nc + gc, df]       = ∂bd_f0[fc]/∂L[gc, df]
                 bd_G0 = sympy.zeros(Nc, Nc)
                 bd_G1 = sympy.zeros(Nc * Nc, cdim)
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_f0_jac = list(self._jacobian_source(sympy.Array(bd_f0_list)))
                 for fc in range(Nc):
                     for gc in range(Nc):
-                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_list[fc], U_list[gc])
+                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_jac[fc], U_list[gc])
                         for df in range(cdim):
-                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_list[fc], L[gc, df])
+                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_jac[fc], L[gc, df])
 
                 bc.fns["uu_G0"] = sympy.ImmutableMatrix(bd_G0)
                 bc.fns["uu_G1"] = sympy.ImmutableMatrix(bd_G1)
@@ -8457,33 +9193,33 @@ class SNES_Vector(SolverBaseClass):
                 _has_f1 = "u_F1" in bc.fns
 
                 if _has_f1:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_F1"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     NULL,
-                                    )
+                                    ))
 
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
                 # no UW_PetscDSSetBdJacobianPreconditioner: the Jacobian and the
                 # preconditioner are one matrix here, and a boundary preconditioner
@@ -8907,7 +9643,7 @@ class SNES_MultiComponent(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),
@@ -8917,8 +9653,7 @@ class SNES_MultiComponent(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=ind)
 
@@ -8938,7 +9673,7 @@ class SNES_MultiComponent(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 "UW_Boundaries".encode('utf8'),
@@ -8948,8 +9683,7 @@ class SNES_MultiComponent(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -9108,11 +9842,16 @@ class SNES_MultiComponent(SolverBaseClass):
 
                 bd_G0 = sympy.zeros(Nc, Nc)
                 bd_G1 = sympy.zeros(Nc * Nc, cdim)
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_f0_jac = list(self._jacobian_source(sympy.Array(bd_f0_list)))
                 for fc in range(Nc):
                     for gc in range(Nc):
-                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_list[fc], U_list[gc])
+                        bd_G0[fc, gc] = diff_wrt_field(bd_f0_jac[fc], U_list[gc])
                         for df in range(cdim):
-                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_list[fc], L[gc, df])
+                            bd_G1[fc * Nc + gc, df] = diff_wrt_field(bd_f0_jac[fc], L[gc, df])
 
                 bc.fns["uu_G0"] = sympy.ImmutableMatrix(bd_G0)
                 bc.fns["uu_G1"] = sympy.ImmutableMatrix(bd_G1)
@@ -9217,33 +9956,33 @@ class SNES_MultiComponent(SolverBaseClass):
                 _has_f1 = "u_F1" in bc.fns
 
                 if _has_f1:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_F1"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     NULL,
-                                    )
+                                    ))
 
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
                 # no UW_PetscDSSetBdJacobianPreconditioner: the Jacobian and the
                 # preconditioner are one matrix here, and a boundary preconditioner
@@ -9636,6 +10375,20 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                     f"{pressureField.degree}, but degree={degree} asks for a pressure "
                     f"of degree {degree - 1} beside the velocity created here. "
                     f"{advice}, or pass both fields (#844).")
+        # A P1 velocity on simplices is refused, on either path (ruling,
+        # 2026-11-15): it pairs stably with no pressure offered here. Q1 on
+        # quads is not refused. The verdict is reduced, so every rank raises.
+        u_degree = velocityField.degree if velocityField is not None else degree
+        from mpi4py import MPI as _MPI
+        p1_on_simplices = bool(uw.mpi.comm.allreduce(
+            int(bool(self.mesh.isSimplex) and u_degree == 1), op=_MPI.MAX))
+        if p1_on_simplices:
+            raise ValueError(
+                f"{type(self).__name__}: a velocity of degree 1 on a simplex mesh is "
+                f"refused (ruling, 2026-11-15: degree=1 is an incomplete "
+                f"specification there). A P1 velocity on triangles or tetrahedra "
+                f"pairs stably with no pressure offered here. Use degree=2, the "
+                f"P2/P1 Taylor-Hood pair, or a quadrilateral mesh for Q1.")
         if velocityField is None or pressureField is None:
 
             # Note, ensure names are unique for each solver type
@@ -9848,6 +10601,245 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         from underworld3.utilities._pressure_split import _create_pressure_split
         return _create_pressure_split(self, jumps, normals, tolerance)
 
+    def cylindrical_pressure_lifting(self, *, interface, outer,
+                                     wavenumber, amplitude, quadrature_points):
+        r"""Construct an exact-circle pressure lift and moment-equivalent force.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        interface, outer : str
+            Boundary names of the fitted circular sheet and the outer wall.
+            Their circles are the ones the mesh declares
+            (:meth:`~underworld3.discretisation.Mesh.analytic_surface`), centred
+            at the origin, with the outer radius larger. A boundary the mesh
+            does not declare as such a circle is refused.
+        wavenumber : int
+            Azimuthal cosine mode of the prescribed radial sheet load.
+        amplitude : float
+            Sheet amplitude in :math:`f=-A\cos(n\theta)e_r\delta(r-R)`.
+        quadrature_points : int
+            Points per direction in circular-cut quadrature.
+
+        Returns
+        -------
+        named tuple
+            ``pressure_jump``, ``regular_force`` (DG P2 MeshVariable),
+            ``natural_datum``, ``pressure_jump_integral`` and ``checks``.
+            Reconstruct physical pressure as :math:`p=q+p_J`. Assign the
+            force and register ``natural_datum`` on the natural outer-wall
+            components. This term is :math:`-p_J\Gamma` and does not vanish on
+            outer chords. Fully prescribed velocity has zero test trace, so
+            no outer natural datum is registered for zero-slip walls.
+
+        Notes
+        -----
+        Only nondimensional mesh coordinates, fields and input scalars are
+        supported; active reference-unit scaling is unsupported.
+
+        Explicitly selected correction for affine 2D P2/continuous-P1 annuli,
+        constant viscosity and a fitted circular sheet. No analytical Stokes
+        solution enters construction. Call collectively on every rank.
+
+        References
+        ----------
+        K. S. Chang and D. Y. Kwak (2009), "Extraction method for Stokes
+        Flow with jumps in the pressure", arXiv:0911.4769,
+        https://arxiv.org/abs/0911.4769, Section 2, equations (4)-(6).
+        The pressure split motivates this method. The radial lift, circular-cut
+        load integration and outer-chord natural datum are UW3 adaptations,
+        not the paper's harmonic-extension/CR scheme.
+        """
+        from underworld3.utilities._cylindrical_pressure import _create_circular_pressure_lift
+        from underworld3.utilities._cylindrical_dirichlet import _declared_circle_radius
+        if self.u.degree != 2 or not self.u.continuous or self.p.degree != 1 or not self.p.continuous:
+            raise ValueError("Circular pressure lifting requires continuous P2/P1 fields.")
+        interface_radius = _declared_circle_radius(self.mesh, interface)
+        outer_radius = _declared_circle_radius(self.mesh, outer)
+        return _create_circular_pressure_lift(self.mesh, interface_radius, outer_radius,
+                                             wavenumber, amplitude, quadrature_points)
+
+    def add_cylindrical_wall_transfer(self, *, boundary, sign,
+                                      viscosity, pressure_jump, quadrature):
+        r"""Register lagged free-slip transfer to a physical circular wall.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        boundary : str
+            Complete exterior circular boundary label. Its circle is the one
+            the mesh declares
+            (:meth:`~underworld3.discretisation.Mesh.analytic_surface`),
+            centred at the origin; a boundary the mesh does not declare as
+            such a circle is refused.
+        sign : int
+            Domain-outward normal orientation: -1 inner, +1 outer.
+        viscosity : float
+            Positive constant viscosity, matching the constitutive model.
+        pressure_jump : scalar expression or scalar P1 MeshVariable
+            Known pressure lift in :math:`p=q+p_J`; pass zero without splitting.
+            Accepts the coordinate expression from cylindrical_pressure_lifting
+            or the DG P1 field from pressure_split. Cell-side values are used
+            for discontinuous fields; no analytical Stokes state is required.
+        quadrature : int
+            Gauss points per boundary edge, at least three.
+
+        Returns
+        -------
+        object
+            Wall handle for :meth:`solve_cylindrical_wall_updates`.
+
+        Notes
+        -----
+        Requires nondimensional continuous P2 velocity/P1 regular pressure on
+        affine triangles. Replaces ordinary free-slip registration on this wall.
+        Registers a rotated normal datum and a tangential natural datum, then
+        updates them from numerical cell gradients/Hessians: the normal shift
+        is :math:`-s(R-r)\partial_r u_r`, the shear shift
+        :math:`-(R-r)\partial_r\sigma_{r\theta}`. Polygon-facet loads preserve
+        tangential P2 nodal moments, zero net flux and zero rotation torque.
+        The method does not recover boundary traction or compute topography.
+
+        References
+        ----------
+        Atallah, Canuto and Scovazzi (2020), CMAME 372, 113341,
+        https://doi.org/10.1016/j.cma.2020.113341, Section 2.2, equations
+        (8)--(13), motivates Taylor transfer. This strong, lagged mixed-slip
+        adaptation is not their Nitsche method; no convergence theorem is
+        claimed. Check physical-circle residuals in the solve history.
+        """
+        from underworld3.utilities._cylindrical_wall import _add_cylindrical_wall_transfer
+        return _add_cylindrical_wall_transfer(self, boundary=boundary,
+            sign=sign, viscosity=viscosity, pressure_jump=pressure_jump,
+            quadrature=quadrature)
+
+    def solve_cylindrical_wall_updates(self, *, walls, updates):
+        """Solve with lagged free-slip conditions on both physical circles.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        walls : mapping
+            Names to this system's inner and outer wall handles.
+        updates : int
+            Nonnegative update count; performs ``updates + 1`` Stokes solves.
+
+        Returns
+        -------
+        list of dict
+            Solver verdict, pressure gauge, update changes and true-circle
+            normal-velocity/shear-stress RMS after every solve. The iteration
+            count is explicit, not a convergence guarantee.
+
+        Notes
+        -----
+        Enable ``petsc_use_pressure_nullspace`` before solving. Existing rotated
+        solver settings are retained. No analytical solution enters the updates.
+
+        If the mesh coordinates moved since the walls were registered, each
+        wall's geometry is built again from the circle the mesh declares and
+        its lagged datum restarts from zero; if the move released the
+        declaration (:meth:`~underworld3.discretisation.Mesh.deform`, a direct
+        coordinate write), the solve is refused with the reason.
+        """
+        from underworld3.utilities._cylindrical_wall import _solve_with_wall_updates
+        return _solve_with_wall_updates(self, walls, updates)
+
+    def add_cylindrical_zero_slip_transfer(self, *, boundary, sign, quadrature):
+        r"""Register a full-vector zero-slip datum shifted to a physical circle.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        boundary : str
+            Complete exterior circular boundary label. Its circle is the one
+            the mesh declares
+            (:meth:`~underworld3.discretisation.Mesh.analytic_surface`),
+            centred at the origin; a boundary the mesh does not declare as
+            such a circle is refused.
+        sign : int
+            Domain-outward orientation: -1 inner, +1 outer.
+        quadrature : int
+            Gauss points per edge for physical-circle audits, at least three.
+
+        Returns
+        -------
+        object
+            Handle for :meth:`solve_cylindrical_zero_slip_updates`.
+
+        Notes
+        -----
+        Requires nondimensional affine triangles with continuous P2/P1 fields.
+        Replaces ordinary zero-slip registration on this wall. The lagged
+        essential datum is the complete P2 continuation
+        :math:`u_h(x)-u_h(Rx/|x|)`. Both walls receive one joint zero-flux
+        projection; vertex constraints remain zero. Pressure splitting is
+        independent and needs no exterior traction datum on zero-slip walls.
+
+        References
+        ----------
+        Ruas (2019), CAMWA 77(6), 1756--1769,
+        https://doi.org/10.1016/j.camwa.2018.05.029, Sections 2/4, equations
+        (29)--(30), provides a true-boundary trial-constraint precedent.
+        Atallah et al. (2020), https://doi.org/10.1016/j.cma.2020.113341,
+        Section 2.2, motivates the Taylor shift. The lagged symmetric-stress
+        scheme and joint flux projection are adaptations, not their theorems.
+        """
+        from underworld3.utilities._cylindrical_dirichlet import _add_cylindrical_zero_slip_transfer
+        return _add_cylindrical_zero_slip_transfer(self, boundary=boundary,
+            sign=sign, quadrature=quadrature)
+
+    def solve_cylindrical_zero_slip_updates(self, *, walls, updates):
+        """Solve with jointly flux-compatible shifted zero-slip data.
+
+        .. note::
+           Experimental and opt-in. No stability or convergence theorem is
+           claimed for this construction; convergence studies against analytic
+           annulus solutions are still to be recorded in this repository.
+
+        Parameters
+        ----------
+        walls : mapping
+            Names to this system's inner and outer zero-slip wall handles.
+        updates : int
+            Nonnegative update count; performs ``updates + 1`` standard solves.
+
+        Returns
+        -------
+        list of dict
+            Solver verdict, joint flux projection, update changes and true-circle
+            full-velocity residuals. Inspect these for fixed-point convergence.
+
+        Notes
+        -----
+        Enable ``petsc_use_pressure_nullspace`` before solving. No rotated
+        constraints, torque correction, pressure or traction recovery is added.
+
+        If the mesh coordinates moved since the walls were registered, each
+        wall's geometry is built again from the circle the mesh declares and
+        its lagged datum restarts from zero; if the move released the
+        declaration (:meth:`~underworld3.discretisation.Mesh.deform`, a direct
+        coordinate write), the solve is refused with the reason.
+        """
+        from underworld3.utilities._cylindrical_dirichlet import _solve_cylindrical_zero_slip_updates
+        return _solve_cylindrical_zero_slip_updates(self, walls=walls, updates=updates)
+
     def add_nitsche_bc(self, conds=None, boundary=None, direction=None, normal=None,
                        gamma=12.5, theta=1, mask=None, local_h=True, g=None):
         r"""Add Nitsche weak enforcement of a velocity constraint along a direction.
@@ -9965,6 +10957,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         self.is_setup = False
 
@@ -11491,7 +12484,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 # explicit-index loops (the old permutedims form transposed
                 # fc/gc here too; harmless only while every natural-BC
                 # tangent happened to be symmetric).
-                bd_f0_list = list(sympy.Array(bc.fn_f).reshape(dim))
+                # The tangent is taken of the unwrapped term, as for the volume flux: a
+                # named expression in fn_f (the viscosity in a Nitsche penalty) was a
+                # constant to the derivative, and the tangent missed its dependence on
+                # the unknowns (#1162). The residual stays exact.
+                bd_f0_list = list(self._jacobian_source(sympy.Array(bc.fn_f).reshape(dim)))
 
                 # uu_G0[fc, gc]         = d bd_F0[fc] / dU[gc]
                 G0 = sympy.zeros(dim, dim)
@@ -11837,7 +12834,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             bc_type = 6
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11847,8 +12844,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
 
             self.natural_bcs[index] = self.natural_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
@@ -11861,7 +12857,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             if getattr(self.natural_bcs[index], "fn_p", None) is not None:
                 continuity_comps = np.array([0], dtype=PETSc.IntType)
                 continuity_comps_view = continuity_comps
-                self._continuity_row_boundary_ids[index] = PetscDSAddBoundary_UW(cdm.dm,
+                self._continuity_row_boundary_ids[index] = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary + "_continuity").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11871,8 +12867,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
 
         # Lagrange-multiplier constraint boundaries (block-constrained Stokes).
@@ -11892,7 +12887,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
             cbc_comps = np.arange(mesh.dim, dtype=PETSc.IntType)
             cbc_comps_view = cbc_comps
-            cbc.petsc_id_u = PetscDSAddBoundary_UW(cdm.dm,
+            cbc.petsc_id_u = _add_boundary(cdm,
                                 6,
                                 str(cbc_boundary + "_constraint_u").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11902,12 +12897,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             cbc_hcomps = np.array([0], dtype=PETSc.IntType)
             cbc_hcomps_view = cbc_hcomps
-            cbc.petsc_id_h = PetscDSAddBoundary_UW(cdm.dm,
+            cbc.petsc_id_h = _add_boundary(cdm,
                                 6,
                                 str(cbc_boundary + "_constraint_h").encode('utf8'),
                                 str("UW_Boundaries").encode('utf8'),
@@ -11917,8 +12911,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>NULL,
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
             cbc.label_val = cbc_value
 
 
@@ -11942,7 +12935,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             fn_index = self.ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
             num_constrained_components = bc.components.shape[0]
             comps_view = bc.components
-            bc = PetscDSAddBoundary_UW(cdm.dm,
+            bc = _add_boundary(cdm,
                                 bc_type,
                                 str(boundary+f"{bc.components}").encode('utf8'),
                                 str(boundary).encode('utf8'),
@@ -11952,8 +12945,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <void (*)() noexcept>ext.fns_bcs[fn_index],
                                 NULL,
                                 1,
-                                <const PetscInt *> &ind,
-                                NULL, )
+                                <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
 
@@ -12004,10 +12996,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         Note (scatter-back): PetscSection constraints remove DOFs from the GLOBAL
         section only; the LOCAL section still allocates them. The multiplier IS is
-        built with ``unconstrained=False`` and (for a scalar ``h``, 1 dof/point)
-        appends the local offset of every h-bearing point regardless of
-        constraint, so the copy back into the full-domain ``h`` MeshVariable is
-        size-correct without change.
+        built with ``unconstrained=False`` and takes every dof of every h-bearing
+        point (two on each edge for a P3 ``h``), constrained or not, so the copy
+        back into the full-domain ``h`` MeshVariable is size-correct without
+        change.
 
         Why this is lossless (and why disabling it is NOT a "more accurate"
         reference). The interior ``h`` rows are the screening block alone,
@@ -12104,6 +13096,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 addl_total += add_here
             Snew.setConstraintDof(p, Sold.getConstraintDof(p) + addl_total)
 
+        # The field symmetries orient multi-dof edges and faces in reversed
+        # cells; without them a P3 velocity was read in the wrong order next
+        # to every such edge, and the constrained solve came out 26% low.
+        copy_section_symmetries(Sold, Snew)
         Snew.setUp()
 
         # 2b. Constraint INDICES — must follow setUp(). Rebuild the point-local
@@ -12264,115 +13260,115 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
                 # Velocity boundary residual: f0 (value) + f1 (gradient, if present)
                 if _has_f1:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_F1"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["u_f0"]]],
                                     NULL,
-                                    )
+                                    ))
 
                 # Pressure boundary residual (Nitsche: f0_p = g - u.n)
                 if "p_f0" in bc.fns:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
                                     1, 0,
                                     ext.fns_bd_residual[i_bd_res[bc.fns["p_f0"]]],
-                                    NULL)
+                                    NULL))
                 else:
-                    UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id, 1, 0, NULL, NULL)
+                    CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, boundary_id, 1, 0, NULL, NULL))
 
                 # Velocity-velocity boundary Jacobian: g0, g1 always; g2, g3 if f1_bd present
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
                 # Velocity-pressure boundary Jacobian
                 if _has_f1:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
-                                    NULL, NULL)
+                                    NULL, NULL))
 
                 # Pressure-velocity boundary Jacobian (pu block)
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
                                 1, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G0"]]],
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G1"]]],
-                                NULL, NULL)
+                                NULL, NULL))
 
                 # Pressure-pressure boundary Jacobian (pp block)
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 1, 1, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pp_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
                 # Preconditioner: mirror the Jacobian structure
                 if _has_f1:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 0, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["uu_G1"]]],
                                     NULL, NULL,
-                                    )
+                                    ))
 
                 if _has_f1:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G2"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G3"]]],
-                                    )
+                                    ))
                 else:
-                    UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                    CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                     0, 1, 0,
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G0"]]],
                                     ext.fns_bd_jacobian[i_bd_jac[bc.fns["up_G1"]]],
-                                    NULL, NULL)
+                                    NULL, NULL))
 
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, continuity_boundary_id,
                                 1, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G0"]]],
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pu_G1"]]],
-                                NULL, NULL)
+                                NULL, NULL))
 
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, boundary_id,
                                 1, 1, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[bc.fns["pp_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
         # Lagrange-multiplier boundary coupling DS registration (block-constrained
         # Stokes). Attaches the field-0 traction, field-h constraint, and the
@@ -12390,44 +13386,44 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
                 # --- field-0 entry: u-row residual + uu (AL) + uh Jacobians ---
                 # traction + AL penalty residual  fn_f = h n + r(n·u−g) n
-                UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_u,
+                CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, 0,
                                 ext.fns_bd_residual[i_bd_res[cbc.fns["u_f0"]]],
-                                NULL)
+                                NULL))
                 # uu (0, 0):  ∂fn_f/∂u = r·(n⊗n)  — augmented-Lagrangian stiffness
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uu_G0"]]],
-                                NULL, NULL, NULL)
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
+                                NULL, NULL, NULL))
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uu_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
                 # uh (0, h):  ∂fn_f/∂h = n
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, fid_h, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uh_G0"]]],
-                                NULL, NULL, NULL)
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
+                                NULL, NULL, NULL))
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_u,
                                 0, fid_h, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["uh_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
                 # --- field-h entry: h-row constraint + hu Jacobian ---
                 # constraint residual  fn_h = n·u − g
-                UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_h,
+                CHKERRQ(UW_PetscDSSetBdResidual(ds.ds, c_label.dmlabel, label_val, bid_h,
                                 fid_h, 0,
                                 ext.fns_bd_residual[i_bd_res[cbc.fns["h_f0"]]],
-                                NULL)
+                                NULL))
                 # hu (h, 0):  ∂fn_h/∂u = n
-                UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_h,
+                CHKERRQ(UW_PetscDSSetBdJacobian(ds.ds, c_label.dmlabel, label_val, bid_h,
                                 fid_h, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["hu_G0"]]],
-                                NULL, NULL, NULL)
-                UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_h,
+                                NULL, NULL, NULL))
+                CHKERRQ(UW_PetscDSSetBdJacobianPreconditioner(ds.ds, c_label.dmlabel, label_val, bid_h,
                                 fid_h, 0, 0,
                                 ext.fns_bd_jacobian[i_bd_jac[cbc.fns["hu_G0"]]],
-                                NULL, NULL, NULL)
+                                NULL, NULL, NULL))
 
         if verbose:
             print(f"Weak form (DS)", flush=True)
@@ -12831,7 +13827,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             # the tangent below is assembled at the forward state: the install
             # assembles at a zero vector to reach the fieldsplit, and after the
             # state's assembly it left the adjoint solving with the tangent at
-            # u = 0 (hyperion's review: a power-law adjoint 73 % off in the
+            # u = 0 (a review: a power-law adjoint 73 % off in the
             # velocity, reported converged). The rotated route builds its own.
             from underworld3.utilities.custom_mg import auto_inject_custom_mg
             auto_inject_custom_mg(self, field_id=0)
@@ -13292,7 +14288,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._reject_mixed_constraint_mechanisms("solve")
         # a split fault this solver neither ties nor constrains is an open
         # crack: said, not refused (#1099)
-        from underworld3.utilities.fault_contact import warn_unpaired_split_faults
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults, warn_unpaired_split_faults)
+        # a law and an essential condition on one fault: refused (#940)
+        refuse_essential_conditions_on_law_faults(self)
         warn_unpaired_split_faults(self)
 
         _check_homotopy_value(homotopy)
@@ -13308,6 +14307,12 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 return rate_strengthening_continuation(self, **options)
             return self._solve_yield_homotopy(homotopy_options, verbose=verbose)
 
+        if getattr(self, "_rebuild_after_pc_failure", False):
+            # The last solve's preconditioner failed and keeps its failed state;
+            # without a fresh setup this solve fails the same way at iteration 0,
+            # however healthy the operator now is (#1059).
+            self._rebuild_after_pc_failure = False
+            _force_setup = True
         if _force_setup:
             self.is_setup = False
         elif not self.constitutive_model._solver_is_setup:
@@ -13494,6 +14499,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._warn_on_divergence()
 
         self._record_convergence_status()
+
+        # a failure that leaves u = 0 looking like a solution is refused, on
+        # every rank (#1059)
+        self._refuse_unfactorable_pressure_preconditioner()
 
         # last: under -W error they raise on rank 0 only, after every rank has
         # recorded the solve

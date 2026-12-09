@@ -82,7 +82,7 @@ def _allreduce_max(x):
 
 
 def test_a_linear_p1_field_is_left_exact():
-    """H6's probe: P1 scalar and vector linear in x and y, 400 interior points.
+    """The probe: P1 scalar and vector linear in x and y, 400 interior points.
 
     The interpolant is a convex combination of its cell's nodes, so the cell
     bound never acts. Development clipped 5 of 400 in serial and 48 to 74 at np 2.

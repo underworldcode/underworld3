@@ -57,7 +57,7 @@ def test_a_transfer_spoiled_on_one_rank_gives_no_map_on_any():
 
 def test_a_rank_that_owns_nothing_does_not_veto_the_transfer():
     # a box of two triangles: from np 2 some rank owns no cell (cells per rank [0, 2] at
-    # np 2, hyperion). On development that rank left its peers waiting in the fine
+    # np 2, a Linux workstation). On development that rank left its peers waiting in the fine
     # coordinates' first read, which is collective, and the job hung
     base = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=1.0, regular=True, qdegree=2)

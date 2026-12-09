@@ -37,7 +37,7 @@ and the node-cloud builders needed two fixes on 2026-10-17 (f21f3d85) to stop
 producing wrong rows on such a pair. Pair diagnostics, checkpoints and the placement
 each carry their own partition handling.
 
-## Measured (hyperion, f21f3d85, under a 16-rank study)
+## Measured (a Linux workstation, f21f3d85, under a 16-rank study)
 
 Refined patch box, split (`BoxInternalPatch(refinement=2)` then `split_fault`,
 19072 cells, P2 velocity, tolerance 1e-4; `probe_scaling.py`):
