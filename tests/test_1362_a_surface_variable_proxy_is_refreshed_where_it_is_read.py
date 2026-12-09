@@ -84,6 +84,7 @@ def test_a_degree_two_proxy_holds_the_vertex_values_at_every_node():
 @pytest.mark.parametrize("how", ["remap_to", "assignment"])
 def test_after_rehoming_the_proxy_lives_on_the_new_mesh(how):
     fault = uw.meshing.Surface("f1362d", _mesh(), TRACE)
+    fault.discretize()          # the distance fields are in use
     mu = fault.add_variable("mu", size=1)
     mu.data = np.full(fault.n_vertices, 0.75)
     expression = mu.sym[0]

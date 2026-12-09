@@ -1086,6 +1086,8 @@ class Mesh(Stateful, uw_object):
         self._registered_surfaces = weakref.WeakSet()  # Surfaces using this mesh
         # surface variables with a proxy here, held strongly in creation order
         self._surface_variables = []
+        # surfaces with distance fields here, held strongly in creation order
+        self._distance_surfaces = []
         self._registered_submeshes = weakref.WeakSet()  # Submeshes from extract_region
         self._registered_children = weakref.WeakSet()    # SBR refinement children from adapt()
 
@@ -11997,8 +11999,11 @@ class Mesh(Stateful, uw_object):
                 if verbose:
                     print(f"[{uw.mpi.rank}] Warning: Failed to reinitialize '{var_name}': {e}", flush=True)
 
-        # Note: Surfaces were already notified at the start of adapt()
-        # They will lazily recompute distance fields when accessed
+        # Surfaces whose distance is in use refill it on the new mesh now that
+        # its variables are rebuilt; collective, in the order they began to
+        # use it (the same list on every rank)
+        for surface in list(self._distance_surfaces):
+            surface._distance_changed()
 
         # Refresh the local cell-size field from the adapted geometry. The
         # generic variable transfer above re-interpolates it (meaningless for

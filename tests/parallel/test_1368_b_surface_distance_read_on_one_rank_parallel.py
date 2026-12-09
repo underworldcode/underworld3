@@ -26,6 +26,7 @@ def test_a_getter_read_on_one_rank_after_a_move(getter):
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.1)
     fault = uw.meshing.Surface(f"f1368p_{getter}", mesh, TRACE)
+    fault.discretize()                      # every rank: fills the fields
     signed = fault.distance.sym[0]          # every rank, before the move
     nodes = np.asarray(mesh.X.coords)
 

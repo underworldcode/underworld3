@@ -10,7 +10,13 @@ the reading side:
 - an expression built before the geometry moves reads the new distances,
   signed and unsigned, after ``set_control_points`` and after
   ``deform_vertices``;
-- the getter's data hold the new distances (a direct read of the field).
+- the getter's data hold the new distances (a direct read of the field);
+- in 2-D, ``deform_vertices`` moves the distance itself (``signed_distance``
+  read the undeformed polyline);
+- before the first ``discretize()`` the getters are refused: filling is
+  collective, and a getter can be read on one rank alone;
+- a symbol set after ``discretize()`` gives fields with the new symbol, and
+  two surfaces of one name keep their own distance fields.
 
 The parallel side is
 ``tests/parallel/test_1368_b_surface_distance_read_on_one_rank_parallel.py``.
@@ -29,7 +35,9 @@ MOVED = np.array([[0.1, 0.6], [0.5, 0.4], [0.9, 0.5]])
 def _setup():
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.1)
-    return mesh, uw.meshing.Surface("f1368", mesh, TRACE)
+    fault = uw.meshing.Surface("f1368", mesh, TRACE)
+    fault.discretize()          # fills the distance fields, on every rank
+    return mesh, fault
 
 
 def _move(fault, how):
@@ -62,8 +70,51 @@ def test_an_expression_built_before_a_move_reads_the_new_distances(how):
 @pytest.mark.parametrize("how", ["set_control_points", "deform_vertices"])
 def test_the_field_read_directly_holds_the_new_distances(how):
     mesh, fault = _setup()
-    fault.distance          # computed once before the move
     _move(fault, how)
     nodes = np.asarray(fault.distance.coords)
     assert np.allclose(fault.distance.array[:, 0, 0], fault.signed_distance(nodes),
                        rtol=0, atol=1e-12)
+
+
+def test_deform_vertices_moves_the_2d_distance():
+    mesh, fault = _setup()
+    point = np.array([[0.5, 0.5]])
+    assert np.allclose(fault.signed_distance(point), 0.0, atol=1e-12)   # on the trace
+    _move(fault, "deform_vertices")
+    # the trace is shifted up by 0.15; (0.5, 0.5) now lies 0.15 below it,
+    # measured perpendicular to a line at 33.7 degrees
+    expected = 0.15 * np.cos(np.arctan2(0.4, 0.6))
+    assert np.allclose(np.abs(fault.signed_distance(point)), expected, rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("getter", ["distance", "abs_distance"])
+def test_a_getter_before_discretize_is_refused(getter):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1)
+    fault = uw.meshing.Surface("f1368g", mesh, TRACE)
+    fault.n_vertices            # a lazy, geometry-only discretisation fills nothing
+    with pytest.raises(RuntimeError, match="discretize\\(\\) on every rank first"):
+        getattr(fault, getter)
+
+
+def test_a_symbol_set_after_discretize():
+    mesh, fault = _setup()
+    fault.symbol = "G"
+    assert "d_{G}" in str(fault.distance.sym)
+    nodes = np.asarray(mesh.X.coords)
+    result = np.asarray(uw.function.evaluate(fault.distance.sym[0], nodes)).reshape(-1)
+    assert np.allclose(result, fault.signed_distance(nodes), rtol=0, atol=1e-12)
+
+
+def test_two_surfaces_of_one_name_keep_their_own_distance():
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1)
+    first = uw.meshing.Surface("f1368h", mesh, TRACE)
+    second = uw.meshing.Surface("f1368h", mesh, MOVED)
+    first.discretize()
+    second.discretize()
+    assert first.distance is not second.distance
+    nodes = np.asarray(mesh.X.coords)
+    for fault in (first, second):
+        result = np.asarray(uw.function.evaluate(fault.distance.sym[0], nodes)).reshape(-1)
+        assert np.allclose(result, fault.signed_distance(nodes), rtol=0, atol=1e-12)
