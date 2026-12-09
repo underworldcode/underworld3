@@ -33,8 +33,7 @@ def test_a_getter_read_on_one_rank_after_a_move(getter):
     fault.set_control_points(MOVED)
     if uw.mpi.rank == 0:
         print(getattr(fault, getter).sym)   # one rank alone reads the getter
-    # then every rank reads it once: a getter that did collective work would
-    # leave rank 0 one collective ahead here, which cannot pair up
-    getattr(fault, getter).sym
+    # no other getter read follows: a getter that refilled when stale would
+    # pair rank 0's lone refill with the others' first read and not hang
     result = np.asarray(uw.function.evaluate(signed, nodes)).reshape(-1)
     assert np.allclose(result, fault.signed_distance(nodes), rtol=0, atol=1e-12)
