@@ -5170,6 +5170,9 @@ class Mesh(Stateful, uw_object):
                     key=lambda s: s._instance_number,
                 ):
                     swarm._sync_before_assembly()
+                # surface variables' proxies, the same way (#1362)
+                from underworld3.meshing.surfaces import _refresh_surface_proxies
+                _refresh_surface_proxies(self)
             finally:
                 self._swarm_sync_in_progress = False
             # Writes through views of the stored numbers (UNFILED 148) are

@@ -42,6 +42,7 @@ Example:
 from __future__ import annotations
 
 import os
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
@@ -442,9 +443,12 @@ class SurfaceVariable:
             else:
                 surface._pv_mesh.point_data[name] = np.zeros((n_verts, size))
 
-        # Proxy MeshVariable for .sym access (created lazily)
+        # The proxy MeshVariable for .sym exists from creation whenever the
+        # surface has a mesh: creating it is collective, and every rank adds
+        # the variable (and attaches a mesh) together, while .sym is often
+        # read on one rank only.
         self._proxy: Optional[uw.discretisation.MeshVariable] = None
-        self._proxy_stale = True
+        self._attach_proxy()
 
     @property
     def units(self) -> Optional[str]:
@@ -465,9 +469,9 @@ class SurfaceVariable:
             Shape is (n_vertices,) for size=1, or (n_vertices, size) otherwise.
 
         Note:
-            When units are set, modifications via array operations automatically
-            sync to pyvista storage and mark proxy as stale. For raw numpy arrays,
-            call mark_stale() after modifications.
+            Surface data is held whole on every rank, so write it on every
+            rank with the same values. The proxy finds any write, in place or
+            not, where its numbers are next read.
         """
         raw = self.surface._pv_mesh.point_data[self.name]
 
@@ -504,8 +508,35 @@ class SurfaceVariable:
         self._proxy_stale = True
 
     def mark_stale(self) -> None:
-        """Mark the proxy as stale so it will be recomputed on next .sym access."""
+        """Mark the proxy as stale so it is refilled where its numbers are next read.
+
+        Writes are found without it (the proxy compares a checksum of the
+        data at every read); this remains for callers that want to say so.
+        """
         self._proxy_stale = True
+
+    def _signature(self) -> int:
+        """A checksum of this rank's copy of the vertex data."""
+        raw = self.surface._pv_mesh.point_data[self.name]
+        return zlib.crc32(np.ascontiguousarray(raw).tobytes())
+
+    def _attach_proxy(self) -> None:
+        """Create the proxy on the surface's mesh, or drop it if there is none.
+
+        Collective: called where every rank is (adding the variable,
+        attaching or changing the surface's mesh).
+        """
+        mesh = self.surface.mesh
+        self._proxy = None
+        if mesh is not None:
+            self._proxy = uw.discretisation.MeshVariable(
+                f"surf_{self.surface.name}_{self.name}",
+                mesh,
+                self.size,
+                degree=self._proxy_degree,
+            )
+        self._proxy_stale = True
+        self._refreshed_signature = None
 
     @property
     def mask(self) -> sympy.Expr:
@@ -546,40 +577,31 @@ class SurfaceVariable:
             sympy.Matrix that can be used in Underworld expressions.
 
         Note:
-            On first access (or after mark_stale()), this triggers interpolation
-            from surface vertices to mesh nodes. The interpolation uses inverse
-            distance weighting from nearby surface vertices.
+            This returns the symbol of the proxy mesh variable and does no
+            work: it is safe on one rank alone. The proxy exists from the
+            moment the variable has a mesh, and is filled from the vertex
+            values where its numbers are read (a solve, ``evaluate``), on
+            every rank together. Each proxy node takes the value of its
+            nearest surface vertex.
         """
         if self._proxy is None:
-            self._create_proxy()
-
-        if self._proxy_stale:
-            self._interpolate_to_proxy()
-            self._proxy_stale = False
-
+            raise RuntimeError(
+                f"SurfaceVariable {self.name!r} has no mesh: give surface "
+                f"{self.surface.name!r} a mesh (in its constructor or with "
+                "surface.mesh = mesh) before using .sym."
+            )
         return self._proxy.sym
 
-    def _create_proxy(self) -> None:
-        """Create the proxy MeshVariable for .sym access."""
-        self._proxy = uw.discretisation.MeshVariable(
-            f"surf_{self.surface.name}_{self.name}",
-            self.surface.mesh,
-            self.size,
-            degree=self._proxy_degree,
-        )
-
     def _interpolate_to_proxy(self) -> None:
-        """Interpolate surface vertex data to mesh nodes.
+        """Fill the proxy's local nodes from the surface vertex data.
 
-        Each rank populates its LOCAL mesh nodes only using inverse distance
-        weighting from surface vertices.
+        Each node takes the value of its nearest surface vertex. Collective:
+        reached only through :func:`_refresh_surface_proxies`.
         """
-        if self._proxy is None:
-            self._create_proxy()
-
-        # Get local mesh node coordinates in model (internal) space
-        # to match surface vertex coordinates
-        mesh_coords = np.asarray(self.surface.mesh._coords)
+        # the proxy's own node coordinates, in model (internal) space to match
+        # the surface vertices: at degree > 1 there are more nodes than
+        # mesh vertices
+        mesh_coords = np.asarray(self._proxy.coords_nd)
 
         # Get surface vertex data in model (internal) space — bypass the
         # dimensionalising output gateway so coordinates match mesh._coords.
@@ -658,6 +680,8 @@ class Surface:
         ... )
     """
 
+    _instances = 0   # numbers surfaces in creation order, the same on every rank
+
     def __init__(
         self,
         name: str,
@@ -682,11 +706,10 @@ class Surface:
             If None, defaults to first letter of name capitalized.
         """
         self.name = name
+        Surface._instances += 1
+        self._instance_number = Surface._instances   # the same order on every rank
+        # registers with the mesh for adaptation notifications and refreshes
         self.mesh = mesh
-
-        # Register with mesh for adaptation notifications
-        if mesh is not None and hasattr(mesh, 'register_surface'):
-            mesh.register_surface(self)
 
         # Math symbol for clean LaTeX display
         # Default: first letter capitalized (e.g., "main_fault" -> "M")
@@ -1585,6 +1608,25 @@ class Surface:
         # Mark all variable proxies as stale (they project to mesh nodes)
         self._mark_all_proxies_stale()
 
+    @property
+    def mesh(self):
+        """The mesh the surface's fields (distance, variable proxies) live on."""
+        return self._mesh
+
+    @mesh.setter
+    def mesh(self, new_mesh) -> None:
+        old_mesh = getattr(self, "_mesh", None)
+        if new_mesh is old_mesh and hasattr(self, "_mesh"):
+            return
+        if old_mesh is not None and hasattr(old_mesh, "unregister_surface"):
+            old_mesh.unregister_surface(self)
+        self._mesh = new_mesh
+        if new_mesh is not None and hasattr(new_mesh, "register_surface"):
+            new_mesh.register_surface(self)
+        # proxies follow the mesh; collective, as every rank sets the mesh
+        for _name, var in sorted(getattr(self, "_variables", {}).items()):
+            var._attach_proxy()
+
     def remap_to(self, new_mesh: "Mesh") -> "Surface":
         """Re-home this surface onto a different mesh and return ``self``.
 
@@ -1622,14 +1664,8 @@ class Surface:
         if new_mesh is self.mesh:
             return self
 
-        old_mesh = self.mesh
-        if old_mesh is not None and hasattr(old_mesh, "unregister_surface"):
-            old_mesh.unregister_surface(self)
-
-        self.mesh = new_mesh
+        self.mesh = new_mesh   # re-registers, and moves the variable proxies
         self._dim = None  # re-detect from the new mesh
-        if new_mesh is not None and hasattr(new_mesh, "register_surface"):
-            new_mesh.register_surface(self)
 
         # Drop cached fields bound to the OLD mesh; the geometry (pyvista mesh /
         # 2D vertices) is mesh-independent and stays as-is. .distance / .abs_distance
@@ -2210,6 +2246,70 @@ class Surface:
             f"n_variables={n_vars}, "
             f"status={status})"
         )
+
+
+def _refresh_surface_proxies(mesh, wanted_ids=None) -> None:
+    """Refill, agreed over the ranks, the stale proxies of surface variables on ``mesh``.
+
+    The readers of mesh-variable numbers call this on every rank together:
+    ``Mesh.update_lvec`` (every proxy on the mesh) and the evaluate and
+    gradient entries (the proxies whose ``id`` is in ``wanted_ids``). A
+    variable is stale on a rank when it was marked so or its data changed
+    since the last refill there; one reduction agrees which are stale on any
+    rank and whether their data are the same on every rank. Surface data is
+    held whole on every rank, so data that differ cannot give one proxy and
+    are refused on every rank. Nothing collective happens when ``mesh``
+    carries no surface variable.
+    """
+    if mesh is None or getattr(mesh, "_surface_refresh_in_progress", False):
+        return
+    candidates = []
+    surfaces = sorted(getattr(mesh, "_registered_surfaces", ()),
+                      key=lambda surface: (getattr(surface, "_instance_number", 0), surface.name))
+    for surface in surfaces:
+        if surface.mesh is not mesh:
+            continue
+        for _name, var in sorted(surface._variables.items()):
+            proxy = var._proxy
+            if proxy is None:
+                continue
+            if wanted_ids is not None and not (
+                    {id(proxy), id(getattr(proxy, "_base_var", proxy))} & wanted_ids):
+                continue
+            candidates.append(var)
+    if not candidates:
+        return
+
+    signatures = [var._signature() for var in candidates]
+    # per variable: stale here, the checksum, minus the checksum (MAX of the
+    # last is minus the MIN over the ranks)
+    local = np.array([[int(var._proxy_stale or signature != var._refreshed_signature),
+                       signature, -signature]
+                      for var, signature in zip(candidates, signatures)], dtype=np.int64)
+    agreed = local.copy()
+    if uw.mpi.size > 1:
+        uw.mpi.comm.Allreduce(local, agreed, op=uw.MPI.MAX)
+
+    differing = [var for var, row in zip(candidates, agreed) if row[0] and row[1] != -row[2]]
+    if differing:
+        names = "; ".join(f"SurfaceVariable {var.name!r} on surface {var.surface.name!r}"
+                          for var in differing)
+        raise ValueError(
+            f"{names} holds data that differ between ranks. A surface is held "
+            "whole on every rank, so write its variables with the same values "
+            "on every rank."
+        )
+    # a refill writes the proxy, and that write can come back here through
+    # Mesh.update_lvec; the variables are being refilled already
+    mesh._surface_refresh_in_progress = True
+    try:
+        for var, row, signature in zip(candidates, agreed, signatures):
+            if row[0]:
+                var._interpolate_to_proxy()
+                var._proxy_stale = False
+                var._refreshed_signature = signature
+    finally:
+        mesh._surface_refresh_in_progress = False
 
 
 class SurfaceCollection:
