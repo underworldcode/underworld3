@@ -7,12 +7,18 @@ proxy now exists from the moment the variable is added, ``.sym`` returns its
 symbol only, and the refresh happens where the numbers are read, agreed over
 the ranks.
 
+A dropped surface is freed by the garbage collector at different times on
+different ranks; the refresh walks a list the mesh holds strongly, so the
+ranks still agree on what to refresh.
+
 Surface data is replicated: every rank holds the whole surface. Data written
 differently on different ranks cannot give one proxy, so the agreed refresh
 refuses it on every rank, naming the variable.
 
 Run: mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1362_b_surface_variable_sym_on_one_rank_parallel.py
 """
+import gc
+
 import numpy as np
 import pytest
 
@@ -54,3 +60,16 @@ def test_data_differing_between_ranks_is_refused_on_every_rank():
     mu.data = np.full(fault.n_vertices, 0.25 + uw.mpi.rank)
     with pytest.raises(ValueError, match="'mu'.*differ between ranks"):
         uw.function.evaluate(mu.sym[0], np.asarray(mesh.X.coords))
+
+
+def test_a_surface_dropped_and_collected_on_one_rank_only():
+    mesh, fault = _fault("f1362r")
+    T = uw.discretisation.MeshVariable("T1362r", mesh, 1)
+    T.array[...] = 2.0
+    mu = fault.add_variable("mu", size=1)
+    mu.data = np.full(fault.n_vertices, 0.25)     # stale on every rank
+    del fault, mu
+    if uw.mpi.rank == 0:
+        gc.collect()
+    result = np.asarray(uw.function.evaluate(T.sym[0], np.asarray(mesh.X.coords))).reshape(-1)
+    assert np.allclose(result, 2.0, rtol=0, atol=1e-12)

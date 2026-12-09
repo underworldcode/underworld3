@@ -383,8 +383,9 @@ class SurfaceVariable:
     Provides direct access to per-vertex data via .data property, and
     symbolic access for expressions via .sym property.
 
-    The .sym property uses a proxy MeshVariable that is lazily interpolated
-    from surface vertices to mesh nodes when accessed.
+    The .sym property is the symbol of a proxy MeshVariable, created with the
+    variable and filled from the surface vertices where its numbers are read
+    (a solve, ``evaluate``), on every rank together.
 
     Unit awareness is provided via UnitAwareArray wrapper on .data access.
     Distance-based masking is available via .mask property when mask_width is set.
@@ -510,15 +511,24 @@ class SurfaceVariable:
     def mark_stale(self) -> None:
         """Mark the proxy as stale so it is refilled where its numbers are next read.
 
-        Writes are found without it (the proxy compares a checksum of the
-        data at every read); this remains for callers that want to say so.
+        Writes to the data are found without it (the proxy compares a
+        checksum of the data at every read). A change of the surface's
+        geometry or of the mesh does not change the data, and needs it.
         """
         self._proxy_stale = True
 
     def _signature(self) -> int:
         """A checksum of this rank's copy of the vertex data."""
-        raw = self.surface._pv_mesh.point_data[self.name]
-        return zlib.crc32(np.ascontiguousarray(raw).tobytes())
+        point_data = self.surface._pv_mesh.point_data
+        if self.name not in point_data:
+            # the same on every rank: the surface is held whole on each
+            raise RuntimeError(
+                f"SurfaceVariable {self.name!r} has no data: surface "
+                f"{self.surface.name!r} was discretised again (after set_control_points "
+                f"or discretize()), which discards its variables' values. Set "
+                f"{self.name}.data again on its new vertices."
+            )
+        return zlib.crc32(np.ascontiguousarray(point_data[self.name]).tobytes())
 
     def _attach_proxy(self) -> None:
         """Create the proxy on the surface's mesh, or drop it if there is none.
@@ -526,15 +536,29 @@ class SurfaceVariable:
         Collective: called where every rank is (adding the variable,
         attaching or changing the surface's mesh).
         """
+        from underworld3.discretisation.discretisation_mesh_variables import _clean_name
+
+        if self._proxy is not None:
+            self._proxy.mesh._surface_variables.remove(self)
         mesh = self.surface.mesh
         self._proxy = None
         if mesh is not None:
+            # a name of its own: the mesh hands back an existing variable of
+            # the same name, so two surfaces sharing a name would share a proxy
+            name = f"surf_{self.surface.name}_{self.name}"
+            suffix = 0
+            while _clean_name(name if not suffix else f"{name}_{suffix}") in mesh.vars:
+                suffix += 1
             self._proxy = uw.discretisation.MeshVariable(
-                f"surf_{self.surface.name}_{self.name}",
+                name if not suffix else f"{name}_{suffix}",
                 mesh,
                 self.size,
                 degree=self._proxy_degree,
             )
+            # held strongly, in creation order (the same on every rank): the
+            # agreed refresh walks this list, so it must not depend on when
+            # each rank's garbage collector frees a dropped surface
+            mesh._surface_variables.append(self)
         self._proxy_stale = True
         self._refreshed_signature = None
 
@@ -620,11 +644,9 @@ class SurfaceVariable:
         _, nearest_idx = kdtree.query(mesh_coords)
 
         # Transfer values
+        values = np.asarray(surface_values)[nearest_idx.flatten()]
         with uw.synchronised_array_update():
-            if self.size == 1:
-                self._proxy.data[:, 0] = surface_values[nearest_idx.flatten()]
-            else:
-                self._proxy.data[:] = surface_values[nearest_idx.flatten()]
+            self._proxy.array[:, 0, :] = values.reshape(-1, self.size)
 
     def __repr__(self) -> str:
         parts = [
@@ -652,7 +674,7 @@ class Surface:
     The surface uses lazy evaluation with stale flags:
     - Discretization is computed when first accessed
     - Distance field is computed when first accessed
-    - Proxy MeshVariables are updated when .sym is accessed
+    - Variable proxies are refilled where their numbers are read
 
     Attributes:
         name: Identifier for this surface
@@ -680,8 +702,6 @@ class Surface:
         ... )
     """
 
-    _instances = 0   # numbers surfaces in creation order, the same on every rank
-
     def __init__(
         self,
         name: str,
@@ -706,8 +726,6 @@ class Surface:
             If None, defaults to first letter of name capitalized.
         """
         self.name = name
-        Surface._instances += 1
-        self._instance_number = Surface._instances   # the same order on every rank
         # registers with the mesh for adaptation notifications and refreshes
         self.mesh = mesh
 
@@ -1615,16 +1633,26 @@ class Surface:
 
     @mesh.setter
     def mesh(self, new_mesh) -> None:
-        old_mesh = getattr(self, "_mesh", None)
+        """Re-home the surface's fields on ``new_mesh``; see :meth:`remap_to`.
+
+        Collective: every rank sets the mesh.
+        """
+        old_mesh = getattr(self, "_mesh", None)   # absent while __init__ runs
         if new_mesh is old_mesh and hasattr(self, "_mesh"):
             return
-        if old_mesh is not None and hasattr(old_mesh, "unregister_surface"):
+        if old_mesh is not None:
             old_mesh.unregister_surface(self)
         self._mesh = new_mesh
-        if new_mesh is not None and hasattr(new_mesh, "register_surface"):
+        if new_mesh is not None:
             new_mesh.register_surface(self)
-        # proxies follow the mesh; collective, as every rank sets the mesh
-        for _name, var in sorted(getattr(self, "_variables", {}).items()):
+        # fields bound to the old mesh are dropped (the geometry is
+        # mesh-independent); the distance fields rebuild on the new mesh's
+        # nodes when next read, and the variable proxies move now
+        self._dim = None
+        self._distance_var = None
+        self._abs_distance_var = None
+        self._distance_stale = True
+        for var in getattr(self, "_variables", {}).values():   # absent in __init__
             var._attach_proxy()
 
     def remap_to(self, new_mesh: "Mesh") -> "Surface":
@@ -1651,6 +1679,11 @@ class Surface:
             fault.remap_to(child)                 # distance now on the child
             eta = fault.influence_function(width, value_near=1e-3, value_far=1.0)
 
+        Each variable's proxy moves to the new mesh, so build expressions
+        from ``var.sym`` after re-homing: one built before keeps the old
+        mesh's proxy, which is no longer refilled. Assigning
+        ``surface.mesh = new_mesh`` does the same.
+
         Parameters
         ----------
         new_mesh : Mesh
@@ -1661,20 +1694,7 @@ class Surface:
         Surface
             ``self`` (for chaining).
         """
-        if new_mesh is self.mesh:
-            return self
-
-        self.mesh = new_mesh   # re-registers, and moves the variable proxies
-        self._dim = None  # re-detect from the new mesh
-
-        # Drop cached fields bound to the OLD mesh; the geometry (pyvista mesh /
-        # 2D vertices) is mesh-independent and stays as-is. .distance / .abs_distance
-        # rebuild lazily on the new mesh's nodes (exact) on next access.
-        self._distance_var = None
-        self._abs_distance_var = None
-        self._distance_stale = True
-        self._mark_all_proxies_stale()
-
+        self.mesh = new_mesh
         return self
 
     def refinement_metric(
@@ -2258,25 +2278,16 @@ def _refresh_surface_proxies(mesh, wanted_ids=None) -> None:
     since the last refill there; one reduction agrees which are stale on any
     rank and whether their data are the same on every rank. Surface data is
     held whole on every rank, so data that differ cannot give one proxy and
-    are refused on every rank. Nothing collective happens when ``mesh``
-    carries no surface variable.
+    are refused on every rank. The variables are walked in the order they
+    were given proxies on this mesh, held in ``mesh._surface_variables``:
+    the same list on every rank. Nothing collective happens when it is
+    empty.
     """
     if mesh is None or getattr(mesh, "_surface_refresh_in_progress", False):
         return
-    candidates = []
-    surfaces = sorted(getattr(mesh, "_registered_surfaces", ()),
-                      key=lambda surface: (getattr(surface, "_instance_number", 0), surface.name))
-    for surface in surfaces:
-        if surface.mesh is not mesh:
-            continue
-        for _name, var in sorted(surface._variables.items()):
-            proxy = var._proxy
-            if proxy is None:
-                continue
-            if wanted_ids is not None and not (
-                    {id(proxy), id(getattr(proxy, "_base_var", proxy))} & wanted_ids):
-                continue
-            candidates.append(var)
+    candidates = [var for var in mesh._surface_variables
+                  if wanted_ids is None
+                  or {id(var._proxy), id(getattr(var._proxy, "_base_var", var._proxy))} & wanted_ids]
     if not candidates:
         return
 

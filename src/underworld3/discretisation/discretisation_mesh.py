@@ -1084,6 +1084,8 @@ class Mesh(Stateful, uw_object):
         self._coarse_levels_at_version = None
         self._registered_swarms = weakref.WeakSet()
         self._registered_surfaces = weakref.WeakSet()  # Surfaces using this mesh
+        # surface variables with a proxy here, held strongly in creation order
+        self._surface_variables = []
         self._registered_submeshes = weakref.WeakSet()  # Submeshes from extract_region
         self._registered_children = weakref.WeakSet()    # SBR refinement children from adapt()
 
@@ -5145,7 +5147,8 @@ class Mesh(Stateful, uw_object):
         This method creates and/or updates the mesh variable local vector.
         If the local vector is already up to date, this method will do nothing.
 
-        ``swarm_sync=False`` skips the swarm-dependency hook below. It MUST
+        ``swarm_sync=False`` skips the swarm-dependency hook below (and the
+        surface-variable refresh beside it). It MUST
         be passed at call sites that only a SUBSET of ranks reach (e.g. the
         refresh calls inside ``petsc_interpolate`` — ranks with zero interior
         points skip that function entirely): the hook performs collective
