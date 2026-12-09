@@ -385,6 +385,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # than solver verification and now live in models/melt_paper/tests/; run those
   # by hand, they are not a CI gate.
   batch 3 tests/test_114[0-9]*py tests/test_115[0-9]*py
+  batch 3 tests/test_116[0-9]*py  # the total-mode gauge term and what it costs in mass balance
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
