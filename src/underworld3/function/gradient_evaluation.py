@@ -81,7 +81,10 @@ def evaluate_gradient(scalar_var, coords, method="interpolant", component=None):
     **Interpolant (Clement) Method**: Uses PETSc's
     `DMPlexComputeGradientClementInterpolant` which averages cell-wise gradients
     at vertices. This is O(h) accurate - error halves when mesh resolution doubles.
-    Fast but limited to first-order accuracy.
+    Fast but limited to first-order accuracy. A continuous field is recovered
+    from its vertex values (as P1); a discontinuous field from its own element,
+    cell by cell (a degree-0 field has zero gradient in every cell). An
+    integration-point variable has no element to differentiate and is refused.
 
     **Projection (L2) Method**: Solves a mass matrix system to find the optimal
     L2 projection of the gradient onto the finite element space. This is O(h²)
@@ -134,6 +137,13 @@ def _clement_source(var, component, mesh, prefix):
 
     Returns ``(scratch_dm, fe, lvec)``; the caller destroys all three.
     """
+    if getattr(var, "is_integration_point", False):
+        raise ValueError(
+            f"{var.name!r} holds values at integration points, with no element "
+            f"to differentiate. Build the swarm variable with "
+            f"proxy_location='cells' for a field with a gradient, or take its "
+            f"derivative through uw.function.evaluate, which fits it per cell."
+        )
     num_components = var.num_components
     field_degree = var.degree
     options = PETSc.Options()
@@ -202,7 +212,6 @@ def _evaluate_gradient_interpolant(scalar_var, coords, component=None):
     import underworld3 as uw
 
     mesh = scalar_var.mesh
-    dm = mesh.dm
 
     # Handle multi-component fields
     num_components = scalar_var.num_components
@@ -228,10 +237,6 @@ def _evaluate_gradient_interpolant(scalar_var, coords, component=None):
         coords_array = coords_array.reshape(1, -1)
 
     n_points = coords_array.shape[0]
-
-    # Get vertex coordinates (P1 node locations)
-    vertex_coords = mesh.X.coords
-    n_vertices = vertex_coords.shape[0]
 
     scalar_scratch_dm, scalar_fe, scalar_lvec = _clement_source(
         scalar_var, component, mesh, "_scratch_scalar_")
@@ -433,10 +438,11 @@ def _compute_barycentric(point, vertices):
 
 def _evaluate_field_at_vertices(var, component, mesh):
     """
-    Evaluate a field component at P1 vertex locations.
+    A continuous field's values at the mesh vertices, one component.
 
-    For P1 scalar fields, returns the data directly.
-    For higher-degree or multi-component fields, samples at vertex coordinates.
+    These are the field's own vertex dofs: the local vector itself for a P1
+    scalar, otherwise read through the field's section (a continuous Lagrange
+    field has one node at every vertex).
 
     Parameters
     ----------
@@ -452,8 +458,6 @@ def _evaluate_field_at_vertices(var, component, mesh):
     ndarray
         Field values at vertices, shape (n_vertices,).
     """
-    import underworld3 as uw
-
     num_components = var.num_components
     field_degree = var.degree
 
@@ -473,39 +477,23 @@ def _evaluate_field_at_vertices(var, component, mesh):
         data_reshaped = all_data.reshape(n_vertices, num_components)
         return data_reshaped[:, component].copy()
 
-    # For degree > 1, extract vertex DOFs directly from the PETSc local vec.
-    # Plex stores DOFs point-major (vertex points first, then edge/face/cell
-    # points) with the components of each point interleaved:
-    # [p0_c0, p0_c1, ..., p1_c0, p1_c1, ...]
-    all_data = var._lvec.getArray()
-
-    if num_components == 1:
-        # Scalar P2+ - first n_vertices DOFs are vertex values
-        if len(all_data) >= n_vertices:
-            return all_data[:n_vertices].copy()
-    else:
-        # Multi-component P2+ - de-interleave, then take the vertex block.
-        # (A component-blocked slice here previously returned garbage for
-        # every component of a P2 vector field.)
-        if len(all_data) >= n_vertices * num_components:
-            data_interleaved = all_data.reshape(-1, num_components)
-            return data_interleaved[:n_vertices, component].copy()
-
-    # Fallback: evaluate using uw.function.evaluate at vertex coordinates.
-    # Select the applied function whose flat data-column index matches the
-    # requested component — var.sym is a (1, cdim) row matrix for vectors
-    # and (rows, cols) for tensors, so positional indexing by the flat
-    # component index is not reliable.
-    sym_expr = None
-    for fn in var.sym:
-        if getattr(fn, "component", None) == component:
-            sym_expr = fn
-            break
-    if sym_expr is None:
-        sym_expr = var.sym[0, 0] if num_components == 1 else var.sym[component]
-
-    result = uw.function.evaluate(sym_expr, vertex_coords)
-    return np.asarray(result).flatten()
+    # For degree > 1, read each vertex's dofs through the field's own section.
+    # Taking the first n_vertices dofs assumed the vertices are numbered first;
+    # Plex numbers cells first, so wherever the cells carry dofs of their own
+    # (P3 triangles, Q2 and Q3 quadrilaterals and hexahedra) those were cell
+    # dofs and the recovered gradient was noise (#1363). The components of a
+    # point's dofs are interleaved, as for any Plex field.
+    indexset, subdm = mesh.dm.createSubDM(var.field_id)
+    try:
+        section = subdm.getLocalSection()
+        v_start, v_end = mesh.dm.getDepthStratum(0)     # the sub-DM shares the chart
+        offsets = np.array([section.getOffset(v) for v in range(v_start, v_end)],
+                           dtype=np.int64)
+        all_data = var._lvec.getArray()
+        return all_data[offsets + (0 if component is None else component)].copy()
+    finally:
+        indexset.destroy()
+        subdm.destroy()
 
 
 def interpolate_gradients_at_coords(source_vars, coords, mesh, method="interpolant"):
@@ -610,15 +598,17 @@ def compute_clement_gradient_at_nodes(var, component=None):
 
     Notes
     -----
-    Uses PETSc's `DMPlexComputeGradientClementInterpolant` which computes
-    the L2 projection of cell-wise constant gradients onto a continuous
-    P1 (linear) space by averaging at shared vertices.
+    Uses PETSc's `DMPlexComputeGradientClementInterpolant`, which averages
+    each cell's gradient at the cell's vertices, weighted by cell volume.
 
     This is O(h) accurate - suitable for error estimation, quick visualization,
     or when higher accuracy is not required.
 
-    For higher-degree fields (P2, etc.), the function first samples the field
-    at P1 vertex locations before computing the Clement gradient.
+    A continuous field enters through its vertex values: a higher-degree
+    field (P2, Q2, ...) is reduced to its vertex dofs and recovered as P1.
+    A discontinuous field enters on its own element, so each cell's gradient
+    is the gradient of the field in that cell (zero for a degree-0 field). An
+    integration-point variable has no element to differentiate and is refused.
 
     Examples
     --------
@@ -630,7 +620,6 @@ def compute_clement_gradient_at_nodes(var, component=None):
     >>> grad_vx = compute_clement_gradient_at_nodes(v, component=0)
     """
     mesh = var.mesh
-    dm = mesh.dm
 
     # Handle multi-component fields
     num_components = var.num_components
@@ -644,10 +633,6 @@ def compute_clement_gradient_at_nodes(var, component=None):
             raise ValueError(
                 f"component={component} out of range for field with {num_components} components"
             )
-
-    # Get vertex coordinates
-    vertex_coords = mesh.X.coords
-    n_vertices = vertex_coords.shape[0]
 
     # The field (one component of it) on a scratch DM, the recovery's input
     scalar_scratch_dm, scalar_fe, scalar_lvec = _clement_source(

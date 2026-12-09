@@ -1222,11 +1222,13 @@ def _clement_to_work_variable(expr, mesh, derivfns):
         var = varfn.meshvar()
         comp = varfn.component
         # Get nodal values directly from mesh variable data
-        if var.degree == 1:
-            # P1 - data is at nodes
+        if var.degree == 1 and getattr(var, "continuous", True):
+            # continuous P1 - data is at nodes
             nodal_values[varfn] = var.data[:, comp].flatten()
         else:
-            # Higher degree - need to evaluate at node coords. Evaluate the
+            # Higher degree, or discontinuous (its data are on the cells, so
+            # not nodal even at degree 1: reading them as nodal raised a
+            # shape mismatch, #1363) - need to evaluate at node coords. Evaluate the
             # component's own applied function directly: var.sym is a row
             # matrix (1, cdim) for vectors (and (rows, cols) for tensors), so
             # indexing it by the flat data-column index is wrong / can raise.
