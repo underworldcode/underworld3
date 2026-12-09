@@ -1,0 +1,208 @@
+r"""Static linear elasticity in displacement form, ``uw.systems.Elasticity``.
+
+Every test asserts against a closed form:
+
+- **Patch tests.** An affine displacement has a constant stress and no body
+  force. The finite element space contains it, so the solve reproduces it to
+  solver precision, with Dirichlet data everywhere and with tractions on part
+  of the boundary.
+- **The traction sign.** ``add_natural_bc`` takes the boundary term of the
+  residual, which is minus the traction: :math:`-\boldsymbol\sigma\cdot\hat{\mathbf n}`.
+  A pressure :math:`p` on a boundary is :math:`p\,\hat{\mathbf n}`.
+- **Lamé's thick-walled cylinder** in plane strain, under internal pressure, on a
+  quarter annulus. The boundary is a polygon, so the error falls as
+  :math:`h^2` at P2 as well as P1 (degree-1 geometry).
+- **A manufactured solution** on a box: convergence order 2 at P1 and 3 at P2.
+- **An initial stress** with traction-free faces relaxes to the uniform strain
+  :math:`-\mathsf C^{-1}\boldsymbol\sigma_0`, which the space contains exactly.
+
+Baselines measured 2026-12-10 with a hand-written elastic flux on the generic
+vector solver, before the solver class existed (gmsh meshes; serial):
+Lamé P1 2.375e-3 (h = 0.1) and 7.539e-4 (h = 0.05); P2 2.950e-4 and 6.932e-5.
+Manufactured P1 9.673e-3 (n = 8) and 2.527e-3 (n = 16); P2 2.711e-4 and 3.553e-5.
+"""
+
+import numpy as np
+import pytest
+import sympy
+
+import underworld3 as uw
+
+pytestmark = pytest.mark.level_2
+
+MU, LAM = 1.0, 1.0                    # nu = 1/4
+K = LAM + 2.0 * MU / 3.0
+TIGHT = 1.0e-9                        # a solve that should be exact, relative
+
+
+def _solver(mesh, degree):
+    solver = uw.systems.Elasticity(mesh, degree=degree)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    solver.tolerance = 1.0e-10
+    return solver
+
+
+def _stress(u_exact, X):
+    """Plane-strain or 3-D stress of a displacement written in the coordinates."""
+    dim = len(X)
+    grad = sympy.Matrix(u_exact).reshape(1, dim).jacobian(sympy.Matrix(X))
+    eps = (grad + grad.T) / 2
+    return LAM * eps.trace() * sympy.eye(dim) + 2 * MU * eps
+
+
+def _rel_l2(mesh, u, exact):
+    err = u.sym - exact
+    num = uw.maths.Integral(mesh, err.dot(err)).evaluate()
+    den = uw.maths.Integral(mesh, exact.dot(exact)).evaluate()
+    return float(np.sqrt(num / den))
+
+
+def _max_rel(u, exact_fn):
+    coords = np.asarray(u.coords)
+    got = np.asarray(u.array).reshape(coords.shape[0], -1)
+    want = exact_fn(coords)
+    return float(np.abs(got - want).max() / np.abs(want).max())
+
+
+# ----------------------------------------------------------------------------
+# patch tests
+# ----------------------------------------------------------------------------
+
+AFFINE_2D = np.array([[0.3, -0.2], [0.1, 0.4]])
+AFFINE_3D = np.array([[0.3, -0.2, 0.05], [0.1, 0.4, -0.15], [0.2, 0.0, -0.1]])
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("dim,degree", [(2, 1), (2, 2), (3, 1)])
+def test_affine_displacement_with_dirichlet_data_is_exact(dim, degree):
+    """Dirichlet data from an affine field everywhere: the solve is that field."""
+    A = AFFINE_2D if dim == 2 else AFFINE_3D
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0,) * dim, maxCoords=(1.0,) * dim,
+                                             cellSize=0.25 if dim == 2 else 0.5)
+    exact = sympy.Matrix(A) * sympy.Matrix(mesh.X).T
+    solver = _solver(mesh, degree)
+    names = ("Bottom", "Top", "Left", "Right") + (("Front", "Back") if dim == 3 else ())
+    for name in names:
+        solver.add_essential_bc(exact.T, name)
+    solver.solve()
+    assert _max_rel(solver.u, lambda c: c @ A.T) < TIGHT
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("degree", [1, 2])
+def test_affine_displacement_with_tractions_is_exact(degree):
+    """Dirichlet data on two faces and the traction of the same affine field on
+    the other two, given as ``-sigma . n``: the solve is that field. A traction
+    with the wrong sign moves it by the size of the field itself."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    exact = sympy.Matrix(AFFINE_2D) * sympy.Matrix(mesh.X).T
+    sigma = _stress(exact, list(mesh.X))
+    solver = _solver(mesh, degree)
+    solver.add_essential_bc(exact.T, "Left")
+    solver.add_essential_bc(exact.T, "Bottom")
+    solver.add_natural_bc(-(sigma * sympy.Matrix([1, 0])).T, "Right")
+    solver.add_natural_bc(-(sigma * sympy.Matrix([0, 1])).T, "Top")
+    solver.solve()
+    assert _max_rel(solver.u, lambda c: c @ AFFINE_2D.T) < TIGHT
+
+
+# ----------------------------------------------------------------------------
+# Lamé's cylinder
+# ----------------------------------------------------------------------------
+
+A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
+
+
+def _lame(h, degree):
+    mesh = uw.meshing.QuarterAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angle=45,
+                                     cellSize=h, qdegree=max(2, 2 * degree))
+    x, y = mesh.X
+    r = sympy.sqrt(x**2 + y**2)
+    A = P_IN * A_IN**2 / (B_OUT**2 - A_IN**2)
+    B = P_IN * A_IN**2 * B_OUT**2 / (B_OUT**2 - A_IN**2)
+    u_r = A / (2 * (LAM + MU)) * r + B / (2 * MU) / r
+    exact = sympy.Matrix([[u_r * x / r, u_r * y / r]])
+    solver = _solver(mesh, degree)
+    # the pressure in the bore, on a face whose outward normal is -r_hat:
+    # p n = -p r_hat
+    solver.add_natural_bc(-P_IN * sympy.Matrix([[x / r, y / r]]), "Lower")
+    for name in ("Upper", "Left", "Right"):
+        solver.add_essential_bc(exact, name)
+    solver.solve()
+    return _rel_l2(mesh, solver.u, exact)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("degree,coarse,fine", [(1, 2.375e-3, 7.539e-4),
+                                                 (2, 2.950e-4, 6.932e-5)])
+def test_lame_cylinder_matches_the_closed_form(degree, coarse, fine):
+    """Errors within a quarter of the measured baselines, and second order
+    (the polygonal boundary limits P2 to the same order as P1)."""
+    e_coarse, e_fine = _lame(0.1, degree), _lame(0.05, degree)
+    assert e_coarse < 1.25 * coarse
+    assert e_fine < 1.25 * fine
+    assert np.log2(e_coarse / e_fine) > 1.6
+
+
+# ----------------------------------------------------------------------------
+# a manufactured solution
+# ----------------------------------------------------------------------------
+
+
+def _manufactured(n, degree):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=1.0 / n, qdegree=max(2, 2 * degree))
+    x, y = mesh.X
+    exact = sympy.Matrix([[sympy.sin(sympy.pi * x) * sympy.cos(sympy.pi * y),
+                           x**2 * y + sympy.sin(2 * y)]])
+    sigma = _stress(exact, [x, y])
+    div_sigma = sympy.Matrix([[sympy.diff(sigma[0, 0], x) + sympy.diff(sigma[0, 1], y),
+                               sympy.diff(sigma[1, 0], x) + sympy.diff(sigma[1, 1], y)]])
+    solver = _solver(mesh, degree)
+    solver.bodyforce = -div_sigma          # div sigma + f = 0
+    for name in ("Top", "Bottom", "Left", "Right"):
+        solver.add_essential_bc(exact, name)
+    solver.solve()
+    return _rel_l2(mesh, solver.u, exact)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("degree,coarse,fine,order", [(1, 9.673e-3, 2.527e-3, 1.8),
+                                                       (2, 2.711e-4, 3.553e-5, 2.8)])
+def test_manufactured_solution_converges_at_the_element_order(degree, coarse, fine, order):
+    """Order :math:`k + 1` in :math:`L^2` at P\\ :math:`k`, within a quarter of the baselines."""
+    e_coarse, e_fine = _manufactured(8, degree), _manufactured(16, degree)
+    assert e_coarse < 1.25 * coarse
+    assert e_fine < 1.25 * fine
+    assert np.log2(e_coarse / e_fine) > order
+
+
+# ----------------------------------------------------------------------------
+# initial stress
+# ----------------------------------------------------------------------------
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("degree", [1, 2])
+def test_initial_stress_relaxes_to_the_closed_form_strain(degree):
+    """A uniform prestress :math:`\\operatorname{diag}(s_x, s_y)` on rollers, with the
+    other faces free, relaxes until the total stress vanishes. In plane strain
+    :math:`\\operatorname{tr}\\boldsymbol\\varepsilon = -(s_x + s_y)/(2(\\lambda + \\mu))` and
+    :math:`\\varepsilon_{ii} = -(s_i + \\lambda\\operatorname{tr}\\boldsymbol\\varepsilon)/(2\\mu)`,
+    so :math:`\\mathbf u = (\\varepsilon_{xx}x, \\varepsilon_{yy}y)`, which the space contains.
+    A prestress entering with the wrong sign doubles nothing: it reverses the field."""
+    s_x, s_y = 0.3, -0.5
+    tr = -(s_x + s_y) / (2 * (LAM + MU))
+    e_xx = -(s_x + LAM * tr) / (2 * MU)
+    e_yy = -(s_y + LAM * tr) / (2 * MU)
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    solver = _solver(mesh, degree)
+    solver.initial_stress = sympy.Matrix([[s_x, 0], [0, s_y]])
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([None, 0.0], "Bottom")
+    solver.solve()
+    assert _max_rel(solver.u, lambda c: np.column_stack([e_xx * c[:, 0], e_yy * c[:, 1]])) < TIGHT

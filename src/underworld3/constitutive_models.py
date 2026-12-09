@@ -5585,3 +5585,10 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
         # Return harmonic average
         return 1 / combined_inv_K
 
+
+
+# The solid-mechanics laws (written in strain, for the displacement-form
+# elasticity solvers) are a family of their own, kept apart from the flow laws
+# above: uw.constitutive_models.solid. Imported last, as it builds on the base
+# classes defined here.
+from underworld3 import _solid_laws as solid  # noqa: E402
