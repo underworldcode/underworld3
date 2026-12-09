@@ -4,7 +4,7 @@
 between ranks: a level is None, one ``(owned, subdomain)`` pair, or a list of
 pairs, and a rank holding no part of a fault zone carries an empty pair. The
 add-on matrix's row 5 driver looped one allreduce over its own rank's blocks.
-At np 4 on kaiju the ranks made different numbers of calls, and the run hung
+At np 4 on an HPC cluster the ranks made different numbers of calls, and the run hung
 after its solve had finished.
 
 ``hierarchy.patch_summary`` is now made once, where the patch is installed, with

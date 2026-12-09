@@ -13,8 +13,8 @@ counts move with the partition).
 
 The recorded answer is a baseline, held to 1e-7. At solver tolerance 1e-6 the
 answer itself moves with the partition and the host: the standard box's gathered
-LU is 7.9e-9 from it at np 1 (wombat) and 1.2e-8 and 1.5e-8 at np 2 and 4 (CI's
-environment on kaiju), where GAMG and LU in one run agree to 4.5e-11 or better.
+LU is 7.9e-9 from it at np 1 (a laptop, Apple M4) and 1.2e-8 and 1.5e-8 at np 2 and 4 (CI's
+environment on an HPC cluster), where GAMG and LU in one run agree to 4.5e-11 or better.
 That agreement is the two solves stopping well past the tolerance, not a
 guarantee: a Schur solve that stops one iteration earlier (tolerance 3e-6 on
 the rotated route) moves them 2.4e-9 apart. The same-run bound is 1e-8; a

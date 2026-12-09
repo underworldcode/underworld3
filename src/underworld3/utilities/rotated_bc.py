@@ -3203,7 +3203,7 @@ class _SchurRoundoffTest:
 # round 3).
 #
 # What projecting a near-null mode costs scales with the solve tolerance and grows with
-# the rank count (#964, round 4, hyperion, walls slid along their circles). At tol 1e-9,
+# the rank count (#964, round 4, a Linux workstation, walls slid along their circles). At tol 1e-9,
 # np 2, projecting paid at 62 tol (19464 GMRES orthogonalisations against 140115 left)
 # and cost at 180 tol (49014 against 10528); at 620 tol it cost 2x at np 2 and 4.5x at
 # np 4; at tol 1e-11 a mode at 6.2e-8 projected ran the velocity solve into its cap.

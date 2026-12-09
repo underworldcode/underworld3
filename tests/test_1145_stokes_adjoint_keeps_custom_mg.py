@@ -6,7 +6,7 @@ solves with the same KSP, and the switch resets the preconditioner: the fieldspl
 rebuilt the velocity block as a one-level multigrid, with no coarse correction and no
 FAC smoother. On a split fault box the adjoint took 23 velocity iterations at np 1 and
 29 at np 2, against the forward's 4; a forward solve after it took 4 again, so only
-the adjoint lost the hierarchy (hyperion, development ba3fc23e). The adjoint still
+the adjoint lost the hierarchy (a Linux workstation, development ba3fc23e). The adjoint still
 converged, so the cost is iterations, and they grow with the resolution where the
 FAC patch matters.
 

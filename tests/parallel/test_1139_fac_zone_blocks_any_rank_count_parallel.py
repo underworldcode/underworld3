@@ -203,7 +203,7 @@ def test_the_structural_patch_alone_takes_the_serial_iterations(structural_alone
     info = stokes._rotated_freeslip_info
     assert info["converged"]
     its = max(info["vel_its_last"])
-    # 3 measured at np 1, 2 and 4 (kaiju) and np 1 (macOS); one block per rank
+    # 3 measured at np 1, 2 and 4 (an HPC cluster) and np 1 (macOS); one block per rank
     # took 4 at np 2 and 6 at np 4
     assert its <= 3, f"np {uw.mpi.size}: the velocity solve took {its} iterations (#925)"
 

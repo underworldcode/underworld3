@@ -9,7 +9,7 @@ sidecar is read per rank, so here, on every rank:
 
 On development eddab707 a Lagrangian-stress restart at np 2 gave 0.43553 against
 0.68137 for the uninterrupted run; with the fix they agree to about 1e-16 at np 1, 2 and
-4 (hyperion).
+4 (a Linux workstation).
 
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0020_snapshot_disk_swarm_values_parallel.py
 """

@@ -271,7 +271,7 @@ the native and the rotated routes alike
   saddle-point route.
 - The rotated loop honours a user-set `snes_rtol`, `snes_atol` and `snes_stol` (#924).
 
-test_0022 takes 13.6 s on wombat against 758 s. Answers are now as accurate as the
+test_0022 takes 13.6 s on a laptop (Apple M4) against 758 s. Answers are now as accurate as the
 tolerance asks, and no more: a linear solve no longer gets a second, exact Newton
 step for free. `evaluate()` of an expression with derivatives goes through a
 projection asked for `snes_rtol = 1e-6`, and returns values to that, where it was

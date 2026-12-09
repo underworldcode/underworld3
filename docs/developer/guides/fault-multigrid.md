@@ -121,14 +121,14 @@ the slip unchanged (Louis's ruling on #892, which carries the table). The chain 
 copy of the base's finest level and at $4S$ into a copy of the level below, each split
 along its rungs, the band widening with the level) is the measured alternative and
 not the production tail: its levels never carry the patch, and on the same states it
-takes 83 to 166 and 28 to 76. On the production annulus at np 16 (kaiju,
+takes 83 to 166 and 28 to 76. On the production annulus at np 16 (an HPC cluster,
 `development` 25d62812, steps from a TAf checkpoint; the budget is on #892) the two tails do the same
 velocity work, 8.65 against 8.74 F-cycles per solve, in the same time within the
 run-to-run spread, with the same Newton counts and answers; the welded arm carries a
 3584-row patch on one rank and the chain none. The welded tail is no worse there and
 has one hierarchy fewer to build; the campaign drivers' `uw_chain` default moved to 0
 with the build move to `development` (b440b88 in `lmoresi/uw3-campaigns`, accepted on
-kaiju at np 16; the drivers' decisions ledger there,
+an HPC cluster at np 16; the drivers' decisions ledger there,
 `zg95_lid_regimes/DECISIONS.md`, is the citation). The annulus shows none of the box's gain
 because its band ratio is 3.9 (base finest cell 0.0156, rung spacing 0.004), below
 the smallest ratio in the sweep table; the patch's gain appears from a ratio of about
@@ -196,7 +196,7 @@ one campaign and is the error to recognise.
   cells' rows, which a node move leaves in place, and it only preconditions: after
   MMPDE moves the solution matches a fresh registration to the solver tolerance in
   velocity, pressure and slip, at the same velocity iterations (2-3 at np 1, 2 and
-  4 on hyperion's fixture, 14-28 with the patch killed). On a split
+  4 on a review's fixture, 14-28 with the patch killed). On a split
   level the move still drops the structural rows outside the zone. A repartition
   or a topology change of the finest mesh kills the whole patch.
 - A kept `fac_zone` patch stays on the cells it was given, and the band can
@@ -284,7 +284,7 @@ parts, in this order of size:
    extra load on the owning rank for no communication inside the contact solve.
    A network's faults have their cells placed region by region, so their bands
    can sit on different ranks. Measured on the production
-   annulus at np 16 (`development` 25d62812, kaiju's budget): the finest-level
+   annulus at np 16 (`development` 25d62812, the HPC cluster's budget): the finest-level
    patch, 3584 rows at fault depth 0.15 and 7010 rows at 0.45, each time all on
    one rank of 16, and its LU solve runs there for 21 to 28 s a step while the
    other 15 ranks wait, 5 to 6 % of the Stokes solve. At that commit the cost
@@ -298,7 +298,7 @@ parts, in this order of size:
    spread the band's cells across ranks, but not that block. It also cannot
    place a fault that reaches the domain wall as the library stands: it needs
    `mesher="network"`, which refused the trench fault in a serial reproduction on
-   kaiju (2026-11-01) with "the ribbon's cavity reached the domain wall away
+   an HPC cluster (2026-11-01) with "the ribbon's cavity reached the domain wall away
    from the outcrop; the ribbon must clear the other walls", and the ladder,
    which places a wall-reaching fault, takes only `"gather"`.
    The 2000-row cap (`fac_block_rows`, or the `UW_FAC_BLOCK_ROWS` environment

@@ -153,7 +153,7 @@ path.
   80-375 outer iterations on a banded Poisson tail.
 - **LU with a shift.** PCASM's default, unshifted ILU(0), takes a zero pivot on the
   rotated Galerkin block or gives no band solve (344 velocity iterations against
-  67, #892). Inexact block solves were measured on the add-on matrix's box (kaiju,
+  67, #892). Inexact block solves were measured on the add-on matrix's box (an HPC cluster,
   np 4, 2026-11). They gave the same Newton counts and slip as LU, and took longer:
 
   | box | LU | ILU(2), 5 steps | GAMG, 5 / 10 steps | hypre, 5 / 10 steps |
@@ -165,7 +165,7 @@ path.
 - **Quotient minimum degree.** A fault band's block is long and narrow, and under
   PETSc's default ordering (nested dissection) its fill followed the subdomain's row
   numbering: the same block took 8.1e9 flops to factor at np 4 and 2.35e10 at np 8
-  and 16. Measured on the add-on matrix's row 5 networks (kaiju, np 4 to 16, 2026-11),
+  and 16. Measured on the add-on matrix's row 5 networks (an HPC cluster, np 4 to 16, 2026-11),
   with the same iterations and slip in every case (reverse Cuthill-McKee was worse
   than nested dissection):
 
@@ -493,7 +493,7 @@ the velocity solve then took 4 iterations serially, 118 at np 2 and more than 20
 np 4 (#925). Gathered, it takes 4 at np 1, 2 and 4 (`test_1139`). The structural
 patch alone, one block per rank, converged but took 3 iterations serially, 4 at np 2
 and 6 at np 4; gathered it is one block at any rank count (`test_1139`, `test_1133`).
-On row 5 with no zone at n_rungs 320 (30 048 rows in the block; kaiju, 2026-11), both
+On row 5 with no zone at n_rungs 320 (30 048 rows in the block; an HPC cluster, 2026-11), both
 take 67 iterations serially, where the code is the same. Cut per rank, the velocity
 solve took 128, 131, 316 and 445 iterations at np 2, 4, 8 and 16; as one block, 76 to
 86. The owning rank's peak memory was 512-541 MB at np 2-16; the others'
