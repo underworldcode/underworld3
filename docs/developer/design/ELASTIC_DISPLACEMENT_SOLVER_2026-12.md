@@ -17,10 +17,11 @@ expect. No PyLith code is used or transcribed: residuals and tangents come from 
 symbolic route underworld3 already has, and faults use the existing split-node method, not
 cohesive cells with Lagrange multipliers.
 
-## 1. Formulation: total displacement on the Stokes saddle point
+## 1. Formulation: total displacement, with or without a pressure unknown
 
-The unknowns are the **total displacement** $\mathbf u$ and the **pressure** $p$. Every step
-solves total equilibrium, implicitly:
+The unknown is the **total displacement** $\mathbf u$, and every step solves total
+equilibrium implicitly. The volumetric stress is carried in one of two ways, from the same
+constitutive laws. In the **mixed (saddle-point) form** the pressure $p$ is a second unknown:
 
 $$
 \nabla\cdot\boldsymbol\tau - \nabla p = -\mathbf f, \qquad
@@ -38,15 +39,23 @@ stress, a constant or a field. Every rupture benchmark is posed as a prestress p
 perturbation (TPV3: 70 MPa shear on 120 MPa normal), and a cycle model loads from a
 background state.
 
+In the **displacement form** the pressure is eliminated,
+$p = -K(\nabla\cdot\mathbf u - \operatorname{tr}\boldsymbol\varepsilon^{\rm in})$. The problem
+is then a vector Poisson problem with flux
+$\boldsymbol\sigma_0 + K(\nabla\cdot\mathbf u - \operatorname{tr}\boldsymbol\varepsilon^{\rm in})\mathbf I
++ \boldsymbol\tau$.
+
 **A purely elastic problem is one direct solve**, $\boldsymbol\tau =
 2\mu\operatorname{dev}\boldsymbol\varepsilon(\mathbf u)$, with no time step and no history.
 Relaxation and plasticity are added afterwards as an update at the integration points
 (section 2). The global unknown stays the total displacement, as in standard
 computational solid mechanics.
 
-**Why mixed, and not displacement alone.** The first draft dismissed the mixed form because
-crustal rock has $\nu \approx 0.25$. That is the elastic $\nu$, and the argument fails exactly
-where this solver is headed:
+**Which form where.** The displacement form is the cheaper one: one field and no Schur
+complement. It is right for elasticity at crustal Poisson ratios, and it is the form the
+explicit dynamic stage steps (section 5). The mixed form is needed once a material relaxes
+or yields. The first draft dismissed it because crustal rock has $\nu \approx 0.25$, but that
+is the elastic $\nu$, and the argument fails exactly where this solver is headed:
 
 - Over a step much longer than the Maxwell time, a relaxing material's deviatoric stiffness
   is about $\mu\,\tau_M/\Delta t$, far below $K$. The effective Poisson ratio tends to
@@ -58,8 +67,16 @@ where this solver is headed:
 
 The Stokes saddle point is underworld3's most tuned solve: Taylor–Hood elements, the Schur
 complement split, multigrid on the displacement block, rotated free-slip and the split-node
-fault path. The constraint row is a settable property (`constraints`), so the compressible
-constraint needs no change to the generic solver.
+fault path. It works for a compressible problem. The constraint row is a settable property
+(`constraints`), so the compressible constraint needs no change to the generic solver.
+
+The augmented-Lagrangian penalty $\lambda$ needs one reinterpretation. With a penalty, the
+flux carries the mechanical pressure $P = p - \lambda\mu\,\nabla\cdot\mathbf u$ (the Stokes
+`stress` already forms it), and the constraint must be written in $P$:
+$\nabla\cdot\mathbf u + P/K = 0$. Eliminating $p$ then gives the same displacement problem for
+any $\lambda$. At $\lambda = K/\mu$ the multiplier $p$ is identically zero, and the system is
+the displacement form. With the penalty at zero (the Stokes default), $P = p$. Whether a
+penalty improves the compressible solve is for measurement, not assumption.
 
 **Plane strain.** Use the 3-D bulk modulus $K = \lambda + \tfrac23\mu$ and the 3-D deviator.
 Then $\nabla\cdot\mathbf u = \operatorname{tr}\boldsymbol\varepsilon$ (since
@@ -166,34 +183,39 @@ $\boldsymbol\tau_n = \boldsymbol\tau_0/(1 + \Delta t/\tau_M)^n$ exactly.
 
 ## 4. Class layout
 
-A new module `systems/elasticity.py`, class `SNES_Elasticity`, exported as
-`uw.systems.Elasticity`, built on the Stokes saddle point:
+A new module `systems/elasticity.py` with two solver classes, one per form of section 1,
+mirroring the `SNES_Vector` / `SNES_Stokes` pair. Everything else is shared: the laws, the
+integration-point state store, the integrators, initial stress, faults and diagnostics.
 
 ```text
-SNES_Elasticity(SNES_Stokes)            (or the saddle-point base; decision 7)
-    displacement (u), pressure (p)      the unknowns; Unknowns.E is the strain eps(u)
+SNES_Elasticity(SNES_Vector)            displacement form: unknown u; p = -K(div u - tr eps_in)
+SNES_Elasticity_SaddlePt(SNES_Stokes)   mixed form: unknowns u, p; constraint div u + P/K
+    (both)
+    Unknowns.E                          the strain eps(u)
     velocity (v)                        solver-owned MeshVariable, from the start
     displacement_old (u_n)              solver-owned, the start-of-step state
-    constraints                         div u + p / K   (compressible, not incompressible)
     initial_stress                      sigma_0 in the flux (default zero)
     density                             enters only with inertia
     integrator                          a TimeIntegrator (section 5)
     constitutive_model                  the laws of section 2 only
     state                               the integration-point state store (section 3)
+    pressure                            the unknown (mixed), or the expression (displacement)
     add_dirichlet_bc / add_natural_bc / add_rotated_freeslip_bc / add_fault_bc   inherited
     solve(timestep=None)                elastic: one solve; with state: one step
     stress, strain                      diagnostics
     energy                              the energy budget (section 8)
 ```
 
-Nothing in `cython/petsc_generic_snes_solvers.pyx` changes. Several things in the Stokes
-class assume $\nabla\cdot\mathbf u = 0$, and this class refuses each of them:
+User-facing names (`uw.systems.Elasticity` and a name for the mixed form) are the
+maintainer's choice (decision 7).
 
-- a pressure null space, since the $1/K$ term removes it;
-- a nonzero augmented-Lagrangian penalty, which penalises $\nabla\cdot\mathbf u$ itself
-  (its default is zero);
-- the DEVSS split;
-- any VEP model.
+Nothing in `cython/petsc_generic_snes_solvers.pyx` changes. In the mixed class, several
+things in the Stokes class assume $\nabla\cdot\mathbf u = 0$, and each is handled:
+
+- a pressure null space is refused, since the $1/K$ term removes it;
+- the penalty stays available, with the constraint written in the mechanical pressure
+  (section 1);
+- the DEVSS split and the VEP models are refused.
 
 The Schur preconditioner is scaled by $1/\mu + 1/K$. A stage-1 probe confirms that the
 pressure–pressure tangent picks up the $1/K$ term.
@@ -226,12 +248,12 @@ The inertia stage adds `Newmark(beta, gamma)`:
   $\tilde{\mathbf u}$ as an auxiliary field and $g_0 = \rho/(\beta\Delta t^2)\,\mathbf I$, a
   symbolic addition through the existing JIT. This is the scheme for the slow-to-fast
   transition of a cycle model.
-- **explicit central difference** ($\beta = 0,\ \gamma = \tfrac12$): no solve. The bulk is
-  elastic in rupture runs, far from incompressible, so the pressure is eliminated,
-  $p = -K(\nabla\cdot\mathbf u - \operatorname{tr}\boldsymbol\varepsilon^{\rm in})$. Each step
-  evaluates the displacement-only internal force from the same law object, divides by the
-  **lumped mass** and updates $\mathbf v_{n+1/2}$, $\mathbf u_{n+1}$. Essential conditions
-  are imposed through the section, as in a solve.
+- **explicit central difference** ($\beta = 0,\ \gamma = \tfrac12$): no solve, on the
+  displacement form. The bulk is elastic in rupture runs, far from incompressible, so a
+  pressure unknown would only add a global solve per step. Each step evaluates the internal
+  force through the compiled residual, divides by the **lumped mass** and updates
+  $\mathbf v_{n+1/2}$, $\mathbf u_{n+1}$. Essential conditions are imposed through the
+  section, as in a solve.
 
 **The stable step.** $C\,h_{\min}/c_p$ with $c_p = \sqrt{(K + \tfrac43\mu)/\rho}$ is a cheap
 bound, but only if $h_{\min}$ is the smallest altitude of the worst cell. Check what
@@ -269,8 +291,9 @@ lumped volume masses.
 ## 6. Faults in displacement form
 
 The pair transform, no-opening constraint, frame, normals and reaction-fed normal stress
-are reused as they are. They were built for the Stokes solve, which this solver now is. The
-jump of $\mathbf u$ is slip $D$, not slip rate.
+are reused as they are, in both forms. The rotated path reads field 0, which is the
+displacement in each, and the mixed form is the Stokes solve the path was built for. The jump
+of $\mathbf u$ is slip $D$, not slip rate.
 
 - **Prescribed slip** (Okada, Savage–Prescott) is a datum on the slip row, and **that datum
   does not exist yet**. Only the jump-normal row is constrained (to zero, no opening); the
@@ -336,9 +359,11 @@ kinetic and strain energy away from the fault.
 
 Each stage ships its benchmark and tests first. Tier B until hardened.
 
-1. **Linear elasticity, static.** Manufactured solution (convergence order on Taylor–Hood);
-   a pressurised thick-walled cylinder (Lamé), including $\nu \to \tfrac12$ to show the mixed
-   form does not lock; the state-store acceptance test of section 3. Plane strain and 3-D.
+1. **Linear elasticity, static.** In both forms against the same closed forms: a
+   manufactured solution (convergence order), and a pressurised thick-walled cylinder (Lamé).
+   Then $\nu \to \tfrac12$ to show the mixed form does not lock, and the penalty
+   reinterpretation (any $\lambda$ gives the same displacement). Also the state-store
+   acceptance test of section 3. Plane strain and 3-D.
 2. **Prescribed slip, static.** Needs the slip-row datum (section 6). The plane-strain edge
    dislocation and a dip-slip fault in a half-space (closed forms); the 3-D Okada rectangular
    fault, surface displacement. The 2-D screw dislocation waits on decision 5.
@@ -393,17 +418,18 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
    - (c) the viscosity lagged to the start of the step.
 
    Decided when stage 3 starts, with a convergence test for each.
-7. **Base class.** `SNES_Stokes` gives the Schur and multigrid setup and the rotated and fault
-   paths, but carries viscous-flow wiring that this solver refuses (section 4). The
-   saddle-point base, `SNES_Stokes_SaddlePt`, carries less, but more would be rebuilt.
-   Recommended: `SNES_Stokes`, with the refusals tested. Settled in stage 1 by what the
-   refusals cost.
+7. **Two forms, two classes.** The displacement form on `SNES_Vector`, the mixed form on
+   `SNES_Stokes` (section 4), sharing everything but the volumetric stress. Choosing
+   `SNES_Stokes` over the bare saddle-point base, `SNES_Stokes_SaddlePt`, gives the Schur and
+   multigrid setup and the rotated and fault paths, at the cost of the viscous-flow wiring
+   the mixed class must handle. That is settled in stage 1 by what the handling costs.
+   *Open for the maintainer*: the user-facing names.
 
 ## 11. Stages and what each touches
 
 | Stage | New | Touched outside the new module |
 |---|---|---|
-| 1 Elastic, static | `SNES_Elasticity`, `QuasiStatic`, `LinearElastic`, the integration-point state store | none expected (the constraint row is settable) |
+| 1 Elastic, static | both solver classes, `QuasiStatic`, `LinearElastic`, the integration-point state store | none expected (the constraint row is settable) |
 | 2 Prescribed slip | tests, benchmarks | `rotated_bc.py`: a datum on the slip row (and the jump-normal row); benchmarked |
 | 3 VE / power law | `MaxwellViscoelastic`, power-law creep | none expected |
 | 4 Plasticity | J2 / Drucker–Prager laws | none expected |
