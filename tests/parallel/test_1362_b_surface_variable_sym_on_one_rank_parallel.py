@@ -34,13 +34,18 @@ def test_sym_read_on_one_rank_then_an_evaluate_on_every_rank():
     mesh, fault = _fault("f1362p")
     mu = fault.add_variable("mu", size=1)
     mu.data = np.full(fault.n_vertices, 0.25)
-    if uw.mpi.rank == 0:
-        print(mu.sym)          # one rank alone touches .sym
-    expression = 3 * mu.sym[0]
-
+    expression = 3 * mu.sym[0]          # every rank, before the write
     local = np.asarray(mesh.X.coords)
+    first = np.asarray(uw.function.evaluate(expression, local)).reshape(-1)
+    assert np.allclose(first, 0.75, rtol=0, atol=1e-12)
+
+    # after a write, the only .sym is one rank's (an expression printed under
+    # `if rank == 0`); the evaluate on every rank must see the new values
+    mu.data = np.full(fault.n_vertices, 0.5)
+    if uw.mpi.rank == 0:
+        print(mu.sym)
     result = np.asarray(uw.function.evaluate(expression, local)).reshape(-1)
-    assert np.allclose(result, 0.75, rtol=0, atol=1e-12)
+    assert np.allclose(result, 1.5, rtol=0, atol=1e-12)
 
 
 def test_data_differing_between_ranks_is_refused_on_every_rank():
