@@ -3219,6 +3219,12 @@ class _BaseMeshVariable(Stateful, uw_object):
         the variable: write through the variable (``T.array[[0, 2]] = x``).
         With units such a copy is read-only and says so.
 
+        A write through a held slice that is a view (``v = T.array[0:2];
+        v[...] = x``, also a tensor's basic slice) lands in this rank's values
+        at once; other ranks' ghost copies of those nodes take it at the next
+        solve or evaluate, not at once. A write through the variable
+        (``T.array[...] = x``) reaches them at once.
+
         Returns
         -------
         NDArray

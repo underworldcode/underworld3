@@ -69,6 +69,8 @@ A write that synchronises at once is collective when its synchronisation is, so 
 
 `uw.synchronised_array_update()` does not cover swarm variables: each rank synchronises only the swarm variables it wrote.
 
+A write through a held slice of a `MeshVariable`'s `.array` (`v = T.array[0:2]; v[...] = x`, including a tensor's basic slice) is rank-local: it lands in the writing rank's values at once and marks the variable, and other ranks' ghost copies take it at the next solve or evaluate (`Mesh.update_lvec`, which every rank calls), not at once. A write through the variable itself (`T.array[...] = x`) reaches them at once.
+
 ```python
 # Safe: every rank writes; on some ranks the mask selects nothing
 material.array[mask] = 1
