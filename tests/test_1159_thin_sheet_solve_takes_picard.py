@@ -187,7 +187,7 @@ def test_picard_stages_on_a_fault_contact_sheet():
     assert info["continuation_switched"], "no Picard phase on the fault-contact loop"
     assert info["converged"]
     u_staged = np.asarray(staged.u.array)
-    # both stop at tolerance 1e-8 of the residual: 1.5e-8 apart (a laptop, Apple M4)
+    # both stop at tolerance 1e-8 of the residual: 1.5e-8 apart (a laptop, Apple M4 Max)
     assert np.linalg.norm(u_staged - u_plain) < 1.0e-7 * np.linalg.norm(u_plain)
 
 
@@ -216,5 +216,5 @@ def test_picard_stages_on_a_fault_contact_stokes_solve():
     staged.solve(picard=2)
     info = staged._rotated_freeslip_info
     assert info["continuation_switched"] and info["converged"], info
-    # 1.4e-10 apart (a laptop, Apple M4)
+    # 1.4e-10 apart (a laptop, Apple M4 Max)
     assert np.linalg.norm(np.asarray(staged.u.array) - u_plain) < 1.0e-7 * np.linalg.norm(u_plain)

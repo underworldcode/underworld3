@@ -57,7 +57,7 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 
 RI, RO = 0.5, 1.0
 # the velocity L2 of the analytic-normal solve: 0.0190696175990617 on macOS arm64 and
-# 0.01906961745108 on a Linux workstation (every kernel), whose gmsh builds a slightly
+# 0.01906961745108 on Linux (a workstation, every kernel), whose gmsh builds a slightly
 # different annulus; the band is centred between them
 L2_ANALYTIC = 0.019069617525
 

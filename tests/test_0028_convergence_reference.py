@@ -171,7 +171,7 @@ def test_the_rotated_loop_s_last_increment_stops_at_the_floor():
     # takes: a transversely isotropic power law in an annulus, rotated free slip on
     # the outer wall, tolerance 1e-11. The last increment's linear solve was asked for
     # 1e-11 of an already small residual, below round-off, and ran into its cap of
-    # 300. Each increment now stops at max(0.1 T, the round-off floor): on a laptop (Apple M4) its
+    # 300. Each increment now stops at max(0.1 T, the round-off floor): on a laptop (Apple M4 Max) its
     # linear iterations are [1, 2, 1, 1, 1, 1].
     mesh = uw.meshing.Annulus(radiusInner=0.5, radiusOuter=1.0, cellSize=0.15, qdegree=3)
     x, y = mesh.X

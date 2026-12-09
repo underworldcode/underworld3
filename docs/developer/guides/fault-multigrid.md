@@ -128,7 +128,7 @@ run-to-run spread, with the same Newton counts and answers; the welded arm carri
 3584-row patch on one rank and the chain none. The welded tail is no worse there and
 has one hierarchy fewer to build; the campaign drivers' `uw_chain` default moved to 0
 with the build move to `development` (b440b88 in `lmoresi/uw3-campaigns`, accepted on
-an HPC cluster at np 16; the drivers' decisions ledger there,
+the same cluster at np 16; the drivers' decisions ledger there,
 `zg95_lid_regimes/DECISIONS.md`, is the citation). The annulus shows none of the box's gain
 because its band ratio is 3.9 (base finest cell 0.0156, rung spacing 0.004), below
 the smallest ratio in the sweep table; the patch's gain appears from a ratio of about
@@ -196,7 +196,7 @@ one campaign and is the error to recognise.
   cells' rows, which a node move leaves in place, and it only preconditions: after
   MMPDE moves the solution matches a fresh registration to the solver tolerance in
   velocity, pressure and slip, at the same velocity iterations (2-3 at np 1, 2 and
-  4 on a review's fixture, 14-28 with the patch killed). On a split
+  4 on a Linux workstation, 14-28 with the patch killed). On a split
   level the move still drops the structural rows outside the zone. A repartition
   or a topology change of the finest mesh kills the whole patch.
 - A kept `fac_zone` patch stays on the cells it was given, and the band can

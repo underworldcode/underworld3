@@ -13,7 +13,7 @@ the deferred list at its end.
 The test counts that list's entries itself, through ``PETSc.garbage_view``, rather
 than reading the resident set: a test that runs earlier in the same process can free
 enough heap to absorb the leak before the resident set moves (about 33 MB after
-test_1139 or test_1097, a Linux workstation 2026-11-08), which made a resident-set test pass or
+test_1139 or test_1097, measured on a Linux workstation, 2026-11-08), which made a resident-set test pass or
 fail by where CI's batches of six files fell. The deferred list is this process's own
 and does not depend on what ran before: on development it fails alone, in its CI
 batch and after either of those, and with the fix it passes in all four.
@@ -102,7 +102,7 @@ def test_a_rebuild_leaves_no_deferred_destroys_behind():
         entries.append(_deferred_entries(stokes.dm.comm))
     # every rebuild's drops are freed at the end of its solve, so the list does not grow;
     # unfreed, it grows by the old workspace's objects at every rebuild (on development
-    # 06c574e8 at np 2, rank 0's summary grew by 5412 bytes a rebuild, a Linux workstation)
+    # 06c574e8 at np 2, rank 0's summary grew by 5412 bytes a rebuild, measured on a Linux workstation)
     growth = comm.allreduce(entries[-1] - entries[0], op=MPI.MAX)
     assert growth <= 0, (f"the deferred-destroy list grew by {growth} entries over "
                          f"{MEASURED - 1} rebuilds: {entries}")

@@ -288,7 +288,7 @@ PETSC_DIR = "$PIXI_PROJECT_ROOT/petsc-custom/petsc"
 # Pure Python only — base dependencies cover all pure-Python needs.
 # mpi4py, h5py, petsc, petsc4py are built from source against the
 # cluster's MPI using petsc-custom/build-petsc.sh (UW_CLUSTER auto-detected).
-# See: docs/developer/guides/kaiju-cluster-setup.md
+# See: docs/developer/guides/hpc-cluster-setup.md
 
 [feature.hpc]
 platforms = ["linux-64"]
