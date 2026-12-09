@@ -1,4 +1,4 @@
-r"""A source term given as a quantity (UNFILED 53, 76; #1306).
+r"""A source term given as a quantity (#1306).
 
 ``Poisson.f = uw.quantity(2, "K/s")`` took the value in its own units and divided
 it by the field's scaling coefficient. A source term's dimension is not its
@@ -165,7 +165,7 @@ def test_a_quantity_source_solves_as_the_same_source_given_as_an_expression(unit
 
 
 def test_a_heating_rate_gives_the_same_field_in_any_time_unit(units_model):
-    """UNFILED 76: K/s and K/Myr gave fields 1e12 apart."""
+    """#1306: K/s and K/Myr gave fields 1e12 apart."""
     per_second = _solve_poisson(uw.quantity(2.0e-12, "K/s"))
     per_myr = _solve_poisson(uw.quantity(2.0e-12 * 1.0e6 * _YEAR, "K/Myr"))
     assert np.abs(per_second).max() > 0

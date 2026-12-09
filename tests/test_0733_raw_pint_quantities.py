@@ -1,4 +1,4 @@
-r"""A raw pint quantity is taken as a uw.quantity is (UNFILED 35).
+r"""A raw pint quantity is taken as a uw.quantity is (#1306).
 
 ``1e-6 * uw.units.m**2 / uw.units.s`` is a pint Quantity, the form the units
 tutorial wrote. A constitutive parameter took ``uw.quantity(1e-6, "m**2/s")``

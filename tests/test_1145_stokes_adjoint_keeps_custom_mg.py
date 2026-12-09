@@ -13,7 +13,7 @@ FAC patch matters.
 The injection goes in before the adjoint assembles its tangent at the forward state.
 The install assembles at a zero vector to reach the fieldsplit; done after the state's
 assembly, it left a nonlinear adjoint solving with the tangent at u = 0, wrong by 12
-to 75 % in the velocity and reported converged (hyperion's review of the first fix).
+to 75 % in the velocity and reported converged (a review of the first fix).
 The nonlinear cases below check the multiplier against a dense solve of K^T mu = b
 with K the consistent tangent at the forward state.
 """

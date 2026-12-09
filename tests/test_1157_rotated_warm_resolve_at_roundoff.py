@@ -18,7 +18,7 @@ Which of the two happened depended on the rounding, so the failure looked random
   Schur solve's own terms, not in the outer residual's units. A first fix scaled
   it by the convergence reference, and on this annulus at forcing 1e8 it cut
   genuine sub-solves short, 9.3e-7 off the direct solve where development is
-  1.7e-8 (hyperion's review).
+  1.7e-8 (a review).
 """
 import numpy as np
 import pytest

@@ -2,7 +2,7 @@
 
 ## 2026-11-27
 
-  - **The rotated free-slip operator is bit-identical from run to run (PR #NNNN, UNFILED 89)**:
+  - **The rotated free-slip operator is bit-identical from run to run (#1341)**:
     the diagonal written on the eliminated wall-normal rows (the mean |diag| of
     the rotated velocity block) came from PETSc's ``NORM_1``, which is BLAS dasum.
     On AVX-512 OpenBLAS, dasum of the same data can differ by an ulp depending on

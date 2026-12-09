@@ -152,7 +152,7 @@ def test_deform_keeps_every_tensor_shape_in_its_components():
 def test_deform_with_units_keeps_a_constant_field(reference_scales):
     """A constant T of raw 0.5 K reads raw 0.5 after a deform in a units model, with
     no limiter. With the transferred values reduced by the temperature scale it came
-    out at 0.0005 (review round 3, H1).
+    out at 0.0005 (review round 3).
 
     The target is 0.99 of ``mesh.X.coords`` with its units, so the move stays in the
     model frame (#979, fixed in #1003) and every new node lies inside the old mesh.

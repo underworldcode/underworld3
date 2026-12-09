@@ -99,7 +99,7 @@ def first_verdict(message, *, site, error=RuntimeError, kwargs=None):
     exchange have paired (a rank at one site, another at a different one),
     every rank raises the same mismatch error naming both, with the first
     failing rank's message, rather than reading one site's payload as
-    another's (#874, H1's review of #1218).
+    another's (#874, the review of #1218).
 
     ``error`` must be importable at module level: the envelope is pickled
     through the allgather, and a class is pickled by reference."""
@@ -141,7 +141,7 @@ def collective_raise(problem, error=RuntimeError, **error_kwargs):
     rank's message: two calls that pair can pass different classes (an
     ``agreed_build`` exit and a guard inside the build), and the ranks must
     still raise one class, or a caller that catches one of them parts the
-    ranks (#874, W1's review of #1218).
+    ranks (#874, the review of #1218).
 
     The exchange is a one-integer flag first, and the messages are gathered
     only when some rank failed, so a healthy path costs one small allreduce.

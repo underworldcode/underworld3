@@ -1,4 +1,4 @@
-r"""``a.view(np.ndarray)`` of a unit-aware array is a plain array (UNFILED 97).
+r"""``a.view(np.ndarray)`` of a unit-aware array is a plain array (#1328).
 
 The override of ``view`` wrapped every view back into a UnitAwareArray, also the
 plain one asked for with ``a.view(np.ndarray)``. ``UnitAwareArray.to`` hands that

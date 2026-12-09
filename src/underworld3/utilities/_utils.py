@@ -209,7 +209,7 @@ def gather_data(val, bcast=False, dtype="float64", strip_nan=False):
         Make the combined array available on every rank rather than root only.
     dtype : str, default "float64"
         dtype of a scalar contribution. An array keeps its own dtype (int64
-        stays int64: it was read as float64 bits, UNFILED 163).
+        stays int64: it was read as float64 bits; #1374).
     strip_nan : bool, default False
         Drop NaN entries (for rows: rows holding a NaN) from the combined
         array. **Off by default and rarely what you want**: one row per rank is

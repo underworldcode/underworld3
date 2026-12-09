@@ -1,5 +1,5 @@
 """An essential condition that leaves every component free is refused when it
-is added (UNFILED 46); so is a natural one.
+is added (#1309); so is a natural one.
 
 ``add_dirichlet_bc((None, None), "Left")`` names no component to fix. It was
 accepted, then failed at the solve inside the discretisation set-up with

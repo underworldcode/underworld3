@@ -1,4 +1,4 @@
-r"""A sum of named quantities follows a later reassignment (UNFILED 127).
+r"""A sum of named quantities follows a later reassignment (#1334).
 
 ``L1 + L2`` with both holding quantities was folded into a new quantity when it
 was built, so reassigning ``L1`` afterwards changed nothing: ``W = L1 + L2`` kept
@@ -7,7 +7,7 @@ already stayed a sum of the two named expressions. Now a sum does too, while its
 operands have units of one dimension and are not temperatures. A temperature sum
 is still folded (the offset-temperature rules refuse a point plus a point), and
 quantities of different dimensions are still refused by pint. Without reference
-quantities each term counts at its SI value (UNFILED 103), so a sum in mixed
+quantities each term counts at its SI value (#1325), so a sum in mixed
 units of one dimension is right: 1 km + 500 m is 1500 m.
 """
 import numpy as np
@@ -206,7 +206,7 @@ def test_a_matrix_plus_a_lazy_sum_is_a_type_error(make):
 @pytest.mark.xfail(strict=True, reason="a substitution that makes the terms equal "
                    "collapses the sum to a product (2*L1), which is not a sum, so a term "
                    "added afterwards is not checked when it is built; the evaluate-time "
-                   "check of UNFILED 139 refuses it, and flips this")
+                   "check that #1377 asks for refuses it, and flips this")
 def test_a_collapsed_lazy_sum_plus_another_dimension_is_refused_when_evaluated():
     uw.meshing.StructuredQuadBox(elementRes=(2, 2))
     L1, L2 = _expr("L1_coll", q(1, "km")), _expr("L2_coll", q(1, "m"))
@@ -218,7 +218,7 @@ def test_a_collapsed_lazy_sum_plus_another_dimension_is_refused_when_evaluated()
 
 @pytest.mark.xfail(strict=True, reason="simplify rebuilds the sum as a plain Add, so "
                    "a term added afterwards is not checked when it is built; the "
-                   "evaluate-time check of UNFILED 139 refuses it, and flips this")
+                   "evaluate-time check that #1377 asks for refuses it, and flips this")
 def test_a_simplified_lazy_sum_plus_another_dimension_is_refused_when_evaluated():
     uw.meshing.StructuredQuadBox(elementRes=(2, 2))
     L1, L2 = _expr("L1_simp", q(1, "km")), _expr("L2_simp", q(1, "m"))
@@ -248,7 +248,7 @@ def test_a_term_of_one_dimension_extends_a_lazy_sum(make, value):
 
 @pytest.mark.xfail(strict=True, reason="a term reassigned to another dimension after "
                    "the sum is built is refused when the sum is evaluated; that is the "
-                   "evaluate-time check of UNFILED 139, which flips this")
+                   "evaluate-time check that #1377 asks for, which flips this")
 def test_a_term_reassigned_to_another_dimension_is_refused_when_evaluated():
     mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
     L1, L2 = _expr("L1_re", q(1, "km")), _expr("L2_re", q(1, "m"))
@@ -265,7 +265,7 @@ def test_a_term_reassigned_to_another_dimension_is_refused_when_evaluated():
     (lambda: _expr("R2_md", q(1, "1/ms")) - _expr("R1_md", q(1, "1/s")), 999.0, "1/s"),
 ], ids=["km-plus-m", "km-less-m", "per-s-plus-per-ms", "per-ms-less-per-s"])
 def test_mixed_units_of_one_dimension_without_reference_quantities(make, value, dimension):
-    """Each term at its SI value (UNFILED 103): 1 km + 500 m is 1500 m, not 501."""
+    """Each term at its SI value (#1325): 1 km + 500 m is 1500 m, not 501."""
     e = make()
     assert _reduce(e) == pytest.approx(value)
     assert (1 * uw.get_units(e)).dimensionality == q(1, dimension)._pint_qty.dimensionality

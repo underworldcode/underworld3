@@ -1,4 +1,4 @@
-"""Elementwise ufuncs and powers on a UnitAwareArray carry its units (UNFILED 147).
+"""Elementwise ufuncs and powers on a UnitAwareArray carry its units (#1333).
 
 np.sqrt, square, cbrt, reciprocal, abs, negative, positive, np.power with a
 scalar exponent and the ** operator all returned a plain ndarray: the units
@@ -144,7 +144,7 @@ def test_a_dot_product_of_two_vectors_keeps_the_units():
     assert float(getattr(result, "magnitude", result)) == pytest.approx(11.0)
 
 
-# --- review round 2 (UNFILED 147, widened) ------------------------------------
+# --- review round 2 (#1333, widened) ------------------------------------
 # NumPy's function forms (np.sum, np.mean, ...) raised TypeError: the array's
 # __array_function__ returned NotImplemented for every function outside a short
 # list. In-place operators and out= kept the old label. Offset units passed

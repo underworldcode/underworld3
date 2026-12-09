@@ -100,7 +100,7 @@ def _move(case, out):
     metric = 1.0 + 4.0 * sympy.exp(-((x - 0.3) ** 2 + (y - 0.35) ** 2) / 0.04)
     options = dict(n_outer=40, stol=0.0)
     # verbose: the movers' rank-0 progress line per outer step, a heartbeat
-    # for the supervisor's 120 s silence window (UNFILED 145); a real hang is
+    # for the supervisor's 120 s silence window (#1329); a real hang is
     # still silent and still caught.
     if case == "mover":
         _mmpde_mover(mesh, metric, BOUNDARIES, True, n_outer=2, metric_eval="sympy")
