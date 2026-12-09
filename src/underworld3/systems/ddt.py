@@ -524,14 +524,53 @@ def _update_am_values(coeffs, effective_order, theta=0.5):
         coeffs[i].sym = sympy.Integer(0)
 
 
-def _create_exp_coefficients(instance_id):
-    """Create UWexpression objects for the ETD coefficients ``[α, φ]`` of a
-    viscoelastic constitutive model.
+# Below this x = dt/tau the two ETD differences are taken from their series: the
+# direct forms lose about eps/x of their digits, the four-term series about x**4.
+_ETD_SERIES_X = 1.0e-3
 
-    These are named to render as ``α_exp`` and ``φ_exp`` (with the model's
+
+def _etd_one_minus_phi(x):
+    r""":math:`1 - \varphi(x) = (x - 1 + e^{-x})/x`, without the cancellation of
+    the difference as :math:`x \to 0` (where it is :math:`x/2`). ``x`` is a float
+    or a sympy expression (a Maxwell time that varies in space)."""
+    if isinstance(x, sympy.Basic) and not x.is_number:
+        small = x / 2 - x**2 / 6 + x**3 / 24 - x**4 / 120
+        from sympy.codegen.cfunctions import expm1
+        return sympy.Piecewise((small, x < _ETD_SERIES_X), ((x + expm1(-x)) / x, True))
+    x = float(x)
+    if math.isinf(x):
+        return 1.0  # the viscous limit, phi = 0
+    if x < _ETD_SERIES_X:
+        return x / 2 - x**2 / 6 + x**3 / 24 - x**4 / 120
+    return (x + math.expm1(-x)) / x
+
+
+def _etd_phi_minus_alpha(x):
+    r""":math:`\varphi(x) - \alpha(x) = (1 - (1 + x)\,e^{-x})/x`, without the
+    cancellation as :math:`x \to 0` (where it is :math:`x/2`)."""
+    if isinstance(x, sympy.Basic) and not x.is_number:
+        small = x / 2 - x**2 / 3 + x**3 / 8 - x**4 / 30
+        from sympy.codegen.cfunctions import expm1
+        return sympy.Piecewise((small, x < _ETD_SERIES_X),
+                               ((-expm1(-x) - x * sympy.exp(-x)) / x, True))
+    x = float(x)
+    if math.isinf(x):
+        return 0.0  # the viscous limit, phi = alpha = 0
+    if x < _ETD_SERIES_X:
+        return x / 2 - x**2 / 3 + x**3 / 8 - x**4 / 30
+    return (-math.expm1(-x) - x * math.exp(-x)) / x
+
+
+def _create_exp_coefficients(instance_id):
+    """Create UWexpression objects for the ETD coefficients of a viscoelastic
+    constitutive model: ``[α, φ, 1-φ, φ-α]``.
+
+    ``α`` and ``φ`` render as ``α_exp`` and ``φ_exp`` (with the model's
     instance id appended) so they remain visually distinct from BDF/AM
-    coefficients in symbolic output. The model owns them because the
-    Maxwell time they come from is the model's.
+    coefficients in symbolic output. The two differences are coefficients of
+    their own because, formed from ``α`` and ``φ``, they cancel as
+    ``Δt/τ → 0`` and lose the elastic increment of the step. The model owns
+    them because the Maxwell time they come from is the model's.
     """
     alpha = _UWexpression(
         rf"{{\alpha^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
@@ -545,22 +584,41 @@ def _create_exp_coefficients(instance_id):
         description=f"Exp integrator φ = (1-α)/(Δt/τ) (constitutive model {instance_id})",
         _unique_name_generation=True,
     )
-    return [alpha, phi]
+    one_minus_phi = _UWexpression(
+        rf"{{\bar{{\varphi}}^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
+        sym=1.0,
+        description=f"Exp integrator 1-φ, formed without cancellation (constitutive model {instance_id})",
+        _unique_name_generation=True,
+    )
+    phi_minus_alpha = _UWexpression(
+        rf"{{\delta^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
+        sym=0.0,
+        description=f"Exp integrator φ-α, formed without cancellation (constitutive model {instance_id})",
+        _unique_name_generation=True,
+    )
+    return [alpha, phi, one_minus_phi, phi_minus_alpha]
 
 
-def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
+def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None, first_order=False):
     r"""Update exponential-integrator coefficient values for current state.
 
-    Computes :math:`\alpha = e^{-\Delta t/\tau_\mathrm{eff}}` and
-    :math:`\varphi = (1-\alpha)/(\Delta t/\tau_\mathrm{eff})` and stores
-    them in ``coeffs[0]``, ``coeffs[1]`` respectively. The viscous limit
-    (:math:`\Delta t/\tau \to \infty`) gives ``α=0, φ=0``; the elastic
-    limit (:math:`\Delta t/\tau \to 0`) gives ``α=1, φ=1``.
+    Computes :math:`\alpha = e^{-x}` and :math:`\varphi = (1-\alpha)/x`,
+    :math:`x = \Delta t/\tau_\mathrm{eff}`, and the differences
+    :math:`1-\varphi` and :math:`\varphi-\alpha` the stress step is built
+    from, and stores them in ``coeffs[0..3]``. The viscous limit
+    (:math:`x \to \infty`) gives ``α=0, φ=0``; the elastic limit
+    (:math:`x \to 0`) gives ``α, φ → 1`` with ``1-φ`` and ``φ-α`` of order
+    :math:`x` -- formed directly (expm1, or a series for small ``x``), never as
+    differences, so the elastic increment :math:`2\mu\Delta t\,\varphi\,\dot\varepsilon`
+    is kept however large the Maxwell time.
+
+    ``first_order`` is the ETD-1 reduction: ``φ = α``, so ``1-φ = 1-α`` and
+    ``φ-α = 0``.
 
     Parameters
     ----------
     coeffs : list of UWexpression
-        Two-element list ``[α, φ]`` to update.
+        ``[α, φ, 1-φ, φ-α]`` to update.
     dt : float or None
         Current timestep.
     tau_eff : float, sympy expression or None
@@ -570,6 +628,8 @@ def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
     dt_symbol : expression, optional
         The timestep's own atom, used in the symbolic coefficients so that a
         new step value reaches the kernels as a constant.
+    first_order : bool
+        Apply the ETD-1 reduction ``φ = α``.
     """
     dt_f = _as_float(dt)
     if (isinstance(tau_eff, sympy.Basic) and not tau_eff.is_number
@@ -585,23 +645,43 @@ def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
         dt_s = dt_symbol if dt_symbol is not None else sympy.Float(dt_f)
         x = dt_s / sympy.Max(tau_eff, uw.maths.functions.vanishing)
         coeffs[0].sym = sympy.exp(-x)
-        coeffs[1].sym = -expm1(-x) / x
+        if first_order:
+            coeffs[1].sym = sympy.exp(-x)
+            coeffs[2].sym = -expm1(-x)
+            coeffs[3].sym = 0.0
+        else:
+            coeffs[1].sym = -expm1(-x) / x
+            coeffs[2].sym = _etd_one_minus_phi(x)
+            coeffs[3].sym = _etd_phi_minus_alpha(x)
         return
     tau_f = _as_float(tau_eff)
     if dt_f is None or tau_f is None or tau_f <= 0.0 or dt_f <= 0.0:
         alpha, phi = 0.0, 0.0  # viscous limit
+        one_minus_phi, phi_minus_alpha = 1.0, 0.0
+        x = None
     else:
         x = dt_f / tau_f
-        if x < 1e-12:
-            alpha, phi = 1.0, 1.0  # elastic limit
-        elif x > 50.0:
+        if x > 50.0:
             alpha = 0.0
             phi = 1.0 / x  # well-defined small phi, exact for large x
+            one_minus_phi, phi_minus_alpha = 1.0 - phi, phi
+        elif x == 0.0:
+            # dt/tau underflowed: the elastic limit itself
+            alpha, phi = 1.0, 1.0
+            one_minus_phi, phi_minus_alpha = 0.0, 0.0
         else:
-            alpha = float(np.exp(-x))
-            phi = (1.0 - alpha) / x
+            alpha = math.exp(-x)
+            phi = -math.expm1(-x) / x
+            one_minus_phi = _etd_one_minus_phi(x)
+            phi_minus_alpha = _etd_phi_minus_alpha(x)
+    if first_order:
+        # 1 - alpha, from x itself: alpha rounds to 1 long before 1 - alpha is 0
+        one_minus_phi = 1.0 - alpha if x is None else -math.expm1(-x)
+        phi, phi_minus_alpha = alpha, 0.0
     coeffs[0].sym = alpha
     coeffs[1].sym = phi
+    coeffs[2].sym = one_minus_phi
+    coeffs[3].sym = phi_minus_alpha
 
 
 def _build_weighted_sum(coeffs, psi_fn, psi_star_syms):
