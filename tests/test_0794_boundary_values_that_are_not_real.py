@@ -140,7 +140,7 @@ def test_a_lone_infinity_is_refused(value):
     refused as an all-free condition (#1309)."""
     uw.reset_default_model()
     _mesh, poisson = _poisson()
-    with pytest.raises(ValueError, match="constrains nothing"):
+    with pytest.raises(ValueError, match="is not finite"):
         poisson.add_dirichlet_bc(value, "Left")
 
 

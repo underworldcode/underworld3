@@ -24,9 +24,9 @@ of leaving the others waiting. Contracts, on every rank:
   partition interface can invert cells on one side only; the vertex is held on every
   rank that holds it, so the mesh does not depend on the partition. Copies agreeing
   is not enough to show this: when only one side held the vertex, the copies still
-  agreed at np 8, but 31 vertices were held instead of 24 (hyperion, 2026-11-06).
+  agreed at np 8, but 31 vertices were held instead of 24 (a Linux workstation, 2026-11-06).
 
-On development eddab707 (no guard) at np 2 on Linux (hyperion, 2026-11-06), the folding
+On development eddab707 (no guard) at np 2 on a Linux workstation (2026-11-06), the folding
 callback leaves 2 inverted cells and the shell 5, with no warning, and those tests fail.
 
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0001_sphere_refinement_folds_parallel.py

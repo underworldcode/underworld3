@@ -70,7 +70,7 @@ change with the fix, and with the LU blocks it costs 3 to 16 times the welded ta
 iterations on the same states. It stays in the drivers as the measured alternative,
 for the case where the LU patch is unavailable or its block too large (the block grows
 with the band's rows; 3-D is not measured). On the production faulted annulus at
-np 16 (kaiju, `development` 25d62812, steps from a TAf checkpoint, budgeted on #892; the welded arm with
+np 16 (an HPC cluster, `development` 25d62812, steps from a TAf checkpoint, budgeted on #892; the welded arm with
 a 3584-row patch on the one rank the default gather placement gives the band to, the
 chain with none) the two tails do the same velocity
 work, 8.65 against 8.74 F-cycles per solve, in the same Stokes time within the ±10 %
@@ -78,7 +78,7 @@ run-to-run spread, with the same Newton counts and answers; the box's gain does 
 show there because that model's band ratio is 3.9, below the smallest ratio in the
 table. The welded tail is no worse and has one hierarchy fewer
 to build; the campaign drivers' `uw_chain` default moved to 0 with the build move to
-`development` (b440b88 in `lmoresi/uw3-campaigns`, accepted on kaiju at np 16). Split coarse levels are not developed further (Louis,
+`development` (b440b88 in `lmoresi/uw3-campaigns`, accepted on the same cluster at np 16). Split coarse levels are not developed further (Louis,
 2026-11-02); the chain stays in the library as it is, and no new work builds on it. The record, with the superseded
 table, is the journal topic
 [Fault multigrid](https://github.com/underworldcode/underworld3-journal/blob/main/topics/fault-multigrid.md)

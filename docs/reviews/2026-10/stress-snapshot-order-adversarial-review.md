@@ -7,7 +7,7 @@ snapshot request, refresh after the carry), and the review-fix commit that
 follows them.
 **Reviewers**: two independent read-only passes (correctness, parallel and
 determinism; docs, Charter, CI reach and contracts), 2026-10-22, plus our own
-probes on hyperion. One round.
+probes on a Linux workstation. One round.
 
 ## What changed
 
@@ -95,7 +95,7 @@ then refreshes.
 
 | issue | verdict | evidence |
 |---|---|---|
-| #735 nodal stress ~50% high at a no-slip wall | **Still live** | measured while the nodal history did not carry its stored stress; d77bc9d2 changes the nodal flavour in exactly this regime. Re-measure the cylinder table (a campaign, not a hyperion job) before ruling. |
+| #735 nodal stress ~50% high at a no-slip wall | **Still live** | measured while the nodal history did not carry its stored stress; d77bc9d2 changes the nodal flavour in exactly this regime. Re-measure the cylinder table (a campaign, not a workstation job) before ruling. |
 | #742 `psi_star[0]` holds different levels on Stokes and NavierStokesSLCN | **Still live** | this branch does not touch the NavierStokesSLCN record convention. |
 | #749 Eulerian stress history blows up at a shear-wave reflection | **Still live** | the eulerian commit reads the same values before and after (snapshot = live `psi_star[0]`, 0.0); its numerics are unchanged. |
 

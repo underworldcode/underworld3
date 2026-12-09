@@ -432,7 +432,7 @@ class Model(PintNativeModelMixin, BaseModel):
     # Weak, like the swarms below: a strong registry kept every mesh ever
     # built, with its DM hierarchy, its variables' vectors and its solvers'
     # matrices. A driver that rebuilds a faulted mesh at each fault move grew
-    # by ~0.4 GB per rank per rebuild until it was killed (kaiju, 2026-10).
+    # by ~0.4 GB per rank per rebuild until it was killed (an HPC cluster, 2026-10).
     _meshes: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
     _primary_mesh_id: Optional[int] = PrivateAttr(default=None)
     # The primary mesh itself, held weakly: an id alone outlives its mesh and
