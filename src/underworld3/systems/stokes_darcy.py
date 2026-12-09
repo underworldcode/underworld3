@@ -39,6 +39,22 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
     well-posedness. This differs from total mode, where the algebraic
     :math:`\xi_e^{-1}p_f` term supplies a pressure level.
 
+    For pressure-dependent viscoplastic (Drucker--Prager / Terzaghi) solid
+    rheologies, ``pressure_mode="compaction"`` is strongly preferred whenever a
+    Dirichlet or volume constraint on :math:`p_f` is available. Because the
+    carried variable in compaction mode is directly the effective (compaction)
+    pressure :math:`p_c = p_t - p_f`, supplying :math:`p_c` to ``yield_stress``
+    avoids coupling the nonlinear yield viscosity and its consistent Newton
+    tangent to :math:`p_f`. In ``total`` mode, expressing effective pressure as
+    :math:`p_t - p_f` introduces a nonlinear cross-block derivative
+    :math:`\partial \eta_{\mathrm{eff}} / \partial p_f` in the momentum--Darcy
+    Jacobian that can stall Newton convergence under high fluid overpressure
+    (:math:`p_f \gtrsim p_t`). When modelling wet faults or lenses inside dry or
+    very low-porosity rock, include a small host permeability floor (e.g.
+    :math:`k_{\mathrm{floor}} > 0`) if the wet region is isolated from drained
+    :math:`p_f` boundaries so spurious boundary-layer :math:`p_f` oscillations do
+    not feed back into the yield criterion.
+
     The coupling :math:`\xi^{-1}` is mandatory and chosen by the user.
     ``DarcyFlowModel`` expects ``Unknowns.u`` to be the scalar pressure; this
     solver gives it a scalar Unknowns view pointing to the supplied ``p_f``.
