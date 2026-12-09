@@ -637,6 +637,14 @@ def _cell_quality(X, cell_verts, flip=None):
         (e ** 2).sum(axis=(1, 2)), np.finfo(float).tiny)
 
 
+def _flatness(X, cell_verts):
+    """Each cell's area over its longest edge squared, unsigned: the measure
+    the cut refuses a flat cell by (``_DEGENERATE_AREA_FRACTION``)."""
+    P = X[cell_verts]
+    longest = np.max(np.linalg.norm(P - np.roll(P, 1, axis=1), axis=2), axis=1)
+    return 0.5 * np.abs(_signed_twice_areas(P)) / np.maximum(longest * longest, 1e-300)
+
+
 def _outward_signed(P):
     """On a surface mesh in three dimensions: each cell's normal against the
     outward direction (the centroid's, the surface being a sphere about the
@@ -1268,10 +1276,13 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         Such a corner is passed over when it would invert a cell or leave one
         below the floor (or below its present quality, when that is already
         lower), and the next nearest interior corner of the cell is tried;
-        the call raises when none is left. The floor is not a floor on the
-        mesh returned: the nearest corner itself is taken with no such test,
-        as it always was, and so is an interior corner exactly as near as
-        the boundary corner. ``None`` disables the test.
+        the call raises when none is left. Any other target takes its nearest
+        corner unless that would invert a cell or leave one flat by the
+        measure the cut refuses (area below ``_DEGENERATE_AREA_FRACTION`` of
+        its longest edge squared, and below its present value); the next
+        nearest corner is then tried, and when every corner would, the
+        nearest is taken (#1352). So a placement the cut accepted before is
+        unchanged. ``None`` disables both tests.
     on_shared : {"warn", "note"}
         What to say when a later target takes the vertex an earlier target of
         the call was put on, leaving the earlier one without (the trace is
@@ -1500,6 +1511,9 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         # of its own cell and well clear of the boundary, where one corner
         # flattens a cell and another does not.
         refused = []
+        # the nearest corner, kept for when every corner is passed over and
+        # the target is not standing in for a boundary corner (#1352)
+        nearest_first = None
         while True:
             for corner, _n, _worst in refused:
                 candidates = candidates[
@@ -1519,6 +1533,19 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             flag, distance, *where, is_nearest = uw.mpi.comm.allreduce(
                 local, op=MPI.MIN)
             where = np.array(where)
+            if not refused:
+                # an interior corner taken in place of a nearer boundary
+                # corner is held to min_quality; any other target only to
+                # leaving no cell inverted or flat (#1352)
+                standing_in = flag == 0 and not is_nearest
+                if flag == 0 and is_nearest:
+                    nearest_first = where
+            if refused and flag != 0 and nearest_first is not None:
+                # every corner of the cell would ruin one: take the nearest,
+                # the placement before the test applied to it (#1352)
+                where = nearest_first
+                hit = np.flatnonzero(np.linalg.norm(X - where, axis=1) < 1e-12 * scale)
+                break
             if refused and flag != 0:
                 # every interior corner of the face has been set aside
                 corner, n_ruined, worst = refused[0]
@@ -1558,21 +1585,33 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             hit = np.flatnonzero(np.linalg.norm(X - where, axis=1) < 1e-12 * scale)
             if min_quality is None:
                 break
-            if flag != 0 or is_nearest:
+            if flag != 0:
                 break
-            # The interior corner comes from further away than the boundary
-            # corner it stands in for, and can land close under the boundary:
-            # the test is made on the mesh as the earlier targets of this call
-            # have left it. The cells around a vertex are spread across the
-            # ranks sharing it, so the count is reduced, on every rank: the
-            # note is the same on all.
+            # The test is made on the mesh as the earlier targets of this call
+            # have left it. An interior corner standing in for a boundary
+            # corner comes from further away and can land close under the
+            # boundary. The nearest corner needs a test too: at a sample per
+            # cell, three samples of a straight trace took the three corners
+            # of one cell and left it flat, and the cut refused it (#1352).
+            # The cells around a vertex are spread across the ranks sharing
+            # it, so the count is reduced, on every rank: the note is the same
+            # on all.
             before = _cell_quality(arr, cell_verts, flip) * wound
             moved = arr.copy()
             moved[hit] = t
             after = _cell_quality(moved, cell_verts, flip) * wound
+            if standing_in:
+                worse = after < np.minimum(min_quality, before)
+            else:
+                # the nearest corner, or the next one when the nearest is
+                # passed over: refused only where the cut would refuse the
+                # cell (flat, by the cut's own measure), so a placement that
+                # cut before is the same placement now
+                worse = (_flatness(moved, cell_verts)
+                         < np.minimum(_DEGENERATE_AREA_FRACTION,
+                                      _flatness(arr, cell_verts)))
             ruined = (np.isin(cell_verts, hit).any(axis=1)
-                      & ((after <= 0.0)
-                         | (after < np.minimum(min_quality, before))))
+                      & ((after <= 0.0) | worse))
             n_ruined = uw.mpi.comm.allreduce(int(ruined.sum()), op=MPI.SUM)
             if not n_ruined:
                 break

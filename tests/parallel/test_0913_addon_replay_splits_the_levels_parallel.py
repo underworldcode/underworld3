@@ -11,9 +11,9 @@ the level as partitioned (``partition=False``).
 The trace here is sampled at one and a half of the child's finest cells, so
 on the add-on level (about twice as coarse) it is sampled at under a cell: the
 case the resampling fixes. This test asserts that every add-on level comes
-back split, with no "could not be carried" warning, for seven straight
+back split, with no "could not be carried" warning, for eight straight
 traces (four shallow angles, two offsets) and for a circular arc. Before the
-resampling, five of the eight were left welded, serially.
+resampling, five of the first eight were left welded, serially.
 
 On an arc the resampled chord leaves the trace by its sag,
 h^2 / (8 R), about 1e-4 here. A cell the chord crosses has its corners within
@@ -21,10 +21,10 @@ a cell diameter plus that sag of the trace; ``mark_polylines`` marks one
 diameter, and the partition grows the marked star by a layer of cells
 (``layers=1``), which holds the rest.
 
-Two fixtures are left out because the snapping inverts a cell, a separate
-cause: at 20 degrees with the offset the finest cut itself, and on an arc of
-radius 0.45 the coarse level's replay (that level stays welded, serially too).
-This test is about the replay through the add-on partition, not the snap.
+The straight trace at 20 degrees with the offset was left out until the
+vertex pull stopped leaving a flat cell (#1352): its finest cut failed.
+Pulls that left a cell flat or inverted, on the finest level and on the
+replay, are tested in test_1352_add_fault_cut_at_one_sample_per_cell_parallel.
 
 The file carries no ``mpi(min_size=2)`` mark: at np 1 it checks the serial
 baseline, and in the parallel batches the partition.
@@ -62,7 +62,7 @@ def _arc(radius=0.9, span_deg=35.0):
 
 
 CASES = ([pytest.param(_straight(a, o), id=f"straight-{a:g}-{o:g}")
-          for a in (5.0, 10.0, 15.0, 20.0) for o in (0.0, 0.013) if (a, o) != (20.0, 0.013)]
+          for a in (5.0, 10.0, 15.0, 20.0) for o in (0.0, 0.013)]
          + [pytest.param(_arc(), id="arc")])
 
 

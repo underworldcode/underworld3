@@ -197,6 +197,16 @@ interior target has no interior corner, and when each interior corner it has
 would leave a cell below `min_quality` (0.1 by default). An interior corner
 that fails is passed over and the next nearest is tried.
 
+Any other target takes the nearest corner of its cell unless that would
+invert a cell or leave one flat by the measure the cut refuses (area below
+1e-9 of the longest edge squared). The next nearest corner is then tried,
+and the nearest is taken when every corner would. At one sample per cell,
+three samples of a straight trace took the three corners of one cell and the
+cut refused the flat cell it left; on an arc the pull inverted a cell, on the
+finest level and on the coarse add-on levels' replay (#1352). A placement
+the cut accepted before is unchanged. `min_quality=None` turns off both
+tests.
+
 - A cell with an edge on the boundary has one interior corner, and refuses a
   target closer to that edge than a twentieth to a tenth of the cell's height.
   Measured over every such cell: 0.043 to 0.068 on a regular 1/12 box, 0.045
