@@ -1,7 +1,7 @@
 ---
 name: boundary-condition-rulings
 description: Which boundary treatment to use in Underworld3 and why — rotated strong free-slip over Nitsche or penalty, Nitsche only for a condition that must evolve, natural tractions, essential data as controls in an adjoint, what happens at corners, and the mesh-side traps that leave a condition silently empty. Read with the class-level view of a solver, which lists the mechanisms it accepts.
-families: [Stokes, Stokes_Constrained, VE_Stokes, NavierStokes, Poisson, Diffusion, AdvDiffusion, SteadyStateDarcy, TransientDarcy, Richards]
+families: [Stokes, Stokes_Constrained, VE_Stokes, NavierStokes, Poisson, Diffusion, AdvDiffusion, SteadyStateDarcy, TransientDarcy, Richards, Elasticity]
 kind: guide
 ---
 
@@ -62,7 +62,12 @@ Nitsche condition (`add_nitsche_bc`). Two rulings come with it:
 
 ## Natural conditions: tractions and fluxes
 
-`add_natural_bc(value, boundary)` is a facet load. `mesh.Gamma` in the
+`add_natural_bc(value, boundary)` is a facet load. On a vector solver the value is
+the boundary term of the residual, which is **minus the traction**,
+$-\boldsymbol\sigma\cdot\hat{\mathbf n}$ with $\hat{\mathbf n}$ outward: a pressure $p$ on
+a boundary is `p * n` (measured on Lamé's cylinder for the vector and the Stokes
+solvers, and pinned by the patch test in `tests/test_1391_elasticity_static.py`).
+`mesh.Gamma` in the
 expression resolves to the facet normal: exact per quadrature point on an
 external boundary, the declared analytic normal on an internal one, where
 PETSc's normal is orientation-ambiguous (#327). A parameter in a natural

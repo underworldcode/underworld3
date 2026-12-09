@@ -31,7 +31,45 @@ Laws that carry state between steps (viscous or plastic strain) declare it in
 
 import sympy
 
+import underworld3 as uw
 from underworld3.constitutive_models import Constitutive_Model, _ParameterBase
+
+
+class _SolidParameters(_ParameterBase):
+    r"""Parameters of a solid law. A value that carries units must have the
+    dimension its parameter declares: a modulus given in Pa s (a viscosity, the
+    flow laws' parameter) is refused when it is set, not found later as a wrong
+    answer. Plain numbers and unitless expressions pass, as for every law."""
+
+    def __setattr__(self, name, value):
+        if not name.startswith("_"):
+            _refuse_another_dimension(type(self), name, value)
+        super().__setattr__(name, value)
+
+
+def _refuse_another_dimension(parameters_class, name, value):
+    """Raise if ``value`` carries units whose dimension differs from the one the
+    parameter ``name`` declares."""
+    from underworld3.utilities._api_tools import ExpressionDescriptor
+    from underworld3.function.quantities import from_raw_pint
+
+    declared = None
+    for cls in parameters_class.__mro__:
+        attr = cls.__dict__.get(name)
+        if isinstance(attr, ExpressionDescriptor):
+            declared = attr.units
+            break
+    if declared is None:
+        return
+    units = uw.get_units(from_raw_pint(value))
+    if units is None:
+        return
+    given = uw.units(str(units)).dimensionality
+    if given == uw.units("").dimensionality or given == uw.units(declared).dimensionality:
+        return
+    raise ValueError(
+        f"Parameters.{name} has the dimension of {declared}; a value in {units} "
+        "has another dimension.")
 
 
 def _deviator(M):
@@ -127,7 +165,7 @@ class LinearElastic(SolidLaw):
     >>> solver.constitutive_model.Parameters.bulk_modulus = 50.0e9
     """
 
-    class _Parameters(_ParameterBase):
+    class _Parameters(_SolidParameters):
         r"""The moduli of an isotropic linear elastic solid."""
 
         import underworld3.utilities._api_tools as api_tools
