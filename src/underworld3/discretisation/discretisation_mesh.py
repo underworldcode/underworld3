@@ -2030,14 +2030,6 @@ class Mesh(Stateful, uw_object):
         else:
             self._nav_coords = self._coords
 
-        # Whether PETSc holds a per-cell (unwrapped) chart for a periodic mesh,
-        # cached here because both questions below are COLLECTIVE and the
-        # locator reads them from rank-dependent paths (one rank builds its
-        # tables while another skips them, so a collective taken there
-        # deadlocks). DMGetCoordinatesLocalized reports a global flag via an
-        # allreduce; DMGetCellCoordinatesLocal sets its local vector up on
-        # first use, also collectively. Every rank reaches this installer.
-
     def _install_coords_array(self, verbose=False):
         """(Re)wrap the DM's local coordinates as the canonical coord array.
 
@@ -7734,7 +7726,6 @@ class Mesh(Stateful, uw_object):
             # pre-#1346 behaviour for this mesh.
             if not getattr(self, "_periodic_chart_warned", False):
                 uw.pprint(
-                    0,
                     "underworld3: the periodic cell chart no longer matches this "
                     "mesh's coordinates (a coordinate change moves the vertices "
                     "and PETSc does not refresh the cell-wise copy), so the "
