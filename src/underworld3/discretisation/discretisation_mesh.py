@@ -5144,6 +5144,35 @@ class Mesh(Stateful, uw_object):
         return projected
 
     @timing.routine_timer_decorator
+    def _owned_row_mask(self):
+        """Which rows of the vertex coordinates (``_coords``, and so
+        ``X.coords``) this rank owns: False for a vertex another rank owns
+        (a leaf of the point SF), mapped through the coordinate section. A
+        global reduction of coordinates counts each vertex once, on its
+        owner. Local (no collective), cached while the coordinate buffer
+        stands."""
+        cached = getattr(self, "_owned_row_mask_cache", None)
+        if cached is not None and cached[0] == id(self._coords):
+            return cached[1]
+        import underworld3 as uw
+        rows = numpy.asarray(self._coords).shape[0]
+        mask = numpy.ones(rows, dtype=bool)
+        if uw.mpi.size > 1:
+            leaves = self.dm.getPointSF().getGraph()[1]
+            if leaves is not None:
+                section = self.dm.getCoordinateSection()
+                start, end = section.getChart()
+                cdim = self.cdim
+                for point in numpy.asarray(leaves):
+                    if not (start <= point < end):
+                        continue
+                    dof = section.getDof(int(point))
+                    if dof:
+                        offset = section.getOffset(int(point))
+                        mask[offset // cdim:(offset + dof) // cdim] = False
+        self._owned_row_mask_cache = (id(self._coords), mask)
+        return mask
+
     def update_lvec(self, swarm_sync=True):
         """
         This method creates and/or updates the mesh variable local vector.
@@ -6352,14 +6381,14 @@ class Mesh(Stateful, uw_object):
 
         # Wrap with unit-aware array if units are specified. A vertex on a
         # partition boundary is on several ranks: the counting global
-        # reductions refuse at more than one rank, min / max stay (UNFILED 164)
-        from underworld3.utilities.nd_array_callback import shared_vertex_coordinates
+        # reductions count it once, on its owner
+        from underworld3.utilities.nd_array_callback import mesh_vertex_coordinates
         if self.units is not None:
             from underworld3.utilities.unit_aware_array import UnitAwareArray
 
-            return shared_vertex_coordinates(UnitAwareArray(coords, units=self.units))
+            return mesh_vertex_coordinates(UnitAwareArray(coords, units=self.units), self)
 
-        return shared_vertex_coordinates(coords)
+        return mesh_vertex_coordinates(coords, self)
 
     @points.setter
     def points(self, value):

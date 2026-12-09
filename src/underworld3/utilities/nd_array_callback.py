@@ -301,21 +301,17 @@ class _DelayCallbacksContext:
 
 _ROWS_LOST = ("an array derived from a mesh variable's values in a way that loses its "
               "rows (a reshape, a transpose, a numpy function, mixed operands)")
-SHARED_VERTICES = ("mesh coordinates: a vertex on a partition boundary is held by "
-                   "every rank that shares it")
-
-
-def shared_vertex_coordinates(coords):
-    """``coords`` (mesh vertex coordinates) marked so that its counting global
-    reductions (sum, mean, size, norm, rms, var) refuse at more than one
-    rank: a vertex on a partition boundary is on every rank that shares it
-    (UNFILED 164). global_min / global_max (a bounding box) are unaffected.
-    A view, sharing the values; a plain numpy array (no global reductions)
-    is returned as it is."""
+def mesh_vertex_coordinates(coords, mesh):
+    """``coords`` (``mesh``'s vertex coordinates) tagged with the mesh's rows,
+    so its counting global reductions (sum, mean, size, norm, rms, var) count
+    each vertex once, on the rank that owns it: a vertex on a partition
+    boundary is on every rank that shares it. A view, sharing the values; a
+    plain numpy array (no global reductions) is returned as it is."""
+    import weakref
     if not isinstance(coords, NDArray_With_Callback):
         return coords
     marked = coords.view(type(coords))
-    marked._row_owner = SHARED_VERTICES
+    marked._row_owner = (weakref.ref(mesh), (slice(None),))
     return marked
 
 
