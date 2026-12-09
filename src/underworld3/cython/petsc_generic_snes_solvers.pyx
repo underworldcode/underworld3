@@ -580,6 +580,92 @@ _PIVOT_SUSPECT = 100.0
 _RESCALABLE_SPAN = 1.0e8
 
 
+def _not_real(val):
+    """Why a boundary value is not a usable real number, or None (UNFILED 90).
+
+    nan (a float's, numpy's or sympy's), zoo, and a complex constant (sympy's,
+    Python's or numpy's, with a nonzero imaginary part) are not real. A sympy
+    constant whose realness sympy cannot decide (exp(I/7) + exp(-I/7), an
+    unevaluated Integral) is not known to be real. A symbolic value (a field, a
+    coordinate) is not judged here."""
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        val = val.item()
+    if isinstance(val, (complex, np.complexfloating)):
+        if val.imag != 0:
+            return "is not a real number"
+        val = val.real
+    if isinstance(val, (float, np.floating)):
+        return "is not a real number" if val != val else None
+    if isinstance(val, sympy.Basic) and val.is_number:
+        real = val.is_extended_real
+        if real is False or val is sympy.nan:
+            return "is not a real number"
+        if real is None:
+            return ("is not known to be real. If it is, give its value: "
+                    "value.evalf(chop=True)")
+    return None
+
+
+def _refuse_on_every_rank(error):
+    """Raise on every rank if any rank has a refusal (UNFILED 90).
+
+    ``error`` is this rank's refusal: an exception, a message (a ValueError), or
+    None. A boundary value can differ by rank (computed from rank-local data); a
+    refusal on one rank alone left the others in the solve's collectives, and
+    the run hung. Every rank raises the first refusing rank's error, with the
+    refusing ranks named on its first line. It keeps its type if that is a
+    ValueError or TypeError (or a subclass), or one of underworld3's own;
+    anything else (an OverflowError from float()) is a ValueError that names
+    the original type. Collective: every rank calls it, refused or not."""
+    if isinstance(error, str):
+        error = ValueError(error)
+    mine = None
+    if error is not None:
+        cls = type(error)
+        mine = (cls.__module__, cls.__qualname__, str(error))
+    comm = uw.mpi.comm
+    refusals = comm.allgather(mine) if comm.size > 1 else [mine]
+    ranks = [r for r, m in enumerate(refusals) if m is not None]
+    if not ranks:
+        return
+    module, qualname, text = refusals[ranks[0]]
+    if len(ranks) < len(refusals):
+        first, _, rest = text.partition("\n")
+        suffix = f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
+        text = first + suffix + ("\n" + rest if rest else "")
+    raise _rebuilt_refusal(module, qualname, text) from error
+
+
+def _rebuilt_refusal(module, qualname, text):
+    """The exception to raise for a refusal of type ``module.qualname``.
+
+    The type is looked up, never imported (an import on another rank could fail
+    or have effects, and break the error path itself): a builtin exception, or
+    one of underworld3's own from a module already loaded. It is kept if it is a
+    ValueError or TypeError (or a subclass) or underworld3's own, and can be made
+    from the message alone. Anything else is a ValueError with the original
+    type's name as its prefix."""
+    import builtins
+    import sys
+    if module == "builtins":
+        owner = builtins
+    elif module.split(".")[0] == "underworld3":
+        owner = sys.modules.get(module)
+    else:
+        owner = None
+    cls = owner
+    for part in qualname.split(".") if owner is not None else ():
+        cls = getattr(cls, part, None)
+    if isinstance(cls, type) and issubclass(cls, Exception) and (
+            issubclass(cls, (ValueError, TypeError)) or module.split(".")[0] == "underworld3"):
+        try:
+            return cls(text)
+        except TypeError:                   # its constructor wants more than a message
+            pass
+    return ValueError(f"{qualname}: {text}")
+
+
+
 class SolverBaseClass(uw_object):
     r"""
     The Generic `Solver` is used to build the `SNES Solvers`
@@ -5560,14 +5646,34 @@ class SolverBaseClass(uw_object):
             (optional) tuple, or int of active conds components to use. Use 'None' for all conds to be used.
             If 'None' and components in 'cond' equal sympy.oo or -sympy.oo those components won't be used.
             eg. For the 3D example cond = (2, 5, 1.2), components = (1,2) the x components is ignored and uncontrainted.
+
+        A value that is refused on any rank is refused on every rank, with the
+        same message, before anything is recorded: a value computed from
+        rank-local data can differ by rank, and a refusal on one rank alone left
+        the others in the solve's collectives (UNFILED 90).
         """
+        try:
+            record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
+                                                         components), None
+        except Exception as refused:        # agreed below and raised on every rank
+            record, error = None, refused
+        _refuse_on_every_rank(error)
+        bcs, bc = record
+        bcs.append(bc)
+        # a condition was added: the solver rebuilds (a refused call above
+        # leaves it as it was)
+        self.is_setup = False
+
+    def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
+        """``add_condition`` on this rank: the list to record in, and the condition,
+        or the refusal. Not collective."""
         if not isinstance(f_id, int):
             raise TypeError("Error: f_id argument must be of type 'int' representing the solver's fields")
 
         if c_type not in ['dirichlet', 'neumann']:
             raise ValueError("'c_type' unknown. Value must be either 'dirichlet' or 'neumann'")
 
-        self.is_setup = False
+        written = conds                 # as the caller wrote it, for the messages
         import numpy as np
         import underworld3 as uw
 
@@ -5579,10 +5685,10 @@ class SolverBaseClass(uw_object):
         # is: 5 mm/yr against a 10 mm/yr reference is 0.5. Its SI magnitude
         # (1.6e-10 m/s) read as a model value was 3e9 off (#1238). Without
         # reference quantities, or in a dimension the model has no reference
-        # for, the model works in SI, and the SI magnitude is the value. Entries converted here are in their final form and are not
-        # rescaled below.
+        # for, the model works in SI, and the SI magnitude is the value.
         units_model = uw.get_default_model().has_units()
-        in_model_units = set()
+        components_given = components is not None   # the deprecated components= form
+        from_quantity = set()       # entries given as quantities: not plain numbers
         n_values = len(conds) if isinstance(conds, (tuple, list)) else 1
 
         def quantity_value(q, index):
@@ -5590,6 +5696,11 @@ class SolverBaseClass(uw_object):
             if isinstance(q, pint.Quantity):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
+                # uw.quantity(nan, "K"): its value is nan, refused with the others
+                # below, on every rank alike (UNFILED 90)
+                return float("nan")
+            from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
                 # a field with units its dimension must be the field's. 1 MPa on
@@ -5604,12 +5715,19 @@ class SolverBaseClass(uw_object):
                     field_dim = uw.units(str(field_units)).dimensionality
                     if si.dimensionality != field_dim:
                         where = (f" component {index}" if n_values > 1 else "")
+                        # the field's dimension after its units, unless they read
+                        # alike ("dimensionless, dimensionless")
+                        field_is = (f"{field_units}" if str(field_dim) == str(field_units)
+                                    else f"{field_units}, {field_dim}")
                         raise ValueError(
                             f"essential (Dirichlet) condition on '{label}'{where}: the "
                             f"value {q} has the dimension {si.dimensionality}, and the "
-                            f"field '{getattr(field, 'name', field)}' is in {field_units}, "
-                            f"{field_dim}. Give the value in the field's units.")
-            if not units_model:
+                            f"field '{getattr(field, 'name', field)}' is in {field_is}. "
+                            f"Give the value in the field's units.")
+            if not units_model or not uw.is_nondimensional_scaling_active():
+                # without reference quantities, or with the model's scaling
+                # switched off (uw.use_nondimensional_scaling(False)), fields run
+                # unscaled, in SI, and the SI magnitude is the model value
                 return si.magnitude
             try:
                 uw.get_default_model().get_scale_for_dimensionality(si.dimensionality)
@@ -5620,7 +5738,6 @@ class SolverBaseClass(uw_object):
                 # magnitude is the model value, as before.
                 return si.magnitude
             nd = uw.non_dimensionalise(q)
-            in_model_units.add(index)
             return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
 
         def is_quantity(x):
@@ -5629,6 +5746,7 @@ class SolverBaseClass(uw_object):
                     or (isinstance(x, uw.function.quantities.UWQuantity)
                         and hasattr(x, "_pint_qty")))
 
+        lone = None
         if isinstance(conds, (tuple, list)):
             # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
@@ -5642,20 +5760,26 @@ class SolverBaseClass(uw_object):
                 else:
                     processed_conds.append(x)
             conds = processed_conds
-        elif isinstance(conds, float):
+        elif isinstance(conds, (float, int, np.floating, np.integer)):
+            lone = conds
             conds = (conds,)
-        elif isinstance(conds, int):
-            conds = (conds,)
+        elif isinstance(conds, np.ndarray) and conds.ndim == 0:
+            lone = conds.item()
+            conds = (lone,)                 # a 0-d array is its number
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
             conds = (conds.value,)
+        elif isinstance(conds, sympy.Basic) and not isinstance(conds, sympy.MatrixBase):
+            # a lone value given as an expression (a uw.expression, or sin(x)):
+            # one entry, as a lone number is (UNFILED 33c)
+            conds = (conds,)
         elif hasattr(conds, 'magnitude') and hasattr(conds, 'units'):
             raise ValueError(f"Unknown quantity type: {type(conds)}")
         elif isinstance(conds, sympy.Matrix):
             conds = conds.T
         else:
-            raise ValueError("Unsupported BC conds: \n" +
+            raise ValueError(f"Unsupported BC conds {conds!r} (a {type(conds).__name__}). Give one of:\n" +
                   "array_like,   i.e. conds = [None, 5, 1.2]\n" +
                   "UWQuantity,   i.e. conds = uw.quantity(10, 'metre')\n" +
                   "Pint Quantity, i.e. conds = 10*uw.units('metre')\n" +
@@ -5679,6 +5803,54 @@ class SolverBaseClass(uw_object):
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
         else:
             raise TypeError("Unsupported BC 'components' argument")
+
+        # A natural condition is a traction (a flux) on every component: it has
+        # no free component. (None, 1.0) on a natural condition solved to NaN
+        # (SNES reason -4); (0.0, 1.0) is what it means. Every free entry of a
+        # natural condition is refused, the all-free one included.
+        def _is_free(value):
+            return value is sympy.oo or value is -sympy.oo or value == sympy.oo \
+                or value == -sympy.oo
+
+        n_given = len(conds) if hasattr(conds, "__len__") else 1
+        # an example for this field's component count: 0.0, (0.0, 1.0), ...
+        example = ("0.0" if n_given == 1 else
+                   "(" + ", ".join(["0.0"] * (n_given - 1) + ["1.0"]) + ")")
+        if c_type == 'neumann' and any(_is_free(conds[i]) for i in range(n_given)):
+            raise ValueError(
+                f"the natural condition on {label!r} has a free (None) component "
+                f"({written!r}). A natural condition sets a traction (a flux) on "
+                f"every component, so none is free: give 0.0 for no traction on "
+                f"a component, e.g. {example}; or drop the condition to leave "
+                f"{label!r} traction-free.")
+
+        # An essential condition with every component free constrains nothing.
+        # It failed later, inside the discretisation set-up, with an IndexError
+        # (UNFILED 46): it is refused here, where the call is named.
+        if components.size == 0:
+            if c_type == 'neumann':
+                raise ValueError(
+                    f"the natural condition on {label!r} sets no component "
+                    f"({written!r}, components=[]). A natural condition sets every "
+                    f"component: drop components= (deprecated), e.g. {example}; or "
+                    f"drop the condition to leave {label!r} traction-free.")
+            raise ValueError(
+                f"the essential condition on {label!r} leaves every component "
+                f"free ({written!r}), so it constrains nothing. It must fix at "
+                f"least one component: give that component a value, e.g. "
+                f"(None, 0.0) to fix only the second; or drop the condition to "
+                f"leave {label!r} free.")
+
+        # A component named by components= must have a value: one whose value
+        # is None (oo) was accepted and solved to NaN (SNES reason -4).
+        named_free = [int(c) for c in components
+                      if int(c) < n_given and _is_free(conds[int(c)])]
+        if named_free:
+            raise ValueError(
+                f"the condition on {label!r} names component(s) {named_free} in "
+                f"components=, but gives them no value ({written!r}). Give each "
+                f"named component a value, or leave it out of components= (or, "
+                f"better, drop components= and write None for the free ones).")
 
         # The value holds one entry per field component, the free ones None:
         # a component named by `components` must have its entry. A shorter
@@ -5719,57 +5891,121 @@ class SolverBaseClass(uw_object):
                 f"entry per field component, None for the free ones{example}, "
                 f"rather than a short value with components=.")
 
-        # ======================================================================
-        # Apply non-dimensional scaling to BC values if ND is enabled
-        # IMPORTANT: Only scale numeric values (floats, UWQuantity), NOT symbolic
-        # expressions. Symbolic expressions (like Gamma_N, v_soln.sym) go through
-        # the standard unwrap() pipeline during JIT compilation.
-        # ======================================================================
-        if uw.is_nondimensional_scaling_active():
-            # Get the field variable for this f_id
-            field_var = None
-            if f_id == 0:
-                field_var = self.Unknowns.u
-            elif f_id == 1 and hasattr(self.Unknowns, 'p'):
-                field_var = self.Unknowns.p
-            else:
-                # For other field IDs, try to get from Unknowns (future-proofing)
-                pass
+        # A value that is not a real number (nan, zoo, a complex constant) is
+        # refused in every model, with or without units. (A lone infinity frees
+        # every component and is refused above, as an all-free condition.)
+        # add_condition agrees the refusal on every rank (UNFILED 90).
+        kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        refusal = None
+        for index, val in enumerate(list(conds)):
+            if refusal is not None:
+                break
+            if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
+                continue
+            if isinstance(val, (float, np.floating)) and val in (float("inf"), -float("inf")):
+                continue
+            why = _not_real(val)
+            if why is not None:
+                where = f" component {index}" if len(conds) > 1 else ""
+                refusal = f"{kind_nr} condition on '{label}'{where}: the value {val} {why}."
+        if refusal is not None:
+            raise ValueError(refusal)
 
-            # If we have a field variable with a scaling coefficient, scale numeric BCs
-            if field_var is not None and hasattr(field_var, 'scaling_coefficient'):
-                scale = field_var.scaling_coefficient
-                if scale != 1.0 and scale != 0.0:
-                    # Scale ONLY numeric values: dimensional → ND by dividing by scale
-                    # This converts e.g. T=1000K to T*=1000/1000=1.0 (ND)
-                    # Symbolic expressions are left unchanged - they go through unwrap()
-                    def is_numeric_only(val):
-                        """Check if value is a pure number (no symbols)."""
-                        if val == sympy.oo or val == -sympy.oo:
-                            return False  # Don't scale infinity
-                        if isinstance(val, (int, float)):
-                            return True
-                        if isinstance(val, sympy.Basic):
-                            # Check if it has any free symbols (i.e., is it symbolic?)
-                            # Pure numbers like sympy.Float(1.0) have no free_symbols
-                            return len(val.free_symbols) == 0
-                        return False
-
-                    scaled_conds = []
-                    for index, val in enumerate(conds):
-                        if index in in_model_units:
-                            # a quantity, already non-dimensionalised above
-                            scaled_conds.append(val)
-                        elif val == sympy.oo or val == -sympy.oo:
-                            # Don't scale infinity (unconstrained components)
-                            scaled_conds.append(val)
-                        elif is_numeric_only(val):
-                            # Scale only pure numeric values
-                            scaled_conds.append(val / scale)
-                        else:
-                            # Symbolic expression - leave unchanged, will go through unwrap()
-                            scaled_conds.append(val)
-                    conds = scaled_conds
+        # A nonzero plain number on a field with units, in a model with
+        # reference quantities, is ambiguous (metres or model lengths?) and is
+        # refused, as a bare number for a dimensional parameter is (ruling,
+        # 2026-11-14, extended to boundary values). Zero means the same in any
+        # units, and a field without units keeps its plain numbers. The older
+        # path that divided plain numbers by the field's scaling coefficient is
+        # gone with it: on a field with units it no longer receives one, and on
+        # a field without units its coefficient is 1.
+        from underworld3.function import functions_unit_system as _fus
+        field = (self.Unknowns.u if f_id == 0
+                 else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+        field_units = getattr(field, "units", None)
+        n_field = getattr(field, "num_components", 1) or 1
+        kind = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        if (not components_given and n_field > 1 and len(conds) < n_field
+                and not _fus._internal_resampling_depth):
+            # Fewer values than the field has components set only the first ones,
+            # silently (a lone 0.0, or (0.0,), on a velocity fixed x only). This
+            # holds in every model, with or without units.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} value(s) for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} components. "
+                f"Give one entry per component, None for a free one, e.g. "
+                f"({', '.join(['value'] + ['None'] * (n_field - 1))}).")
+        if (not components_given and field is not None and len(conds) > n_field
+                and not _fus._internal_resampling_depth):
+            # More values than components: the extra ones were dropped, silently.
+            raise ValueError(
+                f"{kind} condition on '{label}': {len(conds)} values for the field "
+                f"'{getattr(field, 'name', field)}', which has {n_field} "
+                f"component{'s' if n_field > 1 else ''}. Give one entry per component.")
+        # A plain zero means the same in any units, except as a value of a field
+        # in an offset unit (degC, degF), where 0 is not 0 K; a zero flux is zero
+        # in any units.
+        offset_unit = False
+        if c_type == 'dirichlet' and field_units is not None:
+            try:
+                1 * uw.units(str(field_units))
+            except Exception:
+                offset_unit = True      # degC, degF
+        if (units_model and field_units is not None
+                and not _fus._internal_resampling_depth):
+            # The symbolic check below holds on any field with units, a
+            # dimensionless one included (an expression in K is refused there, as
+            # a bare quantity in K is); the plain-number refusal only on a field
+            # whose units have a dimension.
+            field_dim = uw.units(str(field_units)).dimensionality
+            field_dimensional = bool(dict(field_dim))
+            entries = list(conds)
+            for index, val in enumerate(entries):
+                if index in from_quantity or val in (sympy.oo, -sympy.oo):
+                    continue
+                where = f" component {index}" if len(entries) > 1 else ""
+                if isinstance(val, np.ndarray) and val.ndim == 0:
+                    val = val.item()        # a 0-d array is its number
+                if (isinstance(val, sympy.Basic) and not val.is_number
+                        and uw.get_units(val) is None):
+                    # a named expression holding a plain number, without units,
+                    # is that number: reduced, it meets the plain-number rule
+                    reduced = sympy.sympify(uw.unwrap(val, keep_constants=False))
+                    if reduced.is_number:
+                        val = reduced
+                if ((isinstance(val, sympy.Basic) and val.is_number and not val.is_extended_real)
+                        or (isinstance(val, (float, np.floating)) and val != val)):
+                    # a complex value, zoo, or nan (sympy's or a float's)
+                    raise ValueError(f"{kind} condition on '{label}'{where}: the value "
+                                     f"{val} is not a real number.")
+                # A symbolic value (a field, a coordinate, an expression) is checked
+                # for dimension when it has one, in a lone value and in a tuple alike:
+                # an essential value of another dimension than the field's is refused
+                # (1 - y on a K field). One with no units, or dimensionless, is taken.
+                if (c_type == 'dirichlet' and isinstance(val, sympy.Basic)
+                        and not val.is_number):
+                    given = uw.get_units(val)
+                    if given is not None and bool(dict(uw.units(str(given)).dimensionality)) \
+                            and uw.units(str(given)).dimensionality != field_dim:
+                        raise ValueError(
+                            f"{kind} condition on '{label}'{where}: the value {val} is in "
+                            f"{given}, and the field '{getattr(field, 'name', field)}' is in "
+                            f"{field_units}. Give the value in the field's units.")
+                    continue
+                # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
+                plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+                    isinstance(val, sympy.Basic) and val.is_number)
+                if plain and field_dimensional and (float(val) != 0.0 or offset_unit):
+                    shown = (f"uw.quantity({float(val):g}, \"{field_units}\")"
+                             if c_type == 'dirichlet'
+                             else f"uw.quantity({float(val):g}, <the flux's units>)")
+                    raise ValueError(
+                        f"{kind} condition on '{label}'{where}: the plain number "
+                        f"{float(val):g} on the field '{getattr(field, 'name', field)}', "
+                        f"which is in {field_units}, in a model with reference quantities, "
+                        f"is ambiguous: {float(val):g} of what? Give it units, e.g. "
+                        f"{shown}. Zero needs none, except as a value of a field in an "
+                        "offset unit such as degC, where 0 is not 0 K.")
 
         sympy_fn = sympy.Matrix(conds).as_immutable()
 
@@ -5783,11 +6019,79 @@ class SolverBaseClass(uw_object):
                 self.mesh._resolve_boundary_normals(sympy_fn, label)
             ).as_immutable()
             BC = namedtuple('NaturalBC', ['f_id', 'components', 'fn_f', 'fn_F', 'fn_p', 'boundary', 'boundary_label_val', 'type', 'PETScID', 'fns'])
-            self.natural_bcs.append(BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {}))
+            return self.natural_bcs, BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {})
         elif c_type == 'dirichlet':
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
-            self.essential_bcs.append(BC(f_id, components,sympy_fn, label, -1,  'essential', -1))
+            return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
+
+    def _wall_datum_in_model_units(self, value):
+        """A scalar wall datum given as a quantity, as the number the solver
+        uses: non-dimensionalised in a model with reference quantities, its SI
+        magnitude without them. The rotated free-slip datum is stored and
+        sympified as it is, so a quantity there raised a bare SympifyError,
+        although the plain-number refusal hints uw.quantity(v, "<units>").
+        Anything else is returned unchanged."""
+        if not (isinstance(value, uw.function.quantities.UWQuantity)
+                and getattr(value, "_pint_qty", None) is not None):
+            return value
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
+    def _check_a_scalar_wall_datum(self, value, label, method):
+        """The plain-number rule, and a dimension check, for the scalar wall
+        datum of a rotated free-slip wall (u.n) or a Nitsche condition (u.d):
+        in a model with reference quantities, on a velocity with units, a
+        plain nonzero number is ambiguous and is refused (zero is taken), and a
+        value with units of another dimension than the field's is refused (a
+        length on a velocity). A value of the field's dimension, or a symbolic
+        one without units, is taken as before. Library-internal work is not
+        checked. In every model, a value that is not a real number (nan, zoo, a
+        complex) is refused, on every rank alike (UNFILED 90)."""
+        from underworld3.function import functions_unit_system as _fus
+        if value is None or _fus._internal_resampling_depth:
+            return
+        number = value
+        if isinstance(number, uw.function.quantities.UWQuantity):
+            number = getattr(number, "value", number)
+        why = _not_real(number)
+        _refuse_on_every_rank(
+            None if why is None else f"{method} on '{label}': the value {value} {why}.")
+        if not uw.get_default_model().has_units():
+            return
+        field = getattr(getattr(self, "Unknowns", None), "u", None)
+        field_units = getattr(field, "units", None)
+        if field_units is None:
+            return
+        field_dim = uw.units(str(field_units)).dimensionality
+        if not bool(dict(field_dim)):
+            return
+        val = value
+        if isinstance(val, np.ndarray) and val.ndim == 0:
+            val = val.item()
+        given = uw.get_units(val)
+        if given is not None and bool(dict(uw.units(str(given)).dimensionality)):
+            if uw.units(str(given)).dimensionality != field_dim:
+                raise ValueError(
+                    f"{method} on '{label}': the value {val} is in {given}, and the "
+                    f"field '{getattr(field, 'name', field)}' is in {field_units}. "
+                    f"Give the value in the field's units.")
+            return
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            val = sympy.sympify(uw.unwrap(val, keep_constants=False))
+            if not val.is_number:
+                return                  # symbolic, without units: taken
+        plain = isinstance(val, (int, float, np.integer, np.floating)) or (
+            isinstance(val, sympy.Basic) and val.is_number)
+        if plain and float(val) != 0.0:
+            raise ValueError(
+                f"{method} on '{label}': the plain number {float(val):g} on the "
+                f"field '{getattr(field, 'name', field)}', which is in {field_units}, "
+                f"in a model with reference quantities, is ambiguous: {float(val):g} "
+                f"of what? Give it units, e.g. uw.quantity({float(val):g}, "
+                f"\"{field_units}\"). Zero needs none.")
 
     def _value_first_bc_args(self, method, conds, boundary, alias=None,
                              alias_name="g"):
@@ -5855,6 +6159,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components.
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -5898,12 +6207,14 @@ class SolverBaseClass(uw_object):
         ----------
         conds : array-like, float, or sympy.Matrix
             Boundary condition values representing flux (scalar problems)
-            or traction (vector problems).
+            or traction (vector problems): one value per component, every
+            component set. A natural condition has no free component: give
+            ``0.0`` for no traction on a component; ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
         components : array-like or None, optional
-            Deprecated. Use ``None`` in ``conds`` for unconstrained components.
+            Deprecated. A natural condition sets every component; leave it out.
 
         Examples
         --------
@@ -5957,6 +6268,11 @@ class SolverBaseClass(uw_object):
         conds : array-like, float, or sympy.Matrix
             Boundary condition values. Use ``None`` or ``sympy.oo`` for
             unconstrained components (partial Dirichlet conditions).
+            In a model with reference quantities, a value on a field with
+            units is given with units (``uw.quantity(5, "mm/yr")``) and must
+            have the field's dimension; a plain number other than zero is
+            refused as ambiguous. On a field without units the values are
+            plain model numbers and are not checked.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -6875,10 +7191,16 @@ class SolverBaseClass(uw_object):
                 f"add_rotated_freeslip_bc(): the mesh holds no boundary labelled "
                 f"{boundary!r}; the boundaries it holds are {held}")
         if conds is not None:
+            if isinstance(conds, np.ndarray) and conds.ndim == 0:
+                conds = conds.item()        # a 0-d array is its number
             if isinstance(conds, (sympy.MatrixBase, list, tuple, np.ndarray)):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
+            # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+            conds = uw.function.quantities.from_raw_pint(conds)
+            self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
+            conds = self._wall_datum_in_model_units(conds)
             # Value comparison, not sympy's structural ==: Float(0.0) != Integer(0)
             # structurally, but both are zero data (the free-slip member of the
             # family). is_zero is True only when sympy can PROVE zero, so a
@@ -8255,6 +8577,7 @@ class SNES_Vector(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         if mask is not None:
             raise NotImplementedError(
@@ -10585,6 +10908,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         conds, boundary = self._value_first_bc_args(
             "add_nitsche_bc", conds, boundary, alias=g)
         g = conds
+        self._check_a_scalar_wall_datum(g, boundary, "add_nitsche_bc")
 
         self.is_setup = False
 

@@ -25,8 +25,7 @@ def adapted_2d(k, base=None):
     base = base_2d() if base is None else base
     pts = np.column_stack([np.linspace(TIP_A[0], TIP_B[0], 9),
                            np.linspace(TIP_A[1], TIP_B[1], 9), np.zeros(9)])
-    guide = uw.meshing.Surface(f"guide_{k}", base, pts)
-    guide.discretize()
+    guide = uw.meshing.Surface(f"guide_{k}", base, pts)   # geometry only
     return base.adapt(guide.refinement_metric_function(
         h_near=H_BASE / 2**k, h_far=H_BASE, width=0.08, profile="linear"),
         max_levels=k)

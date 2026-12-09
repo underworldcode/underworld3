@@ -51,6 +51,7 @@ Set up a Stokes solver:
 >>> stokes.solve()
 """
 
+import numbers
 import sympy
 from sympy import sympify
 import numpy as np
@@ -909,6 +910,331 @@ class _StressHistoryMixin:
         return super().tau
 
 
+def _source_term_dimension(solver):
+    """The dimension a source term of ``solver`` must have: that of its flux's
+    divergence, the flux's units over a length. None when it cannot be known, and
+    unknown units are not compared, as elsewhere in the units checks (#1197):
+    - no constitutive model yet, a field without units, or a flux whose units are
+      unknown;
+    - a constitutive coefficient without units (the flux then has the dimension
+      of the field's gradient alone);
+    - a field in an offset unit (degC, degF): the units read from its gradient
+      carry no length, so a correct heating rate would be refused;
+    - Darcy's equation: the units read from its flux do not agree with the
+      declared ones (a permeability in m**2 gives a flux that is not a velocity),
+      so a correct 1/s source would be refused.
+
+    It is read when ``f`` is assigned: a source set before the constitutive model
+    or its coefficients is not compared."""
+    model = getattr(solver, "constitutive_model", None)
+    unknowns = getattr(solver, "Unknowns", None)
+    field = getattr(unknowns, "u", None) if unknowns is not None else None
+    field_units = getattr(field, "units", None)
+    if model is None or field_units is None or isinstance(solver, SNES_Darcy):
+        return None
+    if not uw.units.Quantity(1, str(field_units))._is_multiplicative:
+        return None             # an offset unit (degC, degF)
+    flux_units = uw.get_units(model.flux)
+    gradient_units = uw.get_units(field.sym[0].diff(solver.mesh.X[0]))
+    if flux_units is None or gradient_units is None:
+        return None
+    # The coefficient is the flux over the gradient, both read the same way: in a
+    # model without reference quantities the coordinates carry no units, so the
+    # gradient reads as the field's units, with no 1/m. The source is
+    # the coefficient times the field's units over a length squared, a
+    # coordinate counting as metres as in the rest of such a model.
+    coefficient = (uw.units(str(flux_units)).dimensionality
+                   / uw.units(str(gradient_units)).dimensionality)
+    if coefficient == uw.units("").dimensionality:
+        return None             # a coefficient without units: not compared
+    length = uw.units("m").dimensionality
+    return coefficient * uw.units(str(field_units)).dimensionality / length**2
+
+
+def _a_named_constant(value):
+    """Whether a named expression reduces to a constant (no field, coordinate or
+    other symbol)."""
+    reduced = sympy.sympify(uw.function.expressions.unwrap(value))
+    return not getattr(reduced, "free_symbols", None)
+
+
+def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
+    """Raise if ``dimensionality`` is not that of ``solver``'s flux divergence,
+    where that is known (:func:`_source_term_dimension`)."""
+    expected = _source_term_dimension(solver)
+    if expected is not None and dimensionality != expected:
+        flux_units = uw.get_units(solver.constitutive_model.flux)
+        raise ValueError(
+            f"The source term {value} has the dimension {dimensionality}; "
+            f"this solver's source term is the divergence of its flux, "
+            f"{expected} (the flux reads {flux_units}, from the constitutive "
+            f"model's parameters). Give the source in units of that dimension, "
+            f"or check the parameters' units if the flux's are not what you meant.")
+
+
+def _refuse_a_plain_body_force(value, velocity):
+    """Raise if ``value``, a body force component, is a plain nonzero constant
+    (a number, a SymPy number, or a named expression holding one without units)
+    while the model has reference quantities and ``velocity`` has units: it is
+    ambiguous (Pa/m, or model units?), as a plain nonzero boundary value is.
+    Zero, an expression of a field or coordinate, and any plain constant without
+    reference quantities (SI) are taken."""
+    field_units = getattr(velocity, "units", None)
+    if field_units is None or not uw.get_default_model().has_units():
+        return
+    val = value
+    if isinstance(val, uw.function.expressions.UWexpression):
+        if uw.get_units(val) is not None:
+            return                      # it has units: the dimension check's
+        val = sympy.sympify(uw.function.expressions.unwrap(val, keep_constants=False))
+    if isinstance(val, (bool, np.bool_)):
+        return
+    if isinstance(val, sympy.Basic):
+        if not (val.is_number and val.is_real):
+            return
+    elif not isinstance(val, (numbers.Real, np.number)):
+        return
+    if float(val) != 0.0:
+        raise ValueError(
+            f"Stokes.bodyforce: the plain number {float(val):g}, with the velocity "
+            f"'{getattr(velocity, 'name', velocity)}' in {field_units}, in a model "
+            f"with reference quantities, is ambiguous: {float(val):g} of what? Give "
+            f"it units, e.g. uw.quantity({float(val):g}, \"Pa/m\"). Zero needs none.")
+
+
+def _refuse_a_body_force_of_another_dimension(value):
+    """Raise if ``value``, a body force or one of its components, has units
+    whose dimension is not a force per unit volume ([pressure]/[length]). A
+    quantity of a number, a named constant and a sum of named quantities are
+    compared. A quantity times a field reads without the field's units
+    (rho*alpha*g*T reads per kelvin), so one that holds a field or coordinate
+    is not; nor is a dimensionless one, a plain number or any other expression.
+    With reference quantities a plain constant is taken in model units, unlike
+    a plain boundary value: a test relies on it."""
+    if isinstance(value, uw.function.expressions.UWexpression):
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        if units is None:
+            return
+        dimensionality = uw.units(str(units)).dimensionality
+    elif (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None
+            and isinstance(value.value, numbers.Number)):
+        dimensionality = value._pint_qty.dimensionality
+    elif isinstance(value, uw.function.expressions._LazySum):
+        # a sum of named quantities of one dimension, kept symbolic: compared
+        # by its terms' units, as the folded sum was by its own
+        units = value._sum_units()
+        if units is None:
+            return
+        dimensionality = (1 * units).dimensionality
+    else:
+        return
+    expected = uw.units("Pa/m").dimensionality
+    if dimensionality == uw.units("").dimensionality or dimensionality == expected:
+        return
+    raise ValueError(
+        f"The body force {value} has the dimension {dimensionality}; a body "
+        f"force is a force per unit volume, {expected} (Pa/m or N/m**3). A "
+        f"density times gravity is one: rho * g in kg/m**3 * m/s**2.")
+
+
+def _source_term_in_model_units(value, solver=None):
+    """A source term given as a quantity (uw.quantity or raw pint), as the
+    number the solver uses: non-dimensionalised by its own dimension in a model
+    with reference quantities and scaling on, and its SI magnitude otherwise
+    (fields then run in SI). A dimensionless quantity is its number. Anything
+    else is returned unchanged.
+
+    A source term's dimension is not its field's: Poisson.f in K/s on a K field
+    was divided by the field's temperature scale only, so the time scale was
+    ignored (UNFILED 53, 76). A quantity, or a named expression with units,
+    whose dimension is not that of the flux's divergence
+    (:func:`_source_term_dimension`) is refused; where that dimension is
+    unknown, or the named expression holds a field or coordinate, it is not
+    compared. A named expression is returned unchanged."""
+    value = uw.function.quantities.from_raw_pint(value)
+    if isinstance(value, uw.function.expressions.UWexpression):
+        # A named source is converted on the expression path; its units are
+        # checked here all the same, where it is a constant. A quantity times a
+        # field reads without the field's units, so one that holds a field is
+        # not compared.
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        if units is not None and solver is not None:
+            dimensionality = uw.units(str(units)).dimensionality
+            if dimensionality != uw.units("").dimensionality:
+                _refuse_a_source_of_another_dimension(value, dimensionality, solver)
+        return value
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None):
+        qty = value._pint_qty
+        if qty.dimensionless:
+            return float(qty.to("dimensionless").magnitude)
+        if solver is not None:
+            _refuse_a_source_of_another_dimension(value, qty.dimensionality, solver)
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            # SI: the units system's one reduction for a model whose numbers are SI
+            from underworld3.units import _si_base_magnitude
+            return float(_si_base_magnitude(value))
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+    return value
+
+
+def _per_length_coefficient(solver, value, name, symbol):
+    """A storage-like coefficient (TransientDarcy's specific storage, Richards'
+    moisture capacity), which has the dimension 1/length (UNFILED 96).
+
+    - A quantity (``uw.quantity`` or raw pint) of 1/length, given directly or in
+      a named expression, is held in a named expression, so ``unwrap`` converts
+      it as it converts a constitutive parameter, in every units mode. Another
+      dimension is refused.
+    - In a model with reference quantities, on a field with units, a bare
+      nonzero number is refused: 1 of what? (the 2026-11-14 ruling). That
+      includes numpy numbers and a named expression holding one. Zero means the
+      same in any units.
+    - Anything else (a number without references, an expression of fields) is
+      taken as it is."""
+    import numbers
+    import pint
+    from underworld3.function.expressions import UWexpression
+    if isinstance(value, pint.Quantity) and not isinstance(value, uw.function.quantities.UWQuantity):
+        value = uw.quantity(value.magnitude, str(value.units))     # raw pint
+    inner = value
+    while isinstance(inner, UWexpression):                        # look inside
+        inner = inner.sym
+    if isinstance(inner, pint.Quantity) and not isinstance(inner, uw.function.quantities.UWQuantity):
+        inner = uw.quantity(inner.magnitude, str(inner.units))
+    if isinstance(inner, uw.function.quantities.UWQuantity) and inner._pint_qty is not None:
+        magnitude = inner._pint_qty.magnitude
+        if np.ndim(magnitude) != 0:
+            raise ValueError(
+                f"{name} {inner} is not a single value. A {name} is one real value per "
+                f"unit length, e.g. uw.quantity(1e-4, '1/m').")
+        if np.iscomplexobj(magnitude):
+            raise ValueError(
+                f"{name} {inner} is not a real number. A {name} is a real value per unit "
+                f"length, e.g. uw.quantity(1e-4, '1/m').")
+        per_length = (1 / uw.units("m")).dimensionality
+        if inner._pint_qty.dimensionality != per_length:
+            raise ValueError(
+                f"{name} {inner} has the dimension {inner._pint_qty.dimensionality}; "
+                f"a {name} is per unit length (1/[length]), e.g. uw.quantity(1e-4, '1/m').")
+        return value if isinstance(value, UWexpression) else expression(symbol, value, name)
+    field = getattr(getattr(solver, "Unknowns", None), "u", None)
+    plain = (isinstance(inner, numbers.Number) and not isinstance(inner, bool)) or (
+        isinstance(inner, sympy.Basic) and inner.is_number)
+    if not plain and isinstance(inner, sympy.Basic):
+        # An expression is checked term by term: the terms of a sum and the
+        # value branches of a Piecewise (a head-dependent capacity such as
+        # gardner_C), through named expressions. Read whole, a Piecewise's
+        # units are lost and a sum's are its first term's (S + 1 passed).
+        has_units = False
+        for term in _per_length_terms(inner):
+            if _holds_a_dimensional_quantity(term):
+                units = uw.get_units(term)
+                if units is None:
+                    continue
+                dimensionality = (1 * units).dimensionality
+                if (1 * units).dimensionless:
+                    # a quantity whose units cancel (a storage times a coordinate)
+                    raise ValueError(
+                        f"{name} {value} has a term {term} of dimension "
+                        f"dimensionless; a {name} is per unit length (1/[length]). "
+                        f"Inside an expression give it as a named quantity, e.g. "
+                        f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
+                if dimensionality != (1 / uw.units("m")).dimensionality:
+                    raise ValueError(
+                        f"{name} {value} has a term {term} of dimension "
+                        f"{dimensionality}; a {name} is per unit length (1/[length]). "
+                        f"Inside an expression give it as a named quantity, e.g. "
+                        f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
+                has_units = True
+                continue
+            reduced = sympy.sympify(uw.unwrap(term, keep_constants=False))
+            if not reduced.is_number:
+                continue                    # a term of fields and plain numbers
+            if not reduced.is_extended_real:
+                raise ValueError(
+                    f"{name} {value} has a term {term} that is not a "
+                    f"real number. A {name} is a real value per unit length; inside an "
+                    f"expression give it as a named quantity, e.g. "
+                    f"uw.expression('Ss', uw.quantity(1e-4, '1/m')).")
+            if (float(reduced) != 0.0 and uw.get_default_model().has_units()
+                    and getattr(field, "units", None) is not None):
+                raise ValueError(
+                    f"{name} {value} has a plain number {float(reduced):g} in it: in a "
+                    f"model with reference quantities that is ambiguous (1 of what?). Inside "
+                    f"an expression (a retention curve's Ss, say) give it as a named "
+                    f"quantity, e.g. uw.expression('Ss', uw.quantity({float(reduced):g}, '1/m')).")
+        if has_units:
+            return value if isinstance(value, UWexpression) else expression(symbol, value, name)
+        reduced = sympy.sympify(uw.unwrap(inner, keep_constants=False))
+        if reduced.is_number:
+            inner, plain = reduced, True
+    if plain and not (isinstance(inner, numbers.Real) or (
+            isinstance(inner, sympy.Basic) and inner.is_extended_real)):
+        raise ValueError(
+            f"{name} {inner} is not a real number. A {name} is a real value per unit "
+            f"length, e.g. uw.quantity(1e-4, '1/m').")
+    if (plain and float(inner) != 0.0 and uw.get_default_model().has_units()
+            and getattr(field, "units", None) is not None):
+        raise ValueError(
+            f"{name} {inner}: a plain number in a model with reference quantities is "
+            f"ambiguous (1 of what?). Give it units, e.g. uw.quantity({float(inner):g}, '1/m').")
+    return value if isinstance(value, UWexpression) else sympy.sympify(value)
+
+
+def _holds_a_dimensional_quantity(expression):
+    """Whether an expression holds a quantity with units, directly or through
+    named expressions."""
+    from underworld3.function.expressions import UWexpression
+    UWQuantity = uw.function.quantities.UWQuantity
+    seen, pending = set(), [expression]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, UWQuantity):
+            qty = getattr(item, "_pint_qty", None)
+            if qty is not None and not qty.dimensionless:
+                return True
+            continue
+        named = set(item.atoms(UWexpression)) if hasattr(item, "atoms") else set()
+        if isinstance(item, UWexpression):
+            named.add(item)
+        for e in named:
+            if id(e) not in seen:
+                seen.add(id(e))
+                pending.append(e.sym)
+    return False
+
+
+def _per_length_terms(expression):
+    """The terms of a storage-like coefficient to check one by one: the terms
+    of a sum and the value branches of a Piecewise (a zero branch states
+    nothing and is skipped), through named expressions that hold an
+    expression (a named quantity is one term)."""
+    from underworld3.function.expressions import UWexpression
+    if isinstance(expression, UWexpression) and not isinstance(
+            expression.sym, uw.function.quantities.UWQuantity):
+        return _per_length_terms(expression.sym)
+    if isinstance(expression, sympy.Add):
+        return [t for a in expression.args for t in _per_length_terms(a)]
+    if isinstance(expression, sympy.Piecewise):
+        return [t for value, _condition in expression.args
+                if not (getattr(value, "is_zero", False))
+                for t in _per_length_terms(value)]
+    return [expression]
+
+
+def _default_per_length_coefficient(solver, name, symbol):
+    """1/m, held with its units in a model with reference quantities on a field
+    with units, so it means the same storage in every units mode; a plain 1
+    otherwise, as before (UNFILED 96)."""
+    field = getattr(getattr(solver, "Unknowns", None), "u", None)
+    if uw.get_default_model().has_units() and getattr(field, "units", None) is not None:
+        return expression(symbol, uw.quantity(1, "1/m"), f"{name} (default, 1/m)")
+    return sympy.sympify(1)
+
+
 class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     r"""Poisson equation solver.
 
@@ -1048,33 +1374,19 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the source term (handles units and scaling)."""
+        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
 
-        # Handle UWQuantity with units - enforce "units everywhere" principle.
-        # The `.value`/`.units` duck-test also matches a UWexpression, which is
-        # a SYMBOLIC atom, not a plain quantity — unwrapping one here baked a
-        # live-rampable constants[] atom to a C literal at assignment time
-        # (`poisson.f = mesh.t` became a constant zero). UWQuantity and pint
-        # Quantity are not sympy objects; UWexpression is, so that separates them.
-        if (hasattr(value, "value") and hasattr(value, "units")
-                and not isinstance(value, sympy.Basic)):
-            # Extract the plain value
-            plain_value = float(value.value)
-
-            # If ND scaling is active, scale the constant
-            if uw.is_nondimensional_scaling_active():
-                # The source term should have same dimensionality as the unknown field
-                # Access via self.Unknowns.u (Poisson) or self.Unknowns.DuDt.u (Stokes)
-                u = None
-                if hasattr(self, "Unknowns") and hasattr(self.Unknowns, "u"):
-                    u = self.Unknowns.u
-
-                if u is not None and hasattr(u, "scaling_coefficient"):
-                    scale = u.scaling_coefficient
-                    if scale != 1.0 and scale != 0.0:
-                        plain_value = plain_value / scale
-
-            self._f = sympy.Matrix((plain_value,))
+        # A quantity is converted by its own dimension (UNFILED 53, 76). A
+        # dimensionless one is its number, and meets the plain-number rule below.
+        converted = _source_term_in_model_units(value, self)
+        if (converted is not value and isinstance(converted, float)
+                and isinstance(value, uw.function.quantities.UWQuantity)
+                and value._pint_qty is not None and value._pint_qty.dimensionless):
+            value = converted
+        if converted is not value and not isinstance(value, (int, float)):
+            self._f = sympy.Matrix((converted,))
 
         # Also accept plain SymPy expressions (for variables, etc.)
         elif hasattr(value, "atoms"):  # It's a SymPy expression
@@ -1098,7 +1410,8 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
                         f"Units requirement enforced: Model has reference quantities defined.\n"
                         f"Source term 'f' requires units. Use:\n"
                         f"  solver.f = uw.quantity({value}, 'appropriate_units')\n"
-                        f"Example: poisson.f = uw.quantity({value}, 'kelvin')"
+                        f"Example: poisson.f = uw.quantity({value}, 'K/s'), a heating rate "
+                        f"for a diffusivity in m**2/s"
                     )
                 else:
                     # No reference quantities - allow plain numbers
@@ -1257,7 +1570,8 @@ class SNES_Darcy(SNES_Scalar):
     def f(self, value):
         """Set the source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def darcy_flux(self):
@@ -1377,8 +1691,10 @@ class SNES_TransientDarcy(SNES_Darcy):
 
     Attributes
     ----------
-    storage : sympy.Expr
-        Specific storage :math:`S_s` (default 1).
+    storage : sympy.Expr or quantity
+        Specific storage :math:`S_s`, per unit length (1/m). Default: 1/m, held
+        with its units, in a model with reference quantities on a field with
+        units; a plain 1 (read in SI, 1/m) otherwise.
     delta_t : UWexpression
         Current timestep.
 
@@ -1405,7 +1721,7 @@ class SNES_TransientDarcy(SNES_Darcy):
 
         self.theta = theta
         self._delta_t = expression(R"\Delta t", 0, "Physically motivated timestep")
-        self._storage = sympy.sympify(1)
+        self._storage = _default_per_length_coefficient(self, "specific storage", r"S_s")
         self._needs_function_rewire = True
 
         if DuDt is None:
@@ -1447,7 +1763,7 @@ class SNES_TransientDarcy(SNES_Darcy):
     @storage.setter
     def storage(self, value):
         self._needs_function_rewire = True
-        self._storage = sympy.sympify(value)
+        self._storage = _per_length_coefficient(self, value, "specific storage", r"S_s")
 
     @property
     def delta_t(self):
@@ -1651,9 +1967,11 @@ class SNES_Richards(SNES_TransientDarcy):
         When set, the storage term uses
         :math:`(\theta(\psi^{n+1}) - \theta(\psi^n)) / \Delta t`.
         Takes precedence over ``capacity`` if both are set.
-    capacity : sympy.Expr
-        Specific moisture capacity :math:`C(\psi)` for the head-based form.
-        Used only when ``water_content`` is None.
+    capacity : sympy.Expr or quantity
+        Specific moisture capacity :math:`C(\psi)` for the head-based form, per
+        unit length (1/m). Default: 1/m, held with its units, in a model with
+        reference quantities on a field with units; a plain 1 otherwise. Used
+        only when ``water_content`` is None.
     psi : MeshVariable
         Alias for ``self.u`` (pressure head).
 
@@ -1702,7 +2020,7 @@ class SNES_Richards(SNES_TransientDarcy):
         super().__init__(
             mesh, psi_Field, v_Field, order, theta, degree, verbose, DuDt, DFDt
         )
-        self._capacity = sympy.sympify(1)
+        self._capacity = _default_per_length_coefficient(self, "moisture capacity", r"C_\psi")
         self._water_content = None  # None → head-based form; set → mixed form
 
     @property
@@ -1738,7 +2056,7 @@ class SNES_Richards(SNES_TransientDarcy):
     @capacity.setter
     def capacity(self, value):
         self._needs_function_rewire = True
-        self._capacity = sympy.sympify(value)
+        self._capacity = _per_length_coefficient(self, value, "moisture capacity", r"C_\psi")
 
     @property
     def psi(self):
@@ -1823,7 +2141,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
 
     .. math::
 
-        \boldsymbol{\tau} = \frac{\eta}{2}\left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
+        \boldsymbol{\tau} = \eta\left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
 
     The constraint equation gives incompressible flow by default but can be set
     to any function of the unknown :math:`\mathbf{u}` and :math:`\nabla \cdot \mathbf{u}`.
@@ -2019,9 +2337,79 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         dim = self.mesh.dim
         if isinstance(conds, uw.discretisation.MeshVariable):
             row = sympy.Matrix(conds.sym).reshape(1, dim)
+            self.add_natural_bc(-row, boundary)
+            return
+        # A traction given with units (or zero, or symbolic) is already in model
+        # units here; it is not a plain number of the user's, so it passes the
+        # plain-number refusal. A plain nonzero number given by the user still
+        # meets it.
+        import pint
+        from underworld3.function import functions_unit_system as _fus
+        if isinstance(conds, sympy.MatrixBase):
+            entries = list(conds)
+        elif isinstance(conds, (list, tuple)):
+            entries = list(conds)
         else:
-            row = _nondimensional_row(conds, dim)
-        self.add_natural_bc(-row, boundary)
+            entries = [conds]
+        def is_quantity(c):
+            return isinstance(c, (uw.function.quantities.UWQuantity, pint.Quantity))
+        def is_zero(c):
+            if isinstance(c, sympy.Basic):
+                return c.is_number and bool(c.is_zero)
+            try:
+                return c == 0
+            except Exception:
+                return False
+        def given_with_units(c):
+            # Units, zero, or a symbolic expression (read in model units).
+            return (c is None or is_quantity(c) or is_zero(c)
+                    or (isinstance(c, sympy.Basic) and not c.is_number))
+        # a value that is not a real number is refused in every model, on every
+        # rank together (UNFILED 90)
+        from underworld3.cython.generic_solvers import _not_real, _refuse_on_every_rank
+        refusal = None
+        for index, c in enumerate(entries):
+            if isinstance(c, np.ndarray) and c.ndim == 0:
+                c = c.item()                             # a 0-d array is its number
+            why = _not_real(c)
+            if why is not None and refusal is None:
+                refusal = (f"add_basal_traction on '{boundary}' component {index}: the "
+                           f"value {c} {why}.")
+        _refuse_on_every_rank(refusal)
+        if uw.get_default_model().has_units():
+            stress = (1 * uw.units("Pa")).dimensionality
+            for index, c in enumerate(entries):
+                if is_quantity(c):
+                    q = uw.function.quantities.from_raw_pint(c) if hasattr(
+                        uw.function.quantities, "from_raw_pint") else c
+                    pq = q._pint_qty if hasattr(q, "_pint_qty") else q
+                    if pq is None or not hasattr(pq, "dimensionality"):
+                        raise ValueError(
+                            f"add_basal_traction on '{boundary}' component {index}: {c} "
+                            f"is a quantity without units in a model with reference "
+                            f"quantities. Give it units, e.g. uw.quantity(0.5, \"MPa\").")
+                    if pq.dimensionality != stress:
+                        raise ValueError(
+                            f"add_basal_traction on '{boundary}' component {index}: {c} "
+                            f"is not a traction (a stress, Pa).")
+                elif not given_with_units(c):
+                    raise ValueError(
+                        f"add_basal_traction on '{boundary}' component {index}: the plain "
+                        f"number {c} in a model with reference quantities is ambiguous. "
+                        f"Give it units, e.g. uw.quantity({c}, \"MPa\").")
+        if len(entries) != dim:
+            # sympy's reshape would refuse it with an error that names neither
+            # the call nor the count
+            raise ValueError(
+                f"add_basal_traction on '{boundary}': {len(entries)} entr"
+                f"{'y' if len(entries) == 1 else 'ies'} for a traction on a {dim}-D "
+                f"mesh. Give one entry per component, {dim} in all.")
+        row = _nondimensional_row(entries, dim)
+        if all(given_with_units(c) for c in entries):
+            with _fus._internal_resampling():
+                self.add_natural_bc(-row, boundary)
+        else:
+            self.add_natural_bc(-row, boundary)
 
     # ----- DEVSS: stabilising a discontinuous elastic stress -----
 
@@ -2638,6 +3026,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """Set the body force vector (e.g., gravity, buoyancy)."""
         self._needs_function_rewire = True
         if isinstance(value, uw.function.expressions.UWexpression):
+            _refuse_a_body_force_of_another_dimension(value)
             self._bodyforce.sym = value.sym
         else:
             # Convert UWQuantity components to their NON-DIMENSIONAL value before
@@ -2649,6 +3038,10 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # exist on UWQuantity; _sympy_ raises on a dimensional quantity.)
             converted_value = []
             for item in value:
+                # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+                item = uw.function.quantities.from_raw_pint(item)
+                _refuse_a_body_force_of_another_dimension(item)
+                _refuse_a_plain_body_force(item, self.Unknowns.u)
                 if isinstance(item, uw.function.quantities.UWQuantity):
                     nd = uw.non_dimensionalise(item)
                     sympified = nd.magnitude if hasattr(nd, "magnitude") else nd
@@ -3891,6 +4284,18 @@ class SNES_Projection(_SmoothingLengthMixin, SNES_Scalar):
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
 
+    # A projection is a linear solve, warm-started by default once it has a
+    # solution, and the library re-solves its projections every step of a time loop
+    # (stress histories' commit, flux and forcing projections, semi-Lagrangian
+    # histories, the free surface's velocity, Darcy's velocity). Under the
+    # stationary reference its target is rtol * ||F(0)||, the whole field, so a step
+    # whose change stays inside that target takes no iteration and the projection
+    # keeps the previous step's answer; a history that stores it then drifts (the
+    # forward stress history: 6.4e-4 to 8.0e-3, from step 161 on). Measured against
+    # its own first residual, a warm projection reduces the step's change by rtol,
+    # a cold one is unchanged, and an unchanged field converges in one iteration.
+    _convergence_reference_rule = "increment"
+
     @timing.routine_timer_decorator
     def __init__(
         self,
@@ -4178,6 +4583,9 @@ class SNES_Vector_Projection(_SmoothingLengthMixin, SNES_Vector):
         ("uw_function", "the function being projected onto the mesh variable"),
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
+
+    # Measured against its own first residual, as SNES_Projection explains.
+    _convergence_reference_rule = "increment"
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4534,6 +4942,9 @@ class SNES_MultiComponent_Projection(_SmoothingLengthMixin, SNES_MultiComponent)
         ("uw_function", "the function being projected onto the mesh variable"),
         ("smoothing", "screened-Poisson smoothing length alpha (0 = none)"),
     )
+
+    # Measured against its own first residual, as SNES_Projection explains.
+    _convergence_reference_rule = "increment"
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4982,7 +5393,8 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def V_fn(self):
@@ -5505,7 +5917,8 @@ class SNES_Diffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def delta_t(self):
@@ -5636,7 +6049,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
 
         \underbrace{\frac{\partial \mathbf{u}}{\partial t}
         + \left( \mathbf{u} \cdot \nabla \right) \mathbf{u}}_{\dot{\mathbf{u}}}
-        - \nabla \cdot \underbrace{\left[ \frac{\boldsymbol{\eta}}{2}
+        - \nabla \cdot \underbrace{\left[ \boldsymbol{\eta}
         \left( \nabla \mathbf{u} + \nabla \mathbf{u}^T \right)
         - p \mathbf{I} \right]}_{\mathbf{F}} = \underbrace{\mathbf{f}}_{\mathbf{h}}
 
@@ -5772,7 +6185,19 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         # little benefit from specific choices here other than
         # discontinuous flux variables amplifying instabilities.
 
-        self.Unknowns.DFDt = uw.systems.ddt.SemiLagrangian(
+        # The flux history is built on first use (_ensure_flux_history): at a
+        # viscoelastic model's order when one is assigned, else at the solver's.
+        # Built here at the solver's order, a model of another order would replace
+        # it and leave its variables on the mesh.
+        self.Unknowns.DFDt = None
+
+        ## Add in the history terms provided ...
+
+        return
+
+    def _flux_history(self, order):
+        """The flux history: a nodal semi-Lagrangian one of the given order."""
+        return uw.systems.ddt.SemiLagrangian(
             self.mesh,
             sympy.Matrix.zeros(self.mesh.dim, self.mesh.dim),
             self.u.sym,
@@ -5782,12 +6207,52 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
             varsymbol=rf"{{ F[ {self.u.symbol} ] }}",
             verbose=self.verbose,
             bcs=None,
-            order=self._order,
+            order=order,
         )
 
-        ## Add in the history terms provided ...
+    def _ensure_flux_history(self, order=None):
+        """The flux history, built at ``order`` (the solver's by default) if it
+        does not exist yet."""
+        if self.Unknowns.DFDt is None:
+            self.Unknowns.DFDt = self._flux_history(self._order if order is None else order)
+        return self.Unknowns.DFDt
 
-        return
+    @property
+    def constitutive_model(self):
+        """The constitutive model (see :attr:`SNES_Stokes_SaddlePt.constitutive_model`)."""
+        return SNES_Stokes_SaddlePt.constitutive_model.fget(self)
+
+    @constitutive_model.setter
+    def constitutive_model(self, model_or_class):
+        # A model with a stress history keeps the order it asks for, and the
+        # history is built at that order (UNFILED 39). The solver's own order is
+        # its momentum history's; the base setter would otherwise overwrite the
+        # model's order with it, so a BDF-2 model ran at the solver's order.
+        wants = None
+        if (isinstance(model_or_class, uw.constitutive_models.Constitutive_Model)
+                and getattr(model_or_class, "requires_stress_history", False)):
+            wants = int(model_or_class.order)
+            self._ensure_flux_history(wants)
+            if self.Unknowns.DFDt.order != wants:
+                if self.Unknowns.DFDt._history_initialised:
+                    raise ValueError(
+                        f"NavierStokesSLCN: the stress history is order "
+                        f"{self.Unknowns.DFDt.order} and has been used, so a model of "
+                        f"order {wants} cannot be given to this solver now; build the "
+                        f"solver with the model in place, or a new solver.")
+                # an unused history built earlier (the solver's DFDt was read
+                # before the model came): its variables stay on the mesh
+                self.Unknowns.DFDt = self._flux_history(wants)
+                if hasattr(self, "_characteristics"):
+                    del self._characteristics
+        self._ensure_flux_history()
+        saved = self._order
+        if wants is not None:
+            self._order = wants
+        try:
+            SNES_Stokes_SaddlePt.constitutive_model.fset(self, model_or_class)
+        finally:
+            self._order = saved
 
     @property
     def F0(self):
@@ -5809,7 +6274,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         """Pointwise stress flux term (viscous + pressure)."""
         dim = self.mesh.dim
 
-        DFDt = self.Unknowns.DFDt
+        DFDt = self._ensure_flux_history()
 
         if DFDt is not None:
             # We can flag to only do this if the constitutive model has been updated
@@ -5818,10 +6283,20 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
                     "SNES_NavierStokes reads its history as a flux (Adams-Moulton), so it cannot "
                     "decode a log-conformation history; use uw.systems.NavierStokes")
             DFDt.psi_fn = getattr(self._constitutive_model, 'history_flux', self._constitutive_model.flux).T
+            # A viscoelastic model integrates its stress in time itself (its BDF or
+            # exponential update reads the stress history), so the momentum flux is
+            # that stress, as in Stokes. An Adams-Moulton average of the stress
+            # levels on top is a second integration in time, unstable at order 2
+            # (UNFILED 39). A viscous flux has no history of its own, and the
+            # average is the time integration.
+            if getattr(self._constitutive_model, "requires_stress_history", False):
+                flux = self._constitutive_model.flux.T
+            else:
+                flux = DFDt.adams_moulton_flux()
 
             F1 = expression(
                 r"\mathbf{F}_1\left( \mathbf{u} \right)",
-                DFDt.adams_moulton_flux()
+                flux
                 - sympy.eye(self.mesh.dim) * (self.p.sym[0])
                 + self.penalty * self.div_u * sympy.eye(dim),
                 "NStokes pointwise flux term: F_1(u)",
@@ -5902,7 +6377,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        self._f = sympy.Matrix((value,))
+        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
     def div_u(self):
@@ -5958,7 +6434,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @property
     def DFDt(self):
         """Time derivative operator for stress flux."""
-        return self.Unknowns.DFDt
+        return self._ensure_flux_history()
 
     @property
     def constraints(self):

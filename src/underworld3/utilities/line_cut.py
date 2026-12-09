@@ -752,24 +752,80 @@ def _set_coordinates(dm, indices, values):
     dm.setCoordinatesLocal(new)
 
 
+# An edge between two points of a line is the line's when its chord is at least
+# this fraction of the line's length between them. A chord across one kink of
+# turn theta keeps cos(theta / 2) of the arc when the kink is midway between its
+# ends, so 0.5 admits a kink of up to 120 degrees there and less when it sits
+# nearer one end (a 110-degree kink off-centre is refused); a hairpin, or two
+# stretches of the line that pass close to each other, give a short chord over a
+# long arc and are refused.
+_CHORD_TO_ARC = 0.5
+
+
+def _segment_length_to(seg, F):
+    """Length along ``seg`` from its start to the points ``F`` on it: along the
+    chord of a planar segment, along the great circle of a spherical one."""
+    if isinstance(seg, _GreatCircleArc):
+        r = np.linalg.norm(seg.A)
+        return r * np.arctan2(np.linalg.norm(np.cross(seg.A, F), axis=1), F @ seg.A)
+    return np.linalg.norm(F - seg.A, axis=1)
+
+
+def _line_parameters(X, line):
+    """Distance of each point to the polyline (as the cut measures it: chords in
+    the plane, great-circle arcs on a sphere), and its arc-length parameter there."""
+    best = np.full(len(X), np.inf)
+    t = np.full(len(X), np.nan)
+    start = 0.0
+    for seg in _segments([line]):
+        F = seg.foot(X)
+        d = np.linalg.norm(X - F, axis=1)
+        closer = d < best
+        best = np.where(closer, d, best)
+        t = np.where(closer, start + _segment_length_to(seg, F), t)
+        start += float(_segment_length_to(seg, seg.B[None, :])[0])
+    return best, t
+
+
 def _label_cut_edges(dm, lines, tol, name, value):
     """Mark the edges lying along the cut; return the edge points marked.
 
-    An edge is on the cut when both its endpoints and its midpoint lie on a line.
-    The midpoint test is what distinguishes the cut from a chord: where a polyline
-    turns, two vertices on different segments can be joined by an edge that is not
-    part of the line at all.
+    An edge is on the cut when, for some line, both its endpoints lie on that
+    line, they are CONSECUTIVE along it (no other vertex on the line lies
+    between their arc-length parameters), and the edge's chord is at least
+    ``_CHORD_TO_ARC`` of the line's length between them. The chord rule is what
+    keeps out an edge that is not part of the line: two vertices of a hairpin, or
+    of two stretches that pass close to each other, are near in space and far
+    along the line. A first rule asked for the edge's MIDPOINT on the line, which
+    also dropped the cut's edge across a kink inside a cell (a sample of the
+    trace with no vertex on it), so a curved surface came back partial or empty.
 
     The points are returned rather than counted here because a shared edge is held
     by every rank on the seam: counting locally and summing would report it once
-    per sharer. The caller counts the OWNED ones.
+    per sharer. The caller counts the OWNED ones. Consecutiveness is judged among
+    the vertices this rank holds; a vertex between two ends along the line lies
+    in a cell the line passes through between them, which the edge's rank holds.
     """
     X = _coords(dm)
-    on = _distance_to_lines(X, lines) < tol
     eS, _eE = dm.getDepthStratum(1)
     ends = _edge_vertices(dm)
-    mid_on = _distance_to_lines(0.5 * (X[ends[:, 0]] + X[ends[:, 1]]), lines) < tol
-    keep = on[ends[:, 0]] & on[ends[:, 1]] & mid_on
+    keep = np.zeros(len(ends), dtype=bool)
+    for line in lines:
+        d, t = _line_parameters(X, line)
+        on = d < tol
+        both = on[ends[:, 0]] & on[ends[:, 1]] & ~keep
+        if not both.any():
+            continue
+        cand = np.flatnonzero(both)
+        ta, tb = t[ends[cand, 0]], t[ends[cand, 1]]
+        lo, hi = np.minimum(ta, tb), np.maximum(ta, tb)
+        arc = hi - lo
+        chord = np.linalg.norm(X[ends[cand, 0]] - X[ends[cand, 1]], axis=1)
+        ts = np.sort(t[on])
+        between = (np.searchsorted(ts, hi - tol, side="left")
+                   - np.searchsorted(ts, lo + tol, side="right"))
+        ok = (between <= 0) & (chord >= _CHORD_TO_ARC * arc - tol)
+        keep[cand[ok]] = True
 
     if not dm.hasLabel(name):
         dm.createLabel(name)
@@ -803,6 +859,72 @@ def cell_areas(dm, global_vote=False):
     # global_vote is for a caller every rank reaches (it is collective): the
     # inversion count after a cut. Rank-local callers keep their own vote.
     return 0.5 * _signed_twice_areas(P, _global_flip(P, dm.getComm()) if global_vote else None)
+
+
+# A cut cell is FLAT when its area is below this fraction of its own longest
+# edge squared (0.433 for an equilateral cell). It is a flatness guard, not a
+# quality guard: a flat cell gives the finite-element map a zero Jacobian, and
+# the inverted-cell check above misses it. Measured over every mesh add_fault
+# returned in a search (about 1060 meshes, three pull rules), the flat
+# ones sit below 1e-14 (round-off) and the sound ones at 5.7e-5 and above
+# (development's worst; nearly all at 1e-2 and above), with nothing between. The
+# threshold is the log-middle of that gap. Being relative to the cell's own
+# size, it reads alike on a graded mesh. A poor but not flat cell (development
+# returns one at 5.7e-5) passes; a quality limit would be a separate decision.
+_DEGENERATE_AREA_FRACTION = 1.0e-9
+
+
+def _refuse_degenerate_cells(dm, areas, lines):
+    """Raise on every rank when the cut leaves a flat cell, naming the worst
+    cell and the turn of the trace nearest it. COLLECTIVE."""
+    from underworld3.utilities._plex_topology import closure_points
+
+    X = _coords(dm)
+    vS, _vE = dm.getDepthStratum(0)
+    cS, cE = dm.getHeightStratum(0)
+    worst = (np.inf, np.inf, *([np.inf] * X.shape[1]))
+    n_bad = 0
+    if cE > cS:
+        cv = (np.asarray(closure_points(dm, np.arange(cS, cE), 0)) - vS).reshape(cE - cS, -1)
+        P = X[cv]                                            # (n, 3, cdim)
+        longest = np.max(np.linalg.norm(P - np.roll(P, 1, axis=1), axis=2), axis=1)
+        ratio = np.abs(np.asarray(areas, dtype=float)) / np.maximum(longest * longest, 1e-300)
+        bad = np.flatnonzero(ratio < _DEGENERATE_AREA_FRACTION)
+        n_bad = int(bad.size)
+        if n_bad:
+            k = int(bad[np.argmin(ratio[bad])])
+            worst = (float(ratio[k]), float(longest[k]), *P[k].mean(axis=0))
+    n_bad = uw.mpi.comm.allreduce(n_bad, op=MPI.SUM)
+    if not n_bad:
+        return
+    ratio, size, *where = uw.mpi.comm.allreduce(worst, op=MPI.MIN)
+    where = np.array(where)
+    # the trace's nearest sample, and its sharpest turn within three of the
+    # worst cell's longest edge (the same on every rank: lines are replicated)
+    near_d, near_p, sharp = np.inf, None, (0.0, None)
+    for line in lines:
+        L = np.asarray(line, dtype=float)
+        for i in range(len(L)):
+            d = float(np.linalg.norm(L[i] - where))
+            if d < near_d:
+                near_d, near_p = d, L[i]
+            if 0 < i < len(L) - 1 and d <= 3.0 * size:
+                a, b = L[i] - L[i - 1], L[i + 1] - L[i]
+                cos = float(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
+                turn = float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+                if turn > sharp[0]:
+                    sharp = (turn, L[i])
+    fmt = lambda q: tuple(round(float(x), 6) for x in q)
+    turn_text = (f"; the trace turns {sharp[0]:.0f} degrees at {fmt(sharp[1])}, "
+                 f"within three cells of it" if sharp[1] is not None and sharp[0] > 10.0
+                 else "; the trace runs straight there")
+    raise RuntimeError(
+        f"the cut leaves {n_bad} flat cell(s) (area below "
+        f"{_DEGENERATE_AREA_FRACTION:g} of the cell's longest edge squared), the "
+        f"worst at {fmt(where)}, beside the trace's sample at {fmt(near_p)}"
+        f"{turn_text}. A sharp turn needs a mesh vertex of its own, and so do the "
+        f"samples just beside it (add_fault puts one on each sample it pulls); "
+        f"reduce the turn's angle, or resample the trace near it about a cell apart.")
 
 
 def min_angles(dm):
@@ -1087,6 +1209,8 @@ def cut_along_lines(dm, lines, snap_frac=0.10, label=CUT_LABEL, label_value=1,
         raise RuntimeError(
             f"snapping inverted {n_inverted} cell(s); snap_frac={snap_frac} is "
             "too large for this mesh.")
+
+    _refuse_degenerate_cells(cut, areas, lines)
 
     marked = _label_cut_edges(cut, lines, 1e-9 * scale, label, label_value)
 

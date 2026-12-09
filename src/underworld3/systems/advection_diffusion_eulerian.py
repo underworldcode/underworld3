@@ -502,7 +502,9 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
     @f.setter
     def f(self, value):
-        self._f = sympy.Matrix((value,))
+        # a quantity (raw pint too) is converted by its own dimension (UNFILED 35, 53)
+        from .solvers import _source_term_in_model_units
+        self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
         self._needs_function_rewire = True
 
     # The stabilisation knobs live on the history manager; these pass through.
@@ -687,12 +689,17 @@ class SNES_AdvectionDiffusion_Composed(SNES_Scalar):
 
         coords = self.mesh.dm.getCoordinatesLocal().array.reshape(-1, self.mesh.cdim)
         n = coords.shape[0]
+        # both calls are collective (the recovery builds a scratch DM, the
+        # evaluate synchronises the variables): every rank makes them, a rank
+        # holding no cells with no points
+        grad = np.asarray(compute_clement_gradient_at_nodes(self.u), dtype=float)
+        vel = uw.function.evaluate(self.V_fn, coords)
+        if getattr(vel, "units", None) is not None:
+            vel = uw.non_dimensionalise(vel)
+        vel = np.asarray(vel, dtype=float)
         if n:
-            grad = np.asarray(compute_clement_gradient_at_nodes(self.u), dtype=float).reshape(n, -1)
-            vel = uw.function.evaluate(self.V_fn, coords)
-            if getattr(vel, "units", None) is not None:
-                vel = uw.non_dimensionalise(vel)
-            vel = np.asarray(vel, dtype=float).reshape(n, -1)
+            grad = grad.reshape(n, -1)
+            vel = vel.reshape(n, -1)
             local = float(np.abs((vel[:, :grad.shape[1]] * grad).sum(axis=1)).max())
         else:
             local = 0.0
