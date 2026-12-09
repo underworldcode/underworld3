@@ -116,3 +116,58 @@ def test_two_pins_both_constrain_the_solution():
     for at, expected in pinned.items():
         nearest = np.argmin(np.sum((coordinates - np.array(at)) ** 2, axis=1))
         assert values[nearest] == pytest.approx(expected, abs=1.0e-8)
+
+
+@pytest.mark.tier_a
+def test_pin_at_a_split_trace_labels_one_vertex():
+    """A pin at a duplicated vertex constrains one dof, not both copies.
+
+    A split-node fault leaves two distinct vertices at every coordinate along
+    its trace. The label used to be applied to every point whose coordinates
+    matched, so a pin on the trace constrained two dofs -- more than the caller
+    asked for, and invisible in the solution. Counting the labelled points is
+    the direct measure; in serial exactly one may carry the pin.
+    """
+    from test_0846_fault_contact import _split_box
+
+    uw.reset_default_model()
+    mesh = _split_box(cell_size=1 / 10)
+
+    section = mesh.dm.getCoordinateSection()
+    coordinates = mesh.dm.getCoordinatesLocal()
+    counts = {}
+    for point in range(*section.getChart()):
+        if section.getDof(point) != mesh.dim:
+            continue
+        offset = section.getOffset(point)
+        xyz = tuple(
+            float(round(value, 12)) for value in coordinates.array[offset : offset + mesh.dim]
+        )
+        counts[xyz] = counts.get(xyz, 0) + 1
+    coincident = next((c for c, n in counts.items() if n > 1), None)
+    unique = next((c for c, n in counts.items() if n == 1), None)
+    assert coincident is not None, "the split mesh has no duplicated vertex"
+
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("split_pin_u", mesh, mesh.dim, degree=2, continuous=True)
+    p_c = variable("split_pin_pc", mesh, 1, degree=1, continuous=True)
+    p_f = variable("split_pin_pf", mesh, 1, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_c, p_f, xi_inv=1.0, lambda_inv=1.0, pressure_mode="total"
+    )
+    with pytest.raises(ValueError, match="distinct vertices"):
+        solver.pin_field_at_point(field_id=2, value=1.0, at=coincident)
+    name = None
+
+    # The same call one vertex away from the seam pinpoints one dof, so the
+    # refusal above is about the coincidence and not about the mesh.
+    name = solver.pin_field_at_point(field_id=2, value=1.0, at=unique)
+    value = mesh.boundaries[name].value
+    labelled = [
+        point
+        for point in range(*section.getChart())
+        if mesh.dm.getLabelValue(name, point) == value
+    ]
+    print(f"coincident vertex at {coincident} refused; pin off the seam labelled "
+          f"{len(labelled)} point(s)")
+    assert len(labelled) == 1

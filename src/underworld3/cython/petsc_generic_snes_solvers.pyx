@@ -12649,6 +12649,13 @@ class SNES_MixedField(SolverBaseClass):
     does, before handing the system to an iterative solver. Point conditions are
     otherwise a model-specific concern and live on the subclass.
 
+    The stock solvers take one frozen-tangent (Picard) step when they cold-start,
+    with ``consistent_jacobian`` choosing how it is blended. This class takes no
+    such step: a cold start goes straight to Newton on the consistent tangent,
+    and ``consistent_jacobian`` has no effect. The models are evaluated
+    symbolically at assembly time, so the per-iteration model-update hooks of the
+    stock solvers do not apply here either.
+
     Parameters
     ----------
     mesh : underworld3.discretisation.Mesh
@@ -12861,20 +12868,37 @@ class SNES_MixedField(SolverBaseClass):
         return tuple(sympy.ImmutableDenseMatrix(block) for block in (G0, G1, G2, G3))
 
     def _check_expression_meshes(self):
-        """Reject residual and essential-BC symbols from another mesh.
+        """Reject any solver expression built from another mesh.
 
-        Narrower than ``SolverBaseClass._check_expression_meshes``: natural-BC
-        expressions, ``jacobian_blocks`` overrides and constitutive-model
-        parameters are not inspected here, so a foreign mesh reaching the
-        solver through one of those still surfaces as a JIT failure. The
-        residuals checked are the ones already in ``_row_residuals``, which a
-        subclass that rebuilds them inside ``_setup_pointwise_functions``
-        refreshes after this point.
+        The base class checks the body force, the natural-BC fluxes and the
+        constitutive-model parameters. A mixed solver also has residuals and
+        explicit Jacobian (and preconditioner) blocks that nothing else
+        inspects, so they are added here. A subclass that rebuilds its residuals
+        lazily is refreshed first, so the rows checked are the current ones and
+        not the previous build's.
         """
         from underworld3.function.expressions import extract_meshes
 
-        expressions = [expression for pair in self._row_residuals for expression in pair]
+        refresh = getattr(self, "_update_residuals", None)
+        if refresh is not None:
+            refresh()
+        super()._check_expression_meshes()
+
+        expressions = [
+            expression for pair in self._row_residuals for expression in pair
+        ]
         expressions.extend(bc.fn for bc in self.essential_bcs)
+        for overrides in (
+            self._jacobian_overrides,
+            getattr(self, "_preconditioner_overrides", {}),
+        ):
+            for blocks in overrides.values():
+                expressions.extend(blocks)
+        expressions = [
+            expression
+            for expression in expressions
+            if expression is not None and hasattr(expression, "atoms")
+        ]
         foreign = set()
         for expression in expressions:
             for expression_mesh in extract_meshes(expression):
@@ -12883,7 +12907,8 @@ class SNES_MixedField(SolverBaseClass):
         if foreign:
             raise ValueError(
                 "SNES_MixedField expressions contain MeshVariable symbols from a "
-                "different mesh; all fields and residuals must share the solver mesh"
+                "different mesh; fields, residuals and Jacobian blocks must all "
+                "use the solver mesh"
             )
 
     def _setup_pointwise_functions(self, verbose=False, debug=False, debug_name=None):
@@ -13042,6 +13067,22 @@ class SNES_MixedField(SolverBaseClass):
                         NULL,
                         NULL,
                     )
+                    # The volume blocks register the preconditioner tangent too;
+                    # without this a preconditioner that differs from the Jacobian
+                    # would keep the exact boundary terms.
+                    UW_PetscDSSetBdJacobianPreconditioner(
+                        bd_ds.ds,
+                        bd_label.dmlabel,
+                        ind,
+                        bd_id,
+                        bc.f_id,
+                        column,
+                        0,
+                        ext.fns_bd_jacobian[i_bd_jac[g0]],
+                        ext.fns_bd_jacobian[i_bd_jac[g1]],
+                        NULL,
+                        NULL,
+                    )
         for index, bc in enumerate(self.essential_bcs):
             ind = self.mesh.boundaries[bc.boundary].value
             components_view = bc.components
@@ -13106,6 +13147,11 @@ class SNES_MixedField(SolverBaseClass):
 
         for coarse_dm in self.dm_hierarchy:
             coarse_dm.createClosureIndex(None)
+        # Same sequence the stock solvers run before creating the SNES: the DM must
+        # be set up and the block size withdrawn when the fields are not node-blocked,
+        # which is what the fieldsplit and multigrid machinery expects to find.
+        self.dm.setUp()
+        self._withdraw_block_size_if_not_node_blocked()
         self.snes = PETSc.SNES().create(PETSc.COMM_WORLD)
         self.snes.setDM(self.dm)
         self.snes.setOptionsPrefix(self.petsc_options_prefix)

@@ -123,6 +123,10 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         Meaning of the solid-pressure field and choice of pressure residuals.
     verbose : bool, default=False
         Enable solver setup and solve messages.
+    smoothing : float, default=1e-6
+        Smoothing length squared for the projection of the physical Darcy
+        velocity onto ``v_Field``. It is in mesh units, so it has to be scaled
+        with the model: the default suits a domain of order one.
     """
 
     def __init__(
@@ -138,6 +142,7 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         c=sympy.Rational(2, 3),
         verbose=False,
         pressure_mode="total",
+        smoothing=1.0e-6,
     ):
         if pressure_mode not in ("total", "compaction"):
             raise ValueError("pressure_mode must be 'total' or 'compaction'")
@@ -210,7 +215,7 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
             degree=self.p_f.degree - 1,
         )
         self._v = self._v_projector.Unknowns.u
-        self._v_projector.smoothing = 1.0e-6
+        self._v_projector.smoothing = smoothing
 
     @property
     def solid_model(self):
@@ -404,7 +409,11 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
             Value imposed at the pinned vertex.
         at : sequence of float
             Coordinates of the vertex to pin. The nearest vertex is used, so the
-            point does not have to coincide exactly with a node.
+            point does not have to coincide exactly with a node. If several
+            distinct vertices share those coordinates -- a split-node fault, a
+            periodic seam -- the call raises instead of pinning all of them,
+            because one pin is one vertex and the alternative is a silently
+            over-constrained solve.
         label_name : str, optional
             Boundary label to create. Defaults to ``f"pin_field_{field_id}"``; pass
             a distinct name for every further vertex of the same field.
@@ -531,9 +540,33 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
                 f"nearest vertex is {numpy.sqrt(global_distance):g} away"
             )
 
+        # One pin means one vertex. A split-node fault or a periodic seam leaves
+        # two distinct vertices at the same coordinates, and labelling by
+        # coordinate alone constrained both of them -- more dofs than the caller
+        # asked for, with nothing in the answer to show it. Every rank holds any
+        # given vertex at most once, so more than one local candidate is already
+        # proof of a coincidence.
+        match_tolerance = 1.0e-10 * extent
+        local_matches = 0
+        for point in range(*section.getChart()):
+            dof = section.getDof(point)
+            offset = section.getOffset(point)
+            if dof != self.mesh.dim:
+                continue
+            xyz = coordinates.array[offset : offset + dof]
+            if numpy.allclose(xyz, target_coordinate, rtol=0.0, atol=match_tolerance):
+                local_matches += 1
+        most_matches = comm.allreduce(int(local_matches), op=MPI.MAX)
+        if most_matches > 1:
+            raise ValueError(
+                f"at={tuple(target)} coincides with {most_matches} distinct vertices "
+                f"(a split-node fault or a periodic seam); a point pin cannot choose "
+                f"between them. Pin a vertex away from the seam, or constrain the "
+                f"field with a Dirichlet boundary instead."
+            )
+
         # Label the vertex on every rank that holds it, owned or ghost: assembly
         # runs on the rank owning the adjacent cells, which need not own the point.
-        match_tolerance = 1.0e-10 * extent
         labelled = False
         for point in range(*section.getChart()):
             dof = section.getDof(point)
