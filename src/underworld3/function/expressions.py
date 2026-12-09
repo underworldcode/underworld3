@@ -107,7 +107,7 @@ def _unwrap_atom(atom, mode='nondimensional'):
             return atom.value if atom.value is not None else atom.sym
         elif mode == 'nondimensional':
             # Without reference quantities a quantity stands for its SI base value
-            # (UNFILED 103); it was its magnitude in its own units
+            # (#1325); it was its magnitude in its own units
             from underworld3.units import _has_reference_scales, _si_base_magnitude
             held = atom.sym
             if (atom.has_units and isinstance(held, UWQuantity)
@@ -152,7 +152,7 @@ def _unwrap_atom(atom, mode='nondimensional'):
             from underworld3.units import _has_reference_scales, _si_base_magnitude
             if (atom.has_units and getattr(atom, "_pint_qty", None) is not None
                     and not _has_reference_scales(underworld3.get_default_model())):
-                return sympy.sympify(_si_base_magnitude(atom))    # SI (UNFILED 103)
+                return sympy.sympify(_si_base_magnitude(atom))    # SI (#1325)
             if underworld3._is_scaling_active() and atom.has_units:
                 try:
                     return float(atom.data)
@@ -620,7 +620,7 @@ def unwrap_for_evaluate(expr, scaling_active=None):
     model = uw.get_default_model()
     should_scale = scaling_active and model.has_units()
     # Without reference quantities a quantity stands for its SI base value, not
-    # its magnitude in its own units (UNFILED 103)
+    # its magnitude in its own units (#1325)
     from underworld3.units import _has_reference_scales, _si_base_magnitude
     no_references = not _has_reference_scales(model)
 
@@ -742,7 +742,7 @@ def live_expressions():
 
 
 def _a_lazy_sum(a, b):
-    """Whether the sum of two held quantities stays symbolic (UNFILED 127): both have
+    """Whether the sum of two held quantities stays symbolic (#1334): both have
     units of one dimension, and it is not a temperature. A temperature sum is
     folded, so the offset-temperature rules refuse what they refuse (a point
     plus a point); quantities of different dimensions are folded, so pint
@@ -785,7 +785,7 @@ def _held_quantity_units(term):
 
 class _LazySum(sympy.Add):
     """A sum of named quantities of one dimension, kept symbolic so that a later
-    reassignment of a term is seen (UNFILED 127). Folded, the sum was a quantity,
+    reassignment of a term is seen (#1334). Folded, the sum was a quantity,
     and pint refused a term of another dimension added to it; a term added to (or
     subtracted from) a lazy sum is checked the same way, with pint's message. A
     term without units is taken, as it was by the folded sum. A number times,
@@ -1646,7 +1646,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                 if _a_lazy_sum(self._sym, other._sym):
                     # stays a sum of the two named expressions, as a difference
                     # does, so reassigning either later is seen (folded, it kept
-                    # the old value; UNFILED 127)
+                    # the old value; #1334)
                     return _LazySum(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
@@ -1669,7 +1669,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
             if isinstance(self._sym, UWQuantity):
                 if _a_lazy_sum(self._sym, other):
                     # stays a sum, as a difference does, so reassigning the named
-                    # one later is seen (UNFILED 127)
+                    # one later is seen (#1334)
                     return _LazySum(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other

@@ -6,7 +6,7 @@ columns: in the rotated transfer, three columns on one fine node's two
 component rows. #1104's guard handled only columns on one shared row and
 refused these ("share fewer fine images than there are of them"), so a solve
 that had converged in 6 velocity iterations before the guard stopped. They are
-now reduced exactly to as many columns as they span. W1's fixture (test_1176's
+now reduced exactly to as many columns as they span. The fixture (test_1176's
 ``_split_level_stokes``): the child moved by ``amp sin(pi x) sin(pi y)`` along
 x or y (across the fault) before ``add_fault``. Every case must solve; the
 0.002 case across the fault, which the guard never touched, stays at 6.
@@ -23,13 +23,13 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b, pytest.mark.timeout(300)]
 
 TRACE = np.array([[0.3, 0.45], [0.7, 0.55]])
 
-# (axis, amplitude): the amplitudes W1 measured; 0.005 and up were refused
+# (axis, amplitude): the amplitudes measured; 0.005 and up were refused
 CASES = [(1, 0.002), (0, 0.005), (1, 0.005), (0, 0.01), (1, 0.01), (0, 0.015), (1, 0.015)]
 
 # The coarse fault copies left with no fine image, measured serially (development,
-# W1, 2026-11-21). In parallel the add-on partition's copy of the moved child now
+# 2026-11-21). In parallel the add-on partition's copy of the moved child now
 # keeps the child's as-built record (#1276), so it is nested where the child was
-# made, as on one rank, and the count is the same: H5 measured 7, 8 and 11 at
+# made, as on one rank, and the count is the same: 7, 8 and 11 were measured at
 # np 2 and 3 for the first three, where development gave 1, 8 and 4.
 UNREPAIRED = {(0, 0.005): 7, (1, 0.005): 8, (0, 0.01): 11, (1, 0.01): 14,
               (0, 0.015): 13, (1, 0.015): 28}
@@ -89,5 +89,5 @@ def test_a_cut_of_a_moved_child_solves(axis, amplitude):
         # it says the same at every rank count (#1276, case 2a)
         assert unrepaired == UNREPAIRED[(axis, amplitude)], note
         # Still open: the merged count is not yet the same at every rank count
-        # (H5: 2 at np 2 against 4 serially at (0, 0.005); 17 at np 3 against
+        # (2 at np 2 against 4 serially at (0, 0.005); 17 at np 3 against
         # 19 at (0, 0.01)), so it is not asserted here.

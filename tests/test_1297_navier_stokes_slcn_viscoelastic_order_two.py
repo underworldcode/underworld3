@@ -1,5 +1,5 @@
 """NavierStokesSLCN with a viscoelastic model: the momentum flux is the model's
-stress, and the stress history is built at the model's order (UNFILED 39).
+stress, and the stress history is built at the model's order (#1300).
 
 The solver averaged its flux history with Adams-Moulton weights, (5/12, 8/12,
 -1/12) at order 2. With a viscoelastic model that history is the stress, which the

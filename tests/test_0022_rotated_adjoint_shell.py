@@ -2,7 +2,7 @@ r"""The adjoint of a rotated free-slip solve on a spherical shell matches finite
 
 On a shell with rotated free slip on both walls the three declared rotations are
 admitted, and on the faceted walls they are not null vectors of the constrained
-operator :math:`\hat A` (row 33). The forward solve's answer is the state orthogonal
+operator :math:`\hat A` (#1338). The forward solve's answer is the state orthogonal
 to the modes :math:`M` that satisfies the equations the solve keeps, the solution of
 the bordered problem :math:`\hat A u + M\lambda = -\hat b`, :math:`M^T u = 0`. Its
 adjoint is the bordered transpose: :math:`M^T\mu = 0` and
@@ -13,7 +13,7 @@ directions: measured 3e-5 relative on this case, against a finite-difference spr
 of 2.4e-6 between its two step sizes.
 
 Both rotated routes are checked: the iterative one and the direct-LU one, each
-against finite differences through its own forward solve. Before row 33 the iterative
+against finite differences through its own forward solve. Before #1338 the iterative
 route was already consistent (its forward and adjoint both took the modes as the
 gauge: 6.2e-6), while the direct-LU route was not (1.4e-3): its forward removed the
 gauge along the modes and its adjoint, with no null space, solved the unbordered

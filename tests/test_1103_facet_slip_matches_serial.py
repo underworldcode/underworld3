@@ -41,7 +41,7 @@ CASES = {
     "facet_2d_scattered": (2, 0.25, (3,), True),
     "facet_3d": (3, 0.35, (2, 3), False),
     # an internal surface: no boundary facets in serial, so its vertices are
-    # pinned; a partition seam along it must not give it any (H1, #1109)
+    # pinned; a partition seam along it must not give it any (#1109)
     "internal_2d": (2, None, (2, 3), False),
     "internal_2d_scattered": (2, None, (3,), True),
     # the 3-D seam test: a tet facet's point is its vertices' FULL join
@@ -105,7 +105,7 @@ def _move(case, out):
     metric = 1.0 + 4.0 * sympy.exp(-sum((X[i] - centre[i]) ** 2 for i in range(dim)) / 0.04)
     sides = ("Top", "Bottom", "Left", "Right") + (("Front", "Back") if dim == 3 else ())
     # verbose: the mover's rank-0 progress line per outer step, a heartbeat
-    # for the supervisor's 120 s silence window (UNFILED 145)
+    # for the supervisor's 120 s silence window (#1329)
     mesh.redistribute_nodes(metric, pinned_labels=sides, slip_surfaces=True, verbose=True,
                             method_kwargs=dict(n_outer=10 if dim == 2 else 5,
                                                metric_eval="sympy"))

@@ -1047,7 +1047,7 @@ def _source_term_in_model_units(value, solver=None):
 
     A source term's dimension is not its field's: Poisson.f in K/s on a K field
     was divided by the field's temperature scale only, so the time scale was
-    ignored (UNFILED 53, 76). A quantity, or a named expression with units,
+    ignored (#1306). A quantity, or a named expression with units,
     whose dimension is not that of the flux's divergence
     (:func:`_source_term_dimension`) is refused; where that dimension is
     unknown, or the named expression holds a field or coordinate, it is not
@@ -1082,7 +1082,7 @@ def _source_term_in_model_units(value, solver=None):
 
 def _per_length_coefficient(solver, value, name, symbol):
     """A storage-like coefficient (TransientDarcy's specific storage, Richards'
-    moisture capacity), which has the dimension 1/length (UNFILED 96).
+    moisture capacity), which has the dimension 1/length (#1326).
 
     - A quantity (``uw.quantity`` or raw pint) of 1/length, given directly or in
       a named expression, is held in a named expression, so ``unwrap`` converts
@@ -1228,7 +1228,7 @@ def _per_length_terms(expression):
 def _default_per_length_coefficient(solver, name, symbol):
     """1/m, held with its units in a model with reference quantities on a field
     with units, so it means the same storage in every units mode; a plain 1
-    otherwise, as before (UNFILED 96)."""
+    otherwise, as before (#1326)."""
     field = getattr(getattr(solver, "Unknowns", None), "u", None)
     if uw.get_default_model().has_units() and getattr(field, "units", None) is not None:
         return expression(symbol, uw.quantity(1, "1/m"), f"{name} (default, 1/m)")
@@ -1374,11 +1374,11 @@ class SNES_Poisson(_ConstitutiveModelStateMixin, SNES_Scalar):
     @f.setter
     def f(self, value):
         """Set the source term (handles units and scaling)."""
-        # a raw pint quantity takes the uw.quantity path (UNFILED 35)
+        # a raw pint quantity takes the uw.quantity path (#1306)
         value = uw.function.quantities.from_raw_pint(value)
         self._needs_function_rewire = True
 
-        # A quantity is converted by its own dimension (UNFILED 53, 76). A
+        # A quantity is converted by its own dimension (#1306). A
         # dimensionless one is its number, and meets the plain-number rule below.
         converted = _source_term_in_model_units(value, self)
         if (converted is not value and isinstance(converted, float)
@@ -1570,7 +1570,7 @@ class SNES_Darcy(SNES_Scalar):
     def f(self, value):
         """Set the source term."""
         self._needs_function_rewire = True
-        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        # a quantity, raw pint included, is converted by its own dimension (#1306)
         self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
@@ -2365,7 +2365,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return (c is None or is_quantity(c) or is_zero(c)
                     or (isinstance(c, sympy.Basic) and not c.is_number))
         # a value that is not a real number is refused in every model, on every
-        # rank together (UNFILED 90)
+        # rank together (#1350)
         from underworld3.cython.generic_solvers import _not_real, _refuse_on_every_rank
         refusal = None
         for index, c in enumerate(entries):
@@ -3038,7 +3038,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # exist on UWQuantity; _sympy_ raises on a dimensional quantity.)
             converted_value = []
             for item in value:
-                # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+                # a raw pint quantity is taken as a uw.quantity is (#1306)
                 item = uw.function.quantities.from_raw_pint(item)
                 _refuse_a_body_force_of_another_dimension(item)
                 _refuse_a_plain_body_force(item, self.Unknowns.u)
@@ -5393,7 +5393,7 @@ class SNES_AdvectionDiffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        # a quantity, raw pint included, is converted by its own dimension (#1306)
         self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
@@ -5917,7 +5917,7 @@ class SNES_Diffusion(SNES_Scalar):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        # a quantity, raw pint included, is converted by its own dimension (#1306)
         self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property
@@ -6225,7 +6225,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @constitutive_model.setter
     def constitutive_model(self, model_or_class):
         # A model with a stress history keeps the order it asks for, and the
-        # history is built at that order (UNFILED 39). The solver's own order is
+        # history is built at that order (#1300). The solver's own order is
         # its momentum history's; the base setter would otherwise overwrite the
         # model's order with it, so a BDF-2 model ran at the solver's order.
         wants = None
@@ -6287,7 +6287,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
             # exponential update reads the stress history), so the momentum flux is
             # that stress, as in Stokes. An Adams-Moulton average of the stress
             # levels on top is a second integration in time, unstable at order 2
-            # (UNFILED 39). A viscous flux has no history of its own, and the
+            # (#1300). A viscous flux has no history of its own, and the
             # average is the time integration.
             if getattr(self._constitutive_model, "requires_stress_history", False):
                 flux = self._constitutive_model.flux.T
@@ -6377,7 +6377,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     def f(self, value):
         """Set the volumetric source term."""
         self._needs_function_rewire = True
-        # a quantity, raw pint included, is converted by its own dimension (UNFILED 35, 53)
+        # a quantity, raw pint included, is converted by its own dimension (#1306)
         self._f = sympy.Matrix((_source_term_in_model_units(value, self),))
 
     @property

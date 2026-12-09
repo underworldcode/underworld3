@@ -115,7 +115,7 @@ def parents_contain_centroids(below, lev, centroids=None, as_built=False):
     par = np.asarray(lev._addon_parent).reshape(-1, 2)
     vxy_b, cv_b = _cell_vertex_table(below, as_built=as_built)
     # explicit widths, from the mesh and not the arrays: a rank with no cell
-    # has empty arrays, and reshape(0, -1) cannot infer a width (H5: test_1173
+    # has empty arrays, and reshape(0, -1) cannot infer a width (test_1173
     # raised on the empty rank at np 3 while the others waited)
     nv, cdim = below.dm.getDimension() + 1, below.cdim
     nb = cv_b.shape[0] if cv_b.ndim == 2 else 0

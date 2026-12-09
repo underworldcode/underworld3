@@ -368,7 +368,7 @@ class ExpressionDescriptor:
         # Get or create the expression
         expr = self.__get__(obj, type(obj))
 
-        # A raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+        # A raw pint quantity is taken as a uw.quantity is (#1306)
         from ..function.quantities import from_raw_pint
         value = from_raw_pint(value)
 

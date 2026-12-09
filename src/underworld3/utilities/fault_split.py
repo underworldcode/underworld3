@@ -2094,7 +2094,7 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
                coordinate_system_type=mesh.CoordinateSystem.coordinate_type,
                qdegree=mesh.qdegree,
                boundaries=Enum("boundaries", members), verbose=False,
-               _preserve_partition=True)        # the add-on partition's (UNFILED 44)
+               _preserve_partition=True)        # the add-on partition's (#1307)
     cut.parent = mesh
     cut._relationship_kind = "refinement"
     cut._refine_dofs_coincide = False
@@ -3146,7 +3146,7 @@ def split_fault(mesh, name, orientation=None, verbose=False,
         verbose=False,
         # the split is rank-local on the partition it was made on: a DM with
         # every cell on one rank reads as not distributed and would be
-        # distributed afresh (UNFILED 44)
+        # distributed afresh (#1307)
         _preserve_partition=True,
     )
     child.parent = mesh

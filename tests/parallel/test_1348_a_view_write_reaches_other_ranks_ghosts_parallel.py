@@ -1,5 +1,5 @@
 """A write through a held view of ``.array`` reaches the other ranks' ghost
-copies at the next canonical point (UNFILED 148).
+copies at the next canonical point (#1335).
 
 Without reference quantities, a field with units is stored as it is shown, so
 ``v = T.array[...]`` is a view of the stored numbers and a write into it lands

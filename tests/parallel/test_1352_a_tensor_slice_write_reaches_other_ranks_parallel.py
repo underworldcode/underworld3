@@ -1,6 +1,6 @@
 """A write through a held basic slice of a tensor variable's ``.array`` is
 rank-local (no hang, with writes on one rank only) and reaches the other ranks'
-ghost copies at the next canonical point (UNFILED 152, with UNFILED 148).
+ghost copies at the next canonical point (#1367, #1335).
 
     python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1352_a_tensor_slice_write_reaches_other_ranks_parallel.py
     python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_1352_a_tensor_slice_write_reaches_other_ranks_parallel.py

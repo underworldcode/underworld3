@@ -422,7 +422,7 @@ def _owned_vertex_y(mesh, scale=1.0):
 def test_global_operations_on_mesh_coords_without_units(accessor):
     """Without units the coordinates are a plain callback array; each vertex
     is counted once, on its owner, by the counting reductions, and min / max
-    are the bounding box (UNFILED 164 refused them; global_sum read 56 for
+    are the bounding box (#1374 refused them; global_sum read 56 for
     49 vertices at np 2 before that)."""
     import warnings
     uw.reset_default_model()

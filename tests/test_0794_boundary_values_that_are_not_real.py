@@ -1,4 +1,4 @@
-r"""A boundary value that is not a real number is refused in every model (UNFILED 90).
+r"""A boundary value that is not a real number is refused in every model (#1350).
 
 The refusal of nan, zoo and complex constants ran only inside the units checks,
 so a nan was taken on a field without units and in a model without reference

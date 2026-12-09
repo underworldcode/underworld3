@@ -401,7 +401,7 @@ class NDArray_With_Callback(np.ndarray):
         # Create the ndarray instance
         obj = np.asarray(input_array).view(cls)
         # re-wrapping keeps the rows: UnitAwareArray(T.data) counts each node
-        # once, as T.data does (UNFILED 164)
+        # once, as T.data does (#1374)
         tag = getattr(input_array, "_row_owner", None)
         if tag is not None:
             obj._row_owner = tag if obj.shape == np.shape(input_array) else _ROWS_LOST
@@ -432,7 +432,7 @@ class NDArray_With_Callback(np.ndarray):
         self._disable_inplace_operators = getattr(obj, "_disable_inplace_operators", False)
         # the rows of a mesh variable's values: kept by a copy or a view of the
         # same shape, lost by any other shape (a reshape, a transpose); a
-        # slice composes its key in __getitem__ (UNFILED 164)
+        # slice composes its key in __getitem__ (#1374)
         tag = getattr(obj, "_row_owner", None)
         if tag is not None:
             self._row_owner = tag if self.shape == obj.shape else _ROWS_LOST
@@ -1310,7 +1310,7 @@ class NDArray_With_Callback(np.ndarray):
         one rank each, as before. An array derived from one of a variable's
         in a way that lost the rows, and mesh coordinates (a vertex on a
         partition boundary is on several ranks), would count values more
-        than once: refused at more than one rank (UNFILED 164). Decided on
+        than once: refused at more than one rank (#1374). Decided on
         every rank together, so the refusal is collective. min and max do not
         count and are not checked."""
         import underworld3 as uw
@@ -1331,7 +1331,7 @@ class NDArray_With_Callback(np.ndarray):
         """This rank's values for a global reduction: a slice of a mesh
         variable's ``.array`` carries the variable and its row key, and a
         node shared by several ranks (a ghost on all but its owner) is
-        counted once, on its owner (UNFILED 164: a field of ones summed to
+        counted once, on its owner (#1374: a field of ones summed to
         56 at np 2 for 49 nodes). Collective (the ownership comes from the
         variable's sub-DM): call it only from a global reduction, which every
         rank calls. Anything else: the values as they are."""

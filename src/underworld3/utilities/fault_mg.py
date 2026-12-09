@@ -459,7 +459,7 @@ def _recorded_parent_cells(coarse, fine, Xf, fn, vxy_c, cv_c, vxy_f, cv_f,
         cand = pieces(nest[h]) if h >= 0 and nest[h] >= 0 else np.zeros(0, np.int64)
         cands.append(same_side(k, cand))
     # a cell whose candidates are all across the fault borrows its face
-    # neighbours' (W1's rule): the split separates the two sides, so a face
+    # neighbours': the split separates the two sides, so a face
     # neighbour is on the same side
     dm = fine.dm
     cS = dm.getHeightStratum(0)[0]
@@ -576,7 +576,7 @@ def _recorded_rows_where_weak(coarse, fine, degree, continuous, Xf, Xc, cn, fn,
     rotated pair's mean and jump columns proportional, and the Galerkin level
     singular. Only those rows change: the parent rule everywhere puts nodes in
     the thin pieces the coarse cut leaves, which costs smoother work for no
-    gain (W1's decision on #1120). Serial."""
+    gain (decided on #1120). Serial."""
     global last_parent_rows
     last_parent_rows = None
     copies = _fault_copy_nodes(coarse, degree, continuous)

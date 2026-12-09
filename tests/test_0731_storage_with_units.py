@@ -1,4 +1,4 @@
-r"""TransientDarcy's specific storage and Richards' moisture capacity have units (UNFILED 96).
+r"""TransientDarcy's specific storage and Richards' moisture capacity have units (#1326).
 
 Specific storage is per unit length (1/m). Its default was a bare 1, which means
 1/m without reference quantities and 1/L0 in model units with them, so the same
@@ -111,7 +111,7 @@ def test_a_plain_storage_in_any_form_is_refused_with_references(make):
 
 def test_a_non_si_storage_without_references_is_its_si_value():
     """2e-3 1/mm is 2 1/m; without reference quantities it was its bare magnitude
-    (with UNFILED 103 a quantity there is its SI value)."""
+    (with #1325 a quantity there is its SI value)."""
     si = _step(False, storage=2.0)
     _model(False)
     try:

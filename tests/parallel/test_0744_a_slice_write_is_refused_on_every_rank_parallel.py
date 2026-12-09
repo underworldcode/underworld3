@@ -2,7 +2,7 @@
 with no hang; one into a held view of the stored numbers lands, rank-local.
 
 With units, a slice of a variable's ``.array`` is a converted copy, so a write
-into it is refused with a hint to write through the variable (UNFILED 106). The
+into it is refused with a hint to write through the variable (#1332). The
 refusal is local: no rank waits for another, also where the slice is empty on a
 rank, bare or inside ``uw.synchronised_array_update``. Writing through the
 variable, ``T.array[sel] *= 2``, is collective and works with ``sel`` empty on a

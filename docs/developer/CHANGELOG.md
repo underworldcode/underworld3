@@ -26,7 +26,7 @@ A later change is planned to make scaling off with reference quantities work in
 SI throughout.
 
 
-### TransientDarcy's storage and Richards' capacity have units (November 2026, UNFILED 96)
+### TransientDarcy's storage and Richards' capacity have units (November 2026, #1326)
 
 Specific storage and moisture capacity are per unit length (1/m). Their default
 was a bare 1, read as 1/m without reference quantities and as 1/L0 with them, so
@@ -38,7 +38,7 @@ one included) is refused. The default there is 1/m, held with its units; without
 reference quantities it stays 1 (read as 1/m).
 
 
-### Without reference quantities, a quantity in any units means its SI value (November 2026, UNFILED 103)
+### Without reference quantities, a quantity in any units means its SI value (November 2026, #1325)
 
 A behaviour change that fixes wrong answers. In a model with no reference
 quantities (the default) a quantity given in units other than SI base units was
@@ -67,9 +67,9 @@ before, bit for bit. A temperature in degC or degF is its absolute temperature i
 kelvin, and a `delta_` unit a difference, following the offset-temperature rules.
 Scripts that gave non-SI quantities without reference quantities change their
 answers: the new ones are right. With reference quantities and scaling on nothing
-changes. With reference quantities and scaling off, a quantity still reaches the
-solver by its magnitude in its own units; that mode is under review (UNFILED 98)
-and best avoided.
+changes. With reference quantities and scaling off, a quantity reached the
+solver by its magnitude in its own units; that mode is now refused: reference
+quantities need non-dimensional scaling on (#1340).
 
 `uw.get_units` follows: without reference quantities it gives an expression's
 SI units, the units of the value `unwrap` and `evaluate` give (a named 1 km
@@ -96,7 +96,7 @@ model's order. Results change at every order, and a viscoelastic `NavierStokesSL
 checkpoint written before this change does not restart identically after it: restart
 such a run on the version that wrote it. Viscous-only runs are unchanged. (#1300)
 
-### A sum of named quantities follows a later reassignment (November 2026, UNFILED 127)
+### A sum of named quantities follows a later reassignment (November 2026, #1334)
 
 A behaviour change that fixes a stale value. `W = L1 + L2`, with both named
 expressions holding quantities, was folded into a new quantity when it was built,
