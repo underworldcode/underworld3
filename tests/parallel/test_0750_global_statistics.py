@@ -297,13 +297,16 @@ def test_global_operations_on_mesh_coords(setup_model_with_units):
         assert abs(float(g_max) - 2900.0) < 1.0, f"Max y should be ~2900, got {float(g_max)}"
         assert abs(float(g_min) - 0.0) < 1.0, f"Min y should be ~0, got {float(g_min)}"
 
-    # A vertex on a partition boundary is on every rank that shares it, so a
-    # sum, mean, size, norm, rms or variance of the coordinates would count it
-    # more than once: refused at more than one rank (#1374)
-    for name in ("global_mean", "global_sum", "global_norm", "global_rms",
-                 "global_size", "global_var"):
-        with pytest.raises(ValueError, match="coordinates"):
-            getattr(y_coord, name)()
+    # A vertex on a partition boundary is on every rank that shares it; the
+    # coordinates know which rank owns each vertex, so a sum, mean, size,
+    # norm, rms or variance counts each vertex once
+    cs = mesh.CoordinateSystem
+    scale = float(getattr(cs, "_length_scale", 1.0)) if getattr(cs, "_scaled", False) else 1.0
+    truth = _owned_vertex_y(mesh, scale)
+    assert y_coord.global_size() == truth.size
+    assert float(y_coord.global_sum().magnitude) == pytest.approx(truth.sum(), rel=1e-12)
+    assert float(y_coord.global_mean().magnitude) == pytest.approx(truth.mean(), rel=1e-12)
+    assert float(y_coord.global_norm().magnitude) == pytest.approx(np.linalg.norm(truth), rel=1e-12)
 
 
 @pytest.mark.mpi(min_size=2)
@@ -408,13 +411,19 @@ def test_metric_mismatch_moments_partition_independent():
         )
 
 
-@pytest.mark.mpi(min_size=2)
+def _owned_vertex_y(mesh, scale=1.0):
+    """The y coordinates of the distinct vertices, from their owners (the
+    DM's global coordinate vector), gathered on every rank."""
+    owned = np.asarray(mesh.dm.getCoordinates().array).reshape(-1, mesh.cdim)[:, 1].copy()
+    return np.concatenate(uw.mpi.comm.allgather(owned)) * scale
+
+
 @pytest.mark.parametrize("accessor", ["X.coords", "data", "points"])
 def test_global_operations_on_mesh_coords_without_units(accessor):
-    """Without units the coordinates are a plain callback array; a vertex on a
-    partition boundary is still on several ranks, so the counting reductions
-    refuse at more than one rank, and min / max (the bounding box) stay
-    (#1374: global_sum read 56 against 49 at np 2)."""
+    """Without units the coordinates are a plain callback array; each vertex
+    is counted once, on its owner, by the counting reductions, and min / max
+    are the bounding box (#1374 refused them; global_sum read 56 for
+    49 vertices at np 2 before that)."""
     import warnings
     uw.reset_default_model()
     mesh = uw.meshing.StructuredQuadBox(elementRes=(6, 6), minCoords=(0.0, 0.0),
@@ -423,12 +432,55 @@ def test_global_operations_on_mesh_coords_without_units(accessor):
         warnings.simplefilter("ignore", DeprecationWarning)
         coords = mesh.X.coords if accessor == "X.coords" else getattr(mesh, accessor)
     y = coords[:, 1]
-    if hasattr(y, "global_max"):
-        assert float(getattr(y.global_max(), "magnitude", y.global_max())) == pytest.approx(1.0)
-        assert float(getattr(y.global_min(), "magnitude", y.global_min())) == pytest.approx(0.0)
-    for name in ("global_sum", "global_mean", "global_size", "global_norm", "global_rms"):
-        if not hasattr(y, name):
-            continue                          # a plain numpy array: nothing to count
-        with pytest.raises(ValueError, match="coordinates"):
-            getattr(y, name)()
+    truth = _owned_vertex_y(mesh)
+    assert float(y.global_max()) == pytest.approx(1.0)
+    assert float(y.global_min()) == pytest.approx(0.0)
+    assert y.global_size() == truth.size == 49
+    assert float(y.global_sum()) == pytest.approx(truth.sum(), rel=1e-12)
+    assert float(y.global_mean()) == pytest.approx(truth.mean(), rel=1e-12)
+    assert float(y.global_rms()) == pytest.approx(np.sqrt(np.mean(truth ** 2)), rel=1e-12)
+
+
+def test_a_derived_coordinate_array_still_refuses_at_more_than_one_rank():
+    """A reshape loses the rows: counting reductions refuse there, as for any
+    array that lost a mesh's or a variable's rows."""
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4))
+    lost = mesh.X.coords.reshape(1, -1)
+    if uw.mpi.size == 1:
+        assert float(lost.global_sum()) == pytest.approx(float(np.asarray(mesh.X.coords).sum()))
+        return
+    with pytest.raises(ValueError, match=r"\.array"):
+        lost.global_sum()
     uw.mpi.comm.barrier()
+
+
+def test_mesh_vertex_ownership_agrees_with_a_p1_variable():
+    """Each vertex has one owner: the mesh's coordinate rows and a P1
+    variable's rows, matched through the DM's sections point by point (never
+    by position), say the same rank owns it; and both count 49 vertices,
+    with x + y summing to 49 on the unit square."""
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(6, 6), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    P1 = uw.discretisation.MeshVariable("P1_own", mesh, 1, degree=1)
+    held = mesh.vars[P1.name]
+    var_owned = np.asarray(held._owned_row_mask())
+    mesh_owned = np.asarray(mesh._owned_row_mask())
+    indexset, subdm = mesh.dm.createSubDM(held.field_id)
+    var_section = subdm.getLocalSection()
+    coord_section = mesh.dm.getCoordinateSection()
+    v_start, v_end = mesh.dm.getDepthStratum(0)
+    disagree = 0
+    for point in range(v_start, v_end):
+        if var_section.getDof(point) and coord_section.getDof(point):
+            row_var = var_section.getOffset(point) // held.num_components
+            row_mesh = coord_section.getOffset(point) // mesh.cdim
+            disagree += int(var_owned[row_var] != mesh_owned[row_mesh])
+    indexset.destroy()
+    subdm.destroy()
+    assert uw.mpi.comm.allreduce(disagree) == 0
+    coords = mesh.X.coords
+    assert coords[:, 0].global_size() == 49
+    x_plus_y = float(coords[:, 0].global_sum()) + float(coords[:, 1].global_sum())
+    assert x_plus_y == pytest.approx(49.0)
