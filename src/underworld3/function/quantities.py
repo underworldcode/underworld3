@@ -115,7 +115,7 @@ class UWQuantity:
             # untouched.
             if _normalise_offset and self._is_offset_temperature(self._pint_qty):
                 # remembered: a point on an offset scale cannot be scaled
-                # (UNFILED 69), though it is stored in kelvin
+                # (#1376), though it is stored in kelvin
                 self._offset_unit = str(self._pint_qty.units)
                 self._pint_qty = self._pint_qty.to(ureg.kelvin)
                 self._value = self._pint_qty.magnitude
@@ -469,7 +469,7 @@ class UWQuantity:
     def _refuse_scaling_an_offset_temperature(self, operation):
         """A temperature given in an offset unit (degC, degF) is a point on that
         scale, stored in kelvin; scaling it (20 degC * 2) doubled the absolute
-        temperature silently, where pint refuses the operation (UNFILED 69)."""
+        temperature silently, where pint refuses the operation (#1376)."""
         unit = getattr(self, "_offset_unit", None)
         if unit is not None:
             raise ValueError(
@@ -762,7 +762,7 @@ class UWQuantity:
 
     def _compare(self, other, op):
         """Compare through pint when both sides carry units: a UWQuantity or a
-        pint quantity on the other side (UNFILED 69: 20 K == 20 K read False,
+        pint quantity on the other side (#1376: 20 K == 20 K read False,
         and 20 K < 30 K raised, with a pint quantity on either side)."""
         import pint
         if isinstance(other, UWQuantity):

@@ -1,4 +1,4 @@
-r"""Offset temperatures and comparisons with pint quantities (UNFILED 69).
+r"""Offset temperatures and comparisons with pint quantities (#1376).
 
 - ``uw.quantity(20, "degC") * 2`` gave 586.3 K: the quantity is stored in
   kelvin, so scaling a point on the Celsius scale doubled the absolute
