@@ -3011,6 +3011,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         :math:`\nabla \cdot \mathbf{u} = 0`. Can be modified for
         compressible or other constrained formulations.
 
+        A constraint that depends on the pressure, such as the compressible
+        :math:`\nabla\cdot\mathbf u + p/K = 0` of a mixed elasticity problem, gets
+        its pressure tangent :math:`\partial h_0/\partial p` in the Newton
+        Jacobian, and the pressure preconditioner gains the same term, so a linear
+        compressible problem converges in one Newton step. With a nonzero
+        :attr:`penalty`, write the constraint in the mechanical pressure,
+        :math:`p - \lambda\mu\nabla\cdot\mathbf u`, which is the pressure the
+        stress carries.
+
         Returns
         -------
         sympy.Expr

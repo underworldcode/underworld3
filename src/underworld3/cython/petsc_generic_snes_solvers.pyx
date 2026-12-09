@@ -12416,7 +12416,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._pu_G1 = sympy.ImmutableMatrix(G1.reshape(dim*dim))  # non-zero
         fns_jacobian += [self._pu_G0, self._pu_G1]
 
-        ## PP block is a preconditioner term, not auto-constructed
+        ## PP block. The preconditioner's term approximates the pressure Schur
+        ## complement (1/mu); it is not part of the Jacobian.
 
         if self.saddle_preconditioner is not None:
             self._pp_G0 = self.saddle_preconditioner
@@ -12424,6 +12425,22 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             self._pp_G0 = 1 / self.constitutive_model.K
 
         fns_jacobian.append(self._pp_G0)
+
+        # The Jacobian's own (1,1) block is the constraint's dependence on the
+        # pressure, dh0/dp. It is zero for the incompressible constraint, which
+        # then assembles exactly what it did before. A compressible constraint,
+        # div u + p/K = 0, has dh0/dp = 1/K: without it Newton's step is wrong in
+        # the pressure and the iteration degrades to a fixed point (83 iterations
+        # on a linear problem, test_1393). The same term is the Schur complement's
+        # extra part, so the pressure's preconditioner gains it too; _pp_G0 itself
+        # is kept for the multiplier rows that reuse it.
+        dPF0_dp = diff_wrt_field(sympy.Array(PF0_jac).reshape(1), p_scalar)[0]
+        self._pp_J_G0 = None
+        self._pp_P_G0 = self._pp_G0
+        if dPF0_dp != 0:
+            self._pp_J_G0 = dPF0_dp
+            self._pp_P_G0 = self._pp_G0 + dPF0_dp
+            fns_jacobian += [self._pp_J_G0, self._pp_P_G0]
 
         self._forward_kernels = (self._uu_G0, self._uu_G1, self._uu_G2, self._uu_G3,
                                  self._up_G0, self._up_G1, self._up_G2, self._up_G3,
@@ -13165,7 +13182,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]], ext.fns_jacobian[i_jac[self._pu_G2]], ext.fns_jacobian[i_jac[self._pu_G3]])
         else:
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]],                                 NULL,                                 NULL)
-        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_G0]],                                 NULL,                                 NULL,                                 NULL)
+        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_P_G0]],                                 NULL,                                 NULL,                                 NULL)
+        if self._pp_J_G0 is not None:
+            # a constraint that depends on the pressure: its (1,1) tangent
+            PetscDSSetJacobian(          ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL,                                 NULL,                                 NULL)
 
         # Lagrange-multiplier rows (block-constrained Stokes). Guarded: no-op
         # for ordinary Stokes. Register the interior screening residual and the
