@@ -3012,13 +3012,16 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         compressible or other constrained formulations.
 
         A constraint that depends on the pressure, such as the compressible
-        :math:`\nabla\cdot\mathbf u + p/K = 0` of a mixed elasticity problem, gets
-        its pressure tangent :math:`\partial h_0/\partial p` in the Newton
-        Jacobian, and the pressure preconditioner gains the same term, so a linear
-        compressible problem converges in one Newton step. With a nonzero
-        :attr:`penalty`, write the constraint in the mechanical pressure,
-        :math:`p - \lambda\mu\nabla\cdot\mathbf u`, which is the pressure the
-        stress carries.
+        :math:`\nabla\cdot\mathbf u + p/\kappa = 0` of a mixed elasticity problem
+        (:math:`\kappa` a bulk modulus), gets its pressure tangent in the Newton
+        Jacobian, :math:`\partial h_0/\partial p` and, if it reads the pressure
+        gradient, :math:`\partial h_0/\partial\nabla p`. The pressure
+        preconditioner gains :math:`|\partial h_0/\partial p|`, so a linear
+        compressible problem converges in one Newton step, with the row written
+        in either sign. With a nonzero :attr:`penalty`, write the constraint in
+        the mechanical pressure, :math:`p - \lambda\mu\nabla\cdot\mathbf u`,
+        which is the pressure the stress carries. Assigning a new constraint
+        rebuilds the forms, after a solve as before one.
 
         Returns
         -------
@@ -3030,6 +3033,10 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
     @constraints.setter
     def constraints(self, constraints_matrix):
         """Set the constraint equation (e.g., incompressibility)."""
+        # the constraint is compiled into the residual and the tangent: a new
+        # one rebuilds them (``_is_setup`` alone was read by nothing, and a solve
+        # after the assignment kept the old constraint)
+        self._needs_function_rewire = True
         self._is_setup = False
         symval = sympify(constraints_matrix)
         self._constraints = symval
@@ -3166,6 +3173,11 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         ``1/K`` is not the right Schur scaling — e.g. an anisotropic/tensorial
         ``K``, or deliberate preconditioner tuning. (``Stokes_Constrained`` builds
         its Schur preconditioner automatically and does not expose this property.)
+
+        With a constraint that depends on the pressure (see :attr:`constraints`)
+        the pressure block of the preconditioner is this term plus
+        :math:`|\partial h_0/\partial p|`, the Schur complement's compressible
+        part, whether this term is set or automatic.
         """
         return self._saddle_preconditioner
 
@@ -6477,6 +6489,8 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
     @constraints.setter
     def constraints(self, constraints_matrix):
         """Set the constraint equation."""
+        # compiled into the residual and the tangent: a new one rebuilds them
+        self._needs_function_rewire = True
         self._is_setup = False
         symval = sympify(constraints_matrix)
         self._constraints = symval

@@ -3,22 +3,26 @@ r"""A constraint that depends on the pressure has its pressure tangent.
 The saddle-point solver's constraint row, ``constraints``, is settable. A
 compressible one,
 
-.. math:: \nabla\cdot\mathbf u + p/K = 0,
+.. math:: \nabla\cdot\mathbf u + p/\kappa = 0,
 
 depends on the pressure, and the Newton tangent of that row has a
-pressure-pressure block, :math:`\partial h_0/\partial p = 1/K`. Without that block
-Newton's step is wrong in the pressure and the iteration degrades to a fixed
-point: measured on the problem below before the block was assembled
-(2026-12-10), more than 40 iterations, contracting by about 0.9 per iteration
-after the first few, to reach the answer a linear problem should reach in one.
+pressure-pressure block, :math:`\partial h_0/\partial p = 1/\kappa`. Without that
+block Newton's step was wrong in the pressure and the iteration a fixed point:
+on the cylinder below, 84 Newton iterations with the cap raised, and
+``DIVERGED_MAX_IT`` at the default cap of 50 (measured 2026-12-10), for a linear
+problem that one step solves. The pressure preconditioner gains
+:math:`|\partial h_0/\partial p|`, the Schur complement's compressible part; a row
+written with the opposite sign must not cancel the :math:`1/\mu` term. A
+constraint that reads the pressure gradient gets that part of its tangent too.
 
-The problem is Lamé's thick-walled cylinder in plane strain, under internal
-pressure, on a quarter annulus, posed as a Stokes problem: viscosity
-:math:`\mu`, and the constraint :math:`\nabla\cdot\mathbf u + p/\lambda = 0` (the
-viscous flux :math:`2\mu\boldsymbol\varepsilon` is not deviatoric, so the pressure
-that makes it Hooke's law is :math:`-\lambda\operatorname{tr}\boldsymbol\varepsilon`).
-The closed form is the baseline: relative :math:`L^2` error 2.832e-4 at
-:math:`h = 0.1`, P2–P1, as measured with the slow iteration converged.
+The cylinder is Lamé's, in plane strain, under internal pressure, on a quarter
+annulus, posed as a Stokes problem: viscosity :math:`\mu`, constraint
+:math:`\nabla\cdot\mathbf u + p/\lambda = 0` (the viscous flux
+:math:`2\mu\boldsymbol\varepsilon` is not deviatoric, so the pressure that makes it
+Hooke's law is :math:`-\lambda\operatorname{tr}\boldsymbol\varepsilon`, the constant
+:math:`-\lambda A/(\lambda + \mu) = -1/6`). Baselines at :math:`h = 0.1`, P2–P1,
+measured 2026-12-10 and reproduced by the slow iteration run to convergence:
+displacement relative :math:`L^2` error 2.9111e-4, pressure 3.885e-3.
 
 An incompressible constraint does not depend on the pressure: its tangent and
 preconditioner are unchanged, which the existing Stokes suites hold.
@@ -34,10 +38,10 @@ pytestmark = pytest.mark.level_2
 
 MU, LAM = 1.0, 1.0
 A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
+U_ERROR, P_ERROR = 2.9111e-4, 3.885e-3
 
 
-@pytest.mark.tier_b
-def test_a_linear_compressible_saddle_point_solve_takes_one_newton_step():
+def _cylinder(sign=1, saddle_preconditioner=None):
     mesh = uw.meshing.QuarterAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angle=45,
                                      cellSize=0.1, qdegree=4)
     x, y = mesh.X
@@ -50,20 +54,97 @@ def test_a_linear_compressible_saddle_point_solve_takes_one_newton_step():
     stokes = uw.systems.Stokes(mesh, degree=2)
     stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
     stokes.constitutive_model.Parameters.shear_viscosity_0 = MU
-    stokes.constraints = sympy.Matrix([stokes.div_u + stokes.p.sym[0] / LAM])
+    stokes.constraints = sympy.Matrix([sign * (stokes.div_u + stokes.p.sym[0] / LAM)])
+    if saddle_preconditioner is not None:
+        stokes.saddle_preconditioner = saddle_preconditioner
     # minus the traction of the pressure in the bore (outward normal -r_hat)
     stokes.add_natural_bc(-P_IN * sympy.Matrix([[x / r, y / r]]), "Lower")
     for name in ("Upper", "Left", "Right"):
         stokes.add_essential_bc(exact, name)
     stokes.tolerance = 1.0e-8
     stokes.solve()
+    return stokes, mesh, exact
 
+
+def _relative_l2(mesh, field, exact):
+    err = field - exact
+    return float(np.sqrt(uw.maths.Integral(mesh, err.dot(err)).evaluate()
+                         / uw.maths.Integral(mesh, exact.dot(exact)).evaluate()))
+
+
+@pytest.mark.tier_b
+def test_a_linear_compressible_saddle_point_solve_takes_one_newton_step():
+    """One Newton step, and the closed form to within 1% in the displacement and
+    2% in the pressure (the block that was missing)."""
+    stokes, mesh, exact = _cylinder()
     assert stokes.snes.getConvergedReason() > 0
-    # one Newton step on a linear problem; a second only if the inner solve
-    # stopped short of the outer tolerance
-    assert stokes.snes.getIterationNumber() <= 2
+    assert stokes.snes.getIterationNumber() == 1
+    assert _relative_l2(mesh, stokes.u.sym, exact) < 1.01 * U_ERROR
+    p_exact = sympy.Matrix([[-LAM * (P_IN * A_IN**2 / (B_OUT**2 - A_IN**2)) / (LAM + MU)]])
+    assert _relative_l2(mesh, sympy.Matrix(stokes.p.sym), p_exact) < 1.02 * P_ERROR
 
-    err = stokes.u.sym - exact
-    rel = np.sqrt(uw.maths.Integral(mesh, err.dot(err)).evaluate()
-                  / uw.maths.Integral(mesh, exact.dot(exact)).evaluate())
-    assert rel < 1.25 * 2.832e-4
+
+@pytest.mark.tier_b
+def test_the_constraint_row_may_be_written_with_either_sign():
+    """:math:`-(\\nabla\\cdot\\mathbf u + p/\\lambda) = 0` at :math:`\\mu = \\lambda` is the same
+    problem. With the signed term in the preconditioner its pressure block was
+    :math:`(1/\\mu - 1/\\lambda)M = 0` and the solve divided by zero."""
+    stokes, mesh, exact = _cylinder(sign=-1)
+    assert stokes.snes.getConvergedReason() > 0
+    assert stokes.snes.getIterationNumber() == 1
+    assert _relative_l2(mesh, stokes.u.sym, exact) < 1.01 * U_ERROR
+
+
+@pytest.mark.tier_b
+def test_a_saddle_preconditioner_given_as_a_matrix_takes_the_compressible_term():
+    """A user's 1x1 matrix preconditioner, accepted for an incompressible problem,
+    is accepted for a compressible one too."""
+    stokes, mesh, exact = _cylinder(saddle_preconditioner=sympy.Matrix([[1 / MU]]))
+    assert stokes.snes.getConvergedReason() > 0
+    assert stokes.snes.getIterationNumber() == 1
+    assert _relative_l2(mesh, stokes.u.sym, exact) < 1.01 * U_ERROR
+
+
+@pytest.mark.tier_b
+def test_the_preconditioner_carries_the_compressible_term_under_variable_viscosity():
+    """Viscosity across three decades, :math:`\\lambda = 1`: with the term in the
+    pressure preconditioner the inner pressure solve takes about 11 iterations;
+    with :math:`1/\\mu` alone it hits its cap of 200 and Newton needs a second
+    step (measured 2026-12-10). One Newton step is the contract."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=1 / 16, qdegree=3)
+    x, y = mesh.X
+    stokes = uw.systems.Stokes(mesh, degree=2)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = sympy.exp(sympy.log(1000.0) * x)
+    stokes.constraints = sympy.Matrix([stokes.div_u + stokes.p.sym[0] / 1.0])
+    stokes.bodyforce = sympy.Matrix([[0, sympy.sin(sympy.pi * x) * sympy.cos(sympy.pi * y)]])
+    for name in ("Bottom", "Left", "Right"):
+        stokes.add_essential_bc((0.0, 0.0), name)
+    stokes.tolerance = 1.0e-8
+    stokes.solve(zero_init_guess=True)
+    assert stokes.snes.getConvergedReason() > 0
+    assert stokes.snes.getIterationNumber() == 1
+
+
+@pytest.mark.tier_b
+def test_a_constraint_on_the_pressure_gradient_gets_that_tangent_too():
+    """:math:`\\nabla\\cdot\\mathbf u + p/2 + 0.05\\,\\partial p/\\partial x = 0` is linear: one
+    Newton step. With only :math:`\\partial h_0/\\partial p` assembled it took 144
+    (measured 2026-12-10)."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=1 / 8, qdegree=3)
+    x, y = mesh.X
+    stokes = uw.systems.Stokes(mesh, degree=2)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.bodyforce = sympy.Matrix([[0, -sympy.sin(3 * x)]])
+    p = stokes.p.sym[0]
+    stokes.constraints = sympy.Matrix([stokes.div_u + p / 2 + 0.05 * p.diff(x)])
+    stokes.add_essential_bc((0.0, 0.0), "Bottom")
+    stokes.add_essential_bc((0.5, None), "Left")
+    stokes.add_essential_bc((-0.5, None), "Right")
+    stokes.tolerance = 1.0e-8
+    stokes.solve(zero_init_guess=True)
+    assert stokes.snes.getConvergedReason() > 0
+    assert stokes.snes.getIterationNumber() == 1
