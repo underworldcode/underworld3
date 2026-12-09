@@ -65,7 +65,7 @@ A write that synchronises at once is collective when its synchronisation is, so 
 |---|---|---|
 | `MeshVariable` | collective (the pack into the PETSc vectors) | `uw.synchronised_array_update()` |
 | `IndexSwarmVariable` | collective (the mask proxies are refreshed) | `swarm.migration_control()` |
-| other `SwarmVariable` | the write is rank-local, but it marks the proxy stale on the writing ranks only, and the next `.sym` refresh is collective, so write on every rank | `swarm.migration_control()` |
+| other `SwarmVariable` | rank-local: the write marks the proxy stale on the writing ranks, and whatever reads the proxy refreshes it on every rank together | any; no context is needed |
 
 `uw.synchronised_array_update()` does not cover swarm variables: each rank synchronises only the swarm variables it wrote.
 
@@ -119,17 +119,21 @@ When array data changes, the callback updates the corresponding PETSc vector. Th
 
 ### Lazy Proxy Updates (Swarm Variables)
 
-Swarm variables with proxy mesh variables use lazy evaluation to avoid PETSc access conflicts:
+A swarm variable with a proxy mesh variable refreshes the proxy lazily. A write marks the proxy stale; the refresh interpolates the particles onto the proxy's nodes, and it runs where the proxy's numbers are read:
 
 ```python
-# Data write triggers lazy update
-swarm_var.array[...] = values  # Marks proxy as stale
-
-# Proxy updates only when accessed
-symbolic_expr = swarm_var.sym  # Triggers RBF interpolation if stale
+swarm_var.array[...] = values    # marks the proxy stale, on this rank
+expr = swarm_var.sym             # the symbol only: no refresh
+uw.function.evaluate(expr, pts)  # refreshes the proxy first, on every rank
 ```
 
-This pattern prevents circular dependencies when callbacks would trigger nested PETSc field access.
+The refresh writes the proxy mesh variable, which is collective, so it runs only where every rank is present and agrees which proxies are stale (`Swarm._sync_before_assembly`). It is reached from `Mesh.update_lvec` (every solve, the default `evaluate`, integrals), from the entries of `uw.function.evaluate` and `global_evaluate` (every mode), and from `mesh.write_timestep`, `write_checkpoint` and `SwarmVariable.write_proxy`. `.sym` does not refresh: a refresh on each rank's own flag hung after a write that some ranks did not make.
+
+Read swarm data through the swarm variable (`swarm_var.array`, `uw.function.evaluate(swarm_var.sym, ...)`), not through its proxy. The proxy mesh variable (`swarm_var._meshVar`) is private, and its numbers are current only after one of the readers above. Library code that reads them directly calls `swarm_var._refresh_proxy_collective()` first, on every rank.
+
+Inside `swarm.migration_control()` or `swarm.migration_disabled()`, a `SwarmVariable` write is deferred, not stale: it reaches the particles' PETSc fields, and so the proxy, at the exit. A solve or `evaluate` inside the context sees the values from before it, and the values written inside it only after the exit. An `IndexSwarmVariable` differs: its proxies are fitted from its own array, which holds the writes at once.
+
+Because a read refreshes, `uw.function.evaluate` and `global_evaluate` of an expression holding a swarm variable are collective in every mode, `rbf=True` and `evalf=True` included, and the read may run a migration that was pending. One refresh waits for the exit as well: while a coordinate write is pending on any rank, a stale proxy is left as it is, because the refresh would pair the new positions with the old values.
 
 The interpolation itself — which fields the proxy transfer reproduces exactly,
 how to choose `nnn`, and when boundedness matters more than accuracy — is

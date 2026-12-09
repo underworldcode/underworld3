@@ -4,7 +4,7 @@ A placement gathers the cavity onto one rank and fills it with gmsh. The ring
 reached gmsh starting at its smallest local vertex number, which depends on the
 partition, and gmsh's fill depends on where the ring starts: the placed mesh at
 two ranks differed from the one at one and three ranks by seven fill points,
-moved up to 1.1 km (UNFILED 155). The fill now starts the ring, and orders the
+moved up to 1.1 km. The fill now starts the ring, and orders the
 other points it hands to gmsh, by coordinate.
 
 The fixture is a cavity large enough that gmsh inserts fill points, since a

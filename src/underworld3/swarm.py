@@ -1480,11 +1480,44 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
 
         return
 
-    # NB: laziness is safe because freshness is enforced at CONSUMPTION:
-    # the `.sym` accessors call this, and `Swarm._sync_before_assembly()`
-    # (invoked from Mesh.update_lvec at solve entry) eagerly refreshes any
-    # stale proxy before a solver reads the proxy DM directly
-    # (issue #215 Bug 3 / issue #289).
+    # NB: laziness is safe because freshness is enforced where the proxy's
+    # numbers are READ, and agreed over the ranks there:
+    # `Swarm._sync_before_assembly()` refreshes every stale proxy, on every
+    # rank together, from Mesh.update_lvec (solves, the default evaluate,
+    # integrals), from the evaluate entries (the other modes) and from the
+    # writers. `.sym` does not refresh: it returns the symbol only, because a
+    # refresh on the rank's own flag hung after a write some ranks did not
+    # make. This method is the refresh itself, run only where
+    # every rank has agreed to.
+    def _warn_if_fossil(self):
+        """True when the parent swarm is gone (the variable holds it by weak
+        reference, see :meth:`_update_proxy_if_stale`); then a stale proxy
+        can never be refreshed, which is said once. Rank-local."""
+        if self._swarm_ref is not None and self._swarm_ref() is not None:
+            return False
+        if not getattr(self, "_proxy_stale", False):
+            return True
+        import warnings
+
+        warnings.warn(
+            f"{type(self).__name__} '{self.clean_name}': the parent swarm no longer "
+            "exists; the proxy mesh variable retains its last projection and "
+            "cannot be refreshed.",
+            stacklevel=3,
+        )
+        self._proxy_stale = False  # nothing can ever refresh it again
+        return True
+
+    @uw.collective_operation
+    def _refresh_proxy_collective(self):
+        """Bring the proxy up to date, on every rank together.
+
+        For library code that reads the proxy mesh variable's numbers
+        directly. Refreshes every stale proxy of this variable's swarm,
+        agreed over the ranks (:meth:`Swarm._sync_before_assembly`).
+        """
+        self.swarm._sync_before_assembly()
+
     def _update_proxy_if_stale(self):
         """
         Actually update the proxy mesh variable if it's marked as stale.
@@ -1509,16 +1542,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         # loudly instead of raising from deep inside a .sym access.
         # Particle-data paths (.data, rbf_interpolate, ...) still raise
         # via the .swarm property guard.
-        if self._swarm_ref is None or self._swarm_ref() is None:
-            import warnings
-
-            warnings.warn(
-                f"SwarmVariable '{self.clean_name}': the parent swarm no "
-                "longer exists; the proxy mesh variable retains its last "
-                "projection and cannot be refreshed.",
-                stacklevel=2,
-            )
-            self._proxy_stale = False  # nothing can ever refresh it again
+        if self._warn_if_fossil():
             return
 
         try:
@@ -2217,10 +2241,12 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
 
         Notes
         -----
-        The proxy is automatically updated if particle data has changed.
+        The symbol stands for the proxy mesh variable. Taking it does not
+        refresh the proxy: whatever reads the proxy's numbers (a solve,
+        ``uw.function.evaluate``, an integral, a write) refreshes it first,
+        on every rank together.
         """
-        # Ensure proxy is up to date before returning symbolic representation
-        self._update_proxy_if_stale()
+        self._warn_if_fossil()
         return self._meshVar.sym
 
     @property
@@ -2235,8 +2261,6 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         sympy.Matrix
             Flattened symbolic expression.
         """
-        # Ensure proxy is up to date before returning symbolic representation
-        self._update_proxy_if_stale()
         return self._meshVar.sym_1d
 
     # Global statistics methods (MPI-aware) for particle data
@@ -2584,6 +2608,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             uw.pprint("No proxy mesh variable that can be saved")
             return
 
+        self._refresh_proxy_collective()
         self._meshVar.write(filename)
 
         return
@@ -2949,8 +2974,8 @@ class IndexSwarmVariable(SwarmVariable):
 
         Overrides the base implementation (which requires ``self._meshVar``;
         an IndexSwarmVariable keeps its proxies in ``_meshLevelSetVars``
-        instead). Used by the lazy ``.sym`` accessor and by the solve-entry
-        refresh (``Swarm._sync_before_assembly``).
+        instead). Called by the agreed refresh only
+        (``Swarm._sync_before_assembly``).
         """
         if not self._proxy_stale or self._updating_proxy:
             return
@@ -2958,16 +2983,7 @@ class IndexSwarmVariable(SwarmVariable):
         # Fossil-variable contract — see the base implementation: a
         # variable that outlives its (weakly-referenced) parent swarm keeps
         # the last level-set projection and warns instead of raising.
-        if self._swarm_ref is None or self._swarm_ref() is None:
-            import warnings
-
-            warnings.warn(
-                f"IndexSwarmVariable '{self.clean_name}': the parent swarm "
-                "no longer exists; the level-set proxies retain their last "
-                "projection and cannot be refreshed.",
-                stacklevel=2,
-            )
-            self._proxy_stale = False  # nothing can ever refresh it again
+        if self._warn_if_fossil():
             return
 
         try:
@@ -2981,13 +2997,13 @@ class IndexSwarmVariable(SwarmVariable):
     @property
     def sym(self):
         """
-        Lazy evaluation of symbolic mask array.
+        Symbolic mask array: one level-set proxy per material index.
 
-        Only updates proxy variables when they're actually needed (when sym is accessed)
-        and only if the proxy variables are marked as stale due to data changes.
-        This avoids expensive RBF interpolation during data assignment operations.
+        Taking it does not refresh the proxies; whatever reads their numbers
+        refreshes them first, on every rank together (see
+        :attr:`SwarmVariable.sym`).
         """
-        self._update_proxy_if_stale()
+        self._warn_if_fossil()
         return self._MaskArray
 
     @property
@@ -3697,8 +3713,8 @@ class Swarm(Stateful, uw_object):
             # IndexSwarmVariable._update() is EAGER (_update_proxy_variables),
             # so calling it here re-interpolates the proxy on every invalidation
             # (i.e. every swarm.access write), an O(100 MiB) leak over a time loop
-            # (tests/test_0006_memory_leak.py). The proxy still refreshes lazily
-            # via .sym / _update_proxy_if_stale().
+            # (tests/test_0006_memory_leak.py). The proxy refreshes where it is
+            # next read, on every rank together (_sync_before_assembly).
             if hasattr(var, "_proxy_stale"):
                 var._proxy_stale = True
 
@@ -3772,8 +3788,7 @@ class Swarm(Stateful, uw_object):
                 var._update()                     # the same refresh, nothing packed
             else:
                 continue                          # as before: nothing to do here
-            # every rank that took part marks the proxy alike, so a later
-            # .sym refreshes on every rank or none
+            # every rank that took part marks the proxy alike
             if hasattr(var, "_on_data_changed"):
                 var._on_data_changed()
 
@@ -3786,18 +3801,40 @@ class Swarm(Stateful, uw_object):
         1. any DEFERRED particle migration (coordinates written through the
            modern interface mark ``_needs_migration`` instead of migrating
            per-write, which would deadlock under uneven writes — SWARM-03);
-        2. an eager refresh of stale proxy mesh variables, which are
-           otherwise refreshed only via the lazy ``.sym`` accessor — solvers
-           read the proxy DM directly and previously consumed stale data
-           (issue #215 Bug 3 / issue #289).
+        2. a refresh of stale proxy mesh variables. This is where a reader
+           of the proxy's numbers gets it refreshed: ``.sym`` returns the
+           symbol and does not refresh, so everything that
+           reads them comes through here first (issue #215 Bug 3 / issue
+           #289). An IndexSwarmVariable also refreshes at its writes, which
+           are collective.
 
         Rank-local flags are combined with a global MAX reduction so every
         rank takes the same sequence of collective actions even when writes
         were rank-uneven. Repeated calls are no-ops (flag-guarded).
+
+        Inside ``migration_control()`` / ``migration_disabled()`` there is no
+        migration, and the refresh still runs, for proxies stale from before
+        the context; a plain SwarmVariable's writes made inside it are
+        deferred, not stale, and reach the proxy after the exit (an
+        IndexSwarmVariable's refresh reads its canonical array, which holds
+        them already). A migration still pending at entry stays pending, so a
+        proxy refreshed here may be fitted from particles not yet in their
+        cells; the next migration marks it stale again. One case waits for
+        the exit: a coordinate write pending on any rank. The refresh takes
+        the particle positions from the canonical coordinates and the values
+        from the DMSwarm, so it would pair new positions with old values.
         """
         if self._migration_disabled:
-            # A migration-suppressed context is active (SPMD-consistent by
-            # construction); leave everything for its exit to handle.
+            if uw.mpi.size > 1:
+                # the solve, evaluate or integral that brought us here runs on
+                # every rank, and so does this reduction
+                coords_pending = uw.mpi.comm.allreduce(
+                    int(self._coord_var.clean_name in self._pending_petsc_sync),
+                    op=uw.MPI.MAX) > 0
+            else:
+                coords_pending = self._coord_var.clean_name in self._pending_petsc_sync
+            if not coords_pending:
+                self._refresh_stale_proxies()
             return
 
         # A swarm with no particles anywhere has nothing to migrate or
@@ -3839,6 +3876,10 @@ class Swarm(Stateful, uw_object):
             if needs_migration:
                 self.migrate()
 
+        self._refresh_stale_proxies()
+
+    def _refresh_stale_proxies(self):
+        """Refresh every proxy stale on any rank, on every rank together."""
         # Deterministic variable order: the refresh performs collective
         # mesh-variable writes, so all ranks must visit variables in the
         # same sequence.
@@ -4396,7 +4437,9 @@ class Swarm(Stateful, uw_object):
         Context manager that temporarily disables particle migration for the swarm.
         Migration is NOT called when exiting the context. Writes made inside
         the context are packed to PETSc at exit (only the migration is
-        suppressed — data is never discarded).
+        suppressed — data is never discarded). A SwarmVariable's writes are
+        deferred, not stale: a solve or evaluate inside the context reads the
+        values from before it (see :meth:`migration_control`).
 
         Usage:
             with swarm.migration_disabled():
@@ -4442,6 +4485,15 @@ class Swarm(Stateful, uw_object):
         In both modes, variable/coordinate writes made inside the context are
         flushed to the underlying DMSwarm at exit — only the migration itself
         is deferred (default) or skipped (``disable=True``).
+
+        A SwarmVariable write inside the context is deferred, not stale: a
+        solve or ``uw.function.evaluate`` inside it reads the values from
+        before the context, and the values written inside it only after the
+        exit. (An IndexSwarmVariable's proxies are fitted from its canonical
+        array, which already holds the writes.) A
+        proxy that was stale before the context is refreshed by such a read
+        as usual, unless a coordinate write is pending on some rank; then it
+        waits for the exit too.
         """
 
         class _MigrationControlContext:
@@ -6586,3 +6638,51 @@ class NodalPointSwarm(Swarm):
 # the swarm namespace: a MaterialSwarm IS a Swarm. Imported at the end so the
 # submodule can import Swarm and IndexSwarmVariable from here.
 from underworld3.swarm_materials import MaterialSwarm  # noqa: E402,F401
+
+
+def _ids_of(meshvars):
+    """``id``s of the mesh variables, wrapper and base alike."""
+    ids = set()
+    for mv in meshvars:
+        ids.add(id(mv))
+        base = getattr(mv, "_base_var", None)
+        if base is not None:
+            ids.add(id(base))
+    return ids
+
+
+def _proxy_ids(var):
+    """``id``s of the mesh variables standing for ``var``'s proxy."""
+    meshvars = list(getattr(var, "_meshLevelSetVars", None) or [])
+    if getattr(var, "_meshVar", None) is not None:
+        meshvars.append(var._meshVar)
+    return _ids_of(meshvars)
+
+
+def _sync_swarms_holding(mesh, meshvars):
+    """Refresh, agreed over the ranks, every swarm on ``mesh`` whose proxy is
+    one of ``meshvars``; nothing when none is.
+
+    For a reader of mesh-variable numbers that does not pass through
+    ``Mesh.update_lvec``. Collective when it acts: the caller runs on every
+    rank (an evaluate, a gradient), and ``meshvars`` is the same on each, so
+    every rank finds the same swarms, in the same order.
+    """
+    if mesh is None:
+        return
+    wanted = _ids_of(meshvars)
+    for swarm in sorted(getattr(mesh, "_registered_swarms", ()),
+                        key=lambda s: s._instance_number):
+        if any(_proxy_ids(var) & wanted for var in list(swarm._vars.values())):
+            swarm._sync_before_assembly()
+
+
+def _sync_swarms_read_by(expr):
+    """:func:`_sync_swarms_holding` for the mesh variables ``expr`` reads."""
+    import sympy
+    from underworld3.function.expressions import mesh_vars_in_expression
+    mesh, varfns, derivfns = mesh_vars_in_expression(sympy.sympify(expr))
+    if mesh is None:
+        return
+    meshvars = [fn.meshvar() for fn in varfns] + list(derivfns)
+    _sync_swarms_holding(mesh, meshvars)
