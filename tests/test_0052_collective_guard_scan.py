@@ -124,7 +124,7 @@ def is_collective(call, aliases=frozenset()):
 UNIFORM_TOKENS = (
     # the communicator's SIZE is the same on every rank; its RANK is the one
     # quantity guaranteed not to be (a collective under `if comm.rank == 0:`
-    # is the classic hang), so it is not here (#874, C1 on #1225)
+    # is the classic hang), so it is not here (#874, the review of #1225)
     "mpi.size", "comm.size",
     ".dim", ".cdim", "dimension", ".degree", ".simplex", ".order",
     "isinstance", "hasattr", "__debug__",
@@ -238,7 +238,7 @@ def classify(test, params, reduced=frozenset()):
 
     # before the uniform tokens (``hasattr``, ``mpi.size``) and before the
     # argument rule: a guard that reads the rank is rank-local whatever else it
-    # says and wherever the communicator came from (H1's review of #1225)
+    # says and wherever the communicator came from (the review of #1225)
     if any(token in squashed for token in RANK_TOKENS) or "rank" in {
             n.id for n in ast.walk(test) if isinstance(n, ast.Name)}:
         return "rank"
@@ -563,7 +563,7 @@ def test_accepted_list_has_no_stale_entries():
 
 def test_a_guard_keyed_entry_flags_any_other_guard_in_the_function():
     """A planted rank-local guard around an agreement point in _build_body is
-    flagged, while the accepted ``pre is not None`` guard there is not (H1's
+    flagged, while the accepted ``pre is not None`` guard there is not (the
     review of #1225: keyed on the function alone, the entry waved any guard
     in the function through). The planted guard is one the scan classes as
     rank-local, a local array's size."""
@@ -595,7 +595,7 @@ def test_a_guard_keyed_entry_flags_any_other_guard_in_the_function():
 # ``agree()`` on one branch only or inside a broad ``except``. Those are left
 # to the run-time check in tests/parallel/test_0874_agreed_build_parallel.py,
 # which wraps the build's communicator and asserts that every collective made
-# inside an active context follows an agreement (W1's and H1's reviews of
+# inside an active context follows an agreement (the reviews of
 # #1218).
 AGREE_CALLS = {"agree", "agreed_allreduce", "agreed_allgather", "agreed_bcast"}
 
@@ -697,7 +697,7 @@ def test_every_collective_in_an_agreed_build_has_an_agreement_point():
     assert not findings, "collectives with no agreement point in front:\n" + "\n".join(findings)
 
 
-#: H1's plants (review of #1225): guards that read the rank, each reported
+#: The review's plants (#1225): guards that read the rank, each reported
 #: under an agreement point.
 RANK_PLANTS = [
     "comm.rank == 1", "comm.rank", "uw.mpi.rank == last", "mpi.rank < 2",
@@ -712,7 +712,7 @@ def test_a_rank_guard_is_never_taken_for_uniform(guard):
     """The rank is the one quantity guaranteed to differ between ranks: an
     agreement point (or a collective) under a guard that reads it is reported,
     whatever else the guard says, and also when the communicator is a
-    parameter (#874, H1 and C1 on #1225)."""
+    parameter (#874, the reviews on #1225)."""
     planted = (
         "def f(comm, last):\n"
         "    rank = comm.rank\n"

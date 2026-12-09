@@ -92,7 +92,7 @@ def _rotated_annulus(monkeypatch, name, coarse, datum=0):
                         * sympy.Matrix([X[0] / r, X[1] / r]))
     # a nonzero datum is given the shape cos 2θ, whose net flux through the
     # wall is zero: a constant one would carry a net flux into this domain,
-    # declared enclosed below, and is refused at the lift (UNFILED 36)
+    # declared enclosed below, and is refused at the lift (#1296)
     stokes.add_rotated_freeslip_bc(datum * sympy.cos(2 * th) if datum else 0, "Lower")
     stokes.add_rotated_freeslip_bc(0, "Upper")
     stokes.petsc_use_pressure_nullspace = True

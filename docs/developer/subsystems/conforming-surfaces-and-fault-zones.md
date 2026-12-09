@@ -92,8 +92,7 @@ width becomes a **refinement parameter**, set locally by the metric and at
 bounded cost.
 
 ```python
-fault = uw.meshing.Surface("Fault", base, trace)
-fault.discretize()
+fault = uw.meshing.Surface("Fault", base, trace)   # geometry only: the metric
 child = base.adapt(fault.refinement_metric_function(h_near=0.015, h_far=0.09,
                                                     width=0.06), max_levels=3)
 cut = child.add_conforming_surface(uw.meshing.Surface("Fault", child, trace))

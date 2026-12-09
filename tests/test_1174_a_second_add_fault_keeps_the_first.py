@@ -316,7 +316,9 @@ T_JUNCTION = [[0.50, 0.50], [0.60, 0.80]]        # a tip on the first
 SHARED_TIP = [[0.70, 0.55], [0.85, 0.70]]
 # what the split says of a junction (its own refusal, older than the record),
 # and what the record check says
-JUNCTION = "already-split fault"
+# the split's own refusal; add_fault's handed-back refusal beside a slit reads
+# "meets an already-split fault's slit" and must not be what these cases get
+JUNCTION = "fault_split: the fault terminates on an already-split fault's slit"
 REFINED = r"[1-9]\d* recorded point\(s\) were refined or removed"
 MOVED = r"[1-9]\d* node\(s\) moved"
 

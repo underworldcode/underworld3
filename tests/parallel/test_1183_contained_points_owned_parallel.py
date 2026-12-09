@@ -2,7 +2,7 @@
 
 The face-crossing walk, its restarts from the nearest centroids and the
 face-tolerance search could all miss a contained point on a strongly sheared mesh:
-2 per million at np 2 on the old gmsh fixture (H1's probe on #1175). The exact
+2 per million at np 2 on the old gmsh fixture (a probe on #1175). The exact
 fallback tests every local cell whose bounding box holds a point the walk did not
 place, so none is missed.
 

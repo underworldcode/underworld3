@@ -99,16 +99,22 @@ import os
 import signal
 
 # Rank as the launchers advertise it, so a dump can be attributed without
-# asking mpi4py (importing it here would run before the job's own import).
+# asking mpi4py (importing it here would run before the job's own import):
+# Open MPI, PMIx (Open MPI 5, srun --mpi=pmix), MPICH/Hydra, MVAPICH, Slurm.
 _rank = (os.environ.get("OMPI_COMM_WORLD_RANK")
+         or os.environ.get("PMIX_RANK")
          or os.environ.get("PMI_RANK")
          or os.environ.get("MV2_COMM_WORLD_RANK")
+         or os.environ.get("SLURM_PROCID")
          or "unknown")
 
 # Held open for the life of the process on purpose: faulthandler keeps the
 # descriptor, not this object, so letting it close would point the handler at
 # whatever reuses the fd.
-_path = os.path.join({str(dump_dir)!r}, "rank_%s_pid_%d.stack" % (_rank, os.getpid()))
+# The start token makes the name unique even when the job reuses a pid.
+import time
+_path = os.path.join({str(dump_dir)!r}, "rank_%s_pid_%d_%d.stack"
+                     % (_rank, os.getpid(), time.time_ns()))
 _stream = open(_path, "w")
 faulthandler.register(signal.SIGUSR1, file=_stream, all_threads=True, chain=False)
 
@@ -220,14 +226,51 @@ def _stack_signature(block):
     return tuple(frames[:4])
 
 
-def _read_dumps(dump_dir):
-    """Every rank's samples, as ``{rank: (pid, [block, ...])}``."""
+def _stack_name(path):
+    """``(rank, pid, token)`` from ``rank_<r>_pid_<p>_<token>.stack``."""
+    rank, _, rest = Path(path).stem.removeprefix("rank_").partition("_pid_")
+    pid, _, token = rest.partition("_")
+    return rank, int(pid), int(token or 0)
+
+
+def _armed_ranks(job_pid, dump_dir):
+    """The processes to ask for a stack, as ``{pid: (rank, stack file name)}``.
+
+    Only processes this module armed, the job and its descendants that have a
+    stack file, are asked: a launcher that is not Python (mpirun, srun, a shell)
+    has none, and a SIGUSR1 sent to it may be forwarded to the ranks, which would
+    then dump twice. For a pid held in turn by two processes of the job, the
+    newest file is the live one (the earlier armed first, with a smaller token).
+
+    A Python process with an armed descendant of a different rank is a launcher
+    (a Python driver starting its ranks): it is neither asked nor counted, or it
+    would be named as the odd rank out. A rank's own helpers (a compile) inherit
+    its rank variable, so a rank with a helper running is still asked.
+    """
+    tree = [job_pid] + _descendants(job_pid)
+    newest = {}
+    for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
+        rank, pid, token = _stack_name(path)
+        if pid in tree and token >= newest.get(pid, (-1, None, None))[0]:
+            newest[pid] = (token, rank, path.name)
+    armed = {pid: (rank, name) for pid, (_token, rank, name) in newest.items()}
+    launchers = {pid for pid, (rank, _name) in armed.items()
+                 if any(q in armed and armed[q][0] != rank for q in _descendants(pid))}
+    return {pid: v for pid, v in armed.items() if pid not in launchers}
+
+
+def _read_dumps(dump_dir, only=None):
+    """Every rank's samples, as ``{rank: (pid, [block, ...])}``: only the files
+    named in ``only`` when it is given (the ones the request went to), so a
+    launcher holding a dump from some other SIGUSR1 is not read as a rank."""
     dumps = {}
     for path in sorted(Path(dump_dir).glob("rank_*_pid_*.stack")):
-        rank, _, pid = path.stem.removeprefix("rank_").partition("_pid_")
+        if only is not None and path.name not in only:
+            continue
+        rank, pid, _token = _stack_name(path)
         blocks = _dump_blocks(path.read_text())
         if blocks:
-            dumps[rank] = (int(pid), blocks)
+            dumps[rank] = (pid, blocks)
     return dumps
 
 
@@ -366,7 +409,10 @@ def _diagnose(dumps, cpu_by_rank):
     def _where(rank):
         return signatures[rank][0] if signatures[rank] else "an unknown frame"
 
-    if len(tally) == 1:
+    if len(dumps) == 1:
+        lines.append(f"    one process answered; it is in "
+                     f"{majority[0] if majority else 'an unknown frame'}()")
+    elif len(tally) == 1:
         lines.append(f"    every rank is in {majority[0] if majority else 'the same place'}()"
                      " — no rank is the odd one out, so suspect a collective they "
                      "have all entered")
@@ -459,9 +505,71 @@ def main():
     dump_dir.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
-    _install_dump_handler(dump_dir, env)
+    handler_dir = _install_dump_handler(dump_dir, env)
 
-    job = subprocess.Popen(
+    # A supervisor ended by a signal (a walltime, a `timeout`, a cancelled CI
+    # job) ends the job first, and waits for it (bounded by the kill ladder):
+    # the ranks hold their stack files open, and mpirun and the ranks would
+    # otherwise run on. Then it tidies (keeping the empty file of any rank a dump
+    # was asked of), and dies of the same signal, so its parent sees what ended it.
+    state = {}
+
+    def ended_by(signum, _frame):
+        job = state.get("job")
+        if job is not None and job.poll() is None:
+            _kill_the_job(job.pid)
+            try:
+                job.wait(timeout=SECONDS_TO_TERMINATE)
+            except subprocess.TimeoutExpired:
+                pass
+        _tidy(handler_dir, dump_dir, ours=args.artifacts is None,
+              asked=state.get("asked"))
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, ended_by)
+
+    status = None
+    try:
+        status = _supervise(args, command, env, dump_dir, state)
+        return status
+    finally:
+        _tidy(handler_dir, dump_dir, ours=args.artifacts is None,
+              asked=state.get("asked") if status == EXIT_KILLED else None)
+
+
+def _tidy(handler_dir, dump_dir, ours, asked=None):
+    """Leave nothing behind but stacks that were actually dumped.
+
+    Every Python process of the job opens its stack file at start-up (the
+    handler needs the descriptor before any signal arrives), so a healthy job
+    leaves one empty placeholder per process, and every job leaves its handler
+    directory. Kept, they filled a server's /tmp. A directory of our own making
+    goes too once it is empty; one named by --artifacts stays.
+
+    After a dump request (``asked``, the files of the processes it went to) an
+    empty placeholder of a process that was asked stays: it is the record of a rank (and its pid)
+    that did not answer. One of a process no longer alive by then (a rank's
+    compiler, a build) goes, so that record is not buried among them.
+    """
+    shutil.rmtree(handler_dir, ignore_errors=True)
+    asked = asked or set()
+    for path in Path(dump_dir).glob("rank_*_pid_*.stack"):
+        try:
+            if path.stat().st_size == 0 and path.name not in asked:
+                path.unlink()
+        except OSError:
+            pass
+    if ours:
+        try:
+            Path(dump_dir).rmdir()   # only if empty
+        except OSError:
+            pass
+
+
+def _supervise(args, command, env, dump_dir, state):
+    job = state["job"] = subprocess.Popen(
         command, env=env, start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 
@@ -490,7 +598,9 @@ def main():
                   if not overran else f"exceeded the {args.hard_cap:.0f} s cap")
         print(f"\n=== MPI SUPERVISOR: {reason} ===", flush=True)
 
-        ranks = _descendants(job.pid)
+        armed = _armed_ranks(job.pid, dump_dir)
+        ranks = sorted(armed)
+        state["asked"] = {name for _rank, name in armed.values()}
         _request_dumps(ranks)
         time.sleep(SECONDS_TO_DUMP)
 
@@ -500,13 +610,23 @@ def main():
 
         # One read: faulthandler appends, so each rank's file already holds
         # both samples in order.
-        dumps = _read_dumps(dump_dir)
+        dumps = _read_dumps(dump_dir, only=state["asked"])
 
         # Attribute CPU through the pid the handler recorded. Guessing which
         # rank owned which figure would produce a confident, wrong label.
         usage = _cpu_percent([pid for pid, _blocks in dumps.values()])
         cpu_by_rank = {rank: usage[pid] for rank, (pid, _blocks) in dumps.items()
                        if pid in usage}
+
+        for rank, name in sorted(armed.values(),
+                                 key=lambda rn: (not rn[0].isdigit(),
+                                                 int(rn[0]) if rn[0].isdigit() else 0, rn[0])):
+            try:
+                if (Path(dump_dir) / name).stat().st_size == 0:
+                    print(f"    rank {rank} (pid {_stack_name(name)[1]}) did not answer "
+                          f"the dump request: its stack file is empty", flush=True)
+            except OSError:
+                pass
 
         if dumps:
             for line in _diagnose(dumps, cpu_by_rank):

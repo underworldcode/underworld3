@@ -240,6 +240,377 @@ def _declared_layout(mesh, num_components, vtype):
     return vtype, num_components, None
 
 
+
+def _mark_a_view_write(array, change_context):
+    """A write through a view of the stored numbers (#1335): mark the
+    variable, rank-local and with no collective. The next canonical point,
+    ``mesh.update_lvec()`` on all ranks, agrees the marks and synchronises
+    each marked variable once, as a direct ``T.array[sel] = x`` does."""
+    var = array.owner
+    if var is not None and change_context.get("data_has_changed", True):
+        var._view_writes_pending = True
+
+
+def _a_stored_view(var, reshaped, units):
+    """A ``_StoredView`` of ``var``'s stored numbers whose writes mark ``var``
+    (a view built from the canonical array's buffer carries none of its
+    callbacks, so a write into it never reached the other ranks' ghosts)."""
+    from ..utilities.unit_aware_array import _StoredView
+    return _StoredView(reshaped, units=units, owner=var, callback=_mark_a_view_write)
+
+
+def _with_row_owner(result, var, key):
+    """Tag a slice of ``var.array[key]`` with the variable and the row part of
+    the key, so its global reductions count each node once (#1374).
+    A single row (an integer) is left untagged."""
+    import weakref
+    if not isinstance(result, numpy.ndarray) or numpy.ndim(result) == 0:
+        return result
+    row = key[0] if isinstance(key, tuple) and key else key
+    if row is Ellipsis or (isinstance(key, tuple) and not key):
+        row = slice(None)
+    if isinstance(row, (int, numpy.integer)) and not isinstance(row, bool):
+        return result
+    try:
+        result._row_owner = (weakref.ref(var), (row,))
+    except AttributeError:
+        pass                                 # a plain ndarray: no tag, counted as is
+    return result
+
+
+def _view_global(view, name):
+    """``view.global_<name>()``: per shown entry (a scalar for one component,
+    a tuple in row-major order otherwise), over every node of the mesh,
+    each counted once. Collective."""
+    import itertools
+    from ..utilities import NDArray_With_Callback
+
+    def component(entry):
+        key = (slice(None),) + entry
+        values = view[key]
+        if not hasattr(values, f"global_{name}"):
+            # a plain array (a tensor view's unpacked values without units)
+            values = _with_row_owner(NDArray_With_Callback(numpy.asarray(values)), view.parent, key)
+        return values
+
+    entries = list(itertools.product(*(range(n) for n in view.parent.shape)))
+    results = [getattr(component(entry), f"global_{name}")() for entry in entries]
+    return results[0] if len(results) == 1 else tuple(results)
+
+class _HeldSliceMixin:
+    """A held basic slice of a tensor variable's ``.array`` (#1367): its
+    writes store the touched elements through the variable. ``_root`` is the
+    slice ``.array[key]`` returned; a view of it carries the same root."""
+
+    def __array_finalize__(self, obj):
+        super().__array_finalize__(obj)
+        self._root = getattr(obj, "_root", None)
+
+    def _refresh_root(self):
+        root = self._root
+        if root is not None:
+            root._refresh(keep_pending=True)
+
+    def _trigger_callback(self, operation, indices=None, old_value=None, new_value=None,
+                          data_has_changed=True):
+        """Every write into a held slice (setitem, an in-place operator,
+        out=, fill, sort, put) stores at once, inside
+        uw.synchronised_array_update as outside it: the store is rank-local
+        (no collective; the variable is marked for the next canonical point),
+        so nothing waits for the context exit, and writes land in the order
+        they are made (two slices, a direct write, a write back to an old
+        value; a write in an aborted context stays with the slice that shows
+        it)."""
+        root = self._root
+        if root is None or not data_has_changed:
+            return
+        root._write_through_now(indices if self is root and operation == "setitem" else None)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        # an in-place operation (out= a held slice) starts from the stored
+        # values, as on a numpy view: a slice held across a change made
+        # through the variable is refreshed first
+        if out is not None:
+            for target in out:
+                if isinstance(target, _HeldSliceMixin):
+                    target._refresh_root()
+        return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+
+    def put(self, indices, values, mode="raise"):
+        numpy.ndarray.put(self, indices, values, mode=mode)
+        self._trigger_callback("put")
+
+    def partition(self, kth, axis=-1, kind="introselect", order=None):
+        numpy.ndarray.partition(self, kth, axis=axis, kind=kind, order=order)
+        self._trigger_callback("partition")
+
+    def resize(self, *args, **kwargs):
+        raise ValueError(
+            "resize of a held slice of a variable's .array is refused: its shape is "
+            "the shape of that part of the variable")
+
+    def __array_function__(self, func, types, args, kwargs):
+        from ..utilities.unit_aware_array import _write_targets
+        targets = [t for t in _write_targets(func, args, kwargs)
+                   if isinstance(t, _HeldSliceMixin)]
+        result = super().__array_function__(func, types, args, kwargs)
+        for target in targets:              # copyto & co. write without a callback
+            if target._root is not None:
+                target._root._write_through_now()
+        return result
+
+
+def _held_tensor_slice(view, part, key):
+    """``part`` (``view``'s ``.array[key]``, a copy of the unpacked storage)
+    as a held slice that writes the touched elements through."""
+    from ..utilities.unit_aware_array import _StoredView, UnitAwareArray
+
+    plain_cls, stored_cls = _held_slice_classes()
+    cls = stored_cls if isinstance(part, _StoredView) else plain_cls
+    held = numpy.ndarray.view(part if isinstance(part, UnitAwareArray) else numpy.asarray(part), cls)
+    held._root = held
+    held._view = view
+    held._key = key
+    held._snapshot = numpy.asarray(held).copy()
+
+    held._callbacks = []          # its writes store through _HeldSliceMixin._trigger_callback
+    return held
+
+
+class _HeldSliceStore:
+    """The store and refresh of a held tensor slice (see ``_HeldSliceMixin``)."""
+
+    def _pending(self):
+        """The elements this slice changed since its last store."""
+        now = numpy.asarray(self)
+        before = self._snapshot
+        touched = now != before
+        if numpy.issubdtype(now.dtype, numpy.floating):
+            touched &= ~(numpy.isnan(now) & numpy.isnan(before))
+        return touched
+
+    def _refresh(self, keep_pending=False):
+        """Take the stored values. After a store every element is refreshed;
+        before an in-place operation (``keep_pending``) the elements this
+        slice changed since its last store are kept, and stay pending: inside
+        uw.synchronised_array_update their store waits for the context exit,
+        and a refresh must not write over them."""
+        fresh = numpy.asarray(self._view._get_array_data(sync=False)[self._key])
+        plain = numpy.ndarray.view(self, numpy.ndarray)
+        if keep_pending:
+            pending = self._pending()
+            snapshot = fresh.copy()
+            snapshot[pending] = self._snapshot[pending]     # still pending
+            plain[~pending] = fresh[~pending]
+            self._snapshot = snapshot
+            return
+        plain[...] = fresh
+        self._snapshot = numpy.asarray(self).copy()
+
+    def _write_through_now(self, indices=None):
+        now = numpy.asarray(self).copy()
+        touched = self._pending()
+        if indices is not None:
+            # a direct write: these elements, even where the value is the
+            # one the (stale) slice already showed
+            mark = numpy.zeros(now.shape, dtype=bool)
+            mark[indices] = True
+            touched |= mark
+        if not touched.any():
+            return
+        stored = numpy.asarray(self._view._get_array_data(sync=False)[self._key]).copy()
+        stored[touched] = now[touched]
+        units = getattr(self, "_units", None)
+        if units is not None:
+            from ..utilities.unit_aware_array import UnitAwareArray
+            value = UnitAwareArray(stored, units=units)
+        else:
+            value = stored
+        self._view._assign(self._key, value, deferred=True)
+        self._refresh()
+
+
+_HELD_SLICE_CLASSES = []
+
+
+def _held_slice_classes():
+    """The held-slice classes, a plain one and one shown with units, made on
+    first use (their bases live in the utilities package)."""
+    if not _HELD_SLICE_CLASSES:
+        from ..utilities import NDArray_With_Callback
+        from ..utilities.unit_aware_array import _StoredView
+
+        class _HeldTensorSlice(_HeldSliceMixin, _HeldSliceStore, NDArray_With_Callback):
+            pass
+
+        class _HeldStoredTensorSlice(_HeldSliceMixin, _HeldSliceStore, _StoredView):
+            pass
+
+        _HELD_SLICE_CLASSES.extend([_HeldTensorSlice, _HeldStoredTensorSlice])
+    return tuple(_HELD_SLICE_CLASSES)
+
+
+def _is_basic_index(key):
+    """True for numpy basic indexing (ints, slices, Ellipsis, None), which gives
+    a view; False for a list, an index array or a mask (a copy)."""
+    keys = key if isinstance(key, tuple) else (key,)
+    return all(
+        k is Ellipsis or k is None or isinstance(k, slice)
+        or (isinstance(k, (int, numpy.integer)) and not isinstance(k, bool))
+        for k in keys)
+
+
+def _storage_owner(array):
+    """The object that owns an array's memory, by numpy's ``.base`` chain."""
+    while isinstance(array, numpy.ndarray) and array.base is not None:
+        array = array.base
+    return array
+
+
+def _read_only_slice(part, whole=None):
+    """A slice of a variable's ``.array``.
+
+    With units and references the slice is a converted copy, not a view of
+    the stored numbers, so ``v = T.array[:2]; v[...] = q`` changed the copy and
+    the write was lost: it is read-only with a hint to write through the
+    variable (#1332). A fancy-index slice (a list, an index array, a
+    mask) of an array shown as stored (a ``_StoredView``) is numpy's copy, so
+    it is read-only too, with its own hint (#1337): it is told from a
+    view by whether it shares ``whole``'s storage owner (identity, so a
+    zero-size view is still a view). The in-place operators of either return
+    a new array, so ``T.array[k] *= 2`` (which Python stores back through the
+    variable) works. Anything else is returned as it is: a basic slice of a
+    ``_StoredView`` is a view of the data, and every slice of a plain array
+    (no units) keeps numpy's semantics, a fancy one a writable copy."""
+    from ..utilities.unit_aware_array import (
+        UnitAwareArray, _ConvertedSlice, _StoredView, _IndexedCopy)
+    if numpy.ndim(part) == 0:
+        return part
+    if isinstance(part, UnitAwareArray) and not isinstance(part, _StoredView):
+        ro = numpy.ndarray.view(part, _ConvertedSlice)
+        ro._callbacks = []
+        ro.flags.writeable = False
+        return ro
+    if (isinstance(part, _StoredView) and whole is not None
+            and _storage_owner(part) is not _storage_owner(whole)):
+        ro = numpy.ndarray.view(part, _IndexedCopy)
+        ro._callbacks = []
+        ro.flags.writeable = False
+        return ro
+    return part
+
+
+def _point_map_verdict(saved_order, source_file):
+    """``"match"`` when a variable file's saved point order is the order of the
+    topology file a mesh's SF maps from, ``"mismatch"`` when it is not,
+    ``"no order"`` when the variable file saves no order (nothing to check it
+    by), ``"gone"`` when the source file no longer exists, and
+    ``None`` when the source cannot be read (gone, moved, unreadable, or none).
+    Rank 0 only: it reads ``source_file``."""
+    if saved_order is None:
+        return "no order"
+    if not source_file:
+        return None
+    if not os.path.exists(source_file):
+        return "gone"
+    import h5py
+    try:
+        with h5py.File(source_file, "r") as source_h5:
+            for key in ("topology/order", "topologies/uw_mesh/topology/order",
+                        "restart/petsc/topologies/uw_mesh/topology/order",
+                        "uw_checkpoint/topologies/uw_mesh/topology/order"):
+                if key in source_h5:
+                    source_order = source_h5[key][()]
+                    break
+            else:
+                # storage version 3 keeps no topology/order: every DM saved on
+                # the topology carries the same point order (dms/<name>/order)
+                source_order = None
+                for prefix in ("", "restart/petsc/", "uw_checkpoint/"):
+                    group = f"{prefix}topologies/uw_mesh/dms"
+                    if group in source_h5:
+                        for name in source_h5[group]:
+                            if f"{group}/{name}/order" in source_h5:
+                                source_order = source_h5[f"{group}/{name}/order"][()]
+                                break
+                    if source_order is not None:
+                        break
+                if source_order is None:
+                    return None
+    except OSError:        # unreadable: unknown, decided on every rank after the bcast
+        return None
+    return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
+
+
+def _si_array_in(values, var_units, var=None):
+    """``values``, SI numbers of a variable declared in ``var_units``, as a
+    UnitAwareArray in those units (a variable with units works in SI without
+    reference quantities; #1330). Shown as stored, it is a view whose
+    writes mark ``var`` for synchronisation (#1335)."""
+    from ..scaling import units as ureg
+    from ..utilities.unit_aware_array import UnitAwareArray, _StoredView
+    if isinstance(var_units, str):
+        var_units = ureg(var_units).units
+    si = (1 * var_units).to_base_units().units
+    if si == var_units:
+        # Shown as stored: the stored numbers themselves, a writable view.
+        if var is not None:
+            return _a_stored_view(var, values, var_units)
+        return _StoredView(values, units=var_units)
+    return UnitAwareArray(values, units=si).to(var_units)
+
+
+def _si_magnitude_of(value, var_units):
+    """The SI magnitude of a quantity or unit-aware array assigned to a variable
+    with units ``var_units`` in a model without reference quantities (1 km is
+    stored as 1000). It is converted to the variable's units first, so a value
+    of another dimension is refused (pint's DimensionalityError), as with
+    reference quantities."""
+    import numpy as np
+    from ..scaling import units as ureg
+    pint_qty = getattr(value, "_pint_qty", None)
+    if pint_qty is None and hasattr(value, "units") and hasattr(value, "magnitude"):
+        pint_qty = ureg.Quantity(np.asarray(value), str(value.units))
+    if pint_qty is None:
+        if hasattr(value, "value"):
+            return value.value
+        if hasattr(value, "magnitude"):
+            return value.magnitude
+        return value
+    return pint_qty.to(str(var_units)).to_base_units().magnitude
+
+
+def _as_assigned(value, variable):
+    """A value assigned to ``variable.array``, ready for the units pipeline.
+
+    - A variable's array view (``w.array[...] = v.array``) is its numbers as
+      displayed, with their units, so it is converted by them: 2 km copies as
+      2 km, not as 2 of the stored SI numbers. A view with units is refused
+      by a variable without units.
+    - Without reference quantities, a plain number written to a variable with
+      units is in the variable's declared units, as ``.array`` shows them (3
+      written to a km variable reads back 3 km), and is stored as its SI value
+      (#1330)."""
+    import underworld3 as uw
+    units = getattr(variable, "units", None)
+    if hasattr(value, "_get_array_data") and hasattr(value, "parent"):
+        source_units = getattr(value.parent, "units", None)
+        if source_units and not units:
+            raise ValueError(
+                f"Cannot copy '{value.parent.name}.array', in {source_units}, into "
+                f"'{variable.name}', which has no units: there is no telling what "
+                f"its values would mean. Give '{variable.name}' units, or assign "
+                f"the numbers you mean, e.g. "
+                f"'{value.parent.name}.array.to(...).magnitude'.")
+        value = value._get_array_data()
+    if (units and not uw.get_default_model().has_units()
+            and not (hasattr(value, "magnitude") or hasattr(value, "value"))):
+        from ..scaling import units as ureg
+        value = ureg.Quantity(numpy.asarray(value, dtype=float),
+                              str(units)).to_base_units().magnitude
+    return value
+
+
 class _BaseMeshVariable(Stateful, uw_object):
     """
     The MeshVariable class generates a variable supported by a finite element mesh and the
@@ -1586,16 +1957,32 @@ class _BaseMeshVariable(Stateful, uw_object):
         cdim = self.mesh.cdim
 
         if not is_v1_1:
+            # Rank 0 alone reads the file. A file written with
+            # create_xdmf=False holds no fields/ group, and rank 0 raised
+            # KeyError while the others waited in the bcast (#1310). What
+            # it found is shared first; a PETSc-native payload, if the file has
+            # one, is then read through read_checkpoint, and otherwise every
+            # rank raises the same error.
+            has_field, representation = False, None
             if uw.mpi.rank == 0:
                 with h5py.File(data_file, "r") as h5f:
-                    representation = h5f[f"fields/{data_name}"].attrs.get(
-                        "representation"
-                    )
-                    if isinstance(representation, bytes):
-                        representation = representation.decode()
-            else:
-                representation = None
-            representation = uw.mpi.comm.bcast(representation, root=0)
+                    has_field = f"fields/{data_name}" in h5f
+                    if has_field:
+                        representation = h5f[f"fields/{data_name}"].attrs.get(
+                            "representation"
+                        )
+                        if isinstance(representation, bytes):
+                            representation = representation.decode()
+            has_field, representation = uw.mpi.comm.bcast(
+                (has_field, representation), root=0)
+            if not has_field:
+                if self._petsc_payload_name(data_file, data_name) is not None:
+                    return self.read_checkpoint(data_file, data_name=data_name)
+                raise RuntimeError(
+                    f"read_timestep: {data_file} holds no field {data_name!r} "
+                    f"(no fields/{data_name}) and no PETSc reload payload for it. "
+                    f"Write it with create_xdmf=True for read_timestep, or with "
+                    f"petsc_reload=True for read_checkpoint.")
             if representation == "dg1_corner_nodal":
                 return self._read_dg1_corner_timestep(
                     data_file,
@@ -2060,30 +2447,16 @@ class _BaseMeshVariable(Stateful, uw_object):
         filename: str,
         data_name: Optional[str] = None,
     ):
-        if data_name is None:
-            data_name = self.clean_name
+        """Load this variable from a PETSc reload file: ``read_checkpoint``.
 
-        # Ensure vectors are initialized
-        if self._lvec is None:
-            self._set_vec(available=True)
-
-        indexset, subdm = self.mesh.dm.createSubDM(self.field_id)
-
-        old_name = self._gvec.getName()
-        with _short_io_path(filename) as io_filename:
-            viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=PETSc.COMM_WORLD)
-
-            self._gvec.setName(data_name)
-            self._gvec.load(viewer)
-            self._gvec.setName(old_name)
-
-            subdm.globalToLocal(self._gvec, self._lvec, addv=False)
-
-            viewer.destroy()
-        indexset.destroy()
-        subdm.destroy()
-
-        return
+        It loaded the stored vector as it stood, which is this field only in
+        the layout that wrote it, and in vector order only for a continuous
+        field: on a rebuilt or fresh mesh, at any np for a file written in
+        parallel, and for a discontinuous field at every np, it was the wrong
+        field, silently (#1310). ``read_checkpoint`` maps the points, or
+        reads the writing mesh's own layout back, or refuses.
+        """
+        return self.read_checkpoint(filename, data_name=data_name)
 
     @timing.routine_timer_decorator
     @uw.collective_operation
@@ -2133,8 +2506,23 @@ class _BaseMeshVariable(Stateful, uw_object):
                 f"a variable on that.")
         import h5py
 
+        open_error = None
         if uw.mpi.rank == 0:
-            with h5py.File(filename, "r") as checkpoint_h5:
+            try:
+                checkpoint_h5 = h5py.File(filename, "r")
+            except OSError as err:     # rank 0 alone: agreed just below
+                kind = ("FileNotFoundError" if isinstance(err, FileNotFoundError)
+                        or not os.path.exists(filename) else
+                        "PermissionError" if isinstance(err, PermissionError) else "OSError")
+                open_error = (kind, f"{type(err).__name__}: {err}")
+        open_error = uw.mpi.comm.bcast(open_error, root=0)
+        if open_error is not None:
+            # the type the user's except clause expects, on every rank
+            kind = {"FileNotFoundError": FileNotFoundError,
+                    "PermissionError": PermissionError}.get(open_error[0], OSError)
+            raise kind(f"read_checkpoint: cannot open {filename!r} ({open_error[1]})")
+        if uw.mpi.rank == 0:
+            with checkpoint_h5:
                 if "restart/petsc/topologies" in checkpoint_h5:
                     checkpoint_group = "/restart/petsc"
                 elif "uw_checkpoint/topologies" in checkpoint_h5:
@@ -2148,11 +2536,79 @@ class _BaseMeshVariable(Stateful, uw_object):
                     direct_vector_group = "/uw_checkpoint"
                 else:
                     direct_vector_group = None
+                saved_order = None
+                # grouped (/restart/petsc, /uw_checkpoint), or at the file root:
+                # reload files written before 2026-09-18 keep their topologies
+                # there (review of #1310)
+                prefix = (f"{checkpoint_group.strip('/')}/" if checkpoint_group else "")
+                for key in (f"{prefix}topologies/uw_mesh/dms/uw_mesh/order",
+                            "topologies/uw_mesh/dms/uw_mesh/order"):
+                    if key in checkpoint_h5:
+                        saved_order = checkpoint_h5[key][()]
+                        break
+            point_map = _point_map_verdict(saved_order, getattr(self.mesh, "_sf_source_file", None))
         else:
             checkpoint_group = None
             direct_vector_group = None
+            point_map = None
         checkpoint_group = uw.mpi.comm.bcast(checkpoint_group, root=0)
         direct_vector_group = uw.mpi.comm.bcast(direct_vector_group, root=0)
+        point_map = uw.mpi.comm.bcast(point_map, root=0)
+
+        # The default path maps the file's points through the mesh's topology SF,
+        # which maps from the file the mesh was loaded from. That holds only when
+        # the variable was written on that topology (a mesh rebuilt from the
+        # checkpoint). The mesh that wrote the file was loaded from another (the
+        # gmsh cache), whose points are numbered differently from np 2 on: the
+        # read then gave the wrong field, silently (#1310). The file's saved
+        # point order is compared with the source's; on a mismatch the mesh that
+        # wrote the file, unchanged since, reads it back in its own layout, and
+        # any other mesh is refused.
+        # When the map cannot be checked (the source gone, moved or unreadable;
+        # a file that saves no point order) it is unverified, at any np: a file
+        # written at np 3 and read at np 1 is numbered for another layout. Only
+        # the writing mesh's own layout is trusted then, as on a mismatch.
+        unverified = point_map in (None, "gone", "no order")
+        if not same_layout and (point_map == "mismatch" or unverified):
+            written = getattr(self.mesh, "_petsc_reload_written", None) or {}
+            token = written.get(os.path.realpath(filename))
+            mine = token is not None and token == self.mesh._petsc_layout_token()
+            # every rank's layout must be the one it wrote with
+            from mpi4py import MPI as _MPI
+            if uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN):
+                same_layout = True
+            else:
+                source = getattr(self.mesh, "_sf_source_file", None)
+                why = {
+                    "mismatch": ("its points are numbered for another topology "
+                                 f"than the one mesh '{self.mesh.name}' was loaded "
+                                 f"from ({source})"),
+                    "gone": ("the file mesh '{0}' was loaded from ({1}) has gone "
+                             "(moved or deleted), so its point numbering cannot be "
+                             "checked against it").format(self.mesh.name, source),
+                    "no order": ("the file saves no point order, so its numbering "
+                                 "cannot be checked against the file mesh "
+                                 f"'{self.mesh.name}' was loaded from"),
+                }.get(point_map, "its point numbering cannot be checked against "
+                      f"the file mesh '{self.mesh.name}' was loaded from")
+                if point_map == "gone":
+                    raise RuntimeError(
+                        f"read_checkpoint({filename!r}): restore {source}, or "
+                        f"rebuild the mesh from it at its new location "
+                        f"(uw.discretisation.Mesh('<new path>')) and read into a "
+                        f"variable on that. This mesh was loaded from that file, "
+                        f"which has gone (moved or deleted); without it "
+                        f"this file's point numbering cannot be checked, and the "
+                        f"read could give the wrong field.")
+                raise RuntimeError(
+                    f"read_checkpoint({filename!r}): {why}, so the point map may "
+                    f"not apply and the read could give the wrong field. Rebuild "
+                    f"the mesh from the checkpoint written with this file "
+                    f"(uw.discretisation.Mesh('<name>.mesh.<index>.h5')) and read "
+                    f"into a variable on that; or, if the file holds fields/ "
+                    f"(written with create_xdmf=True), read it with read_timestep "
+                    f"(the coordinate remap); or pass same_layout=True if this "
+                    f"mesh, in this parallel layout, wrote the file.")
         grouped_checkpoint = checkpoint_group is not None
         legacy_direct_vector = direct_vector_group is not None
 
@@ -2667,6 +3123,40 @@ class _BaseMeshVariable(Stateful, uw_object):
 
         return self._lvec
 
+    def _owned_row_mask(self):
+        """Which local rows (nodes) of ``.data`` / ``.array`` this rank owns:
+        False for a ghost, a copy of a node another rank owns (the point SF's
+        leaves). A global reduction counts each node once, on its owner
+        (#1374). Collective (the sub-DM), cached until the local
+        vector is rebuilt."""
+        import numpy as np
+        cached = getattr(self, "_owned_row_mask_cache", None)
+        if cached is not None and cached[0] == id(self._lvec):
+            return cached[1]
+        indexset, subdm = self.mesh.dm.createSubDM(self.field_id)
+        try:
+            section = subdm.getLocalSection()
+            ncomp = self.num_components
+            rows = numpy.asarray(self.data).shape[0]
+            mask = np.ones(rows, dtype=bool)
+            import underworld3 as uw
+            # one rank: no ghosts (and the point SF has no graph to ask)
+            leaves = self.mesh.dm.getPointSF().getGraph()[1] if uw.mpi.size > 1 else None
+            if leaves is not None:
+                start, end = section.getChart()
+                for point in np.asarray(leaves):
+                    if not (start <= point < end):
+                        continue
+                    dof = section.getDof(int(point))
+                    if dof:
+                        offset = section.getOffset(int(point))
+                        mask[offset // ncomp:(offset + dof) // ncomp] = False
+        finally:
+            indexset.destroy()
+            subdm.destroy()
+        self._owned_row_mask_cache = (id(self._lvec), mask)
+        return mask
+
     def _sync_lvec_to_gvec(self):
         """Ensure the global vector reflects the current local vector.
 
@@ -2717,6 +3207,23 @@ class _BaseMeshVariable(Stateful, uw_object):
 
         - **Reading**: Returns values in physical units
         - **Writing**: Accepts physical units, converts to non-dimensional for storage
+        - **Copying**: ``w.array[...] = v.array`` converts ``v``'s values by
+          their units into ``w``'s
+        - **Without reference quantities** (strict units off), the variable
+          works in SI: ``.array`` shows its SI values in the declared unit, and
+          a plain number written to it is in the declared unit, what you see
+          is what you write (3 written to a km variable is stored as 3000 m)
+
+        A fancy or boolean index (``T.array[[0, 2]]``, ``T.array[mask]``)
+        returns a copy, as in NumPy, so a write into a held one does not reach
+        the variable: write through the variable (``T.array[[0, 2]] = x``).
+        With units such a copy is read-only and says so.
+
+        A write through a held slice that is a view (``v = T.array[0:2];
+        v[...] = x``, also a tensor's basic slice) lands in this rank's values
+        at once; other ranks' ghost copies of those nodes take it at the next
+        solve or evaluate, not at once. A write through the variable
+        (``T.array[...] = x``) reaches them at once.
 
         Returns
         -------
@@ -2779,7 +3286,7 @@ class _BaseMeshVariable(Stateful, uw_object):
     def _create_simple_array_view(self):
         """Array view for scalars/vectors using simple reshape operations"""
         import numpy as np
-        from underworld3.utilities.unit_aware_array import UnitAwareArray
+        from underworld3.utilities.unit_aware_array import UnitAwareArray, _StoredView
 
         class SimpleMeshArrayView:
             def __init__(self, parent_var):
@@ -2820,13 +3327,20 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return UnitAwareArray(reshaped, units=var_units)
+                        return _a_stored_view(self.parent, reshaped, var_units)
+                elif has_units:
+                    # Without reference quantities a variable with units works in
+                    # SI: its numbers are SI values. Shown in its declared units,
+                    # as with references, so .units and .to() agree with them
+                    # (#1330: .to() said it had no units).
+                    return _si_array_in(reshaped, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
                     return reshaped
 
             def __getitem__(self, key):
-                return self._get_array_data()[key]
+                whole = self._get_array_data()
+                return _with_row_owner(_read_only_slice(whole[key], whole), self.parent, key)
 
             def __setitem__(self, key, value):
                 # Get current NON-DIMENSIONAL array data from PETSc
@@ -2854,6 +3368,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # This prevents subtle bugs where users assign dimensional values thinking
                 # they'll be stored as-is, but they get re-dimensionalized on read.
 
+                value = _as_assigned(value, self.parent)
                 has_unit_info = hasattr(value, 'magnitude') or hasattr(value, 'value')
                 model = uw.get_default_model()
                 var_has_units = hasattr(self.parent, 'units') and self.parent.units is not None
@@ -2945,6 +3460,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                             else:
                                 # No scaling - use dimensional value
                                 value = dimensional_value
+                    elif hasattr(self.parent, 'units') and self.parent.units:
+                        # Without reference quantities the variable works in SI:
+                        # a quantity is stored as its SI value (1 km as 1000)
+                        value = _si_magnitude_of(value, self.parent.units)
                     else:
                         # No units mode - just extract value/magnitude
                         if hasattr(value, 'value'):
@@ -3038,12 +3557,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # Apply the ufunc to the converted inputs
                 return ufunc(*converted_inputs, **kwargs)
 
-            def max(self):
+            def max(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global maximum value.
+                Local maximum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_max()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.max(T.array, axis=...)``) it is
+                numpy's max of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.max(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar (reshape to handle (N,1,1) → scalar)
                     return float(np.max(data))
@@ -3053,12 +3579,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.max(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def min(self):
+            def min(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global minimum value.
+                Local minimum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_min()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.min(T.array, axis=...)``) it is
+                numpy's min of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.min(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.min(data))
@@ -3068,12 +3601,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.min(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def mean(self):
+            def mean(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global mean value.
+                Local mean: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_mean()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.mean(T.array, axis=...)``) it is
+                numpy's mean of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.mean(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.mean(data))
@@ -3083,12 +3623,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.mean(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def sum(self):
+            def sum(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global sum.
+                Local sum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_sum()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.sum(T.array, axis=...)``) it is
+                numpy's sum of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.sum(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.sum(data))
@@ -3098,12 +3645,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.sum(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def std(self):
+            def std(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global standard deviation.
+                Local standard deviation: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use the global reductions.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.std(T.array, axis=...)``) it is
+                numpy's std of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.std(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.std(data))
@@ -3113,20 +3667,42 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.std(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
+
+            def global_min(self):
+                """Minimum over every node of the mesh (collective). A scalar for
+                one component, a tuple per shown entry otherwise (#1374)."""
+                return _view_global(self, "min")
+
+            def global_max(self):
+                """Maximum over every node of the mesh (collective)."""
+                return _view_global(self, "max")
+
+            def global_sum(self):
+                """Sum over every node of the mesh, each counted once (collective;
+                #1374)."""
+                return _view_global(self, "sum")
+
+            def global_mean(self):
+                """Mean over every node of the mesh, each counted once (collective;
+                #1374)."""
+                return _view_global(self, "mean")
+
         return SimpleMeshArrayView(self)
 
     def _create_tensor_array_view(self):
         """Array view for complex tensors using pack/unpack operations"""
         import numpy as np
-        from underworld3.utilities.unit_aware_array import UnitAwareArray
+        from underworld3.utilities.unit_aware_array import UnitAwareArray, _StoredView
 
         class TensorMeshArrayView:
             def __init__(self, parent_var):
                 self.parent = parent_var
 
-            def _get_array_data(self):
-                # Use complex pack/unpack for tensor layouts
-                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False)
+            def _get_array_data(self, sync=True):
+                # Use complex pack/unpack for tensor layouts. ``sync`` is the
+                # unpack's ghost synchronisation, a collective: a held slice's
+                # rank-local write-through refreshes with sync=False.
+                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False, sync=sync)
 
                 # Apply dimensionalization if needed
                 import underworld3 as uw
@@ -3162,17 +3738,51 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return dimensional_values.to(var_units)
                     else:
                         # ND scaling not active - data is already dimensional
-                        return UnitAwareArray(unpacked, units=var_units)
+                        return _a_stored_view(self.parent, unpacked, var_units)
+                elif has_units:
+                    # Without reference quantities the variable works in SI (see
+                    # SimpleMeshArrayView; #1330)
+                    return _si_array_in(unpacked, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
                     return unpacked
 
             def __getitem__(self, key):
-                return self._get_array_data()[key]
+                whole = self._get_array_data()
+                part = whole[key]
+                if (numpy.ndim(part) == 0 or not _is_basic_index(key)
+                        or (isinstance(part, UnitAwareArray)
+                            and not isinstance(part, _StoredView))):
+                    # a scalar; a fancy index (numpy's copy: #1337); a
+                    # converted slice (read-only: #1332)
+                    return _with_row_owner(_read_only_slice(part, whole), self.parent, key)
+                return _with_row_owner(self._held_slice(part, key), self.parent, key)
+
+            def _held_slice(self, part, key):
+                """A basic slice that writes through (#1367).
+
+                ``.array`` of a tensor is unpacked from the packed storage
+                into a new array, so a basic slice of it is a copy, not the
+                view numpy gives; a write into a held one was lost. A write
+                into the slice (setitem, an in-place operator, out=, copyto,
+                a view of it) now stores the TOUCHED elements only, by the
+                variable's own assignment for this key (a symmetric pair's
+                mirror with them), rank-locally and marked for the next
+                canonical point (#1335: no per-write collective). An
+                in-place operation first refreshes the slice from the stored
+                values, as on a numpy view; after every store the slice is
+                refreshed. A slice held across other changes therefore never
+                writes its old values back over newer ones.
+                """
+                return _held_tensor_slice(self, part, key)
 
             def __setitem__(self, key, value):
-                # Get current NON-DIMENSIONAL array data from PETSc
-                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False)
+                self._assign(key, value, deferred=False)
+
+            def _assign(self, key, value, deferred):
+                # Get current NON-DIMENSIONAL array data from PETSc (a held
+                # slice's write is rank-local: no ghost-sync collective here)
+                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False, sync=not deferred)
 
                 # Create a copy to modify
                 modified_data = unpacked.copy()
@@ -3191,6 +3801,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # - Use .array for unit-aware assignment (requires UnitAwareArray)
                 # - Use .data for non-dimensional assignment (plain arrays OK)
 
+                value = _as_assigned(value, self.parent)
                 has_unit_info = hasattr(value, 'magnitude') or hasattr(value, 'value')
                 model = uw.get_default_model()
                 var_has_units = hasattr(self.parent, 'units') and self.parent.units is not None
@@ -3272,6 +3883,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                                     value = nd_value
                             else:
                                 value = dimensional_value
+                    elif hasattr(self.parent, 'units') and self.parent.units:
+                        # Without reference quantities the variable works in SI:
+                        # a quantity is stored as its SI value (1 km as 1000)
+                        value = _si_magnitude_of(value, self.parent.units)
                     else:
                         # No units mode - just extract value/magnitude
                         if hasattr(value, 'value'):
@@ -3306,6 +3921,14 @@ class _BaseMeshVariable(Stateful, uw_object):
                 for i in range(var_shape[0]):
                     for j in range(var_shape[1]):
                         flat_data[:, self.parent._data_layout(i, j)] = modified_data[:, i, j]
+                if deferred:
+                    # a write through a held slice (#1367): stored here,
+                    # rank-locally, without the canonical pack's collective;
+                    # the mark has the next canonical point synchronise it
+                    canonical = self.parent.data
+                    numpy.ndarray.view(canonical, numpy.ndarray)[...] = flat_data
+                    self.parent._view_writes_pending = True
+                    return
                 self.parent.data[...] = flat_data
 
             def _mirror_symmetric_pairs(self, before, after):
@@ -3413,12 +4036,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # Apply the ufunc to the converted inputs
                 return ufunc(*converted_inputs, **kwargs)
 
-            def max(self):
+            def max(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global maximum value.
+                Local maximum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_max()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.max(T.array, axis=...)``) it is
+                numpy's max of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.max(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.max(data))
@@ -3428,12 +4058,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.max(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def min(self):
+            def min(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global minimum value.
+                Local minimum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_min()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.min(T.array, axis=...)``) it is
+                numpy's min of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.min(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.min(data))
@@ -3443,12 +4080,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.min(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def mean(self):
+            def mean(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global mean value.
+                Local mean: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_mean()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.mean(T.array, axis=...)``) it is
+                numpy's mean of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.mean(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.mean(data))
@@ -3458,12 +4102,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.mean(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def sum(self):
+            def sum(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global sum.
+                Local sum: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use ``global_sum()``.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.sum(T.array, axis=...)``) it is
+                numpy's sum of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.sum(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.sum(data))
@@ -3473,12 +4124,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                         [float(np.sum(data[..., i])) for i in range(self.parent.num_components)]
                     )
 
-            def std(self):
+            def std(self, axis=None, out=None, keepdims=False, **kwargs):
                 """
-                Global standard deviation.
+                Local standard deviation: over this rank's nodes (owned and ghost). Not
+                collective, so it may be called from code only some ranks run
+                (#1374: it was documented as global). For the whole mesh
+                use the global reductions.
                 Returns scalar for single-component variables, tuple for multi-component.
+                With numpy's keywords (``np.std(T.array, axis=...)``) it is
+                numpy's std of the local values.
                 """
                 data = self._get_array_data()
+                if axis is not None or out is not None or keepdims or kwargs:
+                    return np.std(data, axis=axis, out=out, keepdims=keepdims, **kwargs)
                 if self.parent.num_components == 1:
                     # For single-component: return scalar
                     return float(np.std(data))
@@ -3487,6 +4145,26 @@ class _BaseMeshVariable(Stateful, uw_object):
                     return tuple(
                         [float(np.std(data[..., i])) for i in range(self.parent.num_components)]
                     )
+
+
+            def global_min(self):
+                """Minimum over every node of the mesh (collective). A scalar for
+                one component, a tuple per shown entry otherwise (#1374)."""
+                return _view_global(self, "min")
+
+            def global_max(self):
+                """Maximum over every node of the mesh (collective)."""
+                return _view_global(self, "max")
+
+            def global_sum(self):
+                """Sum over every node of the mesh, each counted once (collective;
+                #1374)."""
+                return _view_global(self, "sum")
+
+            def global_mean(self):
+                """Mean over every node of the mesh, each counted once (collective;
+                #1374)."""
+                return _view_global(self, "mean")
 
         return TensorMeshArrayView(self)
 
@@ -3570,6 +4248,10 @@ class _BaseMeshVariable(Stateful, uw_object):
         # Create NDArray_With_Callback with proper shape and data
         from underworld3.utilities import NDArray_With_Callback
         array_obj = NDArray_With_Callback(flat_petsc_data, owner=self)
+        # its rows are the variable's nodes, ghosts included: a global
+        # reduction counts each on its owner (#1374)
+        import weakref
+        array_obj._row_owner = (weakref.ref(self), (slice(None),))
 
         # Single canonical callback for PETSc synchronization. The
         # add_canonical_callback dispatch guarantees `array` IS the canonical
@@ -3600,6 +4282,11 @@ class _BaseMeshVariable(Stateful, uw_object):
         round trip, which is collective: every rank must call this for the
         same variable.
         """
+        # This pack covers the whole variable on every rank, the values written
+        # through views with it: a mark left by a view write (#1335) is
+        # settled, so the next canonical point does not pack it again.
+        self._view_writes_pending = False
+
         canonical_array = numpy.atleast_2d(array)
         if canonical_array.shape != (canonical_array.shape[0], self.num_components):
             canonical_array = canonical_array.reshape(-1, self.num_components)

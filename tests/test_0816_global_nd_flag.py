@@ -152,16 +152,19 @@ def test_unwrap_with_scaling():
     # Should work without error
     assert unwrapped is not None, "Unwrapping should work when scaling is enabled"
 
-    # Cleanup
+    # Cleanup (references need scaling on: drop them first)
+    uw.reset_default_model()
     uw.use_nondimensional_scaling(False)
 
 
 def test_scaling_coefficient_always_computed():
-    """Test that scaling coefficients are computed regardless of flag state."""
+    """A variable's scaling coefficient is set with the reference quantities and
+    does not change with the flag. With reference quantities the flag cannot be
+    switched off (non-dimensional scaling off with references is refused: values
+    were read in SI in some places and in model units in others), and the
+    refusal leaves the coefficient as it was."""
     uw.reset_default_model()
-
-    # Test with flag disabled
-    uw.use_nondimensional_scaling(False)
+    uw.use_nondimensional_scaling(True)
 
     model = uw.get_default_model()
     model.set_reference_quantities(temperature_diff=uw.quantity(1000, "kelvin"))
@@ -172,21 +175,16 @@ def test_scaling_coefficient_always_computed():
 
     T = uw.discretisation.MeshVariable("T", mesh, 1, units="kelvin")
     T.set_reference_scale(1000.0)
+    assert T.scaling_coefficient == 1000.0
 
-    # Scaling coefficient should be set even when flag is False
-    assert (
-        T.scaling_coefficient == 1000.0
-    ), "Scaling coefficient should be computed regardless of flag state"
+    with pytest.raises(ValueError, match="not supported"):
+        uw.use_nondimensional_scaling(False)
+    assert uw.is_nondimensional_scaling_active()
+    assert T.scaling_coefficient == 1000.0, \
+        "Scaling coefficient should not change when the flag is refused"
 
-    # Now enable flag
-    uw.use_nondimensional_scaling(True)
-
-    # Coefficient should still be the same
-    assert (
-        T.scaling_coefficient == 1000.0
-    ), "Scaling coefficient should not change when flag changes"
-
-    # Cleanup
+    # Cleanup (references need scaling on: drop them first)
+    uw.reset_default_model()
     uw.use_nondimensional_scaling(False)
 
 
@@ -220,7 +218,8 @@ def test_multiple_variables_scaling():
     # Should work without error
     assert unwrapped is not None, "Unwrapping multiple variables should work"
 
-    # Cleanup
+    # Cleanup (references need scaling on: drop them first)
+    uw.reset_default_model()
     uw.use_nondimensional_scaling(False)
 
 

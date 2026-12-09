@@ -231,7 +231,8 @@ def _as_float(value):
 
     A quantity is scaled by the active model's reference scales (#701: taking
     its magnitude gave the kernels a dimensional timestep); without reference
-    scales the magnitude is what non-dimensionalisation returns.
+    scales it is its SI value (100 kyr is 3.15576e12 s), which is what
+    non-dimensionalisation returns there (#1325).
     """
     if value is None:
         return None
@@ -4556,6 +4557,11 @@ class Lagrangian(_DDtBase):
         # would then read a history that is half new (audit SWARM-06, the reason
         # Lagrangian_Swarm computes all its components first).
         psi_star_0 = self.psi_star[0]
+        # Any pending migration runs here, on every rank, before the particle
+        # coordinates are taken: every read below refreshes proxies first,
+        # agreed, and a migration inside one of those would leave ``coords``
+        # describing particles that have since moved.
+        self.swarm._sync_before_assembly()
         coords = np.asarray(self.swarm._particle_coordinates.data)
         updated = {}
         for i in range(psi_star_0.shape[0]):
@@ -4875,10 +4881,10 @@ class Lagrangian_Swarm(_DDtBase):
         no locator round trip); any other proxy through ``evaluate`` of the
         proxy mesh variable's symbol.
         """
-        # The proxy refreshes lazily on access through the SWARM variable's
-        # symbol; reading its mesh variable directly bypasses that, so refresh
-        # first on every path, else the residual is taken against a stale fit.
-        slot._update_proxy_if_stale()
+        # Reading the proxy's numbers: refresh first, on every rank together
+        # (a refresh on this rank's own flag hung when the flags differed),
+        # else the residual is taken against a stale fit.
+        slot._refresh_proxy_collective()
         projector = getattr(slot, "_cell_projector", None)
         if projector is not None and getattr(slot, "_proxy_location", None) == "cells":
             vals = projector.interpolate(np.asarray(slot._meshVar.data), coords)
@@ -4915,6 +4921,11 @@ class Lagrangian_Swarm(_DDtBase):
 
         phi = 1 / self.step_averaging
         psi_star_0 = self.psi_star[0]
+        # Any pending migration runs here, on every rank, before the particle
+        # coordinates are taken: every read below refreshes proxies first,
+        # agreed, and a migration inside one of those would leave ``coords``
+        # describing particles that have since moved.
+        self.swarm._sync_before_assembly()
         coords = np.asarray(self.swarm._particle_coordinates.data)
         if self.particle_update == "flip":
             # The proxy the mesh saw during this solve, at the particles: the

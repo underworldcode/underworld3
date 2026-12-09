@@ -19,6 +19,12 @@ import numpy as np
 from typing import Union, Optional, Any
 
 
+def _is_unit_aware_array(x):
+    """A UnitAwareArray (imported late: the module imports this one)."""
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    return isinstance(x, UnitAwareArray)
+
+
 class UWQuantity:
     """
     A number with units.
@@ -109,7 +115,7 @@ class UWQuantity:
             # untouched.
             if _normalise_offset and self._is_offset_temperature(self._pint_qty):
                 # remembered: a point on an offset scale cannot be scaled
-                # (UNFILED 69), though it is stored in kelvin
+                # (#1376), though it is stored in kelvin
                 self._offset_unit = str(self._pint_qty.units)
                 self._pint_qty = self._pint_qty.to(ureg.kelvin)
                 self._value = self._pint_qty.magnitude
@@ -337,6 +343,11 @@ class UWQuantity:
 
     def __add__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Addition via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (#1333)
+            return NotImplemented
+
         from .expressions import UWexpression
         other = self._temperature_from_raw_pint(other)
 
@@ -393,6 +404,11 @@ class UWQuantity:
 
     def __sub__(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Subtraction via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (#1333)
+            return NotImplemented
+
         from .expressions import UWexpression
         other = self._temperature_from_raw_pint(other)
 
@@ -595,7 +611,7 @@ class UWQuantity:
     def _refuse_scaling_an_offset_temperature(self, operation):
         """A temperature given in an offset unit (degC, degF) is a point on that
         scale, stored in kelvin; scaling it (20 degC * 2) doubled the absolute
-        temperature silently, where pint refuses the operation (UNFILED 69)."""
+        temperature silently, where pint refuses the operation (#1376)."""
         unit = getattr(self, "_offset_unit", None)
         if unit is not None:
             raise ValueError(
@@ -610,6 +626,11 @@ class UWQuantity:
         self._refuse_scaling_an_offset_temperature("multiplication")
         if isinstance(other, UWQuantity):
             other._refuse_scaling_an_offset_temperature("multiplication")
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (#1333)
+            return NotImplemented
+
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
                 result = self._pint_qty * other._pint_qty
@@ -743,6 +764,11 @@ class UWQuantity:
 
     def _truediv(self, other: Union['UWQuantity', float, int]) -> 'UWQuantity':
         """Division via Pint."""
+        if _is_unit_aware_array(other):
+            # the array's reflected operator gives an array with units, as it
+            # does for a pint quantity (#1333)
+            return NotImplemented
+
         if isinstance(other, UWQuantity):
             if self._pint_qty is not None and other._pint_qty is not None:
                 result = self._pint_qty / other._pint_qty
@@ -888,7 +914,7 @@ class UWQuantity:
 
     def _compare(self, other, op):
         """Compare through pint when both sides carry units: a UWQuantity or a
-        pint quantity on the other side (UNFILED 69: 20 K == 20 K read False,
+        pint quantity on the other side (#1376: 20 K == 20 K read False,
         and 20 K < 30 K raised, with a pint quantity on either side)."""
         import pint
         if isinstance(other, UWQuantity):
@@ -1075,6 +1101,17 @@ class UWQuantity:
         except ImportError:
             # IPython not available - silent fallback
             pass
+
+
+
+def from_raw_pint(value):
+    """A raw pint Quantity (``1e-6 * uw.units.m**2 / uw.units.s``) as a
+    UWQuantity, so every setter that takes a uw.quantity takes the raw form the
+    same way (#1306); anything else is returned unchanged."""
+    import pint
+    if isinstance(value, pint.Quantity) and not isinstance(value, UWQuantity):
+        return quantity(value.magnitude, str(value.units))     # the factory uw.quantity is
+    return value
 
 
 def quantity(

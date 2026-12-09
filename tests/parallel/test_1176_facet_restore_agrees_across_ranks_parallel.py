@@ -5,7 +5,7 @@ is the facet restore: the nearest point on the boundary facets, with a test agai
 that facet's outward normal. Before the fix each rank used only the boundary facets
 it held, so at more than one rank a point outside could be left outside or sent to
 the wrong wall, and a point inside could be moved onto a wall. Measured on
-development bc3d5362 at np 4 (H1, the parallel review desk): the annulus below,
+development bc3d5362 at np 4 (the parallel review): the annulus below,
 walls at 0.45 and 0.90, a point at r = 0.95 went to 0.95, 0.90, 0.45 and 0.45 on
 ranks 0 to 3, and a point at r = 0.47 went to 0.45 on ranks 1 to 3.
 
@@ -81,7 +81,7 @@ def test_points_inside_and_outside_get_one_answer_on_every_rank():
 def test_rotated_interior_departure_points_are_left_where_they_are():
     """The semi-Lagrangian trace-back clamps every departure point with this
     restore. Departure points from an exact rotation keep their radius, so all of
-    them are inside; H1 measured 254 of them moved onto a wall at np 4 for a
+    them are inside; 254 of them were found moved onto a wall at np 4 for a
     rotation of 0.8 rad on development."""
     mesh = _scaled_annulus(0.05)
     X = np.asarray(mesh.X.coords, dtype=float)
