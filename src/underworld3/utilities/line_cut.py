@@ -637,6 +637,14 @@ def _cell_quality(X, cell_verts, flip=None):
         (e ** 2).sum(axis=(1, 2)), np.finfo(float).tiny)
 
 
+def _flatness(X, cell_verts):
+    """Each cell's area over its longest edge squared, unsigned: the measure
+    the cut refuses a flat cell by (``_DEGENERATE_AREA_FRACTION``)."""
+    P = X[cell_verts]
+    longest = np.max(np.linalg.norm(P - np.roll(P, 1, axis=1), axis=2), axis=1)
+    return 0.5 * np.abs(_signed_twice_areas(P)) / np.maximum(longest * longest, 1e-300)
+
+
 def _outward_signed(P):
     """On a surface mesh in three dimensions: each cell's normal against the
     outward direction (the centroid's, the surface being a sphere about the
@@ -1268,10 +1276,19 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         Such a corner is passed over when it would invert a cell or leave one
         below the floor (or below its present quality, when that is already
         lower), and the next nearest interior corner of the cell is tried;
-        the call raises when none is left. The floor is not a floor on the
-        mesh returned: the nearest corner itself is taken with no such test,
-        as it always was, and so is an interior corner exactly as near as
-        the boundary corner. ``None`` disables the test.
+        the call raises when none is left. Any other corner is passed over
+        only when it would invert a cell or leave one flat by the measure the
+        cut refuses (area below ``_DEGENERATE_AREA_FRACTION`` of its longest
+        edge squared, and below its present value), and the next nearest is
+        tried; when every corner is passed over the nearest is taken (#1352).
+        The test reads the mesh as the earlier targets of the call left it.
+        A later target can move a corner of the same cell and undo the
+        inversion, so a mesh the cut accepted before can change: 3 of 3495
+        random traces at 0.5 to 1.6 cells per sample changed, none to a
+        mesh the cut refuses, and 307 the cut refused are now cut. A target
+        that loses its corner this way can be left without a vertex (#559),
+        more often than before at one sample per cell. ``None`` disables both
+        tests.
     on_shared : {"warn", "note"}
         What to say when a later target takes the vertex an earlier target of
         the call was put on, leaving the earlier one without (the trace is
@@ -1475,7 +1492,9 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         #    0  the target is held and a corner may take it. The note is 0
         #       when that corner is interior and a boundary corner of the
         #       face is strictly nearer: it stands in for the boundary corner.
-        #       It is 1 when the corner is the nearest of its face. Two ranks
+        #       It is 1 when no boundary corner of the face is nearer: the
+        #       nearest corner, or the next one when the nearest was passed
+        #       over (#1352) and no boundary corner is nearer. Two ranks
         #       can read the face differently within the containment
         #       tolerance, and MIN then keeps the reading that is tested.
         #    1  the target is held and every corner of its face is on the
@@ -1500,6 +1519,9 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
         # of its own cell and well clear of the boundary, where one corner
         # flattens a cell and another does not.
         refused = []
+        # the nearest corner, kept for when every corner is passed over and
+        # the target is not standing in for a boundary corner (#1352)
+        nearest_first = None
         while True:
             for corner, _n, _worst in refused:
                 candidates = candidates[
@@ -1507,10 +1529,14 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
                     >= 1e-12 * scale]
             if candidates.size:
                 d = np.linalg.norm(X[candidates] - t, axis=1)
-                nearest = np.linalg.norm(X[face] - t, axis=1).min() if held else d.min()
+                # the nearest boundary corner of the face: a candidate further
+                # away than one stands in for it
+                walls = face[on_wall[face]] if held else face[:0]
+                nearest_wall = (np.linalg.norm(X[walls] - t, axis=1).min()
+                                if walls.size else np.inf)
                 local = (0 if held else 2, float(d.min()),
                          *X[candidates[int(d.argmin())]],
-                         int(d.min() <= nearest + 1e-12 * scale))
+                         int(d.min() <= nearest_wall + 1e-12 * scale))
             elif held:
                 d = np.linalg.norm(X[face] - t, axis=1)
                 local = (1, float(d.min()), *X[face[int(d.argmin())]], 0)
@@ -1519,6 +1545,26 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             flag, distance, *where, is_nearest = uw.mpi.comm.allreduce(
                 local, op=MPI.MIN)
             where = np.array(where)
+            # a corner taken in place of a nearer boundary corner is held to
+            # min_quality; any other only to leaving no cell inverted or flat
+            # (#1352). Read on every pass: the corner tried after the nearest
+            # is passed over can be further away than a boundary corner.
+            standing_in = flag == 0 and not is_nearest
+            if not refused and flag == 0 and is_nearest:
+                nearest_first = where
+            # Every corner of the cell would ruin one: take the nearest, the
+            # placement before the test applied to it (#1352). The three
+            # values are the same on every rank (each comes from a reduction),
+            # but the decision is reduced anyway, so the `break` below cannot
+            # come to depend on a rank-local value through a later edit:
+            # reduce first, then branch. COLLECTIVE, reached every pass.
+            fall_back = uw.mpi.comm.allreduce(
+                int(bool(refused) and flag != 0 and nearest_first is not None),
+                op=MPI.MIN)       # MIN: only where every rank holds nearest_first
+            if fall_back:
+                where = nearest_first
+                hit = np.flatnonzero(np.linalg.norm(X - where, axis=1) < 1e-12 * scale)
+                break
             if refused and flag != 0:
                 # every interior corner of the face has been set aside
                 corner, n_ruined, worst = refused[0]
@@ -1558,21 +1604,31 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             hit = np.flatnonzero(np.linalg.norm(X - where, axis=1) < 1e-12 * scale)
             if min_quality is None:
                 break
-            if flag != 0 or is_nearest:
+            if flag != 0:
                 break
-            # The interior corner comes from further away than the boundary
-            # corner it stands in for, and can land close under the boundary:
-            # the test is made on the mesh as the earlier targets of this call
-            # have left it. The cells around a vertex are spread across the
-            # ranks sharing it, so the count is reduced, on every rank: the
-            # note is the same on all.
+            # The test is made on the mesh as the earlier targets of this call
+            # have left it. An interior corner standing in for a boundary
+            # corner comes from further away and can land close under the
+            # boundary. The nearest corner needs a test too: at a sample per
+            # cell, three samples of a straight trace took the three corners
+            # of one cell and left it flat, and the cut refused it (#1352).
+            # The cells around a vertex are spread across the ranks sharing
+            # it, so the count is reduced, on every rank: the note is the same
+            # on all.
             before = _cell_quality(arr, cell_verts, flip) * wound
             moved = arr.copy()
             moved[hit] = t
             after = _cell_quality(moved, cell_verts, flip) * wound
+            if standing_in:
+                worse = after < np.minimum(min_quality, before)
+            else:
+                # refused only where the cut would refuse the cell at this
+                # step (inverted, or flat by the cut's own measure)
+                worse = (_flatness(moved, cell_verts)
+                         < np.minimum(_DEGENERATE_AREA_FRACTION,
+                                      _flatness(arr, cell_verts)))
             ruined = (np.isin(cell_verts, hit).any(axis=1)
-                      & ((after <= 0.0)
-                         | (after < np.minimum(min_quality, before))))
+                      & ((after <= 0.0) | worse))
             n_ruined = uw.mpi.comm.allreduce(int(ruined.sum()), op=MPI.SUM)
             if not n_ruined:
                 break

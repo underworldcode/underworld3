@@ -1954,14 +1954,13 @@ class CoordinateSystem:
             # Coordinates are scaled to SI base units (meters), not the reference unit
             # The scale factor (self._length_scale) converts dimensionless (0-1) to meters
             # So we label the result as "meter" regardless of the original reference unit
-            from underworld3.utilities.nd_array_callback import shared_vertex_coordinates
-            # a vertex on a partition boundary is on several ranks: global
-            # sum / mean / size / norm / rms / var refuse at more than one
-            # rank; global_min / global_max (a bounding box) are unaffected
-            return shared_vertex_coordinates(UnitAwareArray(coords, units="meter"))
+            from underworld3.utilities.nd_array_callback import mesh_vertex_coordinates
+            # a vertex on a partition boundary is on several ranks: the
+            # counting global reductions count it once, on its owner
+            return mesh_vertex_coordinates(UnitAwareArray(coords, units="meter"), self.mesh)
 
-        from underworld3.utilities.nd_array_callback import shared_vertex_coordinates
-        return shared_vertex_coordinates(coords)        # the same, without units
+        from underworld3.utilities.nd_array_callback import mesh_vertex_coordinates
+        return mesh_vertex_coordinates(coords, self.mesh)        # the same, without units
 
     @property
     def units(self):
