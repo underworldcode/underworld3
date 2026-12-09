@@ -4,7 +4,7 @@
 degrades to the solver's default preconditioner when that fails too. The verdict
 was each rank's own: a rank whose builder raised retried alone while the others
 went on into the transfer's assembly, and the ranks met in different collectives
-(on kaiju at np 32 and 52, after #902's assembly failure, the run hung).
+(on an HPC cluster at np 32 and 52, after #902's assembly failure, the run hung).
 
 The barycentric builder is rank-local work, so its verdict can be agreed right
 after it: a failure on any rank is raised on every rank, and the retry is taken

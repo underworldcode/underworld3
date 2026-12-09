@@ -333,7 +333,7 @@ class UnitAwareArray(NDArray_With_Callback):
             # Could be UnitAwareArray, Pint Quantity, or UWQuantity
             other_units_obj = other.units
             # Convert to string if it's a Pint Unit object. An array without
-            # units has units None, not the unit "None" (UNFILED 147: a
+            # units has units None, not the unit "None" (#1333: a
             # product of two arrays without units raised)
             if other_units_obj is None:
                 other_units = None
@@ -378,14 +378,14 @@ class UnitAwareArray(NDArray_With_Callback):
                     f"and array with units '{other_units}'. Convert to same unit system first."
                 )
             if operation == "divide":
-                # a plain array over one in m is in 1/m (UNFILED 147)
+                # a plain array over one in m is in 1/m (#1333)
                 from underworld3.scaling import units as ureg
                 return True, other, (1 / ureg.Quantity(1.0, other_units)).units
             return True, other, other_units
 
         # Both have units - check compatibility. The same units are the result
         # of a sum, not of a product or a quotient: m * m is m**2 and m / m is
-        # dimensionless, which the unit algebra below gives (UNFILED 147).
+        # dimensionless, which the unit algebra below gives (#1333).
         if self._units == other_units and operation not in ("multiply", "divide"):
             return True, other, self._units
 
@@ -517,12 +517,14 @@ class UnitAwareArray(NDArray_With_Callback):
             return np.asarray(result)
 
         # Preserve as UnitAwareArray with units
-        return UnitAwareArray(
+        wrapped = UnitAwareArray(
             result,
             units=final_units,
             unit_checking=self._unit_checking,
             auto_convert=self._auto_convert,
         )
+        _carry_row_owner(wrapped, (self,))
+        return wrapped
 
     # === REDUCTION OPERATIONS ===
     # Override reduction methods to preserve units in scalar results
@@ -703,7 +705,7 @@ class UnitAwareArray(NDArray_With_Callback):
         return self._wrap_result(result, units)
 
     def clip(self, min=None, max=None, out=None, **kwargs):
-        """Clip with the bounds in this array's units, as np.clip (UNFILED 151)."""
+        """Clip with the bounds in this array's units, as np.clip (#1339)."""
         if out is not None and self.has_units:
             raise ValueError("clip with out= is not supported on an array with units: "
                              "assign the result")
@@ -945,6 +947,13 @@ class UnitAwareArray(NDArray_With_Callback):
         NotImplementedError
             If called on tensor data (ndim > 2)
         """
+        self._reducible("global_var")
+        if isinstance(getattr(self, "_row_owner", None), tuple):
+            # a slice of a mesh variable's .array: the owned nodes, once each
+            # (#1374), on an untagged copy (rows on one rank each)
+            owned = UnitAwareArray(np.array(self._owned_values()), units=self._units)
+            return owned.global_var(axis=axis, dtype=dtype, ddof=ddof, keepdims=keepdims)
+
         import underworld3 as uw
         from mpi4py import MPI
 
@@ -1385,7 +1394,7 @@ class UnitAwareArray(NDArray_With_Callback):
         if self._units is None:
             return self._wrap_result(result, None)
         # a plain number or array over this array: the units are inverted
-        # (a plain array took this array's units before, UNFILED 147)
+        # (a plain array took this array's units before, #1333)
         try:
             units = _units_to_the_power(self._units, -1.0)
         except Exception as err:
@@ -1462,7 +1471,7 @@ class UnitAwareArray(NDArray_With_Callback):
         values to pint expect. Wrapping it back kept the units, and pint's offset
         conversion (kelvin to degC) then subtracted 273.15 from a unit-checked
         array and was refused: ``T.array`` on a degC field raised with scaling
-        on (UNFILED 97).
+        on (#1328).
 
         A view of another ndarray subclass drops the units too:
         ``a.view(np.matrix)`` and ``a.view(NDArray_With_Callback)`` come back as
@@ -1539,7 +1548,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     # === NUMPY FUNCTION INTEGRATION ===
 
-    # --- elementwise ufuncs (UNFILED 147) ---------------------------------
+    # --- elementwise ufuncs (#1333) ---------------------------------
     # The base class computes every ufunc on plain views and returns a plain
     # ndarray, so np.sqrt, square, abs, power and the ** operator dropped the
     # units. These classes are dispatched here; every other ufunc (the
@@ -1559,6 +1568,15 @@ class UnitAwareArray(NDArray_With_Callback):
         "sinh", "cosh", "tanh", "arcsinh", "arccosh", "arctanh"})
 
     def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        result = self._array_ufunc_with_units(ufunc, method, *inputs, out=out, **kwargs)
+        if out is None:
+            if method == "__call__":
+                _carry_row_owner(result, inputs)
+            else:
+                _lose_row_owner(result, inputs)
+        return result
+
+    def _array_ufunc_with_units(self, ufunc, method, *inputs, out=None, **kwargs):
         name = ufunc.__name__
         # the ufuncs not handled here (the operators' own arithmetic among them)
         # pay one set lookup; the arithmetic is handled only when it writes into
@@ -1889,10 +1907,11 @@ class UnitAwareArray(NDArray_With_Callback):
             runs as on plain arrays when no operand has units, and is refused
             (TypeError) when one does.
         """
-        # the units table (UNFILED 147) first; see _ARRAY_FUNCTION_UNITS
+        # the units table (#1333) first; see _ARRAY_FUNCTION_UNITS. A
+        # numpy function of a mesh variable's values loses their rows
         handler = _ARRAY_FUNCTION_UNITS.get(func)
         if handler is not None:
-            return handler(func, args, kwargs)
+            return _lose_row_owner(handler(func, args, kwargs), args)
 
         # Supported numpy functions with unit handling
         HANDLED_FUNCTIONS = {}
@@ -2006,7 +2025,7 @@ class UnitAwareArray(NDArray_With_Callback):
                     unit_checking=getattr(a, "_unit_checking", True),
                     auto_convert=getattr(a, "_auto_convert", True),
                 )
-            # a scalar result (two vectors) keeps its units too (UNFILED 147)
+            # a scalar result (two vectors) keeps its units too (#1333)
             if result_units is not None and np.ndim(result) == 0:
                 import underworld3 as uw
                 return uw.function.quantity(float(result), result_units)
@@ -2026,7 +2045,7 @@ class UnitAwareArray(NDArray_With_Callback):
                     break
 
             # One unit for the result: compatible units are converted to the
-            # first array's (UNFILED 151: [m, km] was refused), and an operand
+            # first array's (#1339: [m, km] was refused), and an operand
             # without units is refused, as + refuses it (it was labelled)
             if ref_units is not None:
                 for arr, units in zip(arrays, units_list):
@@ -2055,25 +2074,25 @@ class UnitAwareArray(NDArray_With_Callback):
         def stack_impl(arrays, *args, **kwargs):
             """Stack arrays with unit compatibility checking."""
             # Use same logic as concatenate
-            # the same units check, np.stack's own shape (it concatenated: UNFILED 147)
+            # the same units check, np.stack's own shape (it concatenated: #1333)
             return concatenate_impl(arrays, *args, _join=np.stack, **kwargs)
 
         @implements(np.vstack)
         def vstack_impl(arrays, *args, **kwargs):
             """Vertically stack arrays with unit compatibility checking."""
-            # the same units check, np.vstack's own shape (it concatenated: UNFILED 147)
+            # the same units check, np.vstack's own shape (it concatenated: #1333)
             return concatenate_impl(arrays, *args, _join=np.vstack, **kwargs)
 
         @implements(np.hstack)
         def hstack_impl(arrays, *args, **kwargs):
             """Horizontally stack arrays with unit compatibility checking."""
-            # the same units check, np.hstack's own shape (it concatenated: UNFILED 147)
+            # the same units check, np.hstack's own shape (it concatenated: #1333)
             return concatenate_impl(arrays, *args, _join=np.hstack, **kwargs)
 
         @implements(np.array_equal)
         def array_equal_impl(a1, a2, *args, **kwargs):
             """Equal after conversion to one unit (they compared raw magnitudes:
-            UNFILED 151); a plain operand is read in that unit."""
+            #1339); a plain operand is read in that unit."""
             units = next((u for u in map(_operand_units, (a1, a2)) if u is not None), None)
             if units is None:
                 return np.array_equal(np.asarray(a1), np.asarray(a2), *args, **kwargs)
@@ -2093,7 +2112,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
         @implements(np.allclose)
         def allclose_impl(a, b, *args, **kwargs):
-            """Close after conversion to one unit (UNFILED 151), as np.isclose."""
+            """Close after conversion to one unit (#1339), as np.isclose."""
             return bool(np.all(_af_isclose(np.isclose, (a, b) + tuple(args), kwargs)))
 
         @implements(np.shape)
@@ -2113,7 +2132,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
         @implements(np.column_stack)
         def column_stack_impl(tup):
-            """Column stack arrays with the units check (they were dropped: UNFILED 147)."""
+            """Column stack arrays with the units check (they were dropped: #1333)."""
             return concatenate_impl(tup, _join=np.column_stack)
 
         # (np.row_stack was removed in numpy 2.0; it aliased np.vstack, which is
@@ -2121,20 +2140,27 @@ class UnitAwareArray(NDArray_With_Callback):
 
         @implements(np.dstack)
         def dstack_impl(tup):
-            """Depth stack arrays with the units check (they were dropped: UNFILED 147)."""
+            """Depth stack arrays with the units check (they were dropped: #1333)."""
             return concatenate_impl(tup, _join=np.dstack)
 
         # Look up the handler
         if func not in HANDLED_FUNCTIONS:
             return _af_unhandled(func, args, kwargs)
 
-        return HANDLED_FUNCTIONS[func](*args, **kwargs)
+        result = HANDLED_FUNCTIONS[func](*args, **kwargs)
+        # a join, a product, a stack of a mesh variable's values no longer has
+        # its rows: the counting global reductions refuse (#1374). A copy
+        # of the same shape (np.array) keeps them.
+        if func is np.array:
+            _carry_row_owner(result, args[:1])
+            return result
+        return _lose_row_owner(result, args)
 
 
 # Convenience functions for creating unit-aware arrays
 
 
-# --- units for NumPy's functions (UNFILED 147) --------------------------------
+# --- units for NumPy's functions (#1333) --------------------------------
 # __array_function__ returned NotImplemented outside a short list, so np.sum,
 # np.mean, np.linalg.norm, ... raised TypeError on an array with units. The
 # table below gives each function the units of its result:
@@ -2153,6 +2179,47 @@ class UnitAwareArray(NDArray_With_Callback):
 # number is the mislabelling this table removes, and because a refusal is what
 # NumPy gave before (no code that runs today changes). On an array without
 # units, every function runs as on a plain array.
+
+def _lose_row_owner(result, operands):
+    """A result computed from a mesh variable's values (a numpy function, a
+    reduction along some axes) no longer knows their rows: mark it, so its
+    counting global reductions refuse rather than count ghosts."""
+    from .nd_array_callback import _ROWS_LOST
+
+    def tagged(x):
+        if isinstance(x, (list, tuple)):
+            return any(map(tagged, x))
+        return getattr(x, "_row_owner", None) is not None
+    if isinstance(result, np.ndarray) and result.ndim > 0 and tagged(list(operands)):
+        try:
+            result._row_owner = _ROWS_LOST
+        except AttributeError:
+            pass                                 # a plain ndarray: no global reductions
+    return result
+
+
+def _carry_row_owner(result, operands):
+    """Elementwise arithmetic keeps the rows: a result of the same shape as
+    its tagged operands, all with one tag, takes that tag (a slice of a mesh
+    variable's .array times 2 still counts each node once, #1374). A
+    result derived from a tagged operand any other way is marked as having
+    lost its rows, and its counting global reductions refuse."""
+    from .nd_array_callback import _ROWS_LOST
+    if not isinstance(result, np.ndarray) or result.ndim == 0:
+        return
+    tags = [getattr(x, "_row_owner", None) for x in operands if isinstance(x, np.ndarray)]
+    tagged = [(x, t) for x, t in zip([x for x in operands if isinstance(x, np.ndarray)], tags)
+              if t is not None]
+    if not tagged:
+        return
+    first = tagged[0][1]
+    same = all(t == first for _, t in tagged) and isinstance(first, tuple)
+    tag = first if same and all(np.shape(x) == result.shape for x, _ in tagged) else _ROWS_LOST
+    try:
+        result._row_owner = tag
+    except AttributeError:
+        pass                     # a plain ndarray (a comparison): no global reductions
+
 
 def _is_offset_unit(units, _cache={}):
     """An offset unit (degC, degF): pint's non-multiplicative units."""
@@ -2785,7 +2852,7 @@ def _to_nondim_ndarray(value, units=None):
     return np.asarray(nd)
 
 
-# --- UNFILED 106: a slice of a units-aware variable's .array is read-only ---
+# --- #1332: a slice of a units-aware variable's .array is read-only ---
 
 _WRITE_THROUGH_HINT = (
     "a slice of a variable's .array with units is a converted copy of its "
@@ -2892,7 +2959,7 @@ class _ConvertedSlice(UnitAwareArray):
 
 class _IndexedCopy(_ConvertedSlice):
     """A fancy-index slice (a list, an index array, a mask) of a variable's
-    ``.array`` shown as stored (UNFILED 149): numpy gives a copy, so it is
+    ``.array`` shown as stored (#1337): numpy gives a copy, so it is
     read-only, as a converted slice is, with a hint that says so."""
 
     _hint = _INDEXED_COPY_HINT
@@ -2902,7 +2969,7 @@ class _StoredView(UnitAwareArray):
     """A units-aware ``.array`` that IS the stored numbers: no conversion was
     needed to show them (without reference quantities, a field in SI units is
     stored as it is shown). A slice of it is a view, and a write into it lands,
-    rank-local, as numpy's views do (UNFILED 106). Through ``__setitem__``,
+    rank-local, as numpy's views do (#1332). Through ``__setitem__``,
     ``+=`` and ``-=`` a value with units is converted to the array's units, and
     a different dimension is refused; ``*=`` and ``/=`` refuse a value that
     would change its units. Other write paths (``fill``, ``.flat``, a reshaped
@@ -2927,7 +2994,7 @@ class _StoredView(UnitAwareArray):
         try:
             converted = np.asarray(qty.to(target).magnitude)
             # += and -= go through the units dispatch of the in-place
-            # ufuncs (UNFILED 147), which refuses a plain number into an
+            # ufuncs (#1333), which refuses a plain number into an
             # array with units: hand it the converted value with its units
             return UnitAwareArray(converted, units=target) if with_units else converted
         except pint.DimensionalityError as error:

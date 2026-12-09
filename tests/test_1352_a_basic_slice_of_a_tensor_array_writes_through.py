@@ -1,4 +1,4 @@
-"""A held basic slice of a tensor variable's ``.array`` writes through (UNFILED 152).
+"""A held basic slice of a tensor variable's ``.array`` writes through (#1367).
 
 A tensor variable (TENSOR or SYM_TENSOR) stores its components packed, in an
 order that is not the (N, dim, dim) one ``.array`` shows, so ``.array`` is
@@ -12,10 +12,10 @@ A held basic slice now writes through: each write into it (setitem, an in-place
 operator, ``out=``, a view of it) is stored in the variable by the variable's
 own assignment (units, a symmetric tensor's mirrored pair) and the slice is
 refreshed from the stored values. The store is rank-local and marks the
-variable; the next solve or evaluate synchronises it (UNFILED 148).
+variable; the next solve or evaluate synchronises it (#1335).
 
 Unchanged: a fancy-index slice (NumPy's copy without units, read-only with
-units: UNFILED 149) and a converted slice with reference quantities (read-only:
+units: #1337) and a converted slice with reference quantities (read-only:
 #1332).
 """
 import numpy as np
@@ -117,10 +117,10 @@ def test_one_half_of_a_symmetric_pair_written_through_a_slice_sets_both(tensor):
 def test_a_fancy_index_slice_is_as_before(tensor):
     S = tensor
     v = S.array[[0, 2]]
-    if S.units is None:                       # numpy's plain copy (UNFILED 149)
+    if S.units is None:                       # numpy's plain copy (#1337)
         v[...] = 9.0
         np.testing.assert_allclose(_shown(S), 1.0)
-    else:                                     # read-only with units (UNFILED 149)
+    else:                                     # read-only with units (#1337)
         with pytest.raises(ValueError, match="write through the variable"):
             v[...] = _v(S, 9.0)
 

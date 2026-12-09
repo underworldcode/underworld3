@@ -5,7 +5,7 @@ split faults' bands, their duplicates and a halo. The parallel branch gathers it
 from every rank so that no partition boundary cuts it (#925), and it was one block
 for all faults, factorised on the rank owning most of its rows. The add-on partition
 gives each fault to the rank owning most of it, so two faults apart sat on two ranks
-and both were factorised on one: on #895's stage 1 (kaiju, h_b/S 48, np 4 to 16)
+and both were factorised on one: on #895's stage 1 (an HPC cluster, h_b/S 48, np 4 to 16)
 that rank's factorisation and triangular solves did twice the work of one fault's,
 and the solve took 19 to 28 % longer than with a block per fault. The slip agreed to
 5e-14 in the same iterations.

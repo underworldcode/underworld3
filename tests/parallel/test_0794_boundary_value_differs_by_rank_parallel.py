@@ -1,4 +1,4 @@
-"""A boundary value refused on one rank is refused on every rank (UNFILED 90).
+"""A boundary value refused on one rank is refused on every rank (#1350).
 
 A boundary value computed from rank-local data can differ by rank: nan on a rank
 whose local mean has no nodes, or a plain number on one rank and zero on the

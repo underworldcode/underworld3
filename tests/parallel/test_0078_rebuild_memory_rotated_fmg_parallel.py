@@ -10,7 +10,7 @@ custom FMG on the child's coarse levels with the FAC patch keyed on the fault's 
 Written for #948. Those runs grew about 190 MB per rank at every fault rebuild, but the
 cause was outside the library: a monitoring hook kept every rebuild's solver in a
 module-level list. On this path the library keeps no mesh or solver per rebuild, at any rank
-count measured: in CI's environment on kaiju (2026-11-06), 1.0 MB per rebuild at np 2
+count measured: in CI's environment on an HPC cluster (2026-11-06), 1.0 MB per rebuild at np 2
 and 0.7 MB at np 4, on a two-level fixture.
 The test guards against a library leak appearing here.
 
@@ -20,7 +20,7 @@ Two checks share one run of rebuilds:
 - the resident set grows by less than 10 MB per rebuild on the worst rank, Linux only
   (macOS keeps freed memory in it). This sees a PETSc-side leak too, where petsc4py
   defers destruction in parallel.
-Measured at np 2 in CI's environment on hyperion (2026-11-06): 2.61 MB per rebuild
+Measured at np 2 in CI's environment on a Linux workstation (2026-11-06): 2.61 MB per rebuild
 and no object alive; with every Stokes solver held in a module-level list, as the
 hook did, 49.4 MB per rebuild and 20 objects alive, and both tests fail.
 Before each reading of the resident set a mesh is built, which empties petsc4py's

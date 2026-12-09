@@ -200,7 +200,7 @@ def test_dimensional_timestep_reaches_the_manager_non_dimensional():
     semi-Lagrangian solver passes its Pint step straight through."""
     from underworld3.systems.ddt import _as_float
     q = uw.quantity(100.0, "kyr")
-    # no reference scales: the SI value, seconds (UNFILED 103; it was 100, the
+    # no reference scales: the SI value, seconds (#1325; it was 100, the
     # magnitude in kyr, read as if it were seconds)
     assert _as_float(q) == pytest.approx(100.0 * 1000 * 365.25 * 24 * 3600, rel=1e-12)
     orchestration_model = uw.get_default_model()

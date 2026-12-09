@@ -236,8 +236,8 @@ def test_no_dependent_pair_leaves_the_transfer_untouched():
 
 
 def test_more_columns_than_shared_rows_are_reduced_exactly():
-    """Three columns on the same two fine rows span two dimensions (W1's case
-    on a cut of a moved child: a rotated transfer mixes a node's components).
+    """Three columns on the same two fine rows span two dimensions (the case
+    of a cut of a moved child: a rotated transfer mixes a node's components).
     The smallest is dropped as a combination of the other two, the level below
     folded with the same coefficients: the composite transfer is unchanged,
     the coarse operator is nonsingular, and nothing is refused."""

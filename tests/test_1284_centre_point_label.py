@@ -4,7 +4,7 @@
 label, so a Dirichlet condition on ``"Centre"`` pins the field at r = 0.
 AnnulusWithSpokes accepted ``centre`` and ignored it: the gmsh model had no
 physical group for the centre point, and a condition on Centre was refused
-(the example sweep for #944, W1 2026-11-21). QuarterAnnulus
+(the example sweep for #944, 2026-11-21). QuarterAnnulus
 marks the centre always. SegmentedSphericalBall's docstring promised a
 Centre point that it never labelled (its tag was taken by the north pole).
 """

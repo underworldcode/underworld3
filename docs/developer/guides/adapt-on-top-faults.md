@@ -280,7 +280,8 @@ static base, carry any field by interpolation:
 ```python
 for step in range(N):
     fault_pts = move(fault_pts, step)                    # kinematics
-    fault = uw.meshing.Surface(f"fault{step}", base, fault_pts, symbol="F"); fault.discretize()
+    # geometry only: no discretize() (that would make distance fields on base)
+    fault = uw.meshing.Surface(f"fault{step}", base, fault_pts, symbol="F")
     child = base.adapt(fault.refinement_metric_function(...), max_levels=3)
     # verify: folded=0 (all cell |vol|>0), base unchanged (non-cumulative)
     # carry a field child_{k-1} -> child_k by interpolation:

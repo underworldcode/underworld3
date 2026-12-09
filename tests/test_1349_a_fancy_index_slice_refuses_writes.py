@@ -1,4 +1,4 @@
-"""A fancy-index slice of a variable's ``.array`` refuses writes (UNFILED 149).
+"""A fancy-index slice of a variable's ``.array`` refuses writes (#1337).
 
 ``T.array[[i, j]]`` and ``T.array[mask]`` are NumPy copies, so a write into a
 held one, ``v = T.array[[0, 2]]; v[...] = x``, changed the copy and was lost

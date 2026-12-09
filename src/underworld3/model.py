@@ -432,7 +432,7 @@ class Model(PintNativeModelMixin, BaseModel):
     # Weak, like the swarms below: a strong registry kept every mesh ever
     # built, with its DM hierarchy, its variables' vectors and its solvers'
     # matrices. A driver that rebuilds a faulted mesh at each fault move grew
-    # by ~0.4 GB per rank per rebuild until it was killed (kaiju, 2026-10).
+    # by ~0.4 GB per rank per rebuild until it was killed (an HPC cluster, 2026-10).
     _meshes: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
     _primary_mesh_id: Optional[int] = PrivateAttr(default=None)
     # The primary mesh itself, held weakly: an id alone outlives its mesh and
@@ -3681,7 +3681,7 @@ class Model(PintNativeModelMixin, BaseModel):
                 # Raising here sent every caller to a raw-number fallback, so an
                 # activation energy over the gas constant (J/mol over
                 # J/(mol K)) never met the temperature reference: 1000 times
-                # too large against 1000 K (UNFILED item 17).
+                # too large against 1000 K (#1284).
                 result = result * (ureg.Quantity(1.0, _SI_BASE_UNITS[scale_key]) ** power)
             else:
                 available = list(scales.keys())

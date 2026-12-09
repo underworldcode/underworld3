@@ -126,7 +126,7 @@ def test_the_walk_from_boundary_cells_and_its_recovery(sheared_box):
     """From a random boundary cell, the walk has to get round the wavy wall. Where
     a cell's most violated face is a boundary face the walk crosses the most
     violated face that has a neighbour instead; a walk that left through the
-    boundary there lost 1189 of 2e5 (H1's measurement on #1214). What the walk
+    boundary there lost 1189 of 2e5 (a measurement on #1214). What the walk
     guarantees, and what the locator adds:
     - every cell the walk returns contains its point;
     - a point it loses has left through the boundary (no cycling, no step limit),

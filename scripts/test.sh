@@ -464,9 +464,9 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_0682_clamp_by_containing_cell_parallel.py
   # So is adapt's node_budget, one cut for the whole mesh at any rank count (#1122).
   batch 3 tests/parallel/test_1122_adapt_node_budget_global_parallel.py
-  # So is a boundary value refused on one rank, refused on every rank (UNFILED 90).
+  # So is a boundary value refused on one rank, refused on every rank (#1350).
   batch 3 tests/parallel/test_0794_boundary_value_differs_by_rank_parallel.py
-  # So is a basal traction refused on one rank, refused on every rank (UNFILED 119).
+  # So is a basal traction refused on one rank, refused on every rank (#1372).
   batch 3 tests/parallel/test_0749_basal_traction_differs_by_rank_parallel.py
   # test_106*/test_107* were held back pending "a triage/deselect decision". That
   # decision is made: the band is not the unit of exclusion. Of the 243 tests in

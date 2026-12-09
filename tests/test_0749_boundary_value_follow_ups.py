@@ -1,4 +1,4 @@
-r"""Boundary values: the follow-ups to UNFILED 90 (UNFILED 119).
+r"""Boundary values: the follow-ups to #1350 (#1372).
 
 - A complex with no imaginary part, ``(1+0j,)`` or a lone ``1+0j``, slipped past
   the ambiguous-plain-number refusal (or met "Unsupported BC conds"): it is its

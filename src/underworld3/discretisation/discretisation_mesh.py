@@ -263,7 +263,7 @@ def _from_plexh5(
         try:
             sf0 = h5plex.topologyLoad(viewer)
             # the file whose point numbering sf0 maps from: read_checkpoint
-            # checks a variable file against it (UNFILED 48)
+            # checks a variable file against it (#1310)
             sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
             # DMPlexCoordinatesLoad restores the coordinates with their stored
@@ -1084,6 +1084,10 @@ class Mesh(Stateful, uw_object):
         self._coarse_levels_at_version = None
         self._registered_swarms = weakref.WeakSet()
         self._registered_surfaces = weakref.WeakSet()  # Surfaces using this mesh
+        # surface variables with a proxy here, held strongly in creation order
+        self._surface_variables = []
+        # surfaces with distance fields here, held strongly in creation order
+        self._distance_surfaces = []
         self._registered_submeshes = weakref.WeakSet()  # Submeshes from extract_region
         self._registered_children = weakref.WeakSet()    # SBR refinement children from adapt()
 
@@ -5145,7 +5149,8 @@ class Mesh(Stateful, uw_object):
         This method creates and/or updates the mesh variable local vector.
         If the local vector is already up to date, this method will do nothing.
 
-        ``swarm_sync=False`` skips the swarm-dependency hook below. It MUST
+        ``swarm_sync=False`` skips the swarm-dependency hook below (and the
+        surface-variable refresh beside it). It MUST
         be passed at call sites that only a SUBSET of ranks reach (e.g. the
         refresh calls inside ``petsc_interpolate`` — ranks with zero interior
         points skip that function entirely): the hook performs collective
@@ -5170,9 +5175,12 @@ class Mesh(Stateful, uw_object):
                     key=lambda s: s._instance_number,
                 ):
                     swarm._sync_before_assembly()
+                # surface variables' proxies, the same way (#1362)
+                from underworld3.meshing.surfaces import _refresh_surface_proxies
+                _refresh_surface_proxies(self)
             finally:
                 self._swarm_sync_in_progress = False
-            # Writes through views of the stored numbers (UNFILED 148) are
+            # Writes through views of the stored numbers (#1335) are
             # synchronised here, on the all-ranks path only: one reduction
             # agrees which variables any rank wrote, then each runs its
             # ordinary pack-and-synchronise once, on every rank.
@@ -5218,7 +5226,7 @@ class Mesh(Stateful, uw_object):
             self._stale_lvec = False
 
     def _synchronise_view_writes(self):
-        """Agree and synchronise the variables written through views (UNFILED 148).
+        """Agree and synchronise the variables written through views (#1335).
 
         A write through a view of a variable's stored numbers lands in the
         writing rank's local values and marks the variable, rank-locally. Here,
@@ -6342,13 +6350,16 @@ class Mesh(Stateful, uw_object):
         else:
             coords = model_coords
 
-        # Wrap with unit-aware array if units are specified
+        # Wrap with unit-aware array if units are specified. A vertex on a
+        # partition boundary is on several ranks: the counting global
+        # reductions refuse at more than one rank, min / max stay (#1374)
+        from underworld3.utilities.nd_array_callback import shared_vertex_coordinates
         if self.units is not None:
             from underworld3.utilities.unit_aware_array import UnitAwareArray
 
-            return UnitAwareArray(coords, units=self.units)
+            return shared_vertex_coordinates(UnitAwareArray(coords, units=self.units))
 
-        return coords
+        return shared_vertex_coordinates(coords)
 
     @points.setter
     def points(self, value):
@@ -6795,7 +6806,7 @@ class Mesh(Stateful, uw_object):
                 uw.mpi.barrier()
                 # this mesh, in this layout, wrote the file: read_checkpoint on
                 # it may read it back directly (same_layout) when its own point
-                # map is for another file (UNFILED 48)
+                # map is for another file (#1310)
                 written = getattr(self, "_petsc_reload_written", None)
                 if written is None:
                     written = self._petsc_reload_written = {}
@@ -8694,7 +8705,7 @@ class Mesh(Stateful, uw_object):
     # units) counts as in that cell. It admits points genuinely on a face or
     # edge, and rejects points well inside a different cell. It does NOT make
     # ownership unique: a point within the slab of a partition seam is claimed
-    # by the ranks on both sides (measured by H1 on #1175: 30 to 2,690 points
+    # by the ranks on both sides (measured on #1175: 30 to 2,690 points
     # per run claimed twice), and the rank that does not contain it evaluates
     # it in a cell that does not (up to 2.8e-4 off, 1e-5 typical).
     # global_evaluate therefore hands each point it holds without containing it
@@ -8772,7 +8783,7 @@ class Mesh(Stateful, uw_object):
         # A point no local cell contains keeps today's claim: the face
         # tolerance below decides whether this rank answers for it. The set of
         # points a rank claims is unchanged; only which cell holds a contained
-        # point is decided exactly (the locator rework, register row 14).
+        # point is decided exactly (the locator rework, #1175).
         # A point beyond every local cell's reach is not handed to the face
         # tolerance either: that pass rejects it by the same reach test, after
         # a kd-tree query and a containment test it does not need.
@@ -9372,7 +9383,7 @@ class Mesh(Stateful, uw_object):
         level. A level whose cells all sit on one rank reads as not distributed
         (``DMPlexIsDistributed``), and the constructor would distribute it
         afresh, so that the add-on levels are no longer co-partitioned
-        (UNFILED 44)."""
+        (#1307)."""
         return Mesh(
             dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11505,7 +11516,7 @@ class Mesh(Stateful, uw_object):
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
         # With every cell on one rank the DM reads as not distributed and the
         # constructor would distribute it afresh, unnesting it from its
-        # levels (UNFILED 44): the partition is kept.
+        # levels (#1319): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -11768,15 +11779,14 @@ class Mesh(Stateful, uw_object):
         # Store old state for transfer
         old_dm = self.dm
 
-        # Notify surfaces to mark their distance fields as stale
-        # Surface distance variables are just regular MeshVariables with lazy
-        # recomputation - they get reinitialized along with all other variables
+        # Notify surfaces (their variable proxies go stale); their distance
+        # fields are reinitialized with all other variables and refilled below
         for surface_ref in list(self._registered_surfaces):
             surface = surface_ref() if callable(surface_ref) else surface_ref
             if surface is not None:
                 if hasattr(surface, '_on_mesh_adapted'):
                     if verbose:
-                        print(f"[{uw.mpi.rank}] Notifying surface '{surface.name}' (marking distance stale)...", flush=True)
+                        print(f"[{uw.mpi.rank}] Notifying surface '{surface.name}' (marking proxies stale)...", flush=True)
                     surface._on_mesh_adapted(self)
 
         # Capture all user-supplied variables for reinitialization on the new mesh.
@@ -11991,8 +12001,11 @@ class Mesh(Stateful, uw_object):
                 if verbose:
                     print(f"[{uw.mpi.rank}] Warning: Failed to reinitialize '{var_name}': {e}", flush=True)
 
-        # Note: Surfaces were already notified at the start of adapt()
-        # They will lazily recompute distance fields when accessed
+        # Surfaces whose distance is in use refill it on the new mesh now that
+        # its variables are rebuilt; collective, in the order they began to
+        # use it (the same list on every rank)
+        for surface in list(self._distance_surfaces):
+            surface._distance_changed()
 
         # Refresh the local cell-size field from the adapted geometry. The
         # generic variable transfer above re-interpolates it (meaningless for

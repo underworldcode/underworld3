@@ -1,4 +1,4 @@
-"""The rotation-gauge correction refuses a system it cannot resolve (row 33).
+"""The rotation-gauge correction refuses a system it cannot resolve (#1338).
 
 ``_remove_gauge_along_constrained_modes`` solves ``(I - Mᵀ Z) a = Mᵀ U`` for the
 component of the answer the solve leaves free. When that matrix is near singular the

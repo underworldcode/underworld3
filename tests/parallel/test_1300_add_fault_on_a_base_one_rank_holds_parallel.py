@@ -1,5 +1,5 @@
 """A refined base whose cells all sit on one rank keeps its partition through
-the coarse-level wraps, so ``add_fault`` partitions its add-on (UNFILED 44).
+the coarse-level wraps, so ``add_fault`` partitions its add-on (#1307).
 
 ``Mesh._wrap_coarse_level`` wraps each coarse level of a refined hierarchy as a
 Mesh. With every cell on one rank, PETSc reports the level's DM as not

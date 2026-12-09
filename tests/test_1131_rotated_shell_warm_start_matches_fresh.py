@@ -9,9 +9,9 @@ state free along the three directions ``Â⁻¹ m``; Krylov history and the init
 guess decide where a solve lands along them. Removing the gauge along ``m`` itself
 then leaves that difference in the answer: a warm re-solve and a fresh solve of the
 same problem disagreed by 1e-2 (velocity, modulo the rotations), at a solve
-tolerance of 1e-8 (UNFILED 99). Removing it along ``Â⁻¹ m`` puts every solve on the
+tolerance of 1e-8. Removing it along ``Â⁻¹ m`` puts every solve on the
 one state that satisfies the remaining equations and is orthogonal to the declared
-modes (row 33).
+modes (#1338).
 
 The baseline is exact: the two solves solve the same discrete problem, so they must
 agree to the solve tolerance, the velocity as it is and the pressure modulo its
@@ -64,7 +64,7 @@ def _gathered_coordinates(var, tag):
 
 
 # Cells 0.4 and 0.3 are two different meshes on which a warm re-solve and a fresh one
-# disagreed by 2.9e-2 and 1.8e-2 (velocity) before row 33, and agree to 7e-9 and 3.5e-9
+# disagreed by 2.9e-2 and 1.8e-2 (velocity) before #1338, and agree to 7e-9 and 3.5e-9
 # after it; the pair takes about 2.5 min serial (measured 2026-12-01). Cell 0.2 (1.1e-2
 # before, 2.8e-9 after) takes about 17 min, so it is level 3 and kept off the default CI
 # path by scripts/test.sh's --deselect.
