@@ -1,9 +1,9 @@
 # Elastic displacement solver: design
 
 **Status**: Proposed (2026-12-09). Revised 2026-12-10: every claim checked against the code,
-with probes where a claim could be measured; then restructured after two maintainer
-decisions (section 2). For maintainer review. No solver code until approved. Branch
-`feature/elastic-displacement-solver`.
+with probes where a claim could be measured; then restructured after the maintainer's
+decisions of 2026-12-10, all recorded in section 10. For maintainer approval. No solver code
+until approved. Branch `feature/elastic-displacement-solver`.
 
 ## Goal
 
@@ -44,6 +44,14 @@ $p = -K(\nabla\cdot\mathbf u - \operatorname{tr}\boldsymbol\varepsilon^{\rm in})
 is then a vector Poisson problem with flux
 $\boldsymbol\sigma_0 + K(\nabla\cdot\mathbf u - \operatorname{tr}\boldsymbol\varepsilon^{\rm in})\mathbf I
 + \boldsymbol\tau$.
+
+**Gravity without mesh motion.** On a fixed mesh, a displaced free surface or density
+interface still has to feel gravity. In small strain that is a linearised restoring traction
+on the surface and on each density interface,
+$\mathbf t = -\Delta\rho\,g\,(\mathbf u\cdot\hat{\mathbf n})\,\hat{\mathbf n}$, together with the
+lithostatic reference state in $\boldsymbol\sigma_0$. Postseismic relaxation under gravity
+needs it: without it, the relaxed state has no isostatic support. It enters as a natural
+condition through `add_gravity_restoring_bc(conds, boundary)`, with $\Delta\rho\,g$ as `conds`.
 
 **A purely elastic problem is one direct solve**, $\boldsymbol\tau =
 2\mu\operatorname{dev}\boldsymbol\varepsilon(\mathbf u)$, with no time step and no history.
@@ -103,7 +111,9 @@ Two maintainer decisions of 2026-12-10 shape this section:
 > way they expect. EVP and VEP are different user contexts. I feel that the user should
 > better interact with a law that holds clear documentation and introspection."
 
-So the displacement solver has its own laws, written the way a solid mechanician writes
+So the displacement solver has its own laws, in their own namespace,
+`uw.constitutive_models.solid` (decision 9). The elasticity solvers accept only this family,
+and the flow solvers refuse it. The laws are written the way a solid mechanician writes
 them: in total form, with the inelastic strain as stored state,
 
 $$
@@ -119,7 +129,7 @@ derivative *is* the consistent algorithmic tangent: no hand-derived tangent.
 |---|---|---|---|
 | 1 | `LinearElastic` ($\mu$, $K$; or $E$, $\nu$) | none | none |
 | 3 | `MaxwellViscoelastic` ($\eta$) | viscous strain $\boldsymbol\varepsilon^v$ | closed form: $\boldsymbol\tau = \boldsymbol\tau^{\rm tr}/(1 + \Delta t/\tau_M)$, $\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)$ |
-| 3 | power-law creep ($A$, $n$) | $\boldsymbol\varepsilon^v$ | a scalar equation in $\tau_{II}$ per point, no closed form for general $n$ (decision 6) |
+| 3 | power-law creep ($A$, $n$) | $\boldsymbol\varepsilon^v$ | the scalar equation $\tau_{II} + 2\mu\Delta t A\,\tau_{II}^n = \tau^{\rm tr}_{II}$ per point, by a pointwise implicit-solve primitive (decision 6) |
 | 4 | J2 / Drucker–Prager ($C$, $\phi$, hardening $H$) | plastic strain $\boldsymbol\varepsilon^p$, accumulated $\bar\varepsilon^p$ | closed-form radial return, $\boldsymbol\tau = \min(1, \tau_y/\tau^{\rm tr}_{II})\,\boldsymbol\tau^{\rm tr}$ (perfect plasticity; linear hardening also closed form), with $\tau_y = C\cos\phi + p\sin\phi$ reading the pressure unknown |
 | 3–4 | Maxwell with a yield cap | $\boldsymbol\varepsilon^v$, $\boldsymbol\varepsilon^p$ | closed form: both returns are radial in deviatoric space |
 
@@ -188,8 +198,10 @@ mirroring the `SNES_Vector` / `SNES_Stokes` pair. Everything else is shared: the
 integration-point state store, the integrators, initial stress, faults and diagnostics.
 
 ```text
-SNES_Elasticity(SNES_Vector)            displacement form: unknown u; p = -K(div u - tr eps_in)
-SNES_Elasticity_SaddlePt(SNES_Stokes)   mixed form: unknowns u, p; constraint div u + P/K
+SNES_Elasticity(SNES_Vector)            uw.systems.Elasticity: displacement form;
+                                        unknown u; p = -K(div u - tr eps_in)
+SNES_Elasticity_Mixed(SNES_Stokes)      uw.systems.Elasticity_Mixed: mixed form;
+                                        unknowns u, p; constraint div u + P/K
     (both)
     Unknowns.E                          the strain eps(u)
     velocity (v)                        solver-owned MeshVariable, from the start
@@ -206,8 +218,8 @@ SNES_Elasticity_SaddlePt(SNES_Stokes)   mixed form: unknowns u, p; constraint di
     energy                              the energy budget (section 8)
 ```
 
-User-facing names (`uw.systems.Elasticity` and a name for the mixed form) are the
-maintainer's choice (decision 7).
+A relaxing or plastic law given to `Elasticity` warns that the displacement form locks near
+incompressibility, and points to `Elasticity_Mixed` (decision 7).
 
 Nothing in `cython/petsc_generic_snes_solvers.pyx` changes. In the mixed class, several
 things in the Stokes class assume $\nabla\cdot\mathbf u = 0$, and each is handled:
@@ -300,9 +312,10 @@ of $\mathbf u$ is slip $D$, not slip rate.
   slip row is left free, and `rotated_bc.py` records a datum on it as future work. Stage 2
   adds it, and a nonzero jump-normal datum for an opening dislocation. That is a change to
   `utilities/rotated_bc.py`, the rotated free-slip path: not the generic SNES, but
-  solver-critical. So stage 2 benchmarks rotated free-slip and the existing fault tests
-  before and after. Essential conditions on both sides of the fault are not a substitute:
-  they prescribe both sides, not the jump.
+  solver-critical. Approved on these terms (decision 8): rotated free-slip and the existing
+  fault tests are benchmarked on `development` before and after, at the same tolerances, and
+  nothing changes when no datum is given. Essential conditions on both sides of the fault are
+  not a substitute: they prescribe both sides, not the jump.
 - **Friction, quasi-statically**: the law is expressed in $V = (D - D_n)/\Delta t$, with
   tangent $\partial\tau/\partial D = (1/\Delta t)\,\partial\tau/\partial V$. The interface
   assembler's `_nodal_slip` returns the jump of the unknown, and `residual_add`, `tangent`
@@ -317,7 +330,8 @@ of $\mathbf u$ is slip $D$, not slip rate.
   $\boldsymbol\sigma_0$ on the fault plus the reaction-fed increment.
 - **Antiplane problems are not representable** by a plane-strain solver. The 2-D screw
   dislocation, the 2-D Savage–Prescott problem and the SEAS BP1 cycle benchmark have a single
-  out-of-plane displacement $u_z(x, y)$, a scalar. See decision 5.
+  out-of-plane displacement $u_z(x, y)$, a scalar. They are replaced by in-plane analogues
+  and 3-D runs (decision 5).
 - **Mesh quality (#1352, open).** Snapping in `add_fault` can invert or flatten cells and
   leave the fault welded. For rupture this is worse than for flow: one flattened cell sets
   the explicit time step. The benchmarks use conforming meshes with the fault as an internal
@@ -335,10 +349,21 @@ checks belong to stage 1: a modulus given as a reference quantity produces a str
 order one, and a cycle model (seconds of rupture, centuries of interseismic loading) keeps
 its time steps representable.
 
-**Small strain only** (decision 3). Fixed mesh, linearised strain, no geometric stiffness.
-Earthquake rupture and the cycle benchmarks are small-strain problems; large deformation in
-underworld3 belongs to the Stokes/VEP path with mesh motion, which exists. Revisit only if a
-target problem needs finite rotation of a stressed body.
+**Small strain, on a fixed mesh** (decision 3). Linearised strain, no geometric stiffness,
+and no mesh motion. Gravity acts through the linearised restoring traction of section 1.
+Earthquake rupture and the cycle benchmarks are small-strain problems.
+
+- **Large deformation with inelasticity** stays on the Stokes/VEP path with mesh motion,
+  which exists. An updated-Lagrangian displacement solver would duplicate it. The two paths
+  connect one way: a VEP model's stress field can seed `initial_stress`.
+- **A total-Lagrangian elastic option comes later.** Finite rotation of a stressed elastic
+  body, still on the fixed reference mesh: $\mathbf F = \mathbf I + \nabla\mathbf u$, a
+  finite strain measure and a hyperelastic law (Saint Venant–Kirchhoff, neo-Hookean). It is
+  mostly symbolic: the JIT differentiates the nonlinear kinematics, so the geometric
+  stiffness comes for free. Finite-strain inelasticity (the multiplicative split
+  $\mathbf F = \mathbf F_e\mathbf F_p$) is not planned here.
+- **Large fault offset** is outside the split-node method in either case. Pairs stay paired
+  in the reference mesh, and slip beyond a cell changes the physical contact partners.
 
 ## 8. Energy budget
 
@@ -366,76 +391,78 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
    acceptance test of section 3. Plane strain and 3-D.
 2. **Prescribed slip, static.** Needs the slip-row datum (section 6). The plane-strain edge
    dislocation and a dip-slip fault in a half-space (closed forms); the 3-D Okada rectangular
-   fault, surface displacement. The 2-D screw dislocation waits on decision 5.
+   fault, surface displacement. No antiplane screw dislocation (decision 5).
 3. **Viscoelastic relaxation.** Maxwell relaxation under fixed strain, in plane strain and
    3-D (closed form in $K$ and $\mu$; the plane-strain case checks section 1's 3-D deviator),
-   into the relaxed, near-incompressible limit. Savage–Prescott over a Maxwell half-space,
-   post-seismic surface velocity: an antiplane problem, run in 3-D (as PyLith does) or by
-   decision 5.
+   into the relaxed, near-incompressible limit. A surface load on a Maxwell layer over an
+   inviscid substrate relaxes to isostatic support, $\Delta\rho\,g\,w = q$ (closed form for
+   the final state; checks the gravity restoring traction). Power-law creep against the
+   $n = 3$ closed form of the update (decision 6). Savage–Prescott over a Maxwell half-space,
+   post-seismic surface velocity, run in 3-D as PyLith does (decision 5).
 4. **Elastoplasticity.** J2 and Drucker–Prager under uniaxial and biaxial loading against the
    return-map closed form, in plane strain and 3-D; the strip-footing limit load (Prandtl),
    which checks both the yield surface and the absence of locking.
 5. **Quasi-static friction.** A block slider with rate-and-state friction (closed-form steady
    state and the velocity-step response). Then the SEAS community cycle benchmark, as the
-   bridge to stage 6: BP3 (plane strain, dipping fault, quasi-dynamic with radiation damping),
-   or BP1 (antiplane) by decision 5.
+   bridge to stage 6: BP3 (plane strain, dipping fault, quasi-dynamic with radiation damping).
 6. **Inertia.** Lamb's problem or a 1-D bar wave (speed and dispersion); the absorbing
    boundary's reflection coefficient at normal and oblique incidence; energy closure.
 7. **Dynamic rupture.** SCEC/USGS TPV3 (slip-weakening, 3-D, homogeneous), TPV5
    (heterogeneous prestress), then TPV101/102 (rate-and-state, ageing law). 2-D in-plane
-   variants first as the cheap smoke test, and antiplane ones if decision 5 provides them.
+   variants first as the cheap smoke test.
 
-## 10. Decisions
+## 10. Decisions (maintainer, 2026-12-10)
 
-1. **Time integrator and the fault law across regimes.** Backward Euler quasi-static,
-   implicit Newmark for slow-to-fast transitions, explicit central difference with lumped
-   mass for rupture. One fault-law object: a global Newton solve in the implicit schemes, a
-   per-split-node solve in the explicit one. *Open for the maintainer*: does a single run
-   switch between implicit and explicit stepping, or does the dynamic stage start from a
-   quasi-static checkpoint? Recommended: restart from a checkpoint, on an element both stages
-   accept. The time steps differ by ten or more orders of magnitude, and the explicit stage
-   constrains the element and eliminates the pressure.
-2. **Scaling.** A length, a modulus, and the Maxwell or shear-wave time, through
-   `set_reference_quantities`.
-3. **Strain.** Small strain only.
-4. **Constitutive laws.** *Decided (maintainer, 2026-12-10)*: a family of laws for the
-   displacement solver, in total form with stored inelastic strain, each documented and
-   introspectable (section 2). Shared infrastructure, separate laws.
-5. **Antiplane problems.** *Open for the maintainer.*
-   - (a) Run them in 3-D, as a slab one cell thick with the in-plane motion constrained. This
-     needs no new code, but needs a 3-D fault surface.
-   - (b) An antiplane mode: a scalar $u_z$ with a vector shear stress. This is a second set
-     of laws, plus scalar pair blocks in the fault layer.
-   - (c) In-plane analogues only: the edge dislocation, SEAS BP3 and 2-D in-plane rupture.
-
-   Recommended: (c) for the 2-D ladder and (a) for Savage–Prescott, with (b) only if cheap
-   2-D antiplane rupture runs become a need.
-6. **Power-law creep** (stage 3). Backward Euler gives a scalar equation in $\tau_{II}$ at
-   each point, with no closed form for general $n$, and the kernels are closed-form
-   expressions. The options:
-   - (a) a fixed number of Newton iterations written into the expression;
-   - (b) a pointwise solve compiled as a helper the kernels call;
-   - (c) the viscosity lagged to the start of the step.
-
-   Decided when stage 3 starts, with a convergence test for each.
-7. **Two forms, two classes.** The displacement form on `SNES_Vector`, the mixed form on
-   `SNES_Stokes` (section 4), sharing everything but the volumetric stress. Choosing
-   `SNES_Stokes` over the bare saddle-point base, `SNES_Stokes_SaddlePt`, gives the Schur and
-   multigrid setup and the rotated and fault paths, at the cost of the viscous-flow wiring
-   the mixed class must handle. That is settled in stage 1 by what the handling costs.
-   *Open for the maintainer*: the user-facing names.
+1. **From quasi-static to dynamic.** Rupture runs restart from a quasi-static checkpoint,
+   which covers TPV-style events, dynamic triggering and wave-borne stress transfer. The
+   checkpointed run uses a displacement element the explicit stage accepts (Q2–Q1 on
+   quads/hexes passes; P2–P1 on simplices does not), or the restart transfers the fields.
+   Full-dynamic cycles come later, through implicit Newmark with adaptive steps in one run.
+   There is no switching between implicit and explicit stepping within a run. The fault law
+   is one object throughout: a global Newton solve in the implicit schemes, a per-split-node
+   solve in the explicit one.
+2. **Scaling.** The existing `set_reference_quantities`: a length, a modulus, and the
+   Maxwell or shear-wave time. The elasticity guide shows the pattern.
+3. **Kinematics.** Small strain on a fixed mesh, with gravity through a linearised
+   restoring traction. Large deformation with inelasticity stays on the Stokes/VEP path. A
+   total-Lagrangian elastic option comes later (section 7).
+4. **Constitutive laws.** A family of laws for the displacement solver, in total form with
+   stored inelastic strain, each documented and introspectable (section 2). Shared
+   infrastructure, separate laws.
+5. **Antiplane problems.** No antiplane mode. In-plane analogues serve the 2-D ladder: the
+   edge dislocation, plane-strain Maxwell relaxation, SEAS BP3 and 2-D in-plane rupture.
+   Savage–Prescott runs in 3-D, as PyLith does. An antiplane mode is revisited only if cheap
+   2-D antiplane rupture becomes a working need.
+6. **Power-law creep.** A pointwise implicit-solve primitive: a sympy function whose C code
+   is a short Newton loop, with its derivative from the implicit-function theorem,
+   $d\tau/d\tau^{\rm tr} = 1/(1 + 2n\mu\Delta t A\,\tau^{n-1})$, so the JIT's tangent is
+   consistent. The stable closed form for $n = 3$,
+   $\tau = 2(3c)^{-1/2}\sinh\!\left(\tfrac13\operatorname{asinh}(\tfrac32\tau^{\rm tr}\sqrt{3c})\right)$
+   with $c = 2\mu\Delta t A$, is the test oracle. An unrolled Newton iteration is the fallback
+   if the JIT cannot take a custom helper cleanly.
+7. **Two forms, two classes.** `uw.systems.Elasticity` is the displacement form, on
+   `SNES_Vector`. `uw.systems.Elasticity_Mixed` is the mixed form, on `SNES_Stokes`. They share
+   everything but the volumetric stress. Building on `SNES_Stokes` rather than the bare
+   saddle-point base, `SNES_Stokes_SaddlePt`, is confirmed in stage 1 by what handling its
+   viscous-flow wiring costs.
+8. **Prescribed slip touches `rotated_bc.py`**, with before and after benchmarks and no
+   behaviour change without a datum (section 6).
+9. **Namespace.** The laws live in `uw.constitutive_models.solid`.
 
 ## 11. Stages and what each touches
 
 | Stage | New | Touched outside the new module |
 |---|---|---|
-| 1 Elastic, static | both solver classes, `QuasiStatic`, `LinearElastic`, the integration-point state store | none expected (the constraint row is settable) |
+| 1 Elastic, static | `Elasticity`, `Elasticity_Mixed`, `QuasiStatic`, `uw.constitutive_models.solid` with `LinearElastic`, the integration-point state store | none expected (the constraint row is settable) |
 | 2 Prescribed slip | tests, benchmarks | `rotated_bc.py`: a datum on the slip row (and the jump-normal row); benchmarked |
-| 3 VE / power law | `MaxwellViscoelastic`, power-law creep | none expected |
+| 3 VE / power law | `MaxwellViscoelastic`, power-law creep, the gravity restoring traction | the JIT: the pointwise implicit-solve primitive |
 | 4 Plasticity | J2 / Drucker–Prager laws | none expected |
 | 5 Friction | $D_n$ and $\Delta t$ in the interface assembler | `fault_contact.py` |
 | 6 Inertia | `Newmark`, lumped mass, `add_absorbing_bc`, `energy` | none |
 | 7 Rupture | split-node explicit fault solve, slip-weakening law | `fault_contact.py` (state evolution per law) |
+
+The total-Lagrangian elastic option (decision 3) is unscheduled: it follows stage 4 at the
+earliest, when a target problem asks for it.
 
 Guides to update in the same change as each stage: a new elasticity guide from stage 1, the
 plasticity guide (stage 4), and the fault guides (stages 2, 5 and 7).
