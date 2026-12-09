@@ -1552,9 +1552,16 @@ def pull_vertex_onto(dm, targets, min_quality=0.1, on_shared="warn"):
             standing_in = flag == 0 and not is_nearest
             if not refused and flag == 0 and is_nearest:
                 nearest_first = where
-            if refused and flag != 0 and nearest_first is not None:
-                # every corner of the cell would ruin one: take the nearest,
-                # the placement before the test applied to it (#1352)
+            # Every corner of the cell would ruin one: take the nearest, the
+            # placement before the test applied to it (#1352). The three
+            # values are the same on every rank (each comes from a reduction),
+            # but the decision is reduced anyway, so the `break` below cannot
+            # come to depend on a rank-local value through a later edit:
+            # reduce first, then branch. COLLECTIVE, reached every pass.
+            fall_back = uw.mpi.comm.allreduce(
+                int(bool(refused) and flag != 0 and nearest_first is not None),
+                op=MPI.MIN)       # MIN: only where every rank holds nearest_first
+            if fall_back:
                 where = nearest_first
                 hit = np.flatnonzero(np.linalg.norm(X - where, axis=1) < 1e-12 * scale)
                 break
