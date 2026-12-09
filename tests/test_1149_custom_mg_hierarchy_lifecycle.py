@@ -167,7 +167,7 @@ def _killed_and_said_so(s):
 def test_a_deform_kills_the_patch_on_the_rotated_fault_route():
     # add_fault_bc configures the velocity block in utilities.rotated_bc, not through
     # install(); the route recorded no geometry, and a deform there declined the moved
-    # patch silently at the cover gate (the review of bundle A, M1)
+    # patch silently at the cover gate
     s, mesh, _managed_pc = _stokes()
     s.add_fault_bc(0, "Flt")
     s.solve()
@@ -187,8 +187,7 @@ def test_a_deform_kills_the_patch_on_the_rotated_fault_route():
 def test_a_mover_kills_the_patch_too():
     # A mover commits through remesh_with_field_transfer as mesh.deform does, and
     # the patch was keyed on _mesh_version, which only mesh.deform moves: a smoothed
-    # mesh kept its patch version and the moved patch was declined silently (a
-    # review, M2)
+    # mesh kept its patch version and the moved patch was declined silently
     s, mesh, managed_pc = _poisson()
     s.solve()
     uw.meshing.smooth_mesh_interior(mesh, n_iters=2)

@@ -241,17 +241,24 @@ def internal_label_files(roots):
             ).stdout.decode("utf-8", "replace").split("\0")
             return [REPO_ROOT / name for name in listed
                     if name and Path(name).suffix in INTERNAL_LABEL_SUFFIXES
-                    and (REPO_ROOT / name).is_file()]
+                    and (REPO_ROOT / name).is_file()
+                    and not (REPO_ROOT / name).is_symlink()]   # its target is listed
         except (OSError, subprocess.CalledProcessError):
             roots = [REPO_ROOT / name for name in INTERNAL_LABEL_ROOTS]
             roots += [p for p in sorted(REPO_ROOT.iterdir())
                       if p.is_file() and p.suffix in INTERNAL_LABEL_SUFFIXES]
     skipped = {".pixi", "build", "_build", "__pycache__", ".git", "node_modules",
                "site-packages"}
-    roots = [Path(r).resolve() for r in roots]
-    return [p for p in collect_files([r for r in roots if r.exists()],
-                                     INTERNAL_LABEL_SUFFIXES)
-            if not skipped.intersection(p.parts)]
+    files = []
+    for root in (Path(r).resolve() for r in roots):
+        if not root.exists():
+            continue
+        for p in collect_files([root], INTERNAL_LABEL_SUFFIXES):
+            # skip by the parts below the root given, not the root's own path
+            below = p.relative_to(root).parts if p != root else ()
+            if not skipped.intersection(below) and not p.is_symlink():
+                files.append(p)
+    return files
 
 
 def load_allowlist(path):

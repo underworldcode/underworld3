@@ -53,7 +53,7 @@ SERIAL_PATCH_ROWS = {"macOS arm64, custom PETSc 3.25.0": 4780,
 
 
 def _finest_patch_rows():
-    """Solve the linear fault fixture (H0: welded 1/8, 1/16, 1/32 base levels under
+    """Solve the linear fault fixture (welded 1/8, 1/16, 1/32 base levels under
     the placed ladder) and return the finest level's patch rows, summed over the
     ranks, or None when no patch was installed."""
     length = float(np.linalg.norm(B - A))

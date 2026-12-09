@@ -1643,7 +1643,7 @@ def _configure_pcmg(pc, Ps, coarse="redundant", smoother="robust", owned=None,
     # configuration a previous install left: its pc_type when that is "composite"
     # with no member list of its own (a composite the user built names its members
     # in pc_composite_pcs), and that composite's block keys. Any other smoother key
-    # on the level is the user's, and stays (a review, M1).
+    # on the level is the user's, and stays.
     for l in range(1, nlev):
         if patch_rows and l < len(patch_rows) and patch_rows[l] is not None:
             continue

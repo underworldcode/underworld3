@@ -4776,7 +4776,7 @@ class SolverBaseClass(uw_object):
         is a number is held as a symbol of its own before the term is unwrapped, so a
         lid ramped up from zero, or a Robin ambient set later, counts from the start
         (the value can change without a rebuild; read by value, a datum that was zero
-        when first read stayed "no datum": a review, M1). An expression whose
+        when first read stayed "no datum"). An expression whose
         value at rest cannot be decided counts too. Read once per set of boundary
         terms, keyed on the terms' hashes: an expression re-pointed in place between
         the unknown and a constant (``E.sym = ...``) keeps its hash, so the verdict is
@@ -4944,8 +4944,8 @@ class SolverBaseClass(uw_object):
             # A preconditioned norm is scaled by its first ratio to ||b||, which need
             # not hold as the iteration goes; the true residual decides. Stopping on
             # the estimate alone left the true residual above the floor and cost
-            # Newton a step (test_0009, a warm nonlinear Poisson: a review,
-            # M2). Every rank reaches this test with the same rnorm. COLLECTIVE.
+            # Newton a step (test_0009, a warm nonlinear
+            # Poisson). Every rank reaches this test with the same rnorm. COLLECTIVE.
             r = ksp.buildResidual()
             true = r.norm()
             r.destroy()

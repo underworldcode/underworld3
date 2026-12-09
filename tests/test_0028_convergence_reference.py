@@ -250,7 +250,7 @@ def test_a_datum_that_starts_at_zero_counts_from_the_start():
     # Read by its value, a lid ramped up from zero, or a Robin ambient set later, was
     # cached as "no datum" and kept the stationary rule: the ramped lid's warm
     # re-solves were 6.4e-3 and 2.7e-3 off, against 1.1e-6 for the same lid built at
-    # speed 1 (a review of the branch, M1).
+    # speed 1.
     lid = uw.expression(r"U_{0028z}", 0.0, "lid speed, ramped from zero")
     stokes = _weak_lid(lid)
     assert stokes._weak_datum()

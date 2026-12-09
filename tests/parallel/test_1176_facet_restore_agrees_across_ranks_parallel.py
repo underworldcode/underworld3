@@ -81,7 +81,7 @@ def test_points_inside_and_outside_get_one_answer_on_every_rank():
 def test_rotated_interior_departure_points_are_left_where_they_are():
     """The semi-Lagrangian trace-back clamps every departure point with this
     restore. Departure points from an exact rotation keep their radius, so all of
-    them are inside; 254 of them were measured moved onto a wall at np 4 for a
+    them are inside; 254 of them were found moved onto a wall at np 4 for a
     rotation of 0.8 rad on development."""
     mesh = _scaled_annulus(0.05)
     X = np.asarray(mesh.X.coords, dtype=float)
