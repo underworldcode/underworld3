@@ -1,4 +1,4 @@
-"""A PETSc reload read gives the field that was written, or refuses (UNFILED 48, 49).
+"""A PETSc reload read gives the field that was written, or refuses (#1310).
 
 ``read_checkpoint`` maps the file's points through the mesh's topology SF,
 which maps from the file the mesh was loaded from. That holds when the mesh was
@@ -18,7 +18,7 @@ source file:
   own layout is trusted, at any np; a file with no saved order is read as before.
 ``load_from_h5_plex_vector`` is ``read_checkpoint``. A missing variable file is
 an error on every rank, and ``read_timestep`` of a payload-only file reads the
-payload (UNFILED 49).
+payload (#1310).
 """
 import os
 import tempfile
@@ -98,7 +98,7 @@ def test_load_from_h5_plex_vector(written, on):
     assert _max_deviation(R) < 1e-12
 
 
-# UNFILED 49: a file written with create_xdmf=False holds no fields/ group.
+# #1310: a file written with create_xdmf=False holds no fields/ group.
 # read_timestep's rank 0 raised KeyError there while the other ranks waited in
 # a bcast. It now reads the file's PETSc payload through read_checkpoint.
 

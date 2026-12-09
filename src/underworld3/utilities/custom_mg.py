@@ -968,7 +968,7 @@ def _gathered_patch_blocks(zones, structural, max_rows, rstart, comm):
                 # they gain nothing, and faults a coarse cell or two apart are
                 # coupled in the operator, which separate blocks would drop:
                 # parallel faults 0.12 apart took 4 velocity iterations against
-                # 3, and their two pieces always landed on one rank (H1's review).
+                # 3, and their two pieces always landed on one rank (a review).
                 on_rank = {}
                 for piece in _connected_pieces(sub, *links):
                     on_rank.setdefault(_majority_rank(piece, starts), []).append(piece)
@@ -1643,7 +1643,7 @@ def _configure_pcmg(pc, Ps, coarse="redundant", smoother="robust", owned=None,
     # configuration a previous install left: its pc_type when that is "composite"
     # with no member list of its own (a composite the user built names its members
     # in pc_composite_pcs), and that composite's block keys. Any other smoother key
-    # on the level is the user's, and stays (hyperion's review, M1).
+    # on the level is the user's, and stays.
     for l in range(1, nlev):
         if patch_rows and l < len(patch_rows) and patch_rows[l] is not None:
             continue
@@ -1746,7 +1746,7 @@ def _configure_pcmg(pc, Ps, coarse="redundant", smoother="robust", owned=None,
             # smoother application pays, ran 3.5-6 times faster and the solve
             # 2.3-4 times, with the same iterations and slip (kaiju, #895; rcm was
             # worse than nd). On blocks that are not bands it cost nothing: 1.2 to
-            # 3 times less fill on every block measured (hyperion's review).
+            # 3 times less fill on every block measured (a review).
             # An ordering already in the database (the user's) is left in place,
             # and is not one of the keys a caller drops.
             key = _sub_key.replace("sub_pc_type", "sub_pc_factor_mat_ordering_type")

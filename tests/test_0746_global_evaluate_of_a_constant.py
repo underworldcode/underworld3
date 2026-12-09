@@ -1,4 +1,4 @@
-r"""global_evaluate of an expression of named constants (UNFILED 105).
+r"""global_evaluate of an expression of named constants (#1331).
 
 ``uw.function.global_evaluate(uw.expression("c", 3.0), points)`` raised
 NameError: the expression went to the evaluator as given, and a named

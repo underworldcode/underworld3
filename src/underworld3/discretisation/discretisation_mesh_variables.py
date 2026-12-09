@@ -242,7 +242,7 @@ def _declared_layout(mesh, num_components, vtype):
 
 
 def _mark_a_view_write(array, change_context):
-    """A write through a view of the stored numbers (UNFILED 148): mark the
+    """A write through a view of the stored numbers (#1335): mark the
     variable, rank-local and with no collective. The next canonical point,
     ``mesh.update_lvec()`` on all ranks, agrees the marks and synchronises
     each marked variable once, as a direct ``T.array[sel] = x`` does."""
@@ -261,7 +261,7 @@ def _a_stored_view(var, reshaped, units):
 
 def _with_row_owner(result, var, key):
     """Tag a slice of ``var.array[key]`` with the variable and the row part of
-    the key, so its global reductions count each node once (UNFILED 164).
+    the key, so its global reductions count each node once (#1374).
     A single row (an integer) is left untagged."""
     import weakref
     if not isinstance(result, numpy.ndarray) or numpy.ndim(result) == 0:
@@ -298,7 +298,7 @@ def _view_global(view, name):
     return results[0] if len(results) == 1 else tuple(results)
 
 class _HeldSliceMixin:
-    """A held basic slice of a tensor variable's ``.array`` (UNFILED 152): its
+    """A held basic slice of a tensor variable's ``.array`` (#1367): its
     writes store the touched elements through the variable. ``_root`` is the
     slice ``.array[key]`` returned; a view of it carries the same root."""
 
@@ -473,9 +473,9 @@ def _read_only_slice(part, whole=None):
     With units and references the slice is a converted copy, not a view of
     the stored numbers, so ``v = T.array[:2]; v[...] = q`` changed the copy and
     the write was lost: it is read-only with a hint to write through the
-    variable (UNFILED 106). A fancy-index slice (a list, an index array, a
+    variable (#1332). A fancy-index slice (a list, an index array, a
     mask) of an array shown as stored (a ``_StoredView``) is numpy's copy, so
-    it is read-only too, with its own hint (UNFILED 149): it is told from a
+    it is read-only too, with its own hint (#1337): it is told from a
     view by whether it shares ``whole``'s storage owner (identity, so a
     zero-size view is still a view). The in-place operators of either return
     a new array, so ``T.array[k] *= 2`` (which Python stores back through the
@@ -545,8 +545,8 @@ def _point_map_verdict(saved_order, source_file):
 def _si_array_in(values, var_units, var=None):
     """``values``, SI numbers of a variable declared in ``var_units``, as a
     UnitAwareArray in those units (a variable with units works in SI without
-    reference quantities; UNFILED 104). Shown as stored, it is a view whose
-    writes mark ``var`` for synchronisation (UNFILED 148)."""
+    reference quantities; #1330). Shown as stored, it is a view whose
+    writes mark ``var`` for synchronisation (#1335)."""
     from ..scaling import units as ureg
     from ..utilities.unit_aware_array import UnitAwareArray, _StoredView
     if isinstance(var_units, str):
@@ -590,7 +590,7 @@ def _as_assigned(value, variable):
     - Without reference quantities, a plain number written to a variable with
       units is in the variable's declared units, as ``.array`` shows them (3
       written to a km variable reads back 3 km), and is stored as its SI value
-      (UNFILED 104)."""
+      (#1330)."""
     import underworld3 as uw
     units = getattr(variable, "units", None)
     if hasattr(value, "_get_array_data") and hasattr(value, "parent"):
@@ -1959,7 +1959,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         if not is_v1_1:
             # Rank 0 alone reads the file. A file written with
             # create_xdmf=False holds no fields/ group, and rank 0 raised
-            # KeyError while the others waited in the bcast (UNFILED 49). What
+            # KeyError while the others waited in the bcast (#1310). What
             # it found is shared first; a PETSc-native payload, if the file has
             # one, is then read through read_checkpoint, and otherwise every
             # rank raises the same error.
@@ -2453,7 +2453,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         the layout that wrote it, and in vector order only for a continuous
         field: on a rebuilt or fresh mesh, at any np for a file written in
         parallel, and for a discontinuous field at every np, it was the wrong
-        field, silently (UNFILED 48). ``read_checkpoint`` maps the points, or
+        field, silently (#1310). ``read_checkpoint`` maps the points, or
         reads the writing mesh's own layout back, or refuses.
         """
         return self.read_checkpoint(filename, data_name=data_name)
@@ -2560,7 +2560,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         # the variable was written on that topology (a mesh rebuilt from the
         # checkpoint). The mesh that wrote the file was loaded from another (the
         # gmsh cache), whose points are numbered differently from np 2 on: the
-        # read then gave the wrong field, silently (UNFILED 48). The file's saved
+        # read then gave the wrong field, silently (#1310). The file's saved
         # point order is compared with the source's; on a mismatch the mesh that
         # wrote the file, unchanged since, reads it back in its own layout, and
         # any other mesh is refused.
@@ -3127,7 +3127,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         """Which local rows (nodes) of ``.data`` / ``.array`` this rank owns:
         False for a ghost, a copy of a node another rank owns (the point SF's
         leaves). A global reduction counts each node once, on its owner
-        (UNFILED 164). Collective (the sub-DM), cached until the local
+        (#1374). Collective (the sub-DM), cached until the local
         vector is rebuilt."""
         import numpy as np
         cached = getattr(self, "_owned_row_mask_cache", None)
@@ -3218,6 +3218,12 @@ class _BaseMeshVariable(Stateful, uw_object):
         returns a copy, as in NumPy, so a write into a held one does not reach
         the variable: write through the variable (``T.array[[0, 2]] = x``).
         With units such a copy is read-only and says so.
+
+        A write through a held slice that is a view (``v = T.array[0:2];
+        v[...] = x``, also a tensor's basic slice) lands in this rank's values
+        at once; other ranks' ghost copies of those nodes take it at the next
+        solve or evaluate, not at once. A write through the variable
+        (``T.array[...] = x``) reaches them at once.
 
         Returns
         -------
@@ -3326,7 +3332,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     # Without reference quantities a variable with units works in
                     # SI: its numbers are SI values. Shown in its declared units,
                     # as with references, so .units and .to() agree with them
-                    # (UNFILED 104: .to() said it had no units).
+                    # (#1330: .to() said it had no units).
                     return _si_array_in(reshaped, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
@@ -3555,7 +3561,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local maximum: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_max()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.max(T.array, axis=...)``) it is
@@ -3577,7 +3583,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local minimum: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_min()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.min(T.array, axis=...)``) it is
@@ -3599,7 +3605,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local mean: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_mean()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.mean(T.array, axis=...)``) it is
@@ -3621,7 +3627,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local sum: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_sum()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.sum(T.array, axis=...)``) it is
@@ -3643,7 +3649,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local standard deviation: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use the global reductions.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.std(T.array, axis=...)``) it is
@@ -3664,7 +3670,7 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def global_min(self):
                 """Minimum over every node of the mesh (collective). A scalar for
-                one component, a tuple per shown entry otherwise (UNFILED 161)."""
+                one component, a tuple per shown entry otherwise (#1374)."""
                 return _view_global(self, "min")
 
             def global_max(self):
@@ -3673,12 +3679,12 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def global_sum(self):
                 """Sum over every node of the mesh, each counted once (collective;
-                UNFILED 161, 164)."""
+                #1374)."""
                 return _view_global(self, "sum")
 
             def global_mean(self):
                 """Mean over every node of the mesh, each counted once (collective;
-                UNFILED 161, 164)."""
+                #1374)."""
                 return _view_global(self, "mean")
 
         return SimpleMeshArrayView(self)
@@ -3735,7 +3741,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                         return _a_stored_view(self.parent, unpacked, var_units)
                 elif has_units:
                     # Without reference quantities the variable works in SI (see
-                    # SimpleMeshArrayView; UNFILED 104)
+                    # SimpleMeshArrayView; #1330)
                     return _si_array_in(unpacked, self.parent.units, self.parent)
                 else:
                     # No units - return plain array
@@ -3747,13 +3753,13 @@ class _BaseMeshVariable(Stateful, uw_object):
                 if (numpy.ndim(part) == 0 or not _is_basic_index(key)
                         or (isinstance(part, UnitAwareArray)
                             and not isinstance(part, _StoredView))):
-                    # a scalar; a fancy index (numpy's copy: UNFILED 149); a
-                    # converted slice (read-only: UNFILED 106)
+                    # a scalar; a fancy index (numpy's copy: #1337); a
+                    # converted slice (read-only: #1332)
                     return _with_row_owner(_read_only_slice(part, whole), self.parent, key)
                 return _with_row_owner(self._held_slice(part, key), self.parent, key)
 
             def _held_slice(self, part, key):
-                """A basic slice that writes through (UNFILED 152).
+                """A basic slice that writes through (#1367).
 
                 ``.array`` of a tensor is unpacked from the packed storage
                 into a new array, so a basic slice of it is a copy, not the
@@ -3762,7 +3768,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 a view of it) now stores the TOUCHED elements only, by the
                 variable's own assignment for this key (a symmetric pair's
                 mirror with them), rank-locally and marked for the next
-                canonical point (UNFILED 148: no per-write collective). An
+                canonical point (#1335: no per-write collective). An
                 in-place operation first refreshes the slice from the stored
                 values, as on a numpy view; after every store the slice is
                 refreshed. A slice held across other changes therefore never
@@ -3916,7 +3922,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                     for j in range(var_shape[1]):
                         flat_data[:, self.parent._data_layout(i, j)] = modified_data[:, i, j]
                 if deferred:
-                    # a write through a held slice (UNFILED 152): stored here,
+                    # a write through a held slice (#1367): stored here,
                     # rank-locally, without the canonical pack's collective;
                     # the mark has the next canonical point synchronise it
                     canonical = self.parent.data
@@ -4034,7 +4040,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local maximum: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_max()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.max(T.array, axis=...)``) it is
@@ -4056,7 +4062,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local minimum: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_min()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.min(T.array, axis=...)``) it is
@@ -4078,7 +4084,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local mean: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_mean()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.mean(T.array, axis=...)``) it is
@@ -4100,7 +4106,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local sum: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use ``global_sum()``.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.sum(T.array, axis=...)``) it is
@@ -4122,7 +4128,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 """
                 Local standard deviation: over this rank's nodes (owned and ghost). Not
                 collective, so it may be called from code only some ranks run
-                (UNFILED 161: it was documented as global). For the whole mesh
+                (#1374: it was documented as global). For the whole mesh
                 use the global reductions.
                 Returns scalar for single-component variables, tuple for multi-component.
                 With numpy's keywords (``np.std(T.array, axis=...)``) it is
@@ -4143,7 +4149,7 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def global_min(self):
                 """Minimum over every node of the mesh (collective). A scalar for
-                one component, a tuple per shown entry otherwise (UNFILED 161)."""
+                one component, a tuple per shown entry otherwise (#1374)."""
                 return _view_global(self, "min")
 
             def global_max(self):
@@ -4152,12 +4158,12 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def global_sum(self):
                 """Sum over every node of the mesh, each counted once (collective;
-                UNFILED 161, 164)."""
+                #1374)."""
                 return _view_global(self, "sum")
 
             def global_mean(self):
                 """Mean over every node of the mesh, each counted once (collective;
-                UNFILED 161, 164)."""
+                #1374)."""
                 return _view_global(self, "mean")
 
         return TensorMeshArrayView(self)
@@ -4243,7 +4249,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         from underworld3.utilities import NDArray_With_Callback
         array_obj = NDArray_With_Callback(flat_petsc_data, owner=self)
         # its rows are the variable's nodes, ghosts included: a global
-        # reduction counts each on its owner (UNFILED 164)
+        # reduction counts each on its owner (#1374)
         import weakref
         array_obj._row_owner = (weakref.ref(self), (slice(None),))
 
@@ -4277,7 +4283,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         same variable.
         """
         # This pack covers the whole variable on every rank, the values written
-        # through views with it: a mark left by a view write (UNFILED 148) is
+        # through views with it: a mark left by a view write (#1335) is
         # settled, so the next canonical point does not pack it again.
         self._view_writes_pending = False
 

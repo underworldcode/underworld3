@@ -160,7 +160,7 @@ def test_copies_left_weak_are_reported_not_passed_in_silence(monkeypatch):
         fault_mg.cell_located_prolongation(coarse, mesh, DEGREE, True)
     record = fault_mg.last_parent_rows
     assert record["weak_copies"] > 0 and record["remaining"] > 0, record
-    # no cell of the pair touches both copies of the fault (H5's guard, defensive)
+    # no cell of the pair touches both copies of the fault (a defensive guard)
     assert record["side_conflicts"] == 0, record
 
 

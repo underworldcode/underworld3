@@ -7,7 +7,7 @@ facet radius are tested. That bound is exact, so the nearest point it gives is t
 one the search over every facet gives, bit for bit and with the same facet on a
 tie. Checked here on a 2-D and a 3-D boundary against the search over every facet.
 
-And H1's fixture from #1176 on one rank: an annulus moved by deform, walls at 0.45
+And the fixture from #1176 on one rank: an annulus moved by deform, walls at 0.45
 and 0.90. A point inside is returned unchanged; a point beyond the outer wall lands
 on it.
 """

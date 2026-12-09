@@ -29,7 +29,7 @@ import sympy
 
 
 def _refuse_native_coordinates(generator, alternative):
-    """Raise for a generator's native-coordinate mode (UNFILED 28). The native
+    """Raise for a generator's native-coordinate mode (#1283). The native
     coordinate systems (``SPHERE_SURFACE_NATIVE``, ``SPHERICAL_NATIVE``) were
     removed from ``CoordinateSystemType`` in ee29df2a (2025-10-10), with the
     vector calculus they needed; these paths have failed since. Raised before any

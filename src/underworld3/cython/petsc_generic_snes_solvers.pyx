@@ -581,7 +581,7 @@ _RESCALABLE_SPAN = 1.0e8
 
 
 def _not_real(val):
-    """Why a boundary value is not a usable real number, or None (UNFILED 90).
+    """Why a boundary value is not a usable real number, or None (#1350).
 
     nan (a float's, numpy's or sympy's), zoo, and a complex constant (sympy's,
     Python's or numpy's, with a nonzero imaginary part) are not real. A sympy
@@ -607,7 +607,7 @@ def _not_real(val):
 
 
 def _refuse_on_every_rank(error):
-    """Raise on every rank if any rank has a refusal (UNFILED 90).
+    """Raise on every rank if any rank has a refusal (#1350).
 
     ``error`` is this rank's refusal: an exception, a message (a ValueError), or
     None. A boundary value can differ by rank (computed from rank-local data); a
@@ -4776,7 +4776,7 @@ class SolverBaseClass(uw_object):
         is a number is held as a symbol of its own before the term is unwrapped, so a
         lid ramped up from zero, or a Robin ambient set later, counts from the start
         (the value can change without a rebuild; read by value, a datum that was zero
-        when first read stayed "no datum": hyperion's review, M1). An expression whose
+        when first read stayed "no datum"). An expression whose
         value at rest cannot be decided counts too. Read once per set of boundary
         terms, keyed on the terms' hashes: an expression re-pointed in place between
         the unknown and a constant (``E.sym = ...``) keeps its hash, so the verdict is
@@ -4944,8 +4944,8 @@ class SolverBaseClass(uw_object):
             # A preconditioned norm is scaled by its first ratio to ||b||, which need
             # not hold as the iteration goes; the true residual decides. Stopping on
             # the estimate alone left the true residual above the floor and cost
-            # Newton a step (test_0009, a warm nonlinear Poisson: hyperion's review,
-            # M2). Every rank reaches this test with the same rnorm. COLLECTIVE.
+            # Newton a step (test_0009, a warm nonlinear
+            # Poisson). Every rank reaches this test with the same rnorm. COLLECTIVE.
             r = ksp.buildResidual()
             true = r.norm()
             r.destroy()
@@ -5650,7 +5650,7 @@ class SolverBaseClass(uw_object):
         A value that is refused on any rank is refused on every rank, with the
         same message, before anything is recorded: a value computed from
         rank-local data can differ by rank, and a refusal on one rank alone left
-        the others in the solve's collectives (UNFILED 90).
+        the others in the solve's collectives (#1350).
         """
         try:
             record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
@@ -5698,7 +5698,7 @@ class SolverBaseClass(uw_object):
             si = q._pint_qty.to_base_units()
             if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
                 # uw.quantity(nan, "K"): its value is nan, refused with the others
-                # below, on every rank alike (UNFILED 90)
+                # below, on every rank alike (#1350)
                 return float("nan")
             from_quantity.add(index)
             if c_type == 'dirichlet':
@@ -5772,7 +5772,7 @@ class SolverBaseClass(uw_object):
             conds = (conds.value,)
         elif isinstance(conds, sympy.Basic) and not isinstance(conds, sympy.MatrixBase):
             # a lone value given as an expression (a uw.expression, or sin(x)):
-            # one entry, as a lone number is (UNFILED 33c)
+            # one entry, as a lone number is (#1312)
             conds = (conds,)
         elif hasattr(conds, 'magnitude') and hasattr(conds, 'units'):
             raise ValueError(f"Unknown quantity type: {type(conds)}")
@@ -5826,7 +5826,7 @@ class SolverBaseClass(uw_object):
 
         # An essential condition with every component free constrains nothing.
         # It failed later, inside the discretisation set-up, with an IndexError
-        # (UNFILED 46): it is refused here, where the call is named.
+        # (#1309): it is refused here, where the call is named.
         if components.size == 0:
             if c_type == 'neumann':
                 raise ValueError(
@@ -5894,7 +5894,7 @@ class SolverBaseClass(uw_object):
         # A value that is not a real number (nan, zoo, a complex constant) is
         # refused in every model, with or without units. (A lone infinity frees
         # every component and is refused above, as an all-free condition.)
-        # add_condition agrees the refusal on every rank (UNFILED 90).
+        # add_condition agrees the refusal on every rank (#1350).
         kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
         refusal = None
         for index, val in enumerate(list(conds)):
@@ -6049,7 +6049,7 @@ class SolverBaseClass(uw_object):
         length on a velocity). A value of the field's dimension, or a symbolic
         one without units, is taken as before. Library-internal work is not
         checked. In every model, a value that is not a real number (nan, zoo, a
-        complex) is refused, on every rank alike (UNFILED 90)."""
+        complex) is refused, on every rank alike (#1350)."""
         from underworld3.function import functions_unit_system as _fus
         if value is None or _fus._internal_resampling_depth:
             return
@@ -7197,7 +7197,7 @@ class SolverBaseClass(uw_object):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
-            # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+            # a raw pint quantity is taken as a uw.quantity is (#1306)
             conds = uw.function.quantities.from_raw_pint(conds)
             self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
             conds = self._wall_datum_in_model_units(conds)
@@ -13778,7 +13778,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             # the tangent below is assembled at the forward state: the install
             # assembles at a zero vector to reach the fieldsplit, and after the
             # state's assembly it left the adjoint solving with the tangent at
-            # u = 0 (hyperion's review: a power-law adjoint 73 % off in the
+            # u = 0 (a review: a power-law adjoint 73 % off in the
             # velocity, reported converged). The rotated route builds its own.
             from underworld3.utilities.custom_mg import auto_inject_custom_mg
             auto_inject_custom_mg(self, field_id=0)

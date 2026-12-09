@@ -1,4 +1,4 @@
-"""The rotated route's constraint-row diagonal scale is deterministic (UNFILED 89).
+"""The rotated route's constraint-row diagonal scale is deterministic (#1341).
 
 ``_velocity_diag_scale`` (the mean |diag| of the rotated velocity block, written on
 the eliminated wall-normal rows by ``zeroRowsColumns``) was ``NORM_1`` of a

@@ -4,7 +4,7 @@ It called DMSwarm.viewXDMF, which PETSc 3.25 refuses for a swarm with no
 active cell DM ("Swarm has no active cell DM"). Underworld's swarms are
 DMSWARM_BASIC and have none, so every call failed
 (docs/examples/solid_mechanics/advanced/Ex_VP-CM_slabSubduction.py, the
-example sweep for #944, W1 2026-11-21). It now writes through write_timestep:
+example sweep for #944, 2026-11-21). It now writes through write_timestep:
 h5 data and an XDMF file at the same name, which read_timestep restores.
 """
 import os

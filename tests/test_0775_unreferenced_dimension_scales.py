@@ -1,4 +1,4 @@
-r"""A dimension the model has no reference for, beside one it has (UNFILED item 17).
+r"""A dimension the model has no reference for, beside one it has (#1284).
 
 The model's scale for a dimensionality was built from its fundamental scales,
 and a fundamental dimension without one (amount of substance, or a temperature

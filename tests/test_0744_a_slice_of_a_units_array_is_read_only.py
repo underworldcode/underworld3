@@ -1,4 +1,4 @@
-r"""A converted slice of a units-aware ``.array`` is read-only (UNFILED 106).
+r"""A converted slice of a units-aware ``.array`` is read-only (#1332).
 
 With units, ``T.array[:2]`` is a converted copy of the stored numbers, not a
 view of them, so ``v = T.array[:2]; v[...] = uw.quantity(800, "K")`` changed the
@@ -195,7 +195,7 @@ def test_augmented_assignment_through_the_variable_works(units_model, units, sta
 
 
 def test_adding_a_temperature_difference_to_a_degc_slice(units_model):
-    # a units array now adds a delta to an offset temperature (UNFILED 147)
+    # a units array now adds a delta to an offset temperature (#1333)
     C = _field(units_model, "C_delta", "degC", q(20, "degC"))
     C.array[:, 0, 0] += q(10, "delta_degC")
     assert _values(C) == pytest.approx(30.0)

@@ -1,7 +1,7 @@
 """With units, a write into a held fancy-index slice of ``.array`` is refused on
 every rank, with no hang; without units the slice is NumPy's plain, writable
 copy. A fancy-index write through the variable works with an index set that
-differs by rank, empty on one (UNFILED 149).
+differs by rank, empty on one (#1337).
 
     python scripts/mpi_supervisor.py --silence 60 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1349_a_fancy_slice_write_is_refused_on_every_rank_parallel.py
     python scripts/mpi_supervisor.py --silence 60 -- mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_1349_a_fancy_slice_write_is_refused_on_every_rank_parallel.py

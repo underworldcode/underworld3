@@ -299,7 +299,7 @@ def test_global_operations_on_mesh_coords(setup_model_with_units):
 
     # A vertex on a partition boundary is on every rank that shares it, so a
     # sum, mean, size, norm, rms or variance of the coordinates would count it
-    # more than once: refused at more than one rank (UNFILED 164)
+    # more than once: refused at more than one rank (#1374)
     for name in ("global_mean", "global_sum", "global_norm", "global_rms",
                  "global_size", "global_var"):
         with pytest.raises(ValueError, match="coordinates"):
@@ -414,7 +414,7 @@ def test_global_operations_on_mesh_coords_without_units(accessor):
     """Without units the coordinates are a plain callback array; a vertex on a
     partition boundary is still on several ranks, so the counting reductions
     refuse at more than one rank, and min / max (the bounding box) stay
-    (UNFILED 164: global_sum read 56 against 49 at np 2)."""
+    (#1374: global_sum read 56 against 49 at np 2)."""
     import warnings
     uw.reset_default_model()
     mesh = uw.meshing.StructuredQuadBox(elementRes=(6, 6), minCoords=(0.0, 0.0),

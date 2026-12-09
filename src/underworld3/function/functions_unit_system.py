@@ -559,7 +559,7 @@ def _global_evaluate_impl(
     # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly.
     # An expression that reads no mesh data (named constants only) goes as its
     # reduced form: the Cython path lambdifies it as given, and a named
-    # constant's symbol was not defined there (NameError; UNFILED 105).
+    # constant's symbol was not defined there (NameError; #1331).
     from .expressions import mesh_vars_in_expression, unwrap
     # the agreed refresh of any swarm proxy read, as in evaluate
     from underworld3.swarm import _sync_swarms_read_by

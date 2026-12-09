@@ -1,5 +1,5 @@
 r"""A variable with units in a model without reference quantities reads and writes
-in its units (UNFILED 104).
+in its units (#1330).
 
 With strict units off, a variable may have units with no reference quantities;
 it works in SI (its numbers are SI values, as solvers and ``evaluate`` read them).
@@ -8,7 +8,7 @@ But ``.array`` came back a plain array labelled with the declared unit, so
 numbers as km. Assigning a quantity stored its declared magnitude (1 km as 1, so
 1 m). ``.array`` now shows the SI numbers in the declared unit, ``.to()`` works,
 and an assigned quantity is stored as its SI value; ``evaluate`` and
-``uw.get_units`` agree with it (UNFILED 103).
+``uw.get_units`` agree with it (#1325).
 
 ``w.array[...] = v.array`` stored the numbers ``v`` displays as SI numbers (2 km
 copied as 2 m, 20 degC as 20 K); the view is now converted by its units. A plain

@@ -25,7 +25,7 @@ import underworld3 as uw
 
 pytestmark = [pytest.mark.level_2, pytest.mark.mpi(min_size=2), pytest.mark.timeout(120)]
 
-# The boundary enum of the extracted outer slab (measured; H1's review of #856).
+# The boundary enum of the extracted outer slab (measured; the review of #856).
 OUTER_SLAB_BOUNDARIES = [("Top", 12), ("Right", 13), ("Left", 14), ("Internal", 15),
                          ("Outer", 102), ("All_Boundaries", 1001)]
 
