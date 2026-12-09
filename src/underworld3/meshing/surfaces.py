@@ -747,6 +747,9 @@ class Surface:
         # refilled at every later change of geometry or mesh (see distance)
         self._distance_enabled = False
         self._discretize_args = {}
+        # 2-D: +1 for normals turned a quarter turn anticlockwise from the
+        # polyline's direction, -1 after flip_normals()
+        self._normal_orientation = 1.0
         self._field_owner = _FieldOwner()
         # registers with the mesh for adaptation notifications and refreshes
         self.mesh = mesh
@@ -965,10 +968,14 @@ class Surface:
 
     @property
     def normals(self) -> Optional[np.ndarray]:
-        """(N, 3) array of vertex normals (point normals from pyvista)."""
+        """(N, 3) array of unit vertex normals: pyvista's point normals in 3-D,
+        and in 2-D the polyline's own (see :meth:`_line_normals`), computed
+        from its points as they stand."""
         self._ensure_discretized()
         if self._pv_mesh is None:
             return None
+        if self.is_2d:
+            return self._line_normals()[1]
         return np.array(self._pv_mesh.point_normals)
 
     @property
@@ -994,10 +1001,9 @@ class Surface:
             return 0.5 * (a + b)
         return np.array(self._pv_mesh.cell_centers().points)
 
-    def _polyline_segments(self):
-        """The 2-D trace's segments as ``(a, b)``, each ``(M, 3)``: every line
+    def _polyline_segment_ids(self):
+        """The 2-D trace's segments as point-index pairs ``(a, b)``: every line
         cell of the polydata split into its consecutive point pairs."""
-        P = np.asarray(self._pv_mesh.points, dtype=float)
         lines = np.asarray(self._pv_mesh.lines, dtype=np.int64)
         a, b, k = [], [], 0
         while k < len(lines):
@@ -1006,7 +1012,56 @@ class Surface:
             a.extend(ids[:-1])
             b.extend(ids[1:])
             k += n + 1
-        return P[np.asarray(a, dtype=np.int64)], P[np.asarray(b, dtype=np.int64)]
+        return np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64)
+
+    def _polyline_segments(self):
+        """The 2-D trace's segments as ``(a, b)``, each ``(M, 3)``."""
+        P = np.asarray(self._pv_mesh.points, dtype=float)
+        a, b = self._polyline_segment_ids()
+        return P[a], P[b]
+
+    def _line_normals(self):
+        """2-D: unit normals of the polyline's segments ``(M, 3)`` and vertices
+        ``(N, 3)``, from its points as they stand.
+
+        pyvista defines no normals for line cells. A segment's normal is its
+        tangent turned a quarter turn anticlockwise (z = 0), times the
+        orientation :meth:`flip_normals` sets; a vertex's is the normalised
+        sum of its segments' (the rule of ``linesegment_normals_2d``).
+        """
+        P = np.asarray(self._pv_mesh.points, dtype=float)
+        a, b = self._polyline_segment_ids()
+        if len(a) and np.array_equal(a, np.arange(len(P) - 1)) and \
+                np.array_equal(b, np.arange(1, len(P))):
+            # one ordered line (what discretize() builds): the rule itself, so
+            # the normals are the same bits as at discretisation
+            from underworld3.utilities.geometry_tools import linesegment_normals_2d
+
+            segment_2d, vertex_2d = linesegment_normals_2d(P[:, :2])
+            pad = lambda v: np.column_stack([v, np.zeros(len(v))])
+            return (self._normal_orientation * pad(segment_2d),
+                    self._normal_orientation * pad(vertex_2d))
+        t = P[b] - P[a]
+        segment = np.column_stack([-t[:, 1], t[:, 0], np.zeros(len(t))])
+        length = np.linalg.norm(segment, axis=1, keepdims=True)
+        segment = self._normal_orientation * segment / np.where(length > 0, length, 1.0)
+        vertex = np.zeros_like(P)
+        np.add.at(vertex, a, segment)
+        np.add.at(vertex, b, segment)
+        # a vertex whose segments cancel (a hairpin) takes the segment that
+        # ends there, as linesegment_normals_2d does
+        cancelled = np.linalg.norm(vertex, axis=1) == 0
+        fallback = np.zeros_like(P)
+        fallback[a[::-1]] = segment[::-1]
+        fallback[b[::-1]] = segment[::-1]
+        vertex[cancelled] = fallback[cancelled]
+        size = np.linalg.norm(vertex, axis=1, keepdims=True)
+        return segment, vertex / np.where(size > 0, size, 1.0)
+
+    def _store_line_normals(self) -> None:
+        """2-D: keep the stored point normals (written by :meth:`save`) equal
+        to the polyline's own."""
+        self._pv_mesh.point_data["Normals"] = self._line_normals()[1]
 
     @property
     def face_normals(self) -> Optional[np.ndarray]:
@@ -1018,10 +1073,7 @@ class Surface:
         if self._pv_mesh is None:
             return None
         if self.is_2d:
-            a, b = self._polyline_segments()
-            t = b - a
-            n = np.column_stack([-t[:, 1], t[:, 0], np.zeros(len(t))])
-            return n / np.linalg.norm(n, axis=1, keepdims=True)
+            return self._line_normals()[0]
         return np.array(self._pv_mesh.cell_normals)
 
     @property
@@ -1189,21 +1241,13 @@ class Surface:
                 # (e.g., for nearly collinear points)
                 vertices_2d = points_2d.copy()
 
-        # Compute normals using geometry_tools
-        from underworld3.utilities.geometry_tools import linesegment_normals_2d
-        _, vertex_normals_2d = linesegment_normals_2d(vertices_2d)
-
         # Pad to 3D for pyvista storage (z=0)
         vertices_3d = np.column_stack([vertices_2d, np.zeros(len(vertices_2d))])
-        vertex_normals_3d = np.column_stack([
-            vertex_normals_2d, np.zeros(len(vertex_normals_2d))
-        ])
 
-        # Create pyvista line mesh
+        # Create pyvista line mesh; its normals are the polyline's own, with
+        # the orientation any earlier flip_normals() set
         self._pv_mesh = pv.lines_from_points(vertices_3d)
-
-        # Store vertex normals in point_data (since compute_normals doesn't work for lines)
-        self._pv_mesh.point_data["Normals"] = vertex_normals_3d
+        self._store_line_normals()
 
 
     def deform_vertices(self, displacement: np.ndarray) -> None:
@@ -1232,7 +1276,10 @@ class Surface:
             )
 
         self._pv_mesh.points += displacement
-        self._pv_mesh.compute_normals(inplace=True)
+        if self.is_2d:
+            self._store_line_normals()     # pyvista has none for lines
+        else:
+            self._pv_mesh.compute_normals(inplace=True)
         self._mark_all_proxies_stale()
         self._distance_changed()
 
@@ -2268,8 +2315,15 @@ class Surface:
         surface._distance_enabled = True
         surface._distance_changed()
 
-        # Compute normals if not present
-        if "Normals" not in surface._pv_mesh.point_data:
+        if surface.is_2d:
+            # the polyline's own normals; a stored set that points the other
+            # way was saved after a flip_normals()
+            stored = surface._pv_mesh.point_data.get("Normals")
+            if stored is not None and len(stored) and \
+                    np.dot(np.asarray(stored)[0], surface._line_normals()[1][0]) < 0:
+                surface._normal_orientation = -1.0
+            surface._store_line_normals()
+        elif "Normals" not in surface._pv_mesh.point_data:
             surface._pv_mesh.compute_normals(inplace=True)
 
         # Wrap existing point_data as SurfaceVariables
@@ -2294,9 +2348,12 @@ class Surface:
         self._ensure_discretized()
 
         if self._pv_mesh is not None:
-            self._pv_mesh.compute_normals(
-                inplace=True, consistent_normals=consistent_normals
-            )
+            if self.is_2d:
+                self._store_line_normals()   # pyvista has none for lines
+            else:
+                self._pv_mesh.compute_normals(
+                    inplace=True, consistent_normals=consistent_normals
+                )
             self._mark_all_proxies_stale()
 
     def flip_normals(self) -> None:
@@ -2308,7 +2365,13 @@ class Surface:
         """
         self._ensure_discretized()
 
-        if self._pv_mesh is not None:
+        if self._pv_mesh is not None and self.is_2d:
+            # normals and face normals both follow the orientation, and it
+            # holds through later deformations and discretisations
+            self._normal_orientation = -self._normal_orientation
+            self._store_line_normals()
+            self._mark_all_proxies_stale()
+        elif self._pv_mesh is not None:
             # Ensure normals are computed
             if "Normals" not in self._pv_mesh.point_data:
                 self._pv_mesh.compute_normals(inplace=True)
