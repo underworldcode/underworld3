@@ -6661,7 +6661,8 @@ def _proxy_ids(var):
 
 def _sync_swarms_holding(mesh, meshvars):
     """Refresh, agreed over the ranks, every swarm on ``mesh`` whose proxy is
-    one of ``meshvars``; nothing when none is.
+    one of ``meshvars``, and every surface variable whose proxy is; nothing
+    when none is.
 
     For a reader of mesh-variable numbers that does not pass through
     ``Mesh.update_lvec``. Collective when it acts: the caller runs on every
@@ -6675,6 +6676,9 @@ def _sync_swarms_holding(mesh, meshvars):
                         key=lambda s: s._instance_number):
         if any(_proxy_ids(var) & wanted for var in list(swarm._vars.values())):
             swarm._sync_before_assembly()
+    # surface variables' proxies, by the same rule
+    from underworld3.meshing.surfaces import _refresh_surface_proxies
+    _refresh_surface_proxies(mesh, wanted)
 
 
 def _sync_swarms_read_by(expr):
