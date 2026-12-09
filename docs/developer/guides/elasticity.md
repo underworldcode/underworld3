@@ -57,7 +57,10 @@ modulus $\lambda + \mu$.
 ## Boundary conditions: the traction sign
 
 `add_essential_bc` prescribes displacement components, with `None` for a free one
-(a roller is `[0.0, None]`). `add_natural_bc` takes the **boundary term of the
+(a roller is `[0.0, None]`); `add_rotated_freeslip_bc` is free slip on a curved or
+oblique wall. `add_nitsche_bc` is refused on this solver: the vector solvers'
+Nitsche term is built from the law's flux, which for a solid law is the
+deviatoric stress only. `add_natural_bc` takes the **boundary term of the
 residual, which is minus the traction**, $-\boldsymbol\sigma\cdot\hat{\mathbf n}$, with
 $\hat{\mathbf n}$ the outward normal. So a pressure $p$ acting on a boundary is
 `p * n`. In the bore of Lamé's cylinder, where the outward normal is
@@ -70,7 +73,10 @@ traction of the wrong sign moves the solution by its own size.
 `solver.initial_stress` is $\boldsymbol\sigma_0$, a symmetric matrix of numbers or
 expressions. It is part of the stress, so a body whose initial stress is not
 balanced by its boundary tractions and body force deforms until it is. A rupture
-problem is posed this way: a prestress, and a perturbation.
+problem is posed this way: a prestress, and a perturbation. A prestress in
+equilibrium with its loads (lithostatic under gravity, or balanced by its face
+tractions) leaves the body at rest, and the solve converges: its convergence is
+measured against the loads taken separately, not against their vanishing sum.
 
 ## Units
 
@@ -83,10 +89,20 @@ one only to close the scales):
 uw.get_default_model().set_reference_quantities(
     domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
     loading_time=uw.quantity(1, "kyr"))
+u = uw.discretisation.MeshVariable("u", mesh, mesh.dim, degree=2, units="m")
+solver = uw.systems.Elasticity(mesh, displacementField=u)
+solver.constitutive_model.Parameters.shear_modulus = uw.quantity(30, "GPa")
+solver.initial_stress = [[uw.quantity(-100, "MPa"), 0], [0, uw.quantity(-100, "MPa")]]
 ```
 
-A displacement solved this way equals the SI one to the solver's tolerance
-(`tests/test_1392_elasticity_units.py`).
+Give the displacement units, as above: the solver's own default field has none,
+and then holds the displacement in model units (kilometres here). Give loads and
+moduli units too. With reference quantities and a displacement in metres, a
+plain nonzero number for a body force or an initial stress is refused as
+ambiguous, and so is a modulus given as a quantity without units. A value of
+the wrong dimension (a modulus in Pa s, an initial stress in Pa s, a body force
+in Pa) is refused in either mode. A displacement solved this way equals the SI
+one to the solver's tolerance (`tests/test_1392_elasticity_units.py`).
 
 ## What is validated
 

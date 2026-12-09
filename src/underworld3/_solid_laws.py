@@ -24,9 +24,6 @@ deviator is this same expression with the in-plane trace. With the 3-D bulk modu
 :math:`K = \lambda + \tfrac23\mu` the in-plane stress is then exact, and the
 out-of-plane components of every deviator are minus the trace of its in-plane
 block (:math:`e_{zz} = -\operatorname{tr}\mathbf e`).
-
-Laws that carry state between steps (viscous or plastic strain) declare it in
-:attr:`SolidLaw.state_variables`; the solver allocates and updates it.
 """
 
 import sympy
@@ -39,7 +36,9 @@ class _SolidParameters(_ParameterBase):
     r"""Parameters of a solid law. A value that carries units must have the
     dimension its parameter declares: a modulus given in Pa s (a viscosity, the
     flow laws' parameter) is refused when it is set, not found later as a wrong
-    answer. Plain numbers and unitless expressions pass, as for every law."""
+    answer. Plain numbers and unitless expressions pass, as for every law; in a
+    model with reference quantities a unitless quantity is refused, as a bare
+    number is (the 2026-11-13 units ruling)."""
 
     def __setattr__(self, name, value):
         if not name.startswith("_"):
@@ -61,12 +60,19 @@ def _refuse_another_dimension(parameters_class, name, value):
             break
     if declared is None:
         return
-    units = uw.get_units(from_raw_pint(value))
-    if units is None:
+    value = from_raw_pint(value)
+    units = uw.get_units(value)
+    given = None if units is None else uw.units(str(units)).dimensionality
+    if given is not None and given == uw.units(declared).dimensionality:
         return
-    given = uw.units(str(units)).dimensionality
-    if given == uw.units("").dimensionality or given == uw.units(declared).dimensionality:
-        return
+    if given is None or given == uw.units("").dimensionality:
+        unitless_quantity = isinstance(value, uw.function.quantities.UWQuantity)
+        if not (unitless_quantity and uw.get_default_model().has_units()):
+            return
+        raise ValueError(
+            f"Parameters.{name} has the dimension of {declared}; a quantity without "
+            "units, in a model with reference quantities, has none. Give it units, "
+            f'e.g. uw.quantity(value, "{declared}").')
     raise ValueError(
         f"Parameters.{name} has the dimension of {declared}; a value in {units} "
         "has another dimension.")
@@ -112,12 +118,6 @@ class SolidLaw(Constitutive_Model):
     def strain(self):
         r"""The strain, :math:`\boldsymbol\varepsilon = \tfrac12(\nabla\mathbf u + \nabla\mathbf u^T)`."""
         return sympy.Matrix(self.Unknowns.E)
-
-    @property
-    def state_variables(self):
-        r"""The state this law stores between steps, by name. Empty for a law with
-        no memory."""
-        return {}
 
     @property
     def volumetric_strain(self):

@@ -20,6 +20,19 @@ Viscoelastic extension of the Stokes solver.
    :show-inheritance:
 ```
 
+## Solid Mechanics
+
+### SNES_Elasticity
+
+Displacement-form solid mechanics, exported as `uw.systems.Elasticity`; it takes
+the laws of `uw.constitutive_models.solid`.
+
+```{eval-rst}
+.. autoclass:: underworld3.systems.elasticity.SNES_Elasticity
+   :members:
+   :show-inheritance:
+```
+
 ## Scalar Equations
 
 ### Integrated Boundary Flux

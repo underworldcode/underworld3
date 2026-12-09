@@ -75,13 +75,6 @@ def test_derived_moduli_are_exact(mesh2d):
 
 
 @pytest.mark.tier_b
-def test_linear_elastic_declares_no_state(mesh2d):
-    """A linear elastic law stores nothing between steps."""
-    law = _elastic(mesh2d, 3, 5).constitutive_model
-    assert dict(law.state_variables) == {}
-
-
-@pytest.mark.tier_b
 def test_a_flow_solver_refuses_a_solid_law(mesh2d):
     """A law written in strain is not a flow law: Stokes refuses it."""
     stokes = uw.systems.Stokes(mesh2d)
@@ -96,3 +89,25 @@ def test_an_elasticity_solver_refuses_a_flow_law(mesh2d):
     solver = uw.systems.Elasticity(mesh2d)
     with pytest.raises(TypeError, match="solid"):
         solver.constitutive_model = uw.constitutive_models.ViscousFlowModel
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("value", ["base", None, "text"])
+def test_an_elasticity_solver_refuses_what_is_not_a_solid_law(mesh2d, value):
+    """The family's abstract base, and things that are not laws at all, are refused
+    when assigned, not at the first solve."""
+    solver = uw.systems.Elasticity(mesh2d)
+    value = uw.constitutive_models.solid.SolidLaw if value == "base" else value
+    with pytest.raises(TypeError, match="solid"):
+        solver.constitutive_model = value
+
+
+@pytest.mark.tier_b
+def test_nitsche_is_refused_on_elasticity(mesh2d):
+    """The vector solvers' Nitsche term reads the law's flux, which for a solid law
+    is the deviatoric stress only: on Elasticity it would impose its datum with an
+    error that falls only as the penalty grows (4.4e-2 at gamma = 10 on an affine
+    patch, measured 2026-12-10). It is refused."""
+    solver = _elastic(mesh2d, 3, 5)
+    with pytest.raises(NotImplementedError, match="rotated_freeslip"):
+        solver.add_nitsche_bc(0.0, "Right")

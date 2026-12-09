@@ -4,20 +4,28 @@ Every test asserts against a closed form:
 
 - **Patch tests.** An affine displacement has a constant stress and no body
   force. The finite element space contains it, so the solve reproduces it to
-  solver precision, with Dirichlet data everywhere and with tractions on part
-  of the boundary.
+  solver precision. With Dirichlet data everywhere this tests the space and the
+  solve only (any symmetric positive stiffness reproduces the field); with
+  tractions on part of the boundary, in 2-D and 3-D, it tests the stress the
+  law and the solver build, its volumetric part included.
 - **The traction sign.** ``add_natural_bc`` takes the boundary term of the
   residual, which is minus the traction: :math:`-\boldsymbol\sigma\cdot\hat{\mathbf n}`.
   A pressure :math:`p` on a boundary is :math:`p\,\hat{\mathbf n}`.
 - **Lamé's thick-walled cylinder** in plane strain, under internal pressure, on a
-  quarter annulus. The boundary is a polygon, so the error falls as
-  :math:`h^2` at P2 as well as P1 (degree-1 geometry).
+  quarter annulus. The boundary is a polygon, so the error falls at about second
+  order at P2 as well as P1 (degree-1 geometry); between these two gmsh meshes,
+  whose sizes do not halve exactly, the measured orders are 1.66 (P1) and 2.09
+  (P2).
 - **A manufactured solution** on a box: convergence order 2 at P1 and 3 at P2.
 - **An initial stress** with traction-free faces relaxes to the uniform strain
-  :math:`-\mathsf C^{-1}\boldsymbol\sigma_0`, which the space contains exactly.
+  :math:`-\mathsf C^{-1}\boldsymbol\sigma_0`, which the space contains exactly. One
+  in equilibrium with its loads (balanced by its face tractions, or lithostatic
+  under gravity) leaves the body at rest, and the solve converges at the
+  solver's default tolerance.
 
 Baselines measured 2026-12-10 with a hand-written elastic flux on the generic
-vector solver, before the solver class existed (gmsh meshes; serial):
+vector solver, before the solver class existed (gmsh meshes; serial). The class
+reproduces them to 0.02%; the bounds allow 5% for another platform's gmsh:
 Lamé P1 2.375e-3 (h = 0.1) and 7.539e-4 (h = 0.05); P2 2.950e-4 and 6.932e-5.
 Manufactured P1 9.673e-3 (n = 8) and 2.527e-3 (n = 16); P2 2.711e-4 and 3.553e-5.
 """
@@ -109,6 +117,25 @@ def test_affine_displacement_with_tractions_is_exact(degree):
     assert _max_rel(solver.u, lambda c: c @ AFFINE_2D.T) < TIGHT
 
 
+@pytest.mark.tier_b
+def test_affine_displacement_with_tractions_is_exact_in_3d():
+    """The 3-D traction patch: Dirichlet data on the three faces through the
+    origin (Left, Front, Bottom), minus the traction on the other three (Right
+    +x, Back +y, Top +z). Exact to solver precision, so the 3-D volumetric stress
+    and the closure are the ones the field implies."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0, 0.0),
+                                             maxCoords=(1.0, 1.0, 1.0), cellSize=0.5)
+    exact = sympy.Matrix(AFFINE_3D) * sympy.Matrix(mesh.X).T
+    sigma = _stress(exact, list(mesh.X))
+    solver = _solver(mesh, 1)
+    for name in ("Left", "Front", "Bottom"):
+        solver.add_essential_bc(exact.T, name)
+    for name, n in (("Right", [1, 0, 0]), ("Back", [0, 1, 0]), ("Top", [0, 0, 1])):
+        solver.add_natural_bc(-(sigma * sympy.Matrix(n)).T, name)
+    solver.solve()
+    assert _max_rel(solver.u, lambda c: c @ AFFINE_3D.T) < TIGHT
+
+
 # ----------------------------------------------------------------------------
 # Lamé's cylinder
 # ----------------------------------------------------------------------------
@@ -139,11 +166,11 @@ def _lame(h, degree):
 @pytest.mark.parametrize("degree,coarse,fine", [(1, 2.375e-3, 7.539e-4),
                                                  (2, 2.950e-4, 6.932e-5)])
 def test_lame_cylinder_matches_the_closed_form(degree, coarse, fine):
-    """Errors within a quarter of the measured baselines, and second order
+    """Errors within 5% of the measured baselines, and about second order
     (the polygonal boundary limits P2 to the same order as P1)."""
     e_coarse, e_fine = _lame(0.1, degree), _lame(0.05, degree)
-    assert e_coarse < 1.25 * coarse
-    assert e_fine < 1.25 * fine
+    assert e_coarse < 1.05 * coarse
+    assert e_fine < 1.05 * fine
     assert np.log2(e_coarse / e_fine) > 1.6
 
 
@@ -173,10 +200,10 @@ def _manufactured(n, degree):
 @pytest.mark.parametrize("degree,coarse,fine,order", [(1, 9.673e-3, 2.527e-3, 1.8),
                                                        (2, 2.711e-4, 3.553e-5, 2.8)])
 def test_manufactured_solution_converges_at_the_element_order(degree, coarse, fine, order):
-    """Order :math:`k + 1` in :math:`L^2` at P\\ :math:`k`, within a quarter of the baselines."""
+    """Order :math:`k + 1` in :math:`L^2` at P\\ :math:`k`, within 5% of the baselines."""
     e_coarse, e_fine = _manufactured(8, degree), _manufactured(16, degree)
-    assert e_coarse < 1.25 * coarse
-    assert e_fine < 1.25 * fine
+    assert e_coarse < 1.05 * coarse
+    assert e_fine < 1.05 * fine
     assert np.log2(e_coarse / e_fine) > order
 
 
@@ -206,3 +233,56 @@ def test_initial_stress_relaxes_to_the_closed_form_strain(degree):
     solver.add_essential_bc([None, 0.0], "Bottom")
     solver.solve()
     assert _max_rel(solver.u, lambda c: np.column_stack([e_xx * c[:, 0], e_yy * c[:, 1]])) < TIGHT
+
+
+def _converged_at_rest(solver, load_scale):
+    """The solve converged, at the solver's default tolerance, and left the body at
+    rest: the displacement is round-off against the one the load would cause."""
+    assert solver.snes.getConvergedReason() > 0
+    u = np.asarray(solver.u.array)
+    assert np.abs(u).max() < 1.0e-10 * load_scale
+
+
+@pytest.mark.tier_b
+def test_an_initial_stress_balanced_by_its_tractions_converges_at_rest():
+    """A uniform prestress whose faces carry its own traction is in equilibrium:
+    :math:`F(0)` vanishes to round-off although each load is finite. The solve
+    must converge to :math:`\mathbf u = 0`, not report divergence measured against
+    a zero reference (it did, before the reference took the loads separately)."""
+    sigma0 = sympy.Matrix([[0.3, 0.2], [0.2, -0.5]])
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    solver = uw.systems.Elasticity(mesh, degree=2)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    solver.initial_stress = sigma0
+    solver.add_essential_bc([0.0, 0.0], "Left")
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.add_natural_bc(-(sigma0 * sympy.Matrix([1, 0])).T, "Right")
+    solver.add_natural_bc(-(sigma0 * sympy.Matrix([0, 1])).T, "Top")
+    solver.solve()
+    _converged_at_rest(solver, 0.5 / MU)
+
+
+@pytest.mark.tier_b
+def test_a_lithostatic_initial_stress_under_gravity_converges_at_rest():
+    """:math:`\boldsymbol\sigma_0 = -\rho g (H - y)\mathbf I` balances the body force
+    :math:`-\rho g\hat{\mathbf y}` with a free top, rollers on the sides and a fixed
+    base: the body stays at rest, and the solve converges at its default
+    tolerance."""
+    H, rho_g = 1.0, 2.0
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, H),
+                                             cellSize=0.25)
+    y = mesh.X[1]
+    solver = uw.systems.Elasticity(mesh, degree=2)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    solver.initial_stress = -rho_g * (H - y) * sympy.eye(2)
+    solver.bodyforce = [0.0, -rho_g]
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.solve()
+    _converged_at_rest(solver, rho_g * H**2 / MU)

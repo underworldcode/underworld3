@@ -42,12 +42,13 @@ import underworld3.timing as timing
 from underworld3.systems import SNES_Vector
 from underworld3.utilities._api_tools import Template
 
-from .solvers import _ConstitutiveModelStateMixin, _nondimensional_row, expression
+from .solvers import (_ConstitutiveModelStateMixin, _constant_dimensionality,
+                      _nondimensional_row, _refuse_a_body_force_of_another_dimension,
+                      _refuse_a_plain_body_force, expression)
 
 
 class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
-    r"""Static (and, with a stateful law, quasi-static) solid mechanics in
-    displacement form.
+    r"""Static solid mechanics in displacement form.
 
     Solves :math:`\nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0` for the
     total displacement :math:`\mathbf u`, with
@@ -67,7 +68,9 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     mesh : Mesh
         A volume mesh, 2-D (plane strain) or 3-D.
     displacementField : MeshVariable, optional
-        The displacement, ``dim`` components. Created if not supplied.
+        The displacement, ``dim`` components. Created if not supplied. In a model
+        with reference quantities, give it units (``units="m"``) to read it in
+        physical units.
     degree : int, default 2
         Polynomial degree of the displacement.
     verbose : bool, default False
@@ -77,6 +80,8 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     ``add_natural_bc(conds, boundary)`` takes minus the traction,
     :math:`-\boldsymbol\sigma\cdot\hat{\mathbf n}`; a pressure :math:`p` on a
     boundary is ``p * n`` with ``n`` the outward normal (``mesh.Gamma``).
+    Free slip is ``add_rotated_freeslip_bc``; ``add_nitsche_bc`` is refused (see
+    its docstring).
 
     Examples
     --------
@@ -127,6 +132,15 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             sympy.zeros(dim, dim),
             "Initial stress",
         )
+        # The initial stress enters the flux through this weight, one in every
+        # solve. It is a run-time constant, so the convergence reference can
+        # assemble the loads without the initial stress (weight zero) and with no
+        # recompile: see _reference_residual.
+        self._initial_stress_weight = expression(
+            R"{w_{\boldsymbol{\sigma}_0}}", 1,
+            "Weight of the initial stress in the flux (one; zero only inside the "
+            "convergence reference)",
+        )
         self._constitutive_model = None
         self._needs_function_rewire = True
 
@@ -143,14 +157,18 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     @constitutive_model.setter
     def constitutive_model(self, model_or_class):
         solid = uw.constitutive_models.solid.SolidLaw
-        is_solid = (isinstance(model_or_class, solid)
-                    or (isinstance(model_or_class, type) and issubclass(model_or_class, solid)))
-        if not is_solid:
-            name = getattr(model_or_class, "__name__", type(model_or_class).__name__)
+        law_class = model_or_class if isinstance(model_or_class, type) else type(model_or_class)
+        if not issubclass(law_class, solid) or law_class is solid:
+            if law_class is solid:
+                reason = "SolidLaw is the family's base; choose a law, e.g. LinearElastic"
+            elif issubclass(law_class, uw.constitutive_models.Constitutive_Model):
+                reason = (f"{law_class.__name__} is a flow law, written in strain rate, and "
+                          "would read the strain as a strain rate")
+            else:
+                reason = f"{model_or_class!r} is not a constitutive law"
             raise TypeError(
-                f"Elasticity takes the solid-mechanics laws, uw.constitutive_models.solid "
-                f"(written in strain); {name} is a flow law, written in strain rate, "
-                "and would read the strain as a strain rate.")
+                "Elasticity takes the solid-mechanics laws, uw.constitutive_models.solid "
+                f"(written in strain): {reason}.")
         SNES_Vector.constitutive_model.fset(self, model_or_class)
         self._needs_function_rewire = True
 
@@ -161,23 +179,37 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     @property
     def bodyforce(self):
         r"""Body force per unit volume :math:`\mathbf f` (for gravity,
-        :math:`\rho\mathbf g`)."""
+        :math:`\rho\mathbf g`), in Pa/m. The same rules as ``Stokes.bodyforce``:
+        a component of another dimension is refused, and so is a plain nonzero
+        number in a model with reference quantities when the displacement has
+        units."""
         return self._bodyforce
 
     @bodyforce.setter
     def bodyforce(self, value):
         self._needs_function_rewire = True
         if isinstance(value, uw.function.expressions.UWexpression):
+            _refuse_a_body_force_of_another_dimension(value)
             self._bodyforce.sym = value.sym
-        else:
-            self._bodyforce.sym = _nondimensional_row(value, self.mesh.cdim)
+            return
+        row = []
+        for item in value:
+            # a raw pint quantity is taken as a uw.quantity is (#1306)
+            item = uw.function.quantities.from_raw_pint(item)
+            _refuse_a_body_force_of_another_dimension(item)
+            _refuse_a_plain_body_force(item, self.Unknowns.u, owner="Elasticity.bodyforce",
+                                       unknown="displacement")
+            row.append(item)
+        self._bodyforce.sym = _nondimensional_row(row, self.mesh.cdim)
 
     @property
     def initial_stress(self):
         r"""Initial stress :math:`\boldsymbol\sigma_0`, a symmetric ``(dim, dim)``
-        matrix of numbers or expressions (a constant or a field). It is part of
-        the stress: a body whose initial stress is not balanced by its boundary
-        tractions and body force deforms until it is."""
+        matrix of numbers or expressions (a constant or a field), in Pa. It is part
+        of the stress: a body whose initial stress is not balanced by its boundary
+        tractions and body force deforms until it is. An entry of another
+        dimension is refused, and so is a plain nonzero number in a model with
+        reference quantities when the displacement has units."""
         return self._initial_stress
 
     @initial_stress.setter
@@ -187,8 +219,18 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             value = value.sym
         if isinstance(value, sympy.MatrixBase):
             value = [list(value.row(i)) for i in range(value.shape[0])]
-        # row by row, so that dimensional entries are made non-dimensional
-        sigma0 = sympy.Matrix.vstack(*[_nondimensional_row(row, dim) for row in value])
+        rows = []
+        for row in value:
+            entries = []
+            for item in row:
+                item = uw.function.quantities.from_raw_pint(item)
+                _refuse_a_stress_of_another_dimension(item)
+                _refuse_a_plain_body_force(item, self.Unknowns.u, owner="Elasticity.initial_stress",
+                                           unknown="displacement", example_units="Pa")
+                entries.append(item)
+            # row by row, so that dimensional entries are made non-dimensional
+            rows.append(_nondimensional_row(entries, dim))
+        sigma0 = sympy.Matrix.vstack(*rows)
         if sigma0.shape != (dim, dim) or sympy.simplify(sigma0 - sigma0.T) != sympy.zeros(dim, dim):
             raise ValueError(f"initial_stress must be a symmetric ({dim}, {dim}) matrix.")
         self._needs_function_rewire = True
@@ -228,8 +270,63 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         tangent applies it to the law's tangent flux, so the volumetric term
         stays in the tangent."""
         dim = self.mesh.cdim
-        return (sympy.Matrix(self.initial_stress.sym) - self.pressure * sympy.eye(dim)
-                + sympy.Matrix(tau))
+        return (self._initial_stress_weight * sympy.Matrix(self.initial_stress.sym)
+                - self.pressure * sympy.eye(dim) + sympy.Matrix(tau))
+
+    # ------------------------------------------------------------------
+    # convergence
+    # ------------------------------------------------------------------
+
+    def _reference_residual(self, gvec):
+        r"""The norm a stationary solve measures its convergence against: the
+        larger of :math:`\lVert F(0)\rVert` and the same with the initial stress
+        left out.
+
+        An initial stress in equilibrium with the body force and the boundary
+        tractions (a lithostatic state, a prestress balanced on its faces) makes
+        :math:`F(0)` vanish to round-off, although each load is finite, and a
+        solve measured against it cannot converge. The loads without the initial
+        stress have the size of the initial stress's own term then. Assembled by
+        setting the initial stress's weight, a run-time constant, to zero: one
+        more residual evaluation, only when there is an initial stress.
+        COLLECTIVE, like the base method."""
+        reference = super()._reference_residual(gvec)
+        if (self._resolved_reference_rule() == "increment"
+                or sympy.Matrix(self.initial_stress.sym).is_zero_matrix):
+            return reference
+        zero = gvec.duplicate()
+        zero.set(0.0)
+        F = gvec.duplicate()
+        self._initial_stress_weight.sym = 0
+        self._update_constants()
+        try:
+            self.snes.computeFunction(zero, F)
+            without = F.norm()
+        finally:
+            self._initial_stress_weight.sym = 1
+            self._update_constants()
+            zero.destroy()
+            F.destroy()
+        return max(reference, without)
+
+    # ------------------------------------------------------------------
+    # boundary conditions
+    # ------------------------------------------------------------------
+
+    def add_nitsche_bc(self, *args, **kwargs):
+        r"""Not available on Elasticity: refused.
+
+        The vector solvers' Nitsche condition builds its consistency term from the
+        constitutive law's flux, which for a solid law is the deviatoric stress
+        only (the volumetric stress and the initial stress are the solver's), and
+        scales its penalty by the shear modulus. On this solver it would impose
+        the datum with an error that falls only as the penalty grows. Use
+        ``add_rotated_freeslip_bc`` for free slip (the preferred condition on every
+        solver) or ``add_essential_bc``."""
+        raise NotImplementedError(
+            "add_nitsche_bc is not available on Elasticity: its consistency term would "
+            "miss the volumetric and initial stresses. Use add_rotated_freeslip_bc for "
+            "free slip, or add_essential_bc.")
 
     # ------------------------------------------------------------------
     # PETSc residual templates
@@ -246,3 +343,18 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         lambda self: self._flux_closure(self.stress_deviator),
         r"""Flux term: the total stress :math:`\boldsymbol\sigma`.""",
     )
+
+
+def _refuse_a_stress_of_another_dimension(value):
+    """Raise if ``value``, an initial-stress entry, is a constant carrying units
+    whose dimension is not a pressure. A dimensionless one is taken as a number,
+    as for a body force."""
+    dimensionality = _constant_dimensionality(value)
+    if dimensionality is None:
+        return
+    expected = uw.units("Pa").dimensionality
+    if dimensionality == uw.units("").dimensionality or dimensionality == expected:
+        return
+    raise ValueError(
+        f"The initial stress entry {value} has the dimension {dimensionality}; a "
+        f"stress is a pressure, {expected} (Pa).")
