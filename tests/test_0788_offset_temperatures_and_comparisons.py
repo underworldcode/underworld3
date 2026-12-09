@@ -9,6 +9,7 @@ r"""Offset temperatures and comparisons with pint quantities (#1376).
   with the pint quantity on either side. Comparisons now go through pint,
   offset units included.
 """
+import numpy as np
 import pytest
 import underworld3 as uw
 
@@ -54,3 +55,25 @@ def test_the_refusal_reads_as_english(operation, verb):
     q = uw.quantity(20, "degC")
     with pytest.raises(ValueError, match=f"cannot be {verb}"):
         eval(operation)
+
+
+@pytest.mark.parametrize("operation", [
+    lambda a, q: a * q,
+    lambda a, q: q * a,
+    lambda a, q: a / q,
+    lambda a, q: q / a,
+    lambda a, q: np.multiply(a, q),
+    lambda a, q: np.divide(a, q),
+], ids=["array*q", "q*array", "array/q", "q/array", "np.multiply", "np.divide"])
+def test_scaling_an_offset_temperature_by_an_array_is_refused_on_either_side(operation):
+    """UnitAwareArray(m) * uw.quantity(20, "degC") gave 586.3 K m: the array
+    saw the stored kelvin, not the point. Refused with the array on either
+    side, as with a number."""
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    a = UnitAwareArray(np.array([1.0, 2.0]), units="m")
+    with pytest.raises(ValueError, match=r'q.to\("K"\)'):
+        operation(a, uw.quantity(20, "degC"))
+    absolute = a * uw.quantity(20, "degC").to("K")
+    assert np.allclose(np.asarray(absolute), [293.15, 586.3])
+    difference = a * uw.quantity(5, "delta_degC")
+    assert np.allclose(np.asarray(difference), [5.0, 10.0])
