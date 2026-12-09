@@ -165,7 +165,7 @@ path.
 - **Quotient minimum degree.** A fault band's block is long and narrow, and under
   PETSc's default ordering (nested dissection) its fill followed the subdomain's row
   numbering: the same block took 8.1e9 flops to factor at np 4 and 2.35e10 at np 8
-  and 16. Measured on the add-on matrix's row 5 networks (an HPC cluster, np 4 to 16, 2026-11),
+  and 16. Measured on the networks of the add-on matrix's TI-band case, a TI band keyed beside a split fault (an HPC cluster, np 4 to 16, 2026-11),
   with the same iterations and slip in every case (reverse Cuthill-McKee was worse
   than nested dissection):
 
@@ -470,7 +470,7 @@ whatever the masks cover, under the split level's 98 % gate. On a zone-keyed lev
 the gate's verdict in `fac_gate` is the structural block's alone: the zone's blocks are
 installed either way. On a placed split fault the structural rows are the band, the
 split duplicates and the fill around them, which the coarse level cannot represent
-and whole-level SOR converges slowly. On the add-on matrix's row 5 (a TI band keyed
+and whole-level SOR converges slowly. On the add-on matrix's TI-band case (a TI band keyed
 beside a split fault at h_b/S = 24), the velocity solve took 820 iterations serially, summed
 over 17 applications, with the TI blocks alone and 94 with the structural block added
 (#921). Keying the fault's band mask as well is not enough (344): the mask
@@ -488,12 +488,12 @@ rank that owns most of its rows, so the structural block is one LU on one rank, 
 serial. That rank carries the factorisation the others do not
 (`patch_summary`'s `block_rows_per_rank`); balancing it is #895's question. Built
 rank by rank, a rank's blocks held seam rows that its neighbour's blocks also held,
-and rank boundaries cut the band and the structural block. On row 5 at n_rungs 80
+and rank boundaries cut the band and the structural block. On that case at n_rungs 80
 the velocity solve then took 4 iterations serially, 118 at np 2 and more than 200 at
 np 4 (#925). Gathered, it takes 4 at np 1, 2 and 4 (`test_1139`). The structural
 patch alone, one block per rank, converged but took 3 iterations serially, 4 at np 2
 and 6 at np 4; gathered it is one block at any rank count (`test_1139`, `test_1133`).
-On row 5 with no zone at n_rungs 320 (30 048 rows in the block; an HPC cluster, 2026-11), both
+On that case with no zone at n_rungs 320 (30 048 rows in the block; an HPC cluster, 2026-11), both
 take 67 iterations serially, where the code is the same. Cut per rank, the velocity
 solve took 128, 131, 316 and 445 iterations at np 2, 4, 8 and 16; as one block, 76 to
 86. The owning rank's peak memory was 512-541 MB at np 2-16; the others'

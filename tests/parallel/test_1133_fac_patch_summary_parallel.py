@@ -2,8 +2,9 @@
 
 ``CustomMGHierarchy.level_patch_rows`` is rank-local, and its form differs
 between ranks: a level is None, one ``(owned, subdomain)`` pair, or a list of
-pairs, and a rank holding no part of a fault zone carries an empty pair. The
-add-on matrix's row 5 driver looped one allreduce over its own rank's blocks.
+pairs, and a rank holding no part of a fault zone carries an empty pair. The driver of
+the add-on matrix's TI-band case (a TI band keyed beside a split fault) looped one allreduce over its
+own rank's blocks.
 At np 4 on an HPC cluster the ranks made different numbers of calls, and the run hung
 after its solve had finished.
 

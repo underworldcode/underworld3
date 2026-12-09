@@ -639,7 +639,7 @@ def _fac_patch_summary(patch_rows, comm):
     block), and a rank holding no part of a zone carries an empty pair. A
     caller that sums it itself must make the same collectives on every rank
     whatever its own entry is. One that loops a reduction over its own blocks
-    hangs, as the add-on matrix's row 5 driver did at np 4.
+    hangs, as the driver of the add-on matrix's TI-band case (a TI band keyed beside a split fault) did at np 4.
 
     Parameters
     ----------
