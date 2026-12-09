@@ -309,7 +309,7 @@ class UWQuantity:
         if self._is_offset_temperature(converted):
             # A temperature shown on an offset scale is a point on it, marked as a
             # quantity given in degC is, so q - q.to("degC") is a difference
-            # (UNFILED 74). q.to("K") stays unmarked: an absolute temperature.
+            # (#1376). q.to("K") stays unmarked: an absolute temperature.
             result._offset_unit = str(converted.units)
         return result
 
@@ -490,7 +490,7 @@ class UWQuantity:
 
     def _temperature_from_raw_pint(self, other):
         """A raw pint TEMPERATURE operand as a UWQuantity, when ``self`` has units,
-        so a point keeps its mark and a pint delta is a difference (UNFILED 74).
+        so a point keeps its mark and a pint delta is a difference (#1376).
         Anything else is left to pint, which refuses ``2 + 3 m`` and ``2 + 3 K``
         as it should."""
         import pint
@@ -531,7 +531,7 @@ class UWQuantity:
 
     def _offset_sum(self, other, sign):
         """``self + sign*other`` for two quantities with units, when either is a
-        point on an offset scale (degC, degF) (UNFILED 74).
+        point on an offset scale (degC, degF) (#1376).
 
         The rule: follow pint where its answer does not depend on the offset scale
         the point was written on and is what the expression means, and refuse
@@ -896,7 +896,7 @@ class UWQuantity:
         if unit is not None:
             # -(20 degC) would be -20 degC, -(68 degF) -20 degF: the same temperature
             # negating to two (253.15 K and 244.26 K) has no physical meaning
-            # (UNFILED 74). A difference is what is meant.
+            # (#1376). A difference is what is meant.
             raise ValueError(
                 f"negation of {self._point_shown()}: a temperature on an offset scale "
                 f"cannot be negated; the answer would depend on the scale written. "

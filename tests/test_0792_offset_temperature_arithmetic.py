@@ -1,7 +1,7 @@
-r"""Adding to and negating a temperature in an offset unit (UNFILED 74).
+r"""Adding to and negating a temperature in an offset unit (#1376).
 
 A quantity given in degC or degF is a point on that scale, stored in kelvin and
-marked as such (UNFILED 69). The rule: follow pint where its answer does not
+marked as such (#1376). The rule: follow pint where its answer does not
 depend on the offset scale the point was written on, and refuse where it would
 (20 degC and 68 degF are the same temperature).
 
