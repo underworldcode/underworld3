@@ -2328,7 +2328,9 @@ class Surface:
 
         Args:
             filename: Path to VTK file (.vtk or .vtp)
-            mesh: Computational mesh (required for .sym access)
+            mesh: Computational mesh (required for .sym access). A file of
+                lines with no triangles read with no mesh is a 2-D surface:
+                its z coordinates are ignored.
             name: Name for the surface. If None, uses filename stem.
 
         Returns:
