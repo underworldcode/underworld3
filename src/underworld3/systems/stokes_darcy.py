@@ -339,6 +339,11 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         is the pressure gauge; in the compaction mode the solid pressure is fixed
         by the divergence and no pin is required.
 
+        A field may be pinned at several vertices: each pin gets its own boundary
+        label and its own label value (``1200 + field_id`` for the first pin on
+        the field, widening by 1000 for each further pin), so the pins coexist
+        instead of overwriting one another.
+
         Parameters
         ----------
         field_id : int, default=1
@@ -350,7 +355,7 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
             point does not have to coincide exactly with a node.
         label_name : str, optional
             Boundary label to create. Defaults to ``f"pin_field_{field_id}"``; pass
-            a distinct name to pin more than one vertex of the same field.
+            a distinct name for every further vertex of the same field.
         tolerance : float, optional
             Maximum distance between ``at`` and a mesh vertex, defaulting to
             ``1e-8`` times the mesh extent. The search is global: the nearest
@@ -372,9 +377,36 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         if field.num_components != 1:
             raise ValueError("pin_field_at_point applies to scalar fields only")
 
+        # Pin labels occupy a namespace above the mesh's own boundary values.
+        # The first pin on a field keeps 1200 + field_id; further pins on that
+        # field step by _PIN_STRIDE, giving 2200 + field_id, 3200 + field_id and
+        # so on. The stride exceeds any field_id (checked below), so the slots
+        # of different fields never collide, and the first pin's value is
+        # unchanged. Free slots are found by scanning the labels already
+        # present, not by counting calls, so a pin added through another solver
+        # on the same mesh still gets a distinct value.
+        _PIN_STRIDE = 1000
+        _PIN_BASE = 1200
+        if field_id >= _PIN_STRIDE:
+            raise ValueError(
+                f"field_id {field_id} is outside the pin-label namespace "
+                f"(0..{_PIN_STRIDE - 1})"
+            )
         name = label_name or f"pin_field_{field_id}"
-        label_value = 1200 + field_id
-        labels = {boundary.name: boundary.value for boundary in self.mesh.boundaries}
+        # __members__, not iteration: iterating an Enum skips aliases, and a
+        # name that shares another member's value would vanish from the enum on
+        # the next pin, failing the name lookup used during BC setup
+        # (mesh.boundaries[bc.boundary]).
+        labels = {
+            member_name: member.value
+            for member_name, member in self.mesh.boundaries.__members__.items()
+        }
+        used_values = set(labels.values())
+        pin_index = 0
+        label_value = _PIN_BASE + field_id
+        while label_value in used_values and labels.get(name) != label_value:
+            pin_index += 1
+            label_value = _PIN_BASE + field_id + _PIN_STRIDE * pin_index
         if name in labels and labels[name] != label_value:
             raise ValueError(f"boundary label {name!r} already exists")
         labels[name] = label_value
