@@ -9079,14 +9079,57 @@ class Mesh(Stateful, uw_object):
             cells = self._get_closest_local_cells_internal(coords, tol=self._EVAL_CONTAIN_TOL)
         return numpy.asarray(cells) >= 0
 
+    def _simplex_cell_vertices(self):
+        """Per-cell vertex coordinates for the simplex locator, in each cell's
+        own chart (see :meth:`_localized_cell_vertices`).
+
+        A straight-sided simplex mesh has one chart per vertex, except at a
+        periodic seam: a vertex identified across the seam has the raw position
+        ``x = 0`` in every cell but the seam cell, which puts it at ``x = L``.
+        Only a per-cell table describes the seam cell correctly, so the locator
+        is fed this table instead of a per-vertex array. Returns the raw table
+        unchanged on a mesh without a seam, and ``None`` on a rank holding no
+        cells.
+        """
+        from underworld3.utilities._plex_topology import closure_points
+
+        cStart, cEnd = self.dm.getHeightStratum(0)
+        if cEnd <= cStart:
+            return None
+        cells = numpy.arange(cStart, cEnd, dtype=numpy.int64)
+        verts = closure_points(self.dm, cells, 0)
+        if verts.shape[1] != self.dm.getDimension() + 1 or (verts < 0).any():
+            raise ValueError("SimplexLocator: the cells are not all simplices")
+        raw = self._nav_coords[
+            self._coord_rows_for_points(self.dm, verts.ravel())].reshape(
+                verts.shape[0], verts.shape[1], self.cdim)
+        return self._localized_cell_vertices(self.dm, cells, raw)
+
     def _simplex_locator(self):
         """The exact barycentric locator for this mesh's local cells, or None
         where it does not apply (quadrilaterals, hexahedra, curved cells,
         2-manifolds: they keep the cell-wall test). Rebuilt with the kd-tree,
-        i.e. whenever the coordinates change."""
+        i.e. whenever the coordinates change.
+
+        The locator is fed each cell's own chart (``_simplex_cell_vertices``),
+        so on a periodic mesh its seam cells have the unwrapped geometry and the
+        strip past the last raw vertex is contained. On a non-periodic mesh the
+        helper returns the raw table, so the tables are the arrays they always
+        were.
+        """
         self._build_kd_tree_index()
+        # Keyed on the kd-tree identity, the chart state and the DM identity:
+        # _refresh_periodic_chart runs before every kd-tree rebuild, but keying
+        # the chart too means a chart refresh that somehow outlived its kd-tree
+        # cannot leave a locator answering from the old geometry.
+        cache_key = (
+            id(self._index),
+            bool(getattr(self, "_periodic_chart", False)),
+            tuple(getattr(self, "_periodic_lengths", ())),
+            id(self.dm),
+        )
         cached = getattr(self, "_simplex_locator_cache", None)
-        if cached is not None and cached[0] is self._index:
+        if cached is not None and cached[0] == cache_key:
             return cached[1]
         locator = None
         # Decided from mesh-wide facts only (isSimplex is agreed over ranks at
@@ -9097,12 +9140,12 @@ class Mesh(Stateful, uw_object):
             from underworld3.discretisation._simplex_locator import SimplexLocator
             try:
                 locator = SimplexLocator(
-                    self.dm,
-                    lambda v: self._nav_coords[self._coord_rows_for_points(self.dm, v)])
+                    self.dm, None,
+                    cell_vertex_coords=self._simplex_cell_vertices())
             except ValueError:
                 # not simplices, or not straight-sided: the cell-wall test
                 locator = None
-        self._simplex_locator_cache = (self._index, locator)
+        self._simplex_locator_cache = (cache_key, locator)
         return locator
 
     def _walk_to_owning_cells(self, locator, coords):

@@ -289,10 +289,12 @@ static PetscErrorCode DMInterpolationCoordinatesToReference(DM dm, PetscInt cell
   const PetscInt    *zToPlex = NULL;
   const PetscReal   *maxCell, *Lstart, *L = NULL;
   PetscBool          isDG, converged = PETSC_FALSE, genuine = PETSC_TRUE;
-  PetscInt           dimR, dimC, numV, numCoords, rawSize, k, l, m, n, its;
+  PetscBool          simplicial;
+  PetscInt           dimR, dimC, numV, numCoords, rawSize, k, l, m, n, its, ncorner;
   const PetscScalar *readHandle = NULL;
   PetscScalar       *cellCoords = NULL, *rawHandle = NULL;
   PetscReal          loc[8][3], P[8][3], J[3][3], res[3], step[3], origin[3], q[3];
+  PetscReal          Js[3][3], invJ[3][3], rhs[3], piv;
   PetscReal          extent = 0.0, tol;
   DM                 cdm;
   PetscSection       cs;
@@ -313,17 +315,24 @@ static PetscErrorCode DMInterpolationCoordinatesToReference(DM dm, PetscInt cell
   default:
     break;
   }
-  if (!isDG || !zToPlex || dimC != dimR || numCoords != numV * dimC) {
+  /* The cell kinds whose localized chart this solve understands: a 2-D or
+   * 3-D tensor cell (2^dim corners) and a simplex (dim+1 corners). The
+   * simplex branch below is affine and direct; without it PETSc's own solve
+   * runs through the coordinate FE, which reads the RAW vertex chart and so
+   * misplaces the seam cell's far vertex. */
+  simplicial = (PetscBool)(dimR >= 1 && dimR <= 3 && dimC == dimR && numCoords == (dimR + 1) * dimC);
+  if (!isDG || dimC != dimR || (!simplicial && (!zToPlex || numCoords != numV * dimC))) {
     PetscCall(DMPlexRestoreCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
     PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
     PetscFunctionReturn(PETSC_SUCCESS);
   }
-  for (k = 0; k < numV; ++k)
+  ncorner = simplicial ? dimR + 1 : numV;
+  for (k = 0; k < ncorner; ++k)
     for (l = 0; l < dimC; ++l) loc[k][l] = PetscRealPart(cellCoords[dimC * k + l]);
   PetscCall(DMPlexRestoreCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
 
   /* The cell's own size: the scale every tolerance below is measured against. */
-  for (k = 1; k < numV; ++k)
+  for (k = 1; k < ncorner; ++k)
     for (l = 0; l < dimC; ++l) extent = PetscMax(extent, PetscAbsReal(loc[k][l] - loc[0][l]));
 
   /* Freshness. A chart fresh from DMLocalizeCoordinates displaces a vertex by
@@ -342,7 +351,7 @@ static PetscErrorCode DMInterpolationCoordinatesToReference(DM dm, PetscInt cell
   } else {
     const PetscReal shiftTol = DMINTERP_CHART_SHIFT_RTOL * extent;
 
-    for (k = 0; k < numV && genuine; ++k) {
+    for (k = 0; k < ncorner && genuine; ++k) {
       for (l = 0; l < dimC; ++l) {
         const PetscReal shift = PetscAbsReal(loc[k][l] - PetscRealPart(rawHandle[dimC * k + l]));
 
@@ -355,6 +364,72 @@ static PetscErrorCode DMInterpolationCoordinatesToReference(DM dm, PetscInt cell
   PetscCall(DMPlexVecRestoreClosure(cdm, cs, rawCoords, cell, &rawSize, &rawHandle));
   if (!genuine) {
     PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  if (simplicial) {
+    /* Direct affine solve against the localized chart, in the cell's own
+     * frame. PETSc's simplex reference solve (DMPlexCoordinatesToReference ->
+     * DMPlexComputeCellGeometryAffineFEM -> DMPlexCoordinatesToReference_FE)
+     * runs through the coordinate FE and reads the raw vertex chart, so in a
+     * seam cell it maps a query in the strip outside the reference simplex and
+     * the caller's clamp collapses it onto the far vertex. Reference corners
+     * are -1 and +1 along each axis (PETSc's convention), so
+     * x = loc[0] + J (xi + 1) with J[:, c] = (loc[c+1] - loc[0]) / 2. */
+    for (l = 0; l < dimR; ++l) {
+      for (k = 0; k < dimR; ++k) Js[l][k] = 0.5 * (loc[k + 1][l] - loc[0][l]);
+      rhs[l] = point[l] - loc[0][l];
+      for (k = 0; k < dimR; ++k) invJ[l][k] = (l == k) ? 1.0 : 0.0;
+    }
+    for (k = 0; k < dimR; ++k) { /* Gauss-Jordan inverse, dimR <= 3 */
+      PetscInt p = k;
+
+      for (l = k + 1; l < dimR; ++l)
+        if (PetscAbsReal(Js[l][k]) > PetscAbsReal(Js[p][k])) p = l;
+      if (PetscAbsReal(Js[p][k]) < DMINTERP_PIVOT_RTOL * extent) {
+        PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+        PetscFunctionReturn(PETSC_SUCCESS);
+      }
+      if (p != k) {
+        for (l = 0; l < dimR; ++l) {
+          PetscReal swap = Js[k][l];
+
+          Js[k][l] = Js[p][l];
+          Js[p][l] = swap;
+          swap     = invJ[k][l];
+          invJ[k][l] = invJ[p][l];
+          invJ[p][l] = swap;
+        }
+      }
+      piv = Js[k][k];
+      for (l = 0; l < dimR; ++l) {
+        Js[k][l] /= piv;
+        invJ[k][l] /= piv;
+      }
+      for (l = 0; l < dimR; ++l) {
+        const PetscReal factor = (l == k) ? 0.0 : Js[l][k];
+
+        if (l == k) continue;
+        for (m = 0; m < dimR; ++m) {
+          Js[l][m] -= factor * Js[k][m];
+          invJ[l][m] -= factor * invJ[k][m];
+        }
+      }
+    }
+    for (l = 0; l < dimR; ++l) {
+      xi[l] = -1.0;
+      for (k = 0; k < dimR; ++k) xi[l] += invJ[l][k] * rhs[k];
+      /* The query must be inside this cell's chart. A point on a shared seam
+       * edge is contained in two cells whose charts place it at opposite ends
+       * of the period; the locator's star tie-break can hand it to the one
+       * whose chart does not hold the given coordinate (x = 0 given, seam cell
+       * at x = L expected). PETSc's solve, which reads the raw chart, gives the
+       * pre-existing answer for those; take it. */
+      if (xi[l] < -1.0 - DMINTERP_NEWTON_RTOL || xi[l] > 1.0 + DMINTERP_NEWTON_RTOL) {
+        PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+        PetscFunctionReturn(PETSC_SUCCESS);
+      }
+    }
     PetscFunctionReturn(PETSC_SUCCESS);
   }
 

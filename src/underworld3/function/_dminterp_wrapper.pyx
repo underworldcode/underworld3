@@ -293,6 +293,23 @@ cdef class CachedDMInterpolationInfo:
                 f"used {self.use_count} times)")
 
 
+def dm_periodicity_is_set(dm):
+    """Whether ``DMSetPeriodicity`` has been called on ``dm``.
+
+    ``DMGetPeriodicity`` returns NULL pointers until it has, and petsc4py's
+    wrapper segfaults converting them to arrays, so a caller that needs the
+    periods must ask this first. A gmsh-imported periodic DM is the case that
+    matters: the reader builds the localized chart from a ``$Periodic`` section
+    but never sets the periods, so the chart exists while the metadata does not.
+    """
+    cdef DM dm_obj = dm
+    cdef int is_set = 0
+    cdef PetscErrorCode ierr = DMPeriodicityIsSet_UW(dm_obj.dm, &is_set)
+    if ierr != 0:
+        raise RuntimeError(f"DMPeriodicityIsSet_UW failed with error {ierr}")
+    return bool(is_set)
+
+
 def cell_closure_field_range(mesh, int field_id, int num_components, cells):
     """Per-component min and max of one mesh variable's values over the
     closure of each cell, read from ``mesh.lvec`` (the vector the evaluator
