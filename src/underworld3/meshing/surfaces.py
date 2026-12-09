@@ -697,7 +697,8 @@ class Surface:
         name: Identifier for this surface
         mesh: Associated computational mesh (for proxy MeshVariables)
         vertices: (N, 3) array of vertex positions (via pyvista)
-        normals: (N, 3) array of vertex normals (via pyvista)
+        normals: (N, 3) array of unit vertex normals (pyvista's in 3-D, the
+            polyline's own in 2-D; see flip_normals)
         n_vertices: Number of vertices
         n_triangles: Number of triangles (3D only)
 
@@ -747,8 +748,10 @@ class Surface:
         # refilled at every later change of geometry or mesh (see distance)
         self._distance_enabled = False
         self._discretize_args = {}
-        # 2-D: +1 for normals turned a quarter turn anticlockwise from the
-        # polyline's direction, -1 after flip_normals()
+        # +1 for the normals the geometry gives (2-D: the polyline's direction
+        # turned a quarter turn anticlockwise; 3-D: pyvista's, from the
+        # triangles' winding), -1 after flip_normals(); it holds through
+        # deformations and discretisations
         self._normal_orientation = 1.0
         self._field_owner = _FieldOwner()
         # registers with the mesh for adaptation notifications and refreshes
@@ -1038,9 +1041,9 @@ class Surface:
             from underworld3.utilities.geometry_tools import linesegment_normals_2d
 
             segment_2d, vertex_2d = linesegment_normals_2d(P[:, :2])
-            pad = lambda v: np.column_stack([v, np.zeros(len(v))])
-            return (self._normal_orientation * pad(segment_2d),
-                    self._normal_orientation * pad(vertex_2d))
+            zeros = np.zeros((len(P), 1))
+            return (self._normal_orientation * np.hstack([segment_2d, zeros[1:]]),
+                    self._normal_orientation * np.hstack([vertex_2d, zeros]))
         t = P[b] - P[a]
         segment = np.column_stack([-t[:, 1], t[:, 0], np.zeros(len(t))])
         length = np.linalg.norm(segment, axis=1, keepdims=True)
@@ -1048,13 +1051,19 @@ class Surface:
         vertex = np.zeros_like(P)
         np.add.at(vertex, a, segment)
         np.add.at(vertex, b, segment)
-        # a vertex whose segments cancel (a hairpin) takes the segment that
-        # ends there, as linesegment_normals_2d does
+        # a vertex whose segments cancel (a hairpin) takes the first segment
+        # that ends there, else the first that starts there, as
+        # linesegment_normals_2d does
         cancelled = np.linalg.norm(vertex, axis=1) == 0
-        fallback = np.zeros_like(P)
-        fallback[a[::-1]] = segment[::-1]
-        fallback[b[::-1]] = segment[::-1]
-        vertex[cancelled] = fallback[cancelled]
+        if cancelled.any():
+            none = len(a)
+            ends = np.full(len(P), none)
+            starts = np.full(len(P), none)
+            np.minimum.at(ends, b, np.arange(len(b)))
+            np.minimum.at(starts, a, np.arange(len(a)))
+            which = np.where(ends < none, ends, starts)
+            fix = cancelled & (which < none)
+            vertex[fix] = segment[which[fix]]
         size = np.linalg.norm(vertex, axis=1, keepdims=True)
         return segment, vertex / np.where(size > 0, size, 1.0)
 
@@ -1063,12 +1072,37 @@ class Surface:
         to the polyline's own."""
         self._pv_mesh.point_data["Normals"] = self._line_normals()[1]
 
+    def _store_triangle_normals(self, consistent_normals: bool = True) -> None:
+        """3-D: recompute the stored point and cell normals from the triangles
+        as they stand, with the orientation :meth:`flip_normals` sets.
+
+        pyvista's ``compute_normals`` leaves an existing ``Normals`` array as
+        it is, so the old arrays are removed first.
+        """
+        for data in (self._pv_mesh.point_data, self._pv_mesh.cell_data):
+            if "Normals" in data:
+                data.remove("Normals")
+        self._pv_mesh.compute_normals(inplace=True, consistent_normals=consistent_normals)
+        if self._normal_orientation < 0:
+            for data in (self._pv_mesh.point_data, self._pv_mesh.cell_data):
+                data["Normals"] = -np.asarray(data["Normals"])
+
+    @staticmethod
+    def _orientation_against(stored, computed) -> float:
+        """-1 if the stored normals point, taken together, against the
+        computed ones (a surface saved after a flip), else +1."""
+        stored = np.asarray(stored, dtype=float)
+        computed = np.asarray(computed, dtype=float)
+        if stored.shape != computed.shape or not len(stored):
+            return 1.0
+        return -1.0 if np.einsum("ij,ij->", stored, computed) < 0 else 1.0
+
     @property
     def face_normals(self) -> Optional[np.ndarray]:
         """(M, 3) array of unit face normals: pyvista's cell normals in 3-D, and
         in 2-D each polyline segment's normal (its tangent turned a quarter
         turn anticlockwise, z = 0), which pyvista does not define for lines
-        (#540)."""
+        (#540). Both follow :meth:`flip_normals`."""
         self._ensure_discretized()
         if self._pv_mesh is None:
             return None
@@ -1195,8 +1229,8 @@ class Surface:
                 "Try adjusting the offset parameter or check point distribution."
             )
 
-        # Compute normals (both point and cell)
-        self._pv_mesh.compute_normals(inplace=True)
+        # point and cell normals, with any earlier flip_normals()
+        self._store_triangle_normals()
 
     def _discretize_2d(self, n_segments: int = None) -> None:
         """Create 2D surface as ordered line segments using scipy spline fitting.
@@ -1279,7 +1313,7 @@ class Surface:
         if self.is_2d:
             self._store_line_normals()     # pyvista has none for lines
         else:
-            self._pv_mesh.compute_normals(inplace=True)
+            self._store_triangle_normals()
         self._mark_all_proxies_stale()
         self._distance_changed()
 
@@ -2315,16 +2349,27 @@ class Surface:
         surface._distance_enabled = True
         surface._distance_changed()
 
+        # A stored set of normals that points, taken together, against the
+        # geometry's was saved after a flip_normals(): the orientation is read
+        # from it, so later recomputations keep the flip.
+        stored = surface._pv_mesh.point_data.get("Normals")
         if surface.is_2d:
-            # the polyline's own normals; a stored set that points the other
-            # way was saved after a flip_normals()
-            stored = surface._pv_mesh.point_data.get("Normals")
-            if stored is not None and len(stored) and \
-                    np.dot(np.asarray(stored)[0], surface._line_normals()[1][0]) < 0:
-                surface._normal_orientation = -1.0
+            # the stored normals are replaced by the polyline's own
+            if stored is not None:
+                surface._normal_orientation = cls._orientation_against(
+                    stored, surface._line_normals()[1])
             surface._store_line_normals()
-        elif "Normals" not in surface._pv_mesh.point_data:
+        elif stored is None:
             surface._pv_mesh.compute_normals(inplace=True)
+        elif len(surface._pv_mesh.faces) > 0:
+            # 3-D: the stored normals are kept as read
+            fresh = surface._pv_mesh.copy(deep=True)
+            for data in (fresh.point_data, fresh.cell_data):
+                if "Normals" in data:
+                    data.remove("Normals")
+            fresh.compute_normals(inplace=True)
+            surface._normal_orientation = cls._orientation_against(
+                stored, fresh.point_data["Normals"])
 
         # Wrap existing point_data as SurfaceVariables
         for data_name in surface._pv_mesh.point_data.keys():
@@ -2351,17 +2396,18 @@ class Surface:
             if self.is_2d:
                 self._store_line_normals()   # pyvista has none for lines
             else:
-                self._pv_mesh.compute_normals(
-                    inplace=True, consistent_normals=consistent_normals
-                )
+                self._store_triangle_normals(consistent_normals)
             self._mark_all_proxies_stale()
 
     def flip_normals(self) -> None:
-        """Flip the direction of all normals.
+        """Flip the direction of all normals, vertex and face.
 
-        This directly negates the normal vectors. Note that pyvista's
-        compute_normals() uses consistent orientation so we can't rely
-        on flip_faces() to reverse normals - we must negate them explicitly.
+        The flip is an orientation the surface keeps: normals recomputed after
+        a deformation, a new discretisation or :meth:`compute_normals` point
+        the flipped way, and :meth:`save` / :meth:`from_vtk` carry it. In 2-D
+        the unflipped normal is the polyline's direction turned a quarter turn
+        anticlockwise, so it is relative to the order of the points; in 3-D it
+        is pyvista's, from the triangles' winding.
         """
         self._ensure_discretized()
 
@@ -2372,6 +2418,7 @@ class Surface:
             self._store_line_normals()
             self._mark_all_proxies_stale()
         elif self._pv_mesh is not None:
+            self._normal_orientation = -self._normal_orientation
             # Ensure normals are computed
             if "Normals" not in self._pv_mesh.point_data:
                 self._pv_mesh.compute_normals(inplace=True)
