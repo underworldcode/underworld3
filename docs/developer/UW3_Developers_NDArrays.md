@@ -186,23 +186,11 @@ def synchronised_array_update(context_info="user operations"):
 
 ## Lazy Evaluation Strategy
 
-Swarm proxy variables use lazy evaluation to avoid PETSc field conflicts:
-
-```python
-
-class SwarmVariable:
-    def _update_proxy_if_stale(self):
-        """Update mesh proxy only when actually needed."""
-        if self._proxy_is_stale and self.mesh_proxy_variable:
-            self._update()  # RBF interpolation to mesh
-            self._proxy_is_stale = False
-    
-    @property
-    def sym(self):
-        """Symbolic representation - triggers proxy update."""
-        self._update_proxy_if_stale()
-        return self._symbolic_representation
-```
+Swarm proxy variables are refreshed lazily: a write marks the proxy stale, and
+the refresh runs where the proxy's numbers are read, on every rank together
+(`Swarm._sync_before_assembly`, reached from `Mesh.update_lvec`, the evaluate
+entries and the writers). `.sym` returns the symbol and does not refresh. See
+[Lazy Proxy Updates](subsystems/data-access.md) for the contract.
 
 # Migration Patterns
 

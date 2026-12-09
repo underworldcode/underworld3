@@ -401,6 +401,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1106_fac_cover_partition_parallel.py
   # So is the static mark of a moved base finest (#919).
   batch 3 tests/parallel/test_1132_addon_partition_static_mark_parallel.py
+  # So is a fault cut into an adapt child: every add-on level split, straight or curved, through the add-on partition.
+  batch 3 tests/parallel/test_0913_addon_replay_splits_the_levels_parallel.py
   # So is the FAC patch summary, the same on every rank (test_1133).
   batch 3 tests/parallel/test_1133_fac_patch_summary_parallel.py
   # So is the serial reference child's environment (#922).
@@ -462,6 +464,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_0682_clamp_by_containing_cell_parallel.py
   # So is adapt's node_budget, one cut for the whole mesh at any rank count (#1122).
   batch 3 tests/parallel/test_1122_adapt_node_budget_global_parallel.py
+  # So is a boundary value refused on one rank, refused on every rank (UNFILED 90).
+  batch 3 tests/parallel/test_0794_boundary_value_differs_by_rank_parallel.py
   # test_106*/test_107* were held back pending "a triage/deselect decision". That
   # decision is made: the band is not the unit of exclusion. Of the 243 tests in
   # the deferred bands only 26 are level_3 or tier_c; 55 are level_1 AND tier_a —
@@ -765,6 +769,10 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # populated ranks beside an empty one runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1222_integration_point_variable_on_an_empty_rank_parallel.py || status=1
+    # The advective-rate estimate on a rank without cells: the fixture keeps a
+    # rank empty beside populated ones from np 3 only.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1362_a_collective_evaluate_is_made_on_every_rank_parallel.py || status=1
 
     # Four ranks give a rank that shares an interface vertex and holds none of the
     # interface's facets, which the pressure split must still be told about: with

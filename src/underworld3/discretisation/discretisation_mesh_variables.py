@@ -297,6 +297,168 @@ def _view_global(view, name):
     results = [getattr(component(entry), f"global_{name}")() for entry in entries]
     return results[0] if len(results) == 1 else tuple(results)
 
+class _HeldSliceMixin:
+    """A held basic slice of a tensor variable's ``.array`` (UNFILED 152): its
+    writes store the touched elements through the variable. ``_root`` is the
+    slice ``.array[key]`` returned; a view of it carries the same root."""
+
+    def __array_finalize__(self, obj):
+        super().__array_finalize__(obj)
+        self._root = getattr(obj, "_root", None)
+
+    def _refresh_root(self):
+        root = self._root
+        if root is not None:
+            root._refresh(keep_pending=True)
+
+    def _trigger_callback(self, operation, indices=None, old_value=None, new_value=None,
+                          data_has_changed=True):
+        """Every write into a held slice (setitem, an in-place operator,
+        out=, fill, sort, put) stores at once, inside
+        uw.synchronised_array_update as outside it: the store is rank-local
+        (no collective; the variable is marked for the next canonical point),
+        so nothing waits for the context exit, and writes land in the order
+        they are made (two slices, a direct write, a write back to an old
+        value; a write in an aborted context stays with the slice that shows
+        it)."""
+        root = self._root
+        if root is None or not data_has_changed:
+            return
+        root._write_through_now(indices if self is root and operation == "setitem" else None)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        # an in-place operation (out= a held slice) starts from the stored
+        # values, as on a numpy view: a slice held across a change made
+        # through the variable is refreshed first
+        if out is not None:
+            for target in out:
+                if isinstance(target, _HeldSliceMixin):
+                    target._refresh_root()
+        return super().__array_ufunc__(ufunc, method, *inputs, out=out, **kwargs)
+
+    def put(self, indices, values, mode="raise"):
+        numpy.ndarray.put(self, indices, values, mode=mode)
+        self._trigger_callback("put")
+
+    def partition(self, kth, axis=-1, kind="introselect", order=None):
+        numpy.ndarray.partition(self, kth, axis=axis, kind=kind, order=order)
+        self._trigger_callback("partition")
+
+    def resize(self, *args, **kwargs):
+        raise ValueError(
+            "resize of a held slice of a variable's .array is refused: its shape is "
+            "the shape of that part of the variable")
+
+    def __array_function__(self, func, types, args, kwargs):
+        from ..utilities.unit_aware_array import _write_targets
+        targets = [t for t in _write_targets(func, args, kwargs)
+                   if isinstance(t, _HeldSliceMixin)]
+        result = super().__array_function__(func, types, args, kwargs)
+        for target in targets:              # copyto & co. write without a callback
+            if target._root is not None:
+                target._root._write_through_now()
+        return result
+
+
+def _held_tensor_slice(view, part, key):
+    """``part`` (``view``'s ``.array[key]``, a copy of the unpacked storage)
+    as a held slice that writes the touched elements through."""
+    from ..utilities.unit_aware_array import _StoredView, UnitAwareArray
+
+    plain_cls, stored_cls = _held_slice_classes()
+    cls = stored_cls if isinstance(part, _StoredView) else plain_cls
+    held = numpy.ndarray.view(part if isinstance(part, UnitAwareArray) else numpy.asarray(part), cls)
+    held._root = held
+    held._view = view
+    held._key = key
+    held._snapshot = numpy.asarray(held).copy()
+
+    held._callbacks = []          # its writes store through _HeldSliceMixin._trigger_callback
+    return held
+
+
+class _HeldSliceStore:
+    """The store and refresh of a held tensor slice (see ``_HeldSliceMixin``)."""
+
+    def _pending(self):
+        """The elements this slice changed since its last store."""
+        now = numpy.asarray(self)
+        before = self._snapshot
+        touched = now != before
+        if numpy.issubdtype(now.dtype, numpy.floating):
+            touched &= ~(numpy.isnan(now) & numpy.isnan(before))
+        return touched
+
+    def _refresh(self, keep_pending=False):
+        """Take the stored values. After a store every element is refreshed;
+        before an in-place operation (``keep_pending``) the elements this
+        slice changed since its last store are kept, and stay pending: inside
+        uw.synchronised_array_update their store waits for the context exit,
+        and a refresh must not write over them."""
+        fresh = numpy.asarray(self._view._get_array_data(sync=False)[self._key])
+        plain = numpy.ndarray.view(self, numpy.ndarray)
+        if keep_pending:
+            pending = self._pending()
+            snapshot = fresh.copy()
+            snapshot[pending] = self._snapshot[pending]     # still pending
+            plain[~pending] = fresh[~pending]
+            self._snapshot = snapshot
+            return
+        plain[...] = fresh
+        self._snapshot = numpy.asarray(self).copy()
+
+    def _write_through_now(self, indices=None):
+        now = numpy.asarray(self).copy()
+        touched = self._pending()
+        if indices is not None:
+            # a direct write: these elements, even where the value is the
+            # one the (stale) slice already showed
+            mark = numpy.zeros(now.shape, dtype=bool)
+            mark[indices] = True
+            touched |= mark
+        if not touched.any():
+            return
+        stored = numpy.asarray(self._view._get_array_data(sync=False)[self._key]).copy()
+        stored[touched] = now[touched]
+        units = getattr(self, "_units", None)
+        if units is not None:
+            from ..utilities.unit_aware_array import UnitAwareArray
+            value = UnitAwareArray(stored, units=units)
+        else:
+            value = stored
+        self._view._assign(self._key, value, deferred=True)
+        self._refresh()
+
+
+_HELD_SLICE_CLASSES = []
+
+
+def _held_slice_classes():
+    """The held-slice classes, a plain one and one shown with units, made on
+    first use (their bases live in the utilities package)."""
+    if not _HELD_SLICE_CLASSES:
+        from ..utilities import NDArray_With_Callback
+        from ..utilities.unit_aware_array import _StoredView
+
+        class _HeldTensorSlice(_HeldSliceMixin, _HeldSliceStore, NDArray_With_Callback):
+            pass
+
+        class _HeldStoredTensorSlice(_HeldSliceMixin, _HeldSliceStore, _StoredView):
+            pass
+
+        _HELD_SLICE_CLASSES.extend([_HeldTensorSlice, _HeldStoredTensorSlice])
+    return tuple(_HELD_SLICE_CLASSES)
+
+
+def _is_basic_index(key):
+    """True for numpy basic indexing (ints, slices, Ellipsis, None), which gives
+    a view; False for a list, an index array or a mask (a copy)."""
+    keys = key if isinstance(key, tuple) else (key,)
+    return all(
+        k is Ellipsis or k is None or isinstance(k, slice)
+        or (isinstance(k, (int, numpy.integer)) and not isinstance(k, bool))
+        for k in keys)
+
 
 def _storage_owner(array):
     """The object that owns an array's memory, by numpy's ``.base`` chain."""
@@ -3530,9 +3692,11 @@ class _BaseMeshVariable(Stateful, uw_object):
             def __init__(self, parent_var):
                 self.parent = parent_var
 
-            def _get_array_data(self):
-                # Use complex pack/unpack for tensor layouts
-                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False)
+            def _get_array_data(self, sync=True):
+                # Use complex pack/unpack for tensor layouts. ``sync`` is the
+                # unpack's ghost synchronisation, a collective: a held slice's
+                # rank-local write-through refreshes with sync=False.
+                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False, sync=sync)
 
                 # Apply dimensionalization if needed
                 import underworld3 as uw
@@ -3579,11 +3743,40 @@ class _BaseMeshVariable(Stateful, uw_object):
 
             def __getitem__(self, key):
                 whole = self._get_array_data()
-                return _with_row_owner(_read_only_slice(whole[key], whole), self.parent, key)
+                part = whole[key]
+                if (numpy.ndim(part) == 0 or not _is_basic_index(key)
+                        or (isinstance(part, UnitAwareArray)
+                            and not isinstance(part, _StoredView))):
+                    # a scalar; a fancy index (numpy's copy: UNFILED 149); a
+                    # converted slice (read-only: UNFILED 106)
+                    return _with_row_owner(_read_only_slice(part, whole), self.parent, key)
+                return _with_row_owner(self._held_slice(part, key), self.parent, key)
+
+            def _held_slice(self, part, key):
+                """A basic slice that writes through (UNFILED 152).
+
+                ``.array`` of a tensor is unpacked from the packed storage
+                into a new array, so a basic slice of it is a copy, not the
+                view numpy gives; a write into a held one was lost. A write
+                into the slice (setitem, an in-place operator, out=, copyto,
+                a view of it) now stores the TOUCHED elements only, by the
+                variable's own assignment for this key (a symmetric pair's
+                mirror with them), rank-locally and marked for the next
+                canonical point (UNFILED 148: no per-write collective). An
+                in-place operation first refreshes the slice from the stored
+                values, as on a numpy view; after every store the slice is
+                refreshed. A slice held across other changes therefore never
+                writes its old values back over newer ones.
+                """
+                return _held_tensor_slice(self, part, key)
 
             def __setitem__(self, key, value):
-                # Get current NON-DIMENSIONAL array data from PETSc
-                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False)
+                self._assign(key, value, deferred=False)
+
+            def _assign(self, key, value, deferred):
+                # Get current NON-DIMENSIONAL array data from PETSc (a held
+                # slice's write is rank-local: no ghost-sync collective here)
+                unpacked = self.parent.unpack_uw_data_from_petsc(squeeze=False, sync=not deferred)
 
                 # Create a copy to modify
                 modified_data = unpacked.copy()
@@ -3722,6 +3915,14 @@ class _BaseMeshVariable(Stateful, uw_object):
                 for i in range(var_shape[0]):
                     for j in range(var_shape[1]):
                         flat_data[:, self.parent._data_layout(i, j)] = modified_data[:, i, j]
+                if deferred:
+                    # a write through a held slice (UNFILED 152): stored here,
+                    # rank-locally, without the canonical pack's collective;
+                    # the mark has the next canonical point synchronise it
+                    canonical = self.parent.data
+                    numpy.ndarray.view(canonical, numpy.ndarray)[...] = flat_data
+                    self.parent._view_writes_pending = True
+                    return
                 self.parent.data[...] = flat_data
 
             def _mirror_symmetric_pairs(self, before, after):

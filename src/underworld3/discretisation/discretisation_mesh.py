@@ -1084,6 +1084,8 @@ class Mesh(Stateful, uw_object):
         self._coarse_levels_at_version = None
         self._registered_swarms = weakref.WeakSet()
         self._registered_surfaces = weakref.WeakSet()  # Surfaces using this mesh
+        # surface variables with a proxy here, held strongly in creation order
+        self._surface_variables = []
         self._registered_submeshes = weakref.WeakSet()  # Submeshes from extract_region
         self._registered_children = weakref.WeakSet()    # SBR refinement children from adapt()
 
@@ -5145,7 +5147,8 @@ class Mesh(Stateful, uw_object):
         This method creates and/or updates the mesh variable local vector.
         If the local vector is already up to date, this method will do nothing.
 
-        ``swarm_sync=False`` skips the swarm-dependency hook below. It MUST
+        ``swarm_sync=False`` skips the swarm-dependency hook below (and the
+        surface-variable refresh beside it). It MUST
         be passed at call sites that only a SUBSET of ranks reach (e.g. the
         refresh calls inside ``petsc_interpolate`` — ranks with zero interior
         points skip that function entirely): the hook performs collective
@@ -5157,9 +5160,9 @@ class Mesh(Stateful, uw_object):
         # Swarm dependencies first (issues #215 Bug 3 / #289): run any
         # deferred particle migration and refresh stale swarm-variable
         # proxies BEFORE the staleness check below — the refresh writes
-        # proxy MeshVariable data, which is what sets _stale_lvec. Solvers
-        # read the proxy DM directly, so the lazy `.sym` refresh alone
-        # cannot guarantee freshness at assembly. Collective; flag-guarded
+        # proxy MeshVariable data, which is what sets _stale_lvec. This is
+        # where a proxy is refreshed (`.sym` does not refresh);
+        # solvers read the proxy DM directly. Collective; flag-guarded
         # no-op when nothing changed. Ordered deterministically so all
         # ranks act on swarms in the same sequence.
         if swarm_sync and not getattr(self, "_swarm_sync_in_progress", False):
@@ -5170,6 +5173,9 @@ class Mesh(Stateful, uw_object):
                     key=lambda s: s._instance_number,
                 ):
                     swarm._sync_before_assembly()
+                # surface variables' proxies, the same way (#1362)
+                from underworld3.meshing.surfaces import _refresh_surface_proxies
+                _refresh_surface_proxies(self)
             finally:
                 self._swarm_sync_in_progress = False
             # Writes through views of the stored numbers (UNFILED 148) are
@@ -6591,6 +6597,11 @@ class Mesh(Stateful, uw_object):
         time scale or FreeSurface time metadata.
 
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (.sym does not refresh).
+        self.update_lvec()
+
         if create_xdmf:
             for var in meshVars or []:
                 if getattr(var, "is_integration_point", False):
@@ -6855,6 +6866,11 @@ class Mesh(Stateful, uw_object):
             convention ``<base>.mesh.<variable>.<index>.h5``. This mode does
             not support ``unique_id=True`` or ``separate_variable_files=False``.
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (.sym does not refresh).
+        self.update_lvec()
+
         import warnings
 
         warnings.warn(
@@ -7013,12 +7029,15 @@ class Mesh(Stateful, uw_object):
 
         coords = numpy.asarray(payload["coords"])
         expected_shape = numpy.asarray(self._coords).shape
+        # the shapes are per rank and the move below is collective: agreed
+        problem = None
         if coords.shape != expected_shape:
-            raise SnapshotInvalidatedError(
+            problem = (
                 f"mesh {self.name!r}: coordinate shape changed "
                 f"({coords.shape} vs current {expected_shape}); programming "
                 f"error since _mesh_version matched"
             )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
         # Snapshot restore: variables are reloaded just below, so this is a
         # sanctioned internal coordinate move (no live-state transfer needed).
         # Only when the geometry actually moved: a move bumps the mesh version
@@ -7031,22 +7050,33 @@ class Mesh(Stateful, uw_object):
             with self._coord_mutation():
                 self._deform_mesh(coords)
 
+        # Every variable is synced and checked before any is written (the
+        # coordinates above have already moved), and the first problem agreed
+        # over the ranks: the shapes are per rank, and
+        # the sync and the scatter below are collective, so no rank may leave
+        # the loop early.
         current_vars = {var.clean_name: var for var in self.vars.values()}
+        problem = None
         for var_clean_name, saved_array in payload["vars"].items():
             var = current_vars.get(var_clean_name)
             if var is None:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} "
                     f"from snapshot is no longer present"
                 )
+                continue
             var._sync_lvec_to_gvec()
             current_shape = numpy.asarray(var._gvec.array).shape
             if saved_array.shape != current_shape:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} gvec "
                     f"shape changed ({saved_array.shape} vs current "
                     f"{current_shape})"
                 )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
+
+        for var_clean_name, saved_array in payload["vars"].items():
+            var = current_vars[var_clean_name]
             var._gvec.array[...] = saved_array
             iset, subdm = self.dm.createSubDM(var.field_id)
             subdm.globalToLocal(var._gvec, var._lvec, addv=False)

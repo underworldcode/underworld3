@@ -580,6 +580,92 @@ _PIVOT_SUSPECT = 100.0
 _RESCALABLE_SPAN = 1.0e8
 
 
+def _not_real(val):
+    """Why a boundary value is not a usable real number, or None (UNFILED 90).
+
+    nan (a float's, numpy's or sympy's), zoo, and a complex constant (sympy's,
+    Python's or numpy's, with a nonzero imaginary part) are not real. A sympy
+    constant whose realness sympy cannot decide (exp(I/7) + exp(-I/7), an
+    unevaluated Integral) is not known to be real. A symbolic value (a field, a
+    coordinate) is not judged here."""
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        val = val.item()
+    if isinstance(val, (complex, np.complexfloating)):
+        if val.imag != 0:
+            return "is not a real number"
+        val = val.real
+    if isinstance(val, (float, np.floating)):
+        return "is not a real number" if val != val else None
+    if isinstance(val, sympy.Basic) and val.is_number:
+        real = val.is_extended_real
+        if real is False or val is sympy.nan:
+            return "is not a real number"
+        if real is None:
+            return ("is not known to be real. If it is, give its value: "
+                    "value.evalf(chop=True)")
+    return None
+
+
+def _refuse_on_every_rank(error):
+    """Raise on every rank if any rank has a refusal (UNFILED 90).
+
+    ``error`` is this rank's refusal: an exception, a message (a ValueError), or
+    None. A boundary value can differ by rank (computed from rank-local data); a
+    refusal on one rank alone left the others in the solve's collectives, and
+    the run hung. Every rank raises the first refusing rank's error, with the
+    refusing ranks named on its first line. It keeps its type if that is a
+    ValueError or TypeError (or a subclass), or one of underworld3's own;
+    anything else (an OverflowError from float()) is a ValueError that names
+    the original type. Collective: every rank calls it, refused or not."""
+    if isinstance(error, str):
+        error = ValueError(error)
+    mine = None
+    if error is not None:
+        cls = type(error)
+        mine = (cls.__module__, cls.__qualname__, str(error))
+    comm = uw.mpi.comm
+    refusals = comm.allgather(mine) if comm.size > 1 else [mine]
+    ranks = [r for r, m in enumerate(refusals) if m is not None]
+    if not ranks:
+        return
+    module, qualname, text = refusals[ranks[0]]
+    if len(ranks) < len(refusals):
+        first, _, rest = text.partition("\n")
+        suffix = f" (on rank{'s' if len(ranks) > 1 else ''} {', '.join(map(str, ranks))})"
+        text = first + suffix + ("\n" + rest if rest else "")
+    raise _rebuilt_refusal(module, qualname, text) from error
+
+
+def _rebuilt_refusal(module, qualname, text):
+    """The exception to raise for a refusal of type ``module.qualname``.
+
+    The type is looked up, never imported (an import on another rank could fail
+    or have effects, and break the error path itself): a builtin exception, or
+    one of underworld3's own from a module already loaded. It is kept if it is a
+    ValueError or TypeError (or a subclass) or underworld3's own, and can be made
+    from the message alone. Anything else is a ValueError with the original
+    type's name as its prefix."""
+    import builtins
+    import sys
+    if module == "builtins":
+        owner = builtins
+    elif module.split(".")[0] == "underworld3":
+        owner = sys.modules.get(module)
+    else:
+        owner = None
+    cls = owner
+    for part in qualname.split(".") if owner is not None else ():
+        cls = getattr(cls, part, None)
+    if isinstance(cls, type) and issubclass(cls, Exception) and (
+            issubclass(cls, (ValueError, TypeError)) or module.split(".")[0] == "underworld3"):
+        try:
+            return cls(text)
+        except TypeError:                   # its constructor wants more than a message
+            pass
+    return ValueError(f"{qualname}: {text}")
+
+
+
 class SolverBaseClass(uw_object):
     r"""
     The Generic `Solver` is used to build the `SNES Solvers`
@@ -5560,7 +5646,27 @@ class SolverBaseClass(uw_object):
             (optional) tuple, or int of active conds components to use. Use 'None' for all conds to be used.
             If 'None' and components in 'cond' equal sympy.oo or -sympy.oo those components won't be used.
             eg. For the 3D example cond = (2, 5, 1.2), components = (1,2) the x components is ignored and uncontrainted.
+
+        A value that is refused on any rank is refused on every rank, with the
+        same message, before anything is recorded: a value computed from
+        rank-local data can differ by rank, and a refusal on one rank alone left
+        the others in the solve's collectives (UNFILED 90).
         """
+        try:
+            record, error = self._condition_on_this_rank(f_id, c_type, conds, label,
+                                                         components), None
+        except Exception as refused:        # agreed below and raised on every rank
+            record, error = None, refused
+        _refuse_on_every_rank(error)
+        bcs, bc = record
+        bcs.append(bc)
+        # a condition was added: the solver rebuilds (a refused call above
+        # leaves it as it was)
+        self.is_setup = False
+
+    def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
+        """``add_condition`` on this rank: the list to record in, and the condition,
+        or the refusal. Not collective."""
         if not isinstance(f_id, int):
             raise TypeError("Error: f_id argument must be of type 'int' representing the solver's fields")
 
@@ -5590,6 +5696,10 @@ class SolverBaseClass(uw_object):
             if isinstance(q, pint.Quantity):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
+                # uw.quantity(nan, "K"): its value is nan, refused with the others
+                # below, on every rank alike (UNFILED 90)
+                return float("nan")
             from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
@@ -5636,6 +5746,7 @@ class SolverBaseClass(uw_object):
                     or (isinstance(x, uw.function.quantities.UWQuantity)
                         and hasattr(x, "_pint_qty")))
 
+        lone = None
         if isinstance(conds, (tuple, list)):
             # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
@@ -5649,10 +5760,12 @@ class SolverBaseClass(uw_object):
                 else:
                     processed_conds.append(x)
             conds = processed_conds
-        elif isinstance(conds, float):
+        elif isinstance(conds, (float, int, np.floating, np.integer)):
+            lone = conds
             conds = (conds,)
-        elif isinstance(conds, int):
-            conds = (conds,)
+        elif isinstance(conds, np.ndarray) and conds.ndim == 0:
+            lone = conds.item()
+            conds = (lone,)                 # a 0-d array is its number
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
@@ -5666,7 +5779,7 @@ class SolverBaseClass(uw_object):
         elif isinstance(conds, sympy.Matrix):
             conds = conds.T
         else:
-            raise ValueError("Unsupported BC conds: \n" +
+            raise ValueError(f"Unsupported BC conds {conds!r} (a {type(conds).__name__}). Give one of:\n" +
                   "array_like,   i.e. conds = [None, 5, 1.2]\n" +
                   "UWQuantity,   i.e. conds = uw.quantity(10, 'metre')\n" +
                   "Pint Quantity, i.e. conds = 10*uw.units('metre')\n" +
@@ -5778,6 +5891,26 @@ class SolverBaseClass(uw_object):
                 f"entry per field component, None for the free ones{example}, "
                 f"rather than a short value with components=.")
 
+        # A value that is not a real number (nan, zoo, a complex constant) is
+        # refused in every model, with or without units. (A lone infinity frees
+        # every component and is refused above, as an all-free condition.)
+        # add_condition agrees the refusal on every rank (UNFILED 90).
+        kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
+        refusal = None
+        for index, val in enumerate(list(conds)):
+            if refusal is not None:
+                break
+            if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
+                continue
+            if isinstance(val, (float, np.floating)) and val in (float("inf"), -float("inf")):
+                continue
+            why = _not_real(val)
+            if why is not None:
+                where = f" component {index}" if len(conds) > 1 else ""
+                refusal = f"{kind_nr} condition on '{label}'{where}: the value {val} {why}."
+        if refusal is not None:
+            raise ValueError(refusal)
+
         # A nonzero plain number on a field with units, in a model with
         # reference quantities, is ambiguous (metres or model lengths?) and is
         # refused, as a bare number for a dimensional parameter is (ruling,
@@ -5886,14 +6019,26 @@ class SolverBaseClass(uw_object):
                 self.mesh._resolve_boundary_normals(sympy_fn, label)
             ).as_immutable()
             BC = namedtuple('NaturalBC', ['f_id', 'components', 'fn_f', 'fn_F', 'fn_p', 'boundary', 'boundary_label_val', 'type', 'PETScID', 'fns'])
-            self.natural_bcs.append(BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {}))
+            return self.natural_bcs, BC(f_id, components, sympy_fn, None, None, label, -1, "natural", -1, {})
         elif c_type == 'dirichlet':
             BC = namedtuple('EssentialBC', ['f_id', 'components', 'fn', 'boundary', 'boundary_label_val', 'type', 'PETScID'])
-            self.essential_bcs.append(BC(f_id, components,sympy_fn, label, -1,  'essential', -1))
-        # a condition was added: the solver rebuilds (a refused call above
-        # leaves it as it was)
-        self.is_setup = False
+            return self.essential_bcs, BC(f_id, components,sympy_fn, label, -1,  'essential', -1)
 
+
+    def _wall_datum_in_model_units(self, value):
+        """A scalar wall datum given as a quantity, as the number the solver
+        uses: non-dimensionalised in a model with reference quantities, its SI
+        magnitude without them. The rotated free-slip datum is stored and
+        sympified as it is, so a quantity there raised a bare SympifyError,
+        although the plain-number refusal hints uw.quantity(v, "<units>").
+        Anything else is returned unchanged."""
+        if not (isinstance(value, uw.function.quantities.UWQuantity)
+                and getattr(value, "_pint_qty", None) is not None):
+            return value
+        if not uw.get_default_model().has_units() or not uw.is_nondimensional_scaling_active():
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
 
     def _check_a_scalar_wall_datum(self, value, label, method):
         """The plain-number rule, and a dimension check, for the scalar wall
@@ -5903,10 +6048,17 @@ class SolverBaseClass(uw_object):
         value with units of another dimension than the field's is refused (a
         length on a velocity). A value of the field's dimension, or a symbolic
         one without units, is taken as before. Library-internal work is not
-        checked."""
+        checked. In every model, a value that is not a real number (nan, zoo, a
+        complex) is refused, on every rank alike (UNFILED 90)."""
         from underworld3.function import functions_unit_system as _fus
         if value is None or _fus._internal_resampling_depth:
             return
+        number = value
+        if isinstance(number, uw.function.quantities.UWQuantity):
+            number = getattr(number, "value", number)
+        why = _not_real(number)
+        _refuse_on_every_rank(
+            None if why is None else f"{method} on '{label}': the value {value} {why}.")
         if not uw.get_default_model().has_units():
             return
         field = getattr(getattr(self, "Unknowns", None), "u", None)
@@ -7039,11 +7191,16 @@ class SolverBaseClass(uw_object):
                 f"add_rotated_freeslip_bc(): the mesh holds no boundary labelled "
                 f"{boundary!r}; the boundaries it holds are {held}")
         if conds is not None:
+            if isinstance(conds, np.ndarray) and conds.ndim == 0:
+                conds = conds.item()        # a 0-d array is its number
             if isinstance(conds, (sympy.MatrixBase, list, tuple, np.ndarray)):
                 raise TypeError(
                     "add_rotated_freeslip_bc(conds=...) takes the SCALAR "
                     "wall-normal datum u.n; got a vector/matrix value")
+            # a raw pint quantity is taken as a uw.quantity is (UNFILED 35)
+            conds = uw.function.quantities.from_raw_pint(conds)
             self._check_a_scalar_wall_datum(conds, boundary, "add_rotated_freeslip_bc")
+            conds = self._wall_datum_in_model_units(conds)
             # Value comparison, not sympy's structural ==: Float(0.0) != Integer(0)
             # structurally, but both are zero data (the free-slip member of the
             # family). is_zero is True only when sympy can PROVE zero, so a
