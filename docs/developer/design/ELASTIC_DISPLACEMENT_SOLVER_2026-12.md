@@ -427,15 +427,22 @@ of $\mathbf u$ is slip $D$, not slip rate.
   the explicit time step. The benchmarks use conforming meshes with the fault as an internal
   surface (the submesh-surface entry path), not snapping. The solver refuses to step when a
   split fault has unpaired nodes (`warn_unpaired_split_faults` becomes an error here).
-- **3-D faults in parallel (a dependency).** A 3-D split fault must be rank-interior in this
-  version: `fault_split.split_along_label_3d` refuses a fault patch whose cell star touches a
-  partition seam ("partition around the fault"). In 2-D a seam-touching fault is
-  redistributed onto one rank before the split. Every 3-D benchmark here (Okada,
-  Savage–Prescott, TPV3/5/101/102) has a fault spanning much of the domain. Partitioned
-  around the fault, the whole fault star lands on one rank, which is a load imbalance that
-  grows with the rank count. Stages 2 and 3 can run 3-D on a few ranks. Stage 7 needs 3-D
-  faults that cross partition seams. That belongs to the fault-placement work, not to this
-  solver, and it is raised now so it can be scheduled ahead of stage 7.
+- **3-D faults in parallel.** A 3-D fault may lie anywhere in a parallel mesh. The
+  3-D split needs the fault's whole cell star on one rank, but `add_fault` /
+  `split_fault` meet that by construction: they first gather the star, plus one
+  growth layer, onto the rank that already owns most of it, and everything else
+  keeps the balanced partition (`SPLIT_NODE_FAULT_METHOD_2026-08.md` §3.5; the gate
+  that decides when to redistribute was fixed by #1345). What remains:
+  - **Load balance**, a risk for stage 7, not a blocker. The rank holding the fault
+    carries its star: measured 1.8x the mean at np 8 on a graded box, growing with
+    the fault's size and the rank count. TPV3 to TPV102 have large 3-D faults and
+    want many ranks. The quasi-static stages are not affected.
+  - **Later faults.** A mesh already split across seams (`across_seams=True`) is not
+    repartitioned for a later fault; that call is refused, so a fault network goes
+    in one call (`docs/advanced/split-node-faults.md`).
+  - **A distributed 3-D split**, with one fault spread over several ranks, is not
+    built. If stage 7's scaling needs it, it goes to the maintainer as a decision
+    of its own, with the imbalance measured on the TPV meshes.
 
 ## 7. Scaling and small strain
 
@@ -578,10 +585,11 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
 | 6 Inertia | `Newmark`; the explicit integrator (lumped mass and its check, the per-node constraint update, the stable step, optional damping); `add_absorbing_bc`; `energy` | none |
 | 7 Rupture | the split-node explicit fault update; slip-weakening law; time-dependent nucleation; the stress and fault-state handover from a checkpoint; SCEC station and rupture-time output | `fault_contact.py` (state evolution per law) |
 
-**Dependencies outside this work**, to be scheduled through the hub:
+**Risks and dependencies outside this work**, through the hub:
 
-- **3-D faults that cross partition seams** (section 6), needed for stage 7 at any useful
-  rank count. Fault-placement work.
+- **The load balance of large 3-D faults** (section 6): the rank holding a fault carries
+  its cell star. A risk for stage 7 at many ranks, measured there on the TPV meshes; a
+  distributed 3-D split, if needed, is a decision of its own.
 - **#1352** (`add_fault` snapping that flattens cells), which matters for any benchmark that
   places a fault by snapping rather than meshing it as an internal surface.
 
