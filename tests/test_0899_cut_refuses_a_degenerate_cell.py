@@ -11,6 +11,12 @@ that gap.
 The trace and the samples pulled onto vertices are the measured case (spacing half a cell,
 a 90-degree turn). Pulling every sample, as add_fault does, leaves the same kind of cell:
 there add_fault returned a mesh with a 0-degree angle.
+
+The flat cells came from the pull: samples took corners that left a cell's three corners on
+the trace. The pull now passes over a corner that would leave a cell flat or inverted
+(#1352), and this trace is cut. The refusal tests below pull with ``min_quality=None``,
+which turns that test off and gives the placement that made the flat cells, so they still
+reach the cut's refusal.
 """
 
 import numpy as np
@@ -38,7 +44,7 @@ def box():
 
 
 def test_a_flat_cell_is_refused_and_located(box):
-    dm = line_cut.pull_vertex_onto(box.dm, PULLED, on_shared="note")
+    dm = line_cut.pull_vertex_onto(box.dm, PULLED, on_shared="note", min_quality=None)
     with pytest.raises(RuntimeError, match="flat cell") as err:
         line_cut.cut_along_lines(dm, [TRACE])
     msg = str(err.value)
@@ -46,10 +52,10 @@ def test_a_flat_cell_is_refused_and_located(box):
 
 
 def test_every_sample_pulled_is_refused_too(box):
-    # the flat cells come from the cut, not from which samples are pulled: with every
-    # sample pulled, as add_fault does, five samples lose their vertex to a later one
-    # and the cut leaves the same kind of cell (add_fault returned it, a 0-degree angle)
-    dm = line_cut.pull_vertex_onto(box.dm, TRACE, on_shared="note")
+    # with every sample pulled, as add_fault does, and the pull's test off, five
+    # samples lose their vertex to a later one and the cut leaves the same kind of
+    # cell (add_fault returned it, a 0-degree angle)
+    dm = line_cut.pull_vertex_onto(box.dm, TRACE, on_shared="note", min_quality=None)
     with pytest.raises(RuntimeError, match="flat cell"):
         line_cut.cut_along_lines(dm, [TRACE])
 
@@ -59,3 +65,12 @@ def test_a_trace_that_places_is_not_refused(box):
     dm = line_cut.pull_vertex_onto(box.dm, line, on_shared="note")
     _cut, info = line_cut.cut_along_lines(dm, [line])
     assert info["min_angle"] > 1.0
+
+
+@pytest.mark.parametrize("targets", [PULLED, TRACE], ids=["some-samples", "every-sample"])
+def test_the_pull_leaves_no_flat_cell_for_the_cut(box, targets):
+    # the default pull passes over a corner that would leave a cell flat (#1352):
+    # the same trace is now cut, its smallest angle 15.4 degrees on this box
+    dm = line_cut.pull_vertex_onto(box.dm, targets, on_shared="note")
+    _cut, info = line_cut.cut_along_lines(dm, [TRACE])
+    assert info["min_angle"] > 5.0, info
