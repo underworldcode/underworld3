@@ -406,3 +406,29 @@ def test_metric_mismatch_moments_partition_independent():
         assert max(gathered) - min(gathered) < 1e-14, (
             f"{key} differs across ranks: {gathered}"
         )
+
+
+@pytest.mark.mpi(min_size=2)
+@pytest.mark.parametrize("accessor", ["X.coords", "data", "points"])
+def test_global_operations_on_mesh_coords_without_units(accessor):
+    """Without units the coordinates are a plain callback array; a vertex on a
+    partition boundary is still on several ranks, so the counting reductions
+    refuse at more than one rank, and min / max (the bounding box) stay
+    (UNFILED 164: global_sum read 56 against 49 at np 2)."""
+    import warnings
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(6, 6), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        coords = mesh.X.coords if accessor == "X.coords" else getattr(mesh, accessor)
+    y = coords[:, 1]
+    if hasattr(y, "global_max"):
+        assert float(getattr(y.global_max(), "magnitude", y.global_max())) == pytest.approx(1.0)
+        assert float(getattr(y.global_min(), "magnitude", y.global_min())) == pytest.approx(0.0)
+    for name in ("global_sum", "global_mean", "global_size", "global_norm", "global_rms"):
+        if not hasattr(y, name):
+            continue                          # a plain numpy array: nothing to count
+        with pytest.raises(ValueError, match="coordinates"):
+            getattr(y, name)()
+    uw.mpi.comm.barrier()

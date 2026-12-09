@@ -2147,7 +2147,14 @@ class UnitAwareArray(NDArray_With_Callback):
         if func not in HANDLED_FUNCTIONS:
             return _af_unhandled(func, args, kwargs)
 
-        return HANDLED_FUNCTIONS[func](*args, **kwargs)
+        result = HANDLED_FUNCTIONS[func](*args, **kwargs)
+        # a join, a product, a stack of a mesh variable's values no longer has
+        # its rows: the counting global reductions refuse (UNFILED 164). A copy
+        # of the same shape (np.array) keeps them.
+        if func is np.array:
+            _carry_row_owner(result, args[:1])
+            return result
+        return _lose_row_owner(result, args)
 
 
 # Convenience functions for creating unit-aware arrays

@@ -241,3 +241,26 @@ def test_gather_data_refuses_bool_input_in_its_own_words():
     with pytest.raises(ValueError, match="gather_data"):
         uw.utilities.gather_data(np.array([True, False]), bcast=True)
     uw.mpi.comm.barrier()
+
+
+# --- review: a join of tagged arrays ---------------------------------------------
+# np.concatenate([a, a]) of slices of a variable's .array kept counting through
+# the join (98 for 49 nodes): a join's rows are no longer the variable's rows.
+
+@pytest.mark.parametrize("join", [
+    lambda a: np.concatenate([a, a]), lambda a: np.stack([a, a]),
+    lambda a: np.hstack([a, a]), lambda a: np.vstack([a, a]),
+    lambda a: np.column_stack([a, a]),
+], ids=["concatenate", "stack", "hstack", "vstack", "column_stack"])
+def test_a_join_of_a_variables_values_refuses_a_counting_reduction(fields, join):
+    T, ONE, V = fields
+    joined = join(ONE.array[:, 0, 0])
+    if not hasattr(joined, "global_sum"):
+        return                               # a plain numpy array: nothing to count
+    if size == 1:
+        assert float(getattr(joined.global_sum(), "magnitude", joined.global_sum())) \
+            == pytest.approx(2 * _nodes(ONE))
+        return
+    with pytest.raises(ValueError, match=r"\.array"):
+        joined.global_sum()
+    uw.mpi.comm.barrier()

@@ -305,6 +305,20 @@ SHARED_VERTICES = ("mesh coordinates: a vertex on a partition boundary is held b
                    "every rank that shares it")
 
 
+def shared_vertex_coordinates(coords):
+    """``coords`` (mesh vertex coordinates) marked so that its counting global
+    reductions (sum, mean, size, norm, rms, var) refuse at more than one
+    rank: a vertex on a partition boundary is on every rank that shares it
+    (UNFILED 164). global_min / global_max (a bounding box) are unaffected.
+    A view, sharing the values; a plain numpy array (no global reductions)
+    is returned as it is."""
+    if not isinstance(coords, NDArray_With_Callback):
+        return coords
+    marked = coords.view(type(coords))
+    marked._row_owner = SHARED_VERTICES
+    return marked
+
+
 def _compose_row_owner(owner, key):
     """The tag of ``tagged[key]``: the row part of ``key`` appended to the
     chain of row keys, or ``_ROWS_LOST`` when the result has no row axis (an
