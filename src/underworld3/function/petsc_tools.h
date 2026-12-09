@@ -10,3 +10,4 @@ PetscErrorCode DMInterpolationEvaluate_UW(DMInterpolationInfo ctx, DM dm, Vec x,
 PetscErrorCode DMInterpolationGetUnlocated_UW(DMInterpolationInfo ctx, PetscInt n, signed char* mask);
 PetscErrorCode DMInterpolationGetCells_UW(DMInterpolationInfo ctx, PetscInt n, PetscInt64 *cells);
 PetscErrorCode DMPlexCellClosureFieldRange_UW(DM dm, Vec x, PetscInt field, PetscInt nc, PetscInt n, const PetscInt64 *cells, PetscReal *lo, PetscReal *hi);
+PetscErrorCode DMPeriodicityIsSet_UW(DM dm, int *isSet);

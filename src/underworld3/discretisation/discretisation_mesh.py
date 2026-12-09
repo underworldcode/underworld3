@@ -2087,9 +2087,42 @@ class Mesh(Stateful, uw_object):
         self._periodic_chart = bool(self.dm.getCoordinatesLocalized())
         self._periodic_lengths = (0.0,) * self.cdim
         self._periodic_chart_warned = False
+        # A chart refresh outranks the locator's own cache key: drop it here so
+        # no locator built on the previous chart can outlive this call.
+        self._simplex_locator_cache = None
         if not self._periodic_chart:
             return
         self.dm.getCellCoordinatesLocal()
+        # DMGetCoordinatesLocalized only reports that a cell-coordinate DM
+        # exists. PETSc's gmsh reader creates one from a $Periodic section
+        # without calling DMSetPeriodicity, so the periods below can be unset;
+        # getPeriodicity() then dereferences a NULL pointer and segfaults.
+        # Ask first (DMGetPeriodicity itself only copies pointers), and refuse
+        # with the recipe rather than proceed with zero periods — zero periods
+        # make the lattice test reject every localized cell, the locator falls
+        # back to the raw chart, and the seam strip is lost silently.
+        from underworld3.function._dminterp_wrapper import dm_periodicity_is_set
+
+        if not dm_periodicity_is_set(self.dm):
+            raise RuntimeError(
+                "underworld3: this DM carries a localized periodic coordinate "
+                "chart (DMGetCoordinatesLocalized is true) but no periodicity "
+                "metadata (DMSetPeriodicity was never called), so "
+                "DMGetPeriodicity has nothing to return and the mesh cannot "
+                "tell which directions are periodic or over what length. "
+                "PETSc's gmsh reader is the usual cause: with "
+                "-dm_plex_gmsh_periodic (the default) it merges the $Periodic "
+                "nodes and builds the chart, but never calls DMSetPeriodicity. "
+                "Declare the periods on the DMPlex before constructing the "
+                "Mesh, e.g. for the 1x1 gmsh box in "
+                "probe_gmsh_periodic_import.py with dx = 1/32:\n"
+                "    uw.cython.petsc_discretisation.petsc_dm_set_periodicity(\n"
+                "        dm, [dx, 0.0], [0.0, 0.0], [1.0, -1.0])\n"
+                "where maxCell is the cell size, Lstart the period origin and "
+                "a negative L marks a non-periodic direction. Do not pass zero "
+                "periods: that silently reverts the locator to the raw seam "
+                "chart and drops the seam strip."
+            )
         _, _, lengths = self.dm.getPeriodicity()
         lengths = numpy.asarray(lengths, dtype=float).reshape(-1)
         self._periodic_lengths = tuple(

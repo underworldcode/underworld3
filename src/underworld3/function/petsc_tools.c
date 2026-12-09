@@ -646,6 +646,29 @@ PetscErrorCode DMInterpolationGetCells_UW(DMInterpolationInfo ctx, PetscInt n, P
 }
 
 /*
+  DMPeriodicityIsSet_UW - whether DMGetPeriodicity has anything to report.
+
+  DMGetPeriodicity copies dm->maxCell/Lstart/L out as pointers and does not
+  dereference them; unless DMSetPeriodicity ran, all three are NULL. petsc4py's
+  wrapper turns the returned pointer into an array and segfaults on NULL, so a
+  caller that needs the periods must ask this first. A gmsh-imported DM is the
+  motivating case: the reader acts on a $Periodic section (merging the
+  identified nodes and localizing the chart) but never calls DMSetPeriodicity,
+  so DMGetCoordinatesLocalized is true while DMGetPeriodicity returns NULL.
+*/
+PetscErrorCode DMPeriodicityIsSet_UW(DM dm, int *isSet)
+{
+  const PetscReal *maxCell, *Lstart, *L;
+
+  PetscFunctionBegin;
+  PetscValidHeaderSpecific(dm, DM_CLASSID, 1);
+  PetscAssertPointer(isSet, 2);
+  PetscCall(DMGetPeriodicity(dm, &maxCell, &Lstart, &L));
+  *isSet = (int)(L != NULL);
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*
   DMPlexCellClosureFieldRange_UW - per-component min and max of one field's
   values over the closure of each given cell, read from the local vector x of
   dm (the vector the evaluator interpolates from). Every point of the closure

@@ -40,6 +40,7 @@ cdef extern from "petsc_tools.h" nogil:
     PetscErrorCode DMInterpolationGetUnlocated_UW(DMInterpolationInfo ipInfo, PetscInt n, signed char* mask)
     PetscErrorCode DMInterpolationGetCells_UW(DMInterpolationInfo ipInfo, PetscInt n, PetscInt64* cells)
     PetscErrorCode DMPlexCellClosureFieldRange_UW(PetscDM dm, PetscVec x, PetscInt field, PetscInt nc, PetscInt n, const PetscInt64* cells, double* lo, double* hi)
+    PetscErrorCode DMPeriodicityIsSet_UW(PetscDM dm, int* isSet)
 
 cdef class CachedDMInterpolationInfo:
     """
