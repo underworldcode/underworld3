@@ -262,10 +262,42 @@ The inertia stage adds `Newmark(beta, gamma)`:
   transition of a cycle model.
 - **explicit central difference** ($\beta = 0,\ \gamma = \tfrac12$): no solve, on the
   displacement form. The bulk is elastic in rupture runs, far from incompressible, so a
-  pressure unknown would only add a global solve per step. Each step evaluates the internal
-  force through the compiled residual, divides by the **lumped mass** and updates
-  $\mathbf v_{n+1/2}$, $\mathbf u_{n+1}$. Essential conditions are imposed through the
-  section, as in a solve.
+  pressure unknown would only add a global solve per step. The pieces are below.
+
+No existing solver changes for either scheme. underworld3 has no general time stepper: it
+does not use PETSc's TS, and time dependence lives in each solver's history manager. Implicit
+Newmark adds terms to the existing implicit solve. The explicit scheme is a new integrator
+in the new module, built on residual-only evaluation, `snes.computeFunction(u, F)`. That is
+an established pattern: the adjoint, the rotated free-slip loop and the custom multigrid use
+it. PETSc's generalised-α for second-order systems, with adaptive steps, would suit the later
+full-dynamic cycles. But it would mean wiring the JIT kernels into PETSc's time-stepping
+interface, which is generic setup code, so it is set aside and revisited with decision 1's
+full-cycle route.
+
+**The explicit step.** Each step:
+
+1. evaluates the internal force $\mathbf f_{\rm int}(\mathbf u_n)$ with
+   `snes.computeFunction`, on the displacement form's DM;
+2. updates $\mathbf v_{n+1/2} = \mathbf v_{n-1/2} + \Delta t\,\mathbf M_L^{-1}(\mathbf f_{\rm ext}
+   - \mathbf f_{\rm int})$, then $\mathbf u_{n+1} = \mathbf u_n + \Delta t\,\mathbf v_{n+1/2}$;
+3. applies the constraints per node in the update:
+   - Dirichlet values at $t_{n+1}$, read through the model clock `mesh.t`;
+   - rotated free-slip, by removing the normal component at boundary nodes in the existing
+     rotation frames;
+   - split-node faults, by the traction-at-split-nodes update below;
+4. advances `mesh.t`.
+
+Everything assembled is summed across ranks by the local-to-global addition, so the step is
+parallel like a residual evaluation.
+
+**The lumped mass, and the check that replaces an element list.** The lumped mass is one
+assembly of $\int\rho\,\phi_i$ through the JIT, the residual of $F_0 = \rho$ against the test
+functions, which is exactly the row sum. The integrator refuses to step if any entry is zero
+or negative, and names the node. That check, not a list of allowed elements, is what refuses
+P2 simplices: row-sum lumping gives them zero vertex masses on triangles and negative ones
+on tetrahedra. P1 and Q1 pass. Q2 passes too, since its row sums are products of the 1-D
+weights $\tfrac16, \tfrac46, \tfrac16$, and so does any element that lumps positively. HRZ
+lumping for P2 simplices is deferred.
 
 **The stable step.** $C\,h_{\min}/c_p$ with $c_p = \sqrt{(K + \tfrac43\mu)/\rho}$ is a cheap
 bound, but only if $h_{\min}$ is the smallest altitude of the worst cell. Check what
@@ -274,13 +306,12 @@ on a sliver. The exact limit is $\Delta t \le 2/\omega_{\max}$ of $\mathbf M_L^{
 A few power iterations of the compiled residual give $\omega_{\max}$ for the actual mesh, and
 `stable_timestep` uses that and reports the cell that sets it.
 
-**The lumped mass and the element.** Row-sum lumping of a P2 simplex gives zero vertex
-masses on triangles and negative ones on tetrahedra, so explicit stepping excludes P2
-simplices (HRZ lumping on them is deferred). Tensor-product elements lump positively: the
-row sums are products of the 1-D weights $\tfrac16, \tfrac46, \tfrac16$, so Q2 is allowed
-alongside P1 and Q1. A cycle model that ruptures from a checkpoint should use an element the
-explicit stage accepts from the start, so the restart needs no transfer between
-discretisations.
+**Damping.** Rupture codes damp the grid-scale noise a sudden stress drop excites with a
+small stiffness-proportional (Kelvin–Voigt) viscosity, $2\eta_d\operatorname{dev}\dot{\boldsymbol\varepsilon}$
+with $\eta_d$ a fraction of $\mu\Delta t$. In the explicit step it reads
+$\mathbf v_{n-1/2}$, which keeps the scheme explicit and lowers the stable step slightly; the
+power iteration includes it. It is an option of the integrator, off by default, and it
+dissipates energy, so its share is reported in the energy budget.
 
 **Absorbing boundaries.** The Lysmer–Kuhlemeyer dashpot, a natural condition that reads the
 velocity field:
@@ -296,9 +327,51 @@ The trial velocities from the unconstrained update give the traction that would 
 pair. Where that traction exceeds the strength, a scalar Newton solve on $\tau(V)$ at that
 node, using the existing `dtau_dV`, sets the slip rate. A slip-weakening law needs no Newton
 solve, since its strength does not depend on $V$. This is the classical
-traction-at-split-nodes scheme, the one the split-node representation exists for. The
-assembler already holds the fault area per pair node; the scheme also needs the two nodes'
-lumped volume masses.
+traction-at-split-nodes scheme, the one the split-node representation exists for. It reuses
+the pair maps, frames and fault area per pair node in `fault_contact.py`; it also needs the
+two nodes' lumped volume masses, which the integrator holds.
+
+## 5a. Restart, checkpoints and output
+
+**What a rupture run takes from a quasi-static one.** A rupture run is elastic and posed as
+a prestress plus a perturbation. So the handover is the **stress**, which becomes the rupture
+run's `initial_stress`, together with the **fault state**: $\theta$, the normal and shear
+traction, and the cumulative slip where a law reads it. The rupture run solves for the
+dynamic increment from $\mathbf u = 0$, and it does not need the quasi-static displacement.
+
+The stress is evaluated at the rupture run's integration points with each element's own
+gradient, the same exact evaluation the state store uses (section 3). The fault nodes are
+mesh vertices, which every element shares. So a P2–P1 quasi-static run can hand over to a P1,
+Q1 or Q2 explicit run on the same mesh, with no lossy displacement transfer. Two cases are
+not this simple:
+
+- **A refined mesh** for the rupture run, which P1 may want, needs the stress and fault state
+  transferred between meshes.
+- **A different quadrature rule** between the runs would need the stored inelastic strain
+  interpolated. It does not matter for an elastic rupture, which carries none.
+
+**Checkpoints.** A quasi-static checkpoint holds $\mathbf u$, $p$ (mixed form), the
+integration-point state, the fault state and `mesh.t`.
+
+- Integration-point variables write natively. XDMF output of them is refused.
+- Reloading them on a different partition is unverified. It is checked when the store is
+  built (stage 1), since the state is keyed by cell.
+- The fault state is held per pair node in the assembler's dictionaries, and must be written
+  with it.
+
+**Output the community compares.**
+
+| Stage | Output | Format |
+|---|---|---|
+| quasi-static | surface displacement and velocity profiles | uw parallel output |
+| SEAS BP3 | on- and off-fault station time series | SEAS format |
+| SCEC TPV | **on-fault stations** (slip, slip rate, shear and normal traction, state) and **off-fault stations** (displacement, velocity) | SCEC TPV upload format |
+| SCEC TPV | **rupture-front time** over the fault | SCEC TPV upload format |
+
+On-fault values are read from the pair nodes. Off-fault values are interpolated from
+$\mathbf u$ and $\mathbf v$ at the station points, which needs no derivative and so no
+projection. The writers use underworld3's own parallel output and record every
+`n_output` steps.
 
 ## 6. Faults in displacement form
 
@@ -327,7 +400,24 @@ of $\mathbf u$ is slip $D$, not slip rate.
   in the cumulative slip. It fits the state slot with a different evolution,
   $\dot\theta = |V|$, so stage 7 makes the evolution a property of the law.
 - **Prestress on the fault**: the law's normal and shear tractions are those of
-  $\boldsymbol\sigma_0$ on the fault plus the reaction-fed increment.
+  $\boldsymbol\sigma_0$ on the fault plus the reaction-fed increment. This generalises the
+  constant `background` normal stress the Coulomb law takes today to a resolved tensor.
+- **Time-dependent nucleation.** TPV101 and TPV102 nucleate with a shear-traction
+  perturbation that grows smoothly over the first second, inside a patch. That is a fault
+  traction that is a function of position and the model clock `mesh.t`, added to the
+  resolved prestress. TPV3 and TPV5 use a fixed overstressed patch, which is simply part of
+  $\boldsymbol\sigma_0$.
+- **Radiation damping** (stage 5, SEAS BP3 quasi-dynamic). Quasi-dynamic cycles subtract
+  $\tfrac{\mu}{2c_s}V$ from the shear traction, the one-sided radiation of a plane shear
+  wave. It is a viscous term composed with the law, $\tau(V) + \eta_{\rm rad}V$ with
+  $\eta_{\rm rad} = \mu/(2c_s)$. The symbolic laws already compose this way, and its tangent
+  comes with it.
+- **Adaptive steps for cycles** (stage 5). A cycle runs from centuries of loading to seconds
+  of slip, so its step follows the slip rate: $\Delta t = \min(\zeta D_c/V_{\max},
+  \Delta t_{\max})$, with $\zeta$ well below one (Lapusta et al. 2000 give a bound on
+  $\zeta$ from the law's stiffness). `QuasiStatic` gains `suggested_timestep`, the quasi-static
+  counterpart of `stable_timestep`. The implicit-Newmark full-dynamic cycles of decision 1
+  use the same controller.
 - **Antiplane problems are not representable** by a plane-strain solver. The 2-D screw
   dislocation, the 2-D Savage–Prescott problem and the SEAS BP1 cycle benchmark have a single
   out-of-plane displacement $u_z(x, y)$, a scalar. They are replaced by in-plane analogues
@@ -337,6 +427,15 @@ of $\mathbf u$ is slip $D$, not slip rate.
   the explicit time step. The benchmarks use conforming meshes with the fault as an internal
   surface (the submesh-surface entry path), not snapping. The solver refuses to step when a
   split fault has unpaired nodes (`warn_unpaired_split_faults` becomes an error here).
+- **3-D faults in parallel (a dependency).** A 3-D split fault must be rank-interior in this
+  version: `fault_split.split_along_label_3d` refuses a fault patch whose cell star touches a
+  partition seam ("partition around the fault"). In 2-D a seam-touching fault is
+  redistributed onto one rank before the split. Every 3-D benchmark here (Okada,
+  Savage–Prescott, TPV3/5/101/102) has a fault spanning much of the domain. Partitioned
+  around the fault, the whole fault star lands on one rank, which is a load imbalance that
+  grows with the rank count. Stages 2 and 3 can run 3-D on a few ranks. Stage 7 needs 3-D
+  faults that cross partition seams. That belongs to the fault-placement work, not to this
+  solver, and it is raised now so it can be scheduled ahead of stage 7.
 
 ## 7. Scaling and small strain
 
@@ -375,6 +474,7 @@ boundary integrals (parallel-safe):
 - energy absorbed by the dashpots, $\int\!\int \rho(c_p v_n^2 + c_s |\mathbf v_t|^2)\,dA\,dt$;
 - fault dissipation $\int\!\int \boldsymbol\tau\cdot\mathbf V\,dA\,dt$ on the fault trace;
 - bulk viscous and plastic dissipation, $\int\!\int \boldsymbol\tau : \dot{\boldsymbol\varepsilon}^{\rm in}\,dV\,dt$.
+- the work of the optional damping of the explicit step, $\int\!\int 2\eta_d\,|\operatorname{dev}\dot{\boldsymbol\varepsilon}|^2\,dV\,dt$.
 
 The balance closes to the integrator's error, and that closure is itself a test (a
 conservation identity, Charter §8). Radiated energy is the absorbed flux plus the change in
@@ -388,7 +488,9 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
    manufactured solution (convergence order), and a pressurised thick-walled cylinder (Lamé).
    Then $\nu \to \tfrac12$ to show the mixed form does not lock, and the penalty
    reinterpretation (any $\lambda$ gives the same displacement). Also the state-store
-   acceptance test of section 3. Plane strain and 3-D.
+   acceptance test of section 3. Then a uniform initial stress in equilibrium with its
+   tractions leaves $\mathbf u = 0$ to round-off. Finally the state written and reloaded on a
+   different rank count is the same state. Plane strain and 3-D.
 2. **Prescribed slip, static.** Needs the slip-row datum (section 6). The plane-strain edge
    dislocation and a dip-slip fault in a half-space (closed forms); the 3-D Okada rectangular
    fault, surface displacement. No antiplane screw dislocation (decision 5).
@@ -404,20 +506,35 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
    which checks both the yield surface and the absence of locking.
 5. **Quasi-static friction.** A block slider with rate-and-state friction (closed-form steady
    state and the velocity-step response). Then the SEAS community cycle benchmark, as the
-   bridge to stage 6: BP3 (plane strain, dipping fault, quasi-dynamic with radiation damping).
-6. **Inertia.** Lamb's problem or a 1-D bar wave (speed and dispersion); the absorbing
-   boundary's reflection coefficient at normal and oblique incidence; energy closure.
-7. **Dynamic rupture.** SCEC/USGS TPV3 (slip-weakening, 3-D, homogeneous), TPV5
-   (heterogeneous prestress), then TPV101/102 (rate-and-state, ageing law). 2-D in-plane
-   variants first as the cheap smoke test.
+   bridge to stage 6: BP3 (plane strain, dipping fault, quasi-dynamic with radiation damping,
+   on adaptive steps), compared with the published SEAS results in their format.
+6. **Inertia.**
+   - Lamb's problem or a 1-D bar wave, for wave speed and dispersion.
+   - The absorbing boundary's reflection coefficient at normal and oblique incidence.
+   - Energy closure: conserved to the integrator's error with no damping and no absorbing
+     boundary, with the damping work accounted for when it is on.
+   - The lumped-mass check refuses a P2 simplex mesh and accepts P1, Q1 and Q2.
+   - On a uniform mesh, the power-iteration stable step matches the closed form for that
+     mesh, and a step 1 % above it diverges.
+   - Implicit Newmark conserves energy on the same problems at any step.
+7. **Dynamic rupture.**
+   - **The handover test first.** A rupture run restarted from a quasi-static checkpoint,
+     with its fault locked and no perturbation, must stay at rest: zero acceleration to
+     round-off. The handed-over stress balances the loads exactly, or the restart is wrong.
+   - 2-D in-plane slip-weakening rupture, as the cheap smoke test.
+   - SCEC/USGS TPV3 (slip-weakening, 3-D, homogeneous) and TPV5 (heterogeneous prestress),
+     then TPV101/102 (rate-and-state, ageing law, time-dependent nucleation). Each is compared
+     with the published results through the station and rupture-time output, in their
+     format.
 
 ## 10. Decisions (maintainer, 2026-12-10)
 
 1. **From quasi-static to dynamic.** Rupture runs restart from a quasi-static checkpoint,
    which covers TPV-style events, dynamic triggering and wave-borne stress transfer. The
-   checkpointed run uses a displacement element the explicit stage accepts (Q2–Q1 on
-   quads/hexes passes; P2–P1 on simplices does not), or the restart transfers the fields.
-   Full-dynamic cycles come later, through implicit Newmark with adaptive steps in one run.
+   restart hands over the stress, as `initial_stress`, and the fault state, not the
+   displacement (section 5a). So any quasi-static element feeds any explicit element that
+   lumps positively, on the same mesh. Full-dynamic cycles come later, through implicit
+   Newmark with adaptive steps in one run.
    There is no switching between implicit and explicit stepping within a run. The fault law
    is one object throughout: a global Newton solve in the implicit schemes, a per-split-node
    solve in the explicit one.
@@ -453,13 +570,20 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
 
 | Stage | New | Touched outside the new module |
 |---|---|---|
-| 1 Elastic, static | `Elasticity`, `Elasticity_Mixed`, `QuasiStatic`, `uw.constitutive_models.solid` with `LinearElastic`, the integration-point state store | none expected (the constraint row is settable) |
-| 2 Prescribed slip | tests, benchmarks | `rotated_bc.py`: a datum on the slip row (and the jump-normal row); benchmarked |
+| 1 Elastic, static | `Elasticity`, `Elasticity_Mixed`, `QuasiStatic`, `uw.constitutive_models.solid` with `LinearElastic`, initial stress, the integration-point state store (with its checkpoint and its reload on another partition) | none expected (the constraint row is settable) |
+| 2 Prescribed slip | tests, benchmarks; surface-profile output | `rotated_bc.py`: a datum on the slip row (and the jump-normal row); benchmarked |
 | 3 VE / power law | `MaxwellViscoelastic`, power-law creep, the gravity restoring traction | the JIT: the pointwise implicit-solve primitive |
 | 4 Plasticity | J2 / Drucker–Prager laws | none expected |
-| 5 Friction | $D_n$ and $\Delta t$ in the interface assembler | `fault_contact.py` |
-| 6 Inertia | `Newmark`, lumped mass, `add_absorbing_bc`, `energy` | none |
-| 7 Rupture | split-node explicit fault solve, slip-weakening law | `fault_contact.py` (state evolution per law) |
+| 5 Friction | $D_n$ and $\Delta t$ in the interface assembler; radiation damping; `suggested_timestep`; resolved prestress on the fault; SEAS output | `fault_contact.py` |
+| 6 Inertia | `Newmark`; the explicit integrator (lumped mass and its check, the per-node constraint update, the stable step, optional damping); `add_absorbing_bc`; `energy` | none |
+| 7 Rupture | the split-node explicit fault update; slip-weakening law; time-dependent nucleation; the stress and fault-state handover from a checkpoint; SCEC station and rupture-time output | `fault_contact.py` (state evolution per law) |
+
+**Dependencies outside this work**, to be scheduled through the hub:
+
+- **3-D faults that cross partition seams** (section 6), needed for stage 7 at any useful
+  rank count. Fault-placement work.
+- **#1352** (`add_fault` snapping that flattens cells), which matters for any benchmark that
+  places a fault by snapping rather than meshing it as an internal surface.
 
 The total-Lagrangian elastic option (decision 3) is unscheduled: it follows stage 4 at the
 earliest, when a target problem asks for it.
