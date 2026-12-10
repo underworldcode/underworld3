@@ -320,6 +320,8 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
         verbose: bool = False,
     ):
         _refuse_a_manifold(mesh)
+        if displacementField is None:
+            displacementField = _solver_displacement(mesh, degree, self)
         super().__init__(mesh, displacementField, degree, verbose)
         self._bodyforce = expression(
             Rf"\mathbf{{f}}_0\left( {self.Unknowns.u.symbol} \right)",
@@ -379,8 +381,8 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     .. math::
 
         \nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0, \qquad
-        \operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}
-            + P/K = 0,
+        K\left(\operatorname{tr}\boldsymbol\varepsilon
+            - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right) + P = 0,
         \qquad \boldsymbol\sigma = \boldsymbol\sigma_0 - P\,\mathbf I + \boldsymbol\tau,
 
     for the total displacement :math:`\mathbf u` and the pressure, where
@@ -390,9 +392,12 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     (``uw.constitutive_models.solid``) supplies :math:`\boldsymbol\tau`, the bulk
     modulus :math:`K` and any inelastic strain. The pressure does not lock as
     :math:`K/\mu` grows, as it does in the displacement form on low-order elements:
-    this is the form for a material that relaxes or yields. A linear problem takes
-    one Newton step (the saddle point assembles the constraint's pressure
-    tangent). The constraint row is the law's: ``constraints`` is read-only.
+    this is the form for a material that relaxes or yields. The constraint row is
+    written in stress, and its pressure preconditioner is :math:`(1 + K/\mu)M`. A
+    linear problem takes one Newton step at a tight tolerance (the saddle point
+    assembles the constraint's pressure tangent); at the default tolerance a
+    nearly incompressible one may take two or three, with the displacement within
+    the tolerance. The constraint row is the law's: ``constraints`` is read-only.
 
     Parameters
     ----------
@@ -438,7 +443,11 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         verbose: bool = False,
     ):
         _refuse_a_manifold(mesh)
+        if displacementField is None:
+            # the saddle point would make a velocity, in m/s in a units model
+            displacementField = _solver_displacement(mesh, degree, self)
         super().__init__(mesh, displacementField, pressureField, degree, p_continuous, verbose)
+        self._bodyforce.description = "Elasticity body force per unit volume: f_0"
         self._create_initial_stress()
 
     @property
@@ -455,20 +464,93 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
 
     @property
     def constraints(self):
-        r"""The constraint row, the law's:
-        :math:`\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}
-        \boldsymbol\varepsilon^{\rm in} + P/K` in the mechanical pressure :math:`P`
-        (read-only)."""
+        r"""The constraint row, the law's, in units of stress:
+        :math:`K(\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}
+        \boldsymbol\varepsilon^{\rm in}) + P` in the mechanical pressure :math:`P`
+        (read-only).
+
+        Written in stress, the row's residual is a force imbalance like the
+        momentum rows', so the solve's convergence test weighs both alike. In
+        strain units, :math:`\operatorname{tr}\boldsymbol\varepsilon + P/K`, its
+        residual was :math:`K` times smaller, and a nearly incompressible solve
+        stopped with the volumetric displacement unconverged (5% off a tight solve
+        at :math:`K/\mu = 5000`, measured 2026-12-11)."""
         law = self.constitutive_model
         if law is None:
             return sympy.Matrix([self.div_u])
-        return sympy.Matrix([law.volumetric_strain + self.pressure / law.Parameters.bulk_modulus])
+        return sympy.Matrix([law.Parameters.bulk_modulus * law.volumetric_strain + self.pressure])
 
     @constraints.setter
     def constraints(self, value):
         raise AttributeError(
-            "Elasticity_Mixed's constraint is the law's, trace(eps) - trace(eps_in) "
-            "+ P/K, and cannot be set: set the law's bulk modulus instead.")
+            "Elasticity_Mixed's constraint is the law's, K (trace(eps) - trace(eps_in)) "
+            "+ P, and cannot be set: set the law's bulk modulus instead.")
+
+    @property
+    def saddle_preconditioner(self):
+        r"""The pressure preconditioner's term, :math:`K/\mu` unless set. The
+        saddle point adds the constraint's own :math:`|\partial h_0/\partial p| = 1`,
+        so the pressure block is :math:`(1 + K/\mu)M`, the Schur complement's scale
+        for the row written in stress."""
+        if self._saddle_preconditioner is not None:
+            return self._saddle_preconditioner
+        law = self.constitutive_model
+        if law is None:
+            return None
+        return law.Parameters.bulk_modulus / law.K
+
+    @saddle_preconditioner.setter
+    def saddle_preconditioner(self, value):
+        SNES_Stokes.saddle_preconditioner.fset(self, value)
+
+    #: The mixed form's own default penalty: none. Not Stokes's, so that a change
+    #: there does not move an elastic answer.
+    DEFAULT_PENALTY = 0.0
+
+    @property
+    def penalty(self):
+        r"""The augmented-Lagrangian penalty :math:`\lambda`, zero by default. The
+        constraint reads the mechanical pressure, so the continuous problem does
+        not depend on it; discretely it moves the solution from the mixed form's
+        (zero) to the displacement form's (:math:`K/\mu`, where the multiplier
+        vanishes). Above :math:`K/\mu` the constraint's coefficient of
+        :math:`\operatorname{tr}\boldsymbol\varepsilon` changes sign and the solution
+        leaves that range: refused where the moduli are numbers."""
+        return SNES_Stokes.penalty.fget(self)
+
+    @penalty.setter
+    def penalty(self, value):
+        law = self.constitutive_model
+        if law is not None:
+            ratio = _numeric_ratio(law.Parameters.bulk_modulus, law.K)
+            try:
+                penalty = float(value)
+            except (TypeError, ValueError):
+                penalty = None             # an expression: the docstring's limit applies
+            if ratio is not None and penalty is not None and penalty > ratio * (1 + 1.0e-12):
+                raise ValueError(
+                    f"Elasticity_Mixed.penalty = {penalty:g} is above K/mu = {ratio:g}: the "
+                    "constraint's coefficient of trace(eps) would change sign. At K/mu the "
+                    "multiplier vanishes and the solution is the displacement form's.")
+        SNES_Stokes.penalty.fset(self, value)
+
+    def set_pressure_gauge(self, boundary, reference=0.0):
+        r"""Not available: the :math:`P/K` term fixes the pressure, which has no
+        gauge to choose. Removing a surface mean would violate the constraint."""
+        raise NotImplementedError(
+            "Elasticity_Mixed's pressure is fixed by its constraint; it has no gauge.")
+
+    def estimate_dt(self, *args, **kwargs):
+        r"""Not available: the unknown is a displacement, not a velocity, and there
+        is no advective time step."""
+        raise NotImplementedError(
+            "Elasticity_Mixed has no advective time step: its unknown is a displacement.")
+
+    @classmethod
+    def describe_class(cls, depth=4):
+        description = super().describe_class(depth)
+        description["facts"]["unknown"] = "displacement and pressure, a saddle point"
+        return description
 
     @property
     def pressure(self):
@@ -482,6 +564,26 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         plus the Stokes closure (less the mechanical pressure). ``F1`` is this
         applied to the law's flux; the Newton tangent to the law's tangent flux."""
         return self._weighted_initial_stress() + SNES_Stokes._flux_closure(self, tau)
+
+    F0 = Template(
+        r"\mathbf{f}_0\left( \mathbf{u} \right)",
+        lambda self: -self.bodyforce.sym,
+        r"""Momentum equation pointwise term: less the body force.""",
+    )
+
+    F1 = Template(
+        r"\mathbf{F}_1\left( \mathbf{u} \right)",
+        lambda self: self._flux_closure(self.stress_deviator),
+        r"""Momentum equation flux: the total stress
+        :math:`\boldsymbol\sigma_0 - P\mathbf I + \boldsymbol\tau`.""",
+    )
+
+    PF0 = Template(
+        r"\mathbf{h}_0\left( \mathbf{p} \right)",
+        lambda self: sympy.Matrix((self.constraints)),
+        r"""Constraint row, in stress: :math:`K(\operatorname{tr}\boldsymbol\varepsilon
+        - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}) + P = 0`.""",
+    )
 
     @property
     def petsc_use_pressure_nullspace(self):
@@ -497,9 +599,9 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
 
     @property
     def petsc_use_nullspace(self):
-        r"""Always ``False`` for the pressure; give a rigid-body velocity basis with
-        ``petsc_velocity_nullspace_basis`` if the displacement needs one."""
-        return False
+        r"""Whether a null space is set: never the pressure's; a rigid-body
+        displacement basis, if one is given with ``petsc_velocity_nullspace_basis``."""
+        return len(self._petsc_velocity_nullspace_basis) > 0
 
     @petsc_use_nullspace.setter
     def petsc_use_nullspace(self, value):
@@ -519,6 +621,31 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
             raise NotImplementedError(
                 "The DEVSS split is a device of viscoelastic flow; it does not apply to "
                 "Elasticity_Mixed.")
+
+
+def _solver_displacement(mesh, degree, owner):
+    """The displacement a solver makes for itself: in metres in a model with
+    reference quantities, a plain field otherwise."""
+    from underworld3.discretisation.discretisation_mesh_variables import (_mark_made_by,
+                                                                         _owned_name)
+    units = "m" if uw.get_default_model().has_units() else None
+    displacement = uw.discretisation.MeshVariable(
+        _owned_name(mesh, "displacement", lambda k: f"displacement_{k}", owner),
+        mesh, mesh.cdim, vtype=uw.VarType.VECTOR, degree=degree, units=units)
+    _mark_made_by(displacement, owner)
+    return displacement
+
+
+def _numeric_ratio(numerator, denominator):
+    """The ratio of two parameters as a number in model units, or ``None`` when
+    either is not a number (a field, an expression)."""
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        values = [unwrap_expression(p, mode="nondimensional") for p in (numerator, denominator)]
+        values = [float(getattr(v, "magnitude", v)) for v in values]
+    except (TypeError, ValueError):
+        return None
+    return values[0] / values[1]
 
 
 def _refuse_a_manifold(mesh):

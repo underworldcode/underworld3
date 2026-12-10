@@ -206,7 +206,8 @@ integration-point state store, the integrators, initial stress, faults and diagn
 SNES_Elasticity(SNES_Vector)            uw.systems.Elasticity: displacement form;
                                         unknown u; p = -K(div u - tr eps_in)
 SNES_Elasticity_Mixed(SNES_Stokes)      uw.systems.Elasticity_Mixed: mixed form;
-                                        unknowns u, p; constraint div u + P/K
+                                        unknowns u, p; constraint K (div u - tr eps_in) + P,
+                                        in stress so its residual counts like momentum's
     (both)
     Unknowns.E                          the strain eps(u)
     velocity (v)                        solver-owned MeshVariable, from the start

@@ -99,9 +99,9 @@ solver.constitutive_model.Parameters.bulk_modulus = uw.quantity(50, "GPa")
 solver.initial_stress = [[uw.quantity(-100, "MPa"), 0], [0, uw.quantity(-100, "MPa")]]
 ```
 
-Give the displacement units, as above: the solver's own default field has none,
-and then holds the displacement in model units (kilometres here). Give loads and
-moduli units too. With reference quantities and a displacement in metres, a
+A displacement field you pass needs units, as above, to read in metres. The solver's
+own field, when you pass none, is in metres in a model with reference quantities.
+Give loads and moduli units too. With reference quantities and a displacement in metres, a
 plain nonzero number for a body force or an initial stress is refused as
 ambiguous, and so is a modulus given as a quantity without units. A value of
 the wrong dimension (a modulus in Pa s, an initial stress in Pa s, a body force
@@ -125,16 +125,21 @@ step, its identity with the displacement form at $\lambda = K/\mu$, and its refu
 saddle-point solver, with the compressible constraint row
 
 $$
-\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}
-+ P/K = 0, \qquad P = p - \lambda\mu\nabla\cdot\mathbf u ,
+K\left(\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right)
++ P = 0, \qquad P = p - \lambda\mu\nabla\cdot\mathbf u ,
 $$
 
 with $P$ the mechanical pressure ($p$ itself at the default penalty $\lambda = 0$).
+The row is written in stress, so its residual weighs in the convergence test like
+the momentum rows'; the pressure preconditioner is $(1 + K/\mu)M$, the Schur
+complement's scale for it.
 It does not lock as $K/\mu$ grows: on Lamé's cylinder at $\nu = 0.4999$ its error is
 that of $\nu = 1/4$. Use it once a material relaxes or yields, where the effective
 Poisson ratio tends to one half. Its laws, loads, initial stress and boundary
-conditions are the displacement form's; it takes P2–P1 (Taylor–Hood) by default,
-and a linear problem takes one Newton step.
+conditions are the displacement form's; it takes P2–P1 (Taylor–Hood) by default.
+A linear problem takes one Newton step at a tight tolerance; at the default one, the
+inexact inner solves of a nearly incompressible problem take two or three, and the
+displacement is within the tolerance (a confined column at $K/\mu = 5000$: 1.2e-6).
 
 ```python
 solver = uw.systems.Elasticity_Mixed(mesh, degree=2)
@@ -146,9 +151,11 @@ solver.constitutive_model.Parameters.bulk_modulus = 1.0e4
 The constraint row is the law's, so `constraints` is read-only. The pressure has no
 null space (the $P/K$ term removes it), so `petsc_use_pressure_nullspace` is
 refused; a rigid-body displacement basis, if a problem needs one, is
-`petsc_velocity_nullspace_basis`. The penalty moves the discrete solution between
-the two forms: at $\lambda = K/\mu$ the multiplier vanishes and the solution is
-`Elasticity`'s on the same mesh.
+`petsc_velocity_nullspace_basis`; a pressure gauge is refused too. The penalty
+moves the discrete solution between the two forms: at $\lambda = K/\mu$ the
+multiplier vanishes and the solution is `Elasticity`'s on the same mesh. A penalty
+above $K/\mu$ would change the sign of the row's $\operatorname{tr}\boldsymbol\varepsilon$
+term and is refused where the moduli are numbers.
 
 ## Not here yet
 

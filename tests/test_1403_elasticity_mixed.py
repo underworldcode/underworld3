@@ -45,10 +45,11 @@ PRESSURE_TIGHT = 1.0e-8
 pytestmark = pytest.mark.level_2
 
 MU = 1.0
-# Lamé's cylinder at h = 0.1, P2-P1: relative L2 error 2.9111e-4, measured by the
-# compressible Stokes route (viscosity mu, constraint div u + p/lambda; the same
-# continuous problem, test_1393). Within 5%.
-LAME_BOUND = 1.05 * 2.9111e-4
+# Lamé's cylinder at h = 0.1, P2-P1, relative L2 error, measured 2026-12-11 on the
+# mixed form: 2.905e-4 at nu = 1/4 (the compressible Stokes route, the same
+# continuous problem, gives 2.9111e-4, test_1393) and 1.627e-4 at nu = 0.4999 (the
+# displacement form locks there at 9.16e-4). Within 5%.
+LAME_BOUND = {0.25: 1.05 * 2.905e-4, 0.4999: 1.05 * 1.627e-4}
 
 
 def _mixed(mesh, K, degree=2, tolerance=1.0e-10):
@@ -123,14 +124,14 @@ def _lame(K, penalty=None):
 @pytest.mark.parametrize("nu", [0.25, 0.4999])
 def test_lame_cylinder_does_not_lock(nu):
     """:math:`K = 2\\mu(1+\\nu)/(3(1-2\\nu))`: :math:`5\\mu/3` at :math:`\\nu = 1/4` and
-    :math:`8332.8\\mu` at 0.4999. One Newton step, and the displacement error of the
-    compressible case at both (the displacement form, locking, has no such bound
-    at P1)."""
+    :math:`4999.67\\mu` at 0.4999. One Newton step, and an error within 5% of the
+    measured one at each (no locking: the displacement form's is 9.16e-4 at
+    0.4999)."""
     K = 2 * MU * (1 + nu) / (3 * (1 - 2 * nu))
     solver, mesh, exact = _lame(K)
     assert solver.snes.getConvergedReason() > 0
     assert solver.snes.getIterationNumber() == 1
-    assert _rel_l2(mesh, solver.u, exact) < LAME_BOUND
+    assert _rel_l2(mesh, solver.u, exact) < LAME_BOUND[nu]
 
 
 @pytest.mark.tier_b
@@ -160,7 +161,7 @@ def test_at_the_penalty_k_over_mu_the_mixed_form_is_the_displacement_form():
     assert np.abs(u_mixed - u_displacement).max() < 1.0e-8 * np.abs(u_displacement).max()
 
     between, mesh_b, exact_b = _lame(K, penalty=1.0)
-    assert _rel_l2(mesh_b, between.u, exact_b) < LAME_BOUND
+    assert _rel_l2(mesh_b, between.u, exact_b) < LAME_BOUND[0.25]
 
 
 @pytest.mark.tier_b
@@ -223,3 +224,73 @@ def test_what_the_mixed_form_refuses():
         solver.add_nitsche_bc(0.0, "Right")
     with pytest.raises(TypeError, match="solid"):
         solver.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    with pytest.raises(NotImplementedError, match="gauge"):
+        solver.set_pressure_gauge("Top")
+    with pytest.raises(NotImplementedError, match="time step"):
+        solver.estimate_dt()
+    with pytest.raises(ValueError, match="above K/mu"):
+        solver.penalty = 2.0 * (5.0 / 3.0) / MU
+    assert "displacement" in uw.systems.Elasticity_Mixed.describe_class()["facts"]["unknown"]
+
+
+def _column(K, q, tolerance=None, prestress=False):
+    """A confined column: base fixed, sides on rollers, a pressure q on the top.
+    The strain is uniaxial, u_y = -q y / (K + 4 mu / 3): purely volumetric as
+    K/mu grows. With ``prestress``, a lithostatic initial stress balancing a body
+    force is added under the same load."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    y = mesh.X[1]
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    if prestress:
+        solver.initial_stress = -2.0 * (1.0 - y) * sympy.eye(2)
+        solver.bodyforce = [0.0, -2.0]
+    if tolerance is not None:
+        solver.tolerance = tolerance
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.add_natural_bc([0.0, q], "Top")          # a pressure q: q n
+    solver.solve()
+    assert solver.snes.getConvergedReason() > 0
+    return solver
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("K", [5.0 / 3.0, 5000.0])
+@pytest.mark.parametrize("prestress", [False, True])
+def test_a_nearly_incompressible_column_converges_at_the_default_tolerance(K, prestress):
+    """The column's displacement is volumetric, and at :math:`K/\\mu = 5000` nearly
+    zero. At the default tolerance it must match the closed form to the
+    tolerance, relative to itself, with or without a balanced prestress under
+    the load. With the constraint row in strain units the row's residual was
+    :math:`K` times too small to count, and the solve stopped 5% off (measured
+    2026-12-11)."""
+    q = 1.0e-3
+    solver = _column(K, q, prestress=prestress)
+    coords = np.asarray(solver.u.coords)
+    u_y = np.asarray(solver.u.array).reshape(-1, 2)[:, 1]
+    exact = -q * coords[:, 1] / (K + 4.0 * MU / 3.0)
+    assert np.abs(u_y - exact).max() < solver.tolerance * np.abs(exact).max()
+
+
+@pytest.mark.tier_b
+def test_the_solvers_own_displacement_is_in_metres_with_reference_quantities():
+    """Both forms make their displacement in metres in a model with reference
+    quantities (the saddle point's own field would be a velocity, in m/s)."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+        for form in (uw.systems.Elasticity, uw.systems.Elasticity_Mixed):
+            solver = form(mesh)
+            assert str(solver.u.units) in ("meter", "m")
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)
