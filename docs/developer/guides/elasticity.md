@@ -162,7 +162,12 @@ term and is refused where the moduli are numbers.
 ## Not here yet
 
 - **Laws with state** (Maxwell viscoelasticity, power-law creep, plasticity) and
-  their time stepping.
+  their time stepping. The store they will keep their state in is built
+  (`underworld3.systems._integration_point_state`): named integration-point
+  variables, updated from each cell's own field values and gradients at the
+  points (no projection; exact to round-off, `tests/test_1404`), checkpointed
+  with `write_timestep(..., petsc_reload=True, create_xdmf=False)` and reloaded
+  on another partition.
 - **Faults**: prescribed slip and friction on split-node faults.
 
 The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,

@@ -189,17 +189,35 @@ existing route projects instead:
   ends with a shape error in the generic `SNES_Scalar.solve`, which this work does not touch.
 
 So stage 1 builds a small **integration-point state store**: the laws' declared state as
-integration-point variables, and an update that assembles the delta-element residual once,
-then divides it by its diagonal mass $w_q\lvert J\rvert$. There is no solve, no projection and
-no transport, so the update is exact to round-off, and nothing reads across a fault's slit.
-That assembly is not built yet; the acceptance test decides whether it works.
+integration-point variables, and an update that evaluates the law's expression at the rule's
+points from each cell's own field values and gradients. The first plan assembled the
+delta-element residual once and divided it by its diagonal mass $w_q\lvert J\rvert$. As built,
+the update evaluates the fields at the points with PETSc's `DMFieldEvaluate` (the element's
+basis at the point; an integration point lies strictly inside its cell, so its cell is the
+one located), substitutes them into the expression, and writes the result. That is the same
+value the diagonal-mass division would give, with no assembly and no new compiled code. There
+is no solve, no projection and no transport, so the update is exact to round-off, and nothing
+reads across a fault's slit. Every new value is evaluated before any is written, so an update
+reads the start-of-step state.
 
-**Acceptance test, written first and able to fail.** On a spatially varying field, the stored
-state at every integration point must equal the law's update evaluated there independently,
-from the element-exact gradient, to round-off. A uniform field cannot fail this test, since
-every store reproduces it. Then, on a uniform field, Maxwell relaxation under fixed strain
-must follow the backward-Euler recurrence
-$\boldsymbol\tau_n = \boldsymbol\tau_0/(1 + \Delta t/\tau_M)^n$ exactly.
+Measured (2026-12-11), against an independent oracle: a per-cell polynomial fit of exactly
+interpolated values, differentiated. On a P2 field whose gradient jumps between cells, the
+update agrees with it to 4e-14 on triangles, tetrahedra and quadrilaterals; the projected
+gradient misses by 1.0e-2, 1.8e-1 and 8.6e-3, and a store that projects fails the test on all
+three. The state checkpoints with the native writer (`write_timestep(..., petsc_reload=True,
+create_xdmf=False)`; XDMF output refuses integration-point fields) and reloads exactly on the
+mesh read back from its file, also across rank counts (written at 1 and 2 ranks, read at 1,
+3 and 4), with the same quadrature degree on both sides.
+
+**Acceptance test, written first and able to fail** (`tests/test_1404`, the first part). On a
+spatially varying field, the stored state at every integration point must equal the law's
+update evaluated there independently, from the element-exact gradient, to round-off. A
+uniform field cannot fail this test, since every store reproduces it. Then (stage 3, with the
+first law that has state), on a uniform field, Maxwell relaxation under fixed strain must
+follow the backward-Euler recurrence
+$\boldsymbol\tau_n = \boldsymbol\tau_0/(1 + \Delta t/\tau_M)^n$ exactly. The law's
+declaration of its state, and the solver's call to the update at the end of a step, come with
+that law.
 
 ## 4. Class layout
 
