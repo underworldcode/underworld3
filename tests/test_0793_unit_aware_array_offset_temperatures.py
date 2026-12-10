@@ -111,3 +111,19 @@ def test_an_absolute_quantity_is_not_a_point():
     absolute = uw.quantity(20.0, "degC").to("K")
     d = _ua([300.0], "K") - absolute
     np.testing.assert_allclose(_in(d, "K"), [6.85])
+
+
+@pytest.mark.parametrize("op", [lambda a: a + 0, lambda a: 0 + a, lambda a: a - 0,
+                                lambda a: a + 0.0, lambda a: np.add(a, 0)],
+                         ids=["a+0", "0+a", "a-0", "a+0.0", "np.add(a,0)"])
+def test_a_plain_zero_keeps_the_point(op):
+    """As q + 0 keeps a uw.quantity's mark (#1385): the same temperatures."""
+    a = _ua([20.0, 30.0], "degC")
+    result = op(a)
+    assert result.units == uw.scaling.units.degC, result.units
+    np.testing.assert_allclose(np.asarray(result), [20.0, 30.0])
+
+
+def test_zero_less_a_point_stays_refused():
+    with pytest.raises(ValueError):
+        0 - _ua([20.0], "degC")

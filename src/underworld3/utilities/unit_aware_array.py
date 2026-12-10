@@ -2597,6 +2597,16 @@ def _offset_arithmetic(op, left, right):
     def quantity(x):
         return ureg.Quantity(np.asarray(_operand_values(x), dtype=float),
                              _operand_units(x) or ureg.dimensionless)
+    def plain_zero(x):
+        return _operand_units(x) is None and not np.any(np.asarray(_operand_values(x)))
+
+    # a plain 0 added to a point, or taken from it, is the same point, as
+    # q + 0 keeps a uw.quantity's mark (#1385); 0 - point stays a negation
+    if plain_zero(right) and _involves_offset(left):
+        return _with_units(np.array(_operand_values(left), dtype=float), _operand_units(left))
+    if op == "add" and plain_zero(left) and _involves_offset(right):
+        return _with_units(np.array(_operand_values(right), dtype=float), _operand_units(right))
+
     lq, rq = quantity(left), quantity(right)
     if op == "sub":
         # The rule of uw.quantity (#1376): follow pint where its answer does not
