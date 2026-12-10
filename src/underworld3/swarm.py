@@ -387,7 +387,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
     proxy_empty_radius : float, optional
         ``proxy_location="nodes"`` with ``proxy_empty``: the distance (model
         units) beyond which a node counts as having no particles. About one
-        cell keeps the field's edge where the particles end.
+        cell keeps the field's edge where the particles end. The reconstruction
+        then also uses the shadow particles, those of neighbour ranks within
+        twice this distance of the rank's nodes, so a node at a rank seam sees
+        the particles on both sides of it.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
@@ -1701,6 +1704,42 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
 
         return means
 
+    def _shadow_particles(self, coords, halo):
+        """This rank's particles and values plus the shadow particles: those of
+        every other rank lying within ``halo`` of the bounding box of
+        ``coords`` (this rank's proxy nodes). Collective: every rank sends each
+        other rank its particles inside that rank's widened box. The swarm is
+        meant to be sparse (``proxy_empty``), so the exchange is small.
+        """
+        from mpi4py import MPI  # noqa: F401  (uw.mpi.comm is an mpi4py communicator)
+
+        comm = uw.mpi.comm
+        X = np.asarray(self.swarm._particle_coordinates.data, dtype=np.float64).reshape(
+            -1, self.swarm.cdim
+        )
+        if X.shape[0]:
+            D = np.asarray(self.unpack_raw_data_from_petsc(squeeze=False), dtype=np.float64).reshape(
+                X.shape[0], -1
+            )
+        else:
+            D = np.zeros((0, self.num_components))
+        if coords.shape[0]:
+            box = (coords.min(axis=0) - halo, coords.max(axis=0) + halo)
+        else:
+            box = None
+        boxes = comm.allgather(box)
+        send = []
+        for r, b in enumerate(boxes):
+            if r == comm.rank or b is None or X.shape[0] == 0:
+                send.append(None)
+                continue
+            inside = np.all((X >= b[0]) & (X <= b[1]), axis=1)
+            send.append((X[inside], D[inside]) if inside.any() else None)
+        recv = comm.alltoall(send)
+        parts_x = [X] + [q[0] for q in recv if q is not None]
+        parts_d = [D] + [q[1] for q in recv if q is not None]
+        return np.vstack(parts_x), np.vstack(parts_d)
+
     def _rbf_to_meshVar(self, meshVar, nnn=None, verbose=False, order=1,
                         monotone=False):
         """
@@ -1743,16 +1782,24 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         empty = getattr(self, "_proxy_empty", None)
         radius = getattr(self, "_proxy_empty_radius", None)
 
-        if empty is not None and self.swarm.local_size <= 0:
-            # a sparse swarm: no particles on this rank means the stated value
+        if empty is not None:
+            # A sparse swarm: every node reconstructs from this rank's particles
+            # AND the shadow particles (neighbour ranks' particles within the
+            # halo of this rank's nodes), so a node at a rank seam sees the
+            # particles on both sides of it; a node with no particle within the
+            # radius takes the stated value. Collective (the shadow exchange).
+            X, D = self._shadow_particles(np.asarray(new_coords), 2.0 * float(radius))
             Values = np.full_like(current_values, float(empty))
-        elif empty is not None and self.swarm.local_size == 1:
-            # one particle: its value within the radius, the stated value beyond
-            raw_data = self.unpack_raw_data_from_petsc(squeeze=False)
-            X = np.asarray(self.swarm._particle_coordinates.data).reshape(1, -1)
-            near = np.linalg.norm(np.asarray(new_coords) - X, axis=1) <= radius
-            Values = np.full_like(current_values, float(empty))
-            Values[near] = raw_data[0]
+            if X.shape[0] > 0:
+                resolved_nnn, resolved_order = self._resolve_stencil(nnn, order, X.shape[0])
+                kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
+                fitted = np.asarray(kdt.rbf_interpolator_local(
+                    np.ascontiguousarray(new_coords), np.ascontiguousarray(D), resolved_nnn,
+                    order=resolved_order, monotone=monotone,
+                )).reshape(Values.shape)
+                dist, _ = kdt.query(np.ascontiguousarray(new_coords), k=1, sqr_dists=False)
+                near = np.asarray(dist).reshape(-1) <= float(radius)
+                Values[near] = fitted[near]
         elif self.swarm.local_size <= 1:
             # Warn only once the swarm has ever held particles: proxied
             # variables are created (and their .sym touched) before
@@ -1788,14 +1835,6 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 meshVar, resolved_nnn, 2, resolved_order
             )
             Values = operator @ raw_data
-
-        if empty is not None and self.swarm.local_size > 1:
-            # a node with no particle within the radius takes the stated value
-            dist, _ = self.swarm._get_kdtree().query(
-                np.asarray(new_coords), k=1, sqr_dists=False
-            )
-            Values = np.array(Values, copy=True)
-            Values[np.asarray(dist).reshape(-1) > radius] = float(empty)
 
         meshVar.data[...] = Values[...]
 
