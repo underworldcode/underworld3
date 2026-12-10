@@ -317,7 +317,8 @@ class UnitAwareArray(NDArray_With_Callback):
 
         # Handle scalar values (dimensionless)
         if np.isscalar(other):
-            if operation in ["add", "subtract"] and self.has_units:
+            # a plain 0 is zero in any unit, as elsewhere (#1339): 0 - a is -a
+            if operation in ["add", "subtract"] and self.has_units and other != 0:
                 raise ValueError(
                     f"Cannot {operation} dimensionless scalar {other} "
                     f"to array with units '{self._units}'. "
@@ -2248,12 +2249,27 @@ def _offset_refusal(what, units):
         f"absolute unit first (kelvin), or work with differences (delta_degC).")
 
 
+def _offset_point_unit(x):
+    """The offset unit (degC, degF) a uw.quantity is a point on, or None: such
+    a quantity is held in kelvin and marked with ``_offset_unit`` (#1376)."""
+    unit = getattr(x, "_offset_unit", None)
+    if unit is None or getattr(x, "_pint_qty", None) is None:
+        return None
+    return unit
+
+
 def _operand_units(x):
     """The pint Unit an operand carries, or None (plain numbers, unitless arrays)."""
     if isinstance(x, UnitAwareArray):
         return x._units
     if isinstance(x, np.ndarray) or np.isscalar(x) or x is None:
         return None
+    point = _offset_point_unit(x)
+    if point is not None:
+        # a uw.quantity in degC is held in kelvin and marked as a point on its
+        # scale: read it as the point it is, not as an absolute temperature
+        from underworld3.scaling import units as ureg
+        return ureg.Unit(point)
     units = getattr(x, "units", None)
     if units is not None and hasattr(x, "magnitude"):
         return getattr(units, "units", units) if not hasattr(units, "dimensionality") else units
@@ -2266,6 +2282,9 @@ def _operand_values(x):
         return x.view(np.ndarray)
     if isinstance(x, np.ndarray) or np.isscalar(x):
         return x
+    point = _offset_point_unit(x)
+    if point is not None:
+        return np.asarray(x._pint_qty.to(point).magnitude)      # on its offset scale
     if hasattr(x, "magnitude") and hasattr(x, "units"):
         return np.asarray(x.magnitude)
     if isinstance(x, (list, tuple)):
@@ -2580,14 +2599,33 @@ def _offset_arithmetic(op, left, right):
                              _operand_units(x) or ureg.dimensionless)
     lq, rq = quantity(left), quantity(right)
     if op == "sub":
-        # a difference of an absolute temperature (kelvin: a uw quantity holds
-        # 5 degC as 278.15 K) and an offset one is a delta; pint labels K - degC
-        # kelvin, so the absolute one is taken to the offset scale first
-        for this, other in ((lq, rq), (rq, lq)):
-            if str(this.units) in _ABSOLUTE_TEMPERATURES and _is_offset_unit(other.units):
-                converted = this.to(other.units)
-                lq, rq = (converted, rq) if this is lq else (lq, converted)
-                break
+        # The rule of uw.quantity (#1376): follow pint where its answer does not
+        # depend on the offset scale written and is what is meant, refuse
+        # otherwise. absolute - point is a difference on the point's scale
+        # (pint would label K - degC kelvin, so the absolute temperature is
+        # taken to the point's scale first); point - absolute is refused (it
+        # means a step down, where pint reads the absolute temperature as such);
+        # difference - point is refused (not a temperature on any scale).
+        l_point, r_point = _is_offset_unit(lq.units), _is_offset_unit(rq.units)
+        l_absolute = str(lq.units) in _ABSOLUTE_TEMPERATURES
+        r_absolute = str(rq.units) in _ABSOLUTE_TEMPERATURES
+        if l_point and r_absolute:
+            raise ValueError(
+                f"a temperature in {lq.units} less an absolute temperature in {rq.units} "
+                f"is refused: pint reads the absolute temperature as such, not as the "
+                f"step down that is meant. Give the step as a temperature difference "
+                f"(delta_{lq.units}), or convert both to kelvin.")
+        if r_point and str(lq.units).startswith("delta_"):
+            raise ValueError(
+                f"a temperature difference in {lq.units} less a temperature in "
+                f"{rq.units} (an offset scale) is refused: it is not a temperature on "
+                f"any scale, and its value would depend on the scale written. Subtract "
+                f"the difference from the temperature instead.")
+        if l_absolute and r_point:
+            lq = lq.to(rq.units)
+        if r_point and str(lq.units) == "dimensionless" and not np.any(lq.magnitude):
+            # 0 - T is -T: the negation of a point, refused as np.negative is
+            raise _offset_refusal("a negation", rq.units)
     try:
         result = getattr(operator, op)(lq, rq)
     except Exception as err:

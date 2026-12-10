@@ -652,9 +652,15 @@ def test_offset_arithmetic_gives_pints_answer(kind, base, other_units, op):
         expected = apply(_q(20.0, base), _q(10.0, other_units))
     except Exception:
         expected = None
+    # Two combinations depart from pint (the rule of uw.quantity, #1376):
+    # a point less an absolute temperature (a - b with b in K) means a step
+    # down, where pint reads K as absolute; a difference less a point (b - a
+    # with b a delta) is not a temperature on any scale. Both are refused.
+    departs = ((op == "a-b" and other_units == "K")
+               or (op == "b-a" and other_units.startswith("delta_")))
     a, b = _ua([20.0, 20.0], base), _OTHERS[kind](10.0, other_units)
-    if expected is None:
-        with pytest.raises(ValueError, match="offset"):
+    if expected is None or departs:
+        with pytest.raises(ValueError):
             apply(a, b)
         return
     result = apply(a, b)
