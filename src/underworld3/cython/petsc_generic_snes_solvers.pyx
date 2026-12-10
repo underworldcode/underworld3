@@ -12421,7 +12421,9 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         if self.saddle_preconditioner is not None:
             self._pp_G0 = self.saddle_preconditioner
         else:
-            self._pp_G0 = 1 / self.constitutive_model.K
+            # the step's stiffness: a viscoelastic model's K is its dashpot's,
+            # which the step outgrows in the elastic limit (a zero pivot)
+            self._pp_G0 = 1 / self.constitutive_model._preconditioner_stiffness
 
         fns_jacobian.append(self._pp_G0)
 

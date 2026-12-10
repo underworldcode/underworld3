@@ -572,6 +572,13 @@ class Constitutive_Model(uw_object):
         return self._K
 
     @property
+    def _preconditioner_stiffness(self):
+        """The stiffness the Stokes pressure Schur preconditioner is scaled by
+        (``1/stiffness``): ``K``, unless a model's step is stiffer or softer
+        than its ``K`` (the viscoelastic models)."""
+        return self.K
+
+    @property
     def u(self):
         r"""The primary unknown field from the solver.
 
@@ -3014,12 +3021,17 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
 
     @property
     def K(self):
-        r"""Effective stiffness parameter: the step's, which scales the pressure
-        preconditioner and the penalties. With BDF the viscosity already carries
-        the step (:math:`\eta\mu\Delta t/(c_0\eta+\mu\Delta t)`); with ETD
-        the step's factor :math:`1-\varphi` lives in ``E_eff``, so it is
-        applied here -- the raw :math:`\eta` tends to infinity in the elastic
-        limit where the step's stiffness tends to :math:`\mu\Delta t`."""
+        """Effective stiffness parameter (viscosity for visco-elastic-plastic flow)."""
+        return self.viscosity
+
+    @property
+    def _preconditioner_stiffness(self):
+        r"""The step's stiffness, for the pressure Schur preconditioner only:
+        with ETD the factor :math:`1-\varphi` lives in ``E_eff``, not in the
+        viscosity, so the raw :math:`\eta` tends to infinity in the elastic
+        limit where the step's stiffness tends to :math:`\mu\Delta t` (a
+        1/eta pressure mass falls under the zero-pivot tolerance). With BDF the
+        viscosity already carries the step. The penalties keep ``K``."""
         if self._integrator == "etd":
             return self.viscosity * self._exp_one_minus_phi
         return self.viscosity
@@ -4566,12 +4578,17 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
 
     @property
     def K(self):
-        r"""Effective stiffness for the preconditioner and the penalties: the
+        """Effective stiffness for preconditioner."""
+        return self.Parameters.shear_viscosity_0
+
+    @property
+    def _preconditioner_stiffness(self):
+        r"""The step's stiffness, for the pressure Schur preconditioner only: the
         bulk (matrix) viscosity :math:`\eta_0` over one step -- with BDF its
         viscoelastic value (``_eta_for_tensor``), with ETD
         :math:`\eta_0 (1-\varphi)`, the factor ``E_eff`` carries. The raw
         :math:`\eta_0` tends to infinity in the elastic limit where the step's
-        stiffness tends to :math:`\mu\Delta t`."""
+        stiffness tends to :math:`\mu\Delta t`. The penalties keep ``K``."""
         if self._integrator == "etd":
             return self.Parameters.shear_viscosity_0 * self._exp_one_minus_phi
         eta_0, _ = self._eta_for_tensor("bdf", apply_yield=False)
@@ -5622,4 +5639,17 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
 
         # Return harmonic average
         return 1 / combined_inv_K
+
+    @property
+    def _preconditioner_stiffness(self):
+        """The constituents' preconditioner stiffnesses, averaged harmonically
+        with the level-set weights, as :attr:`K` averages theirs."""
+        weights = [self._material_var.sym[i] for i in range(self._material_var.indices)]
+        if self._normalize_levelsets:
+            total = sum(weights)
+            weights = [w / total for w in weights]
+        combined_inv = sympy.sympify(0)
+        for w, model in zip(weights, self._constitutive_models):
+            combined_inv += w / model._preconditioner_stiffness
+        return 1 / combined_inv
 
