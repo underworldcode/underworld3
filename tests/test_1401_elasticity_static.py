@@ -141,6 +141,9 @@ def test_affine_displacement_with_tractions_is_exact_in_3d():
 # ----------------------------------------------------------------------------
 
 A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
+# second order expected; against the meshes' own size ratio (1.85 for cell sizes
+# asked to halve) measured 1.86 at P1 and 2.35 at P2 (2026-12-11)
+LAME_ORDER = 1.7
 
 
 def _lame(h, degree):
@@ -159,7 +162,9 @@ def _lame(h, degree):
     for name in ("Upper", "Left", "Right"):
         solver.add_essential_bc(exact, name)
     solver.solve()
-    return _rel_l2(mesh, solver.u, exact)
+    cells = uw.mpi.comm.allreduce(mesh.dm.getHeightStratum(0)[1]
+                                  - mesh.dm.getHeightStratum(0)[0])
+    return _rel_l2(mesh, solver.u, exact), cells
 
 
 @pytest.mark.tier_b
@@ -167,11 +172,14 @@ def _lame(h, degree):
                                                  (2, 2.950e-4, 6.932e-5)])
 def test_lame_cylinder_matches_the_closed_form(degree, coarse, fine):
     """Errors within 5% of the measured baselines, and about second order
-    (the polygonal boundary limits P2 to the same order as P1)."""
-    e_coarse, e_fine = _lame(0.1, degree), _lame(0.05, degree)
+    (the polygonal boundary limits P2 to the same order as P1), measured
+    against the two meshes' own size ratio: their cell sizes are asked to
+    halve, and gmsh does not quite halve them."""
+    (e_coarse, n_coarse), (e_fine, n_fine) = _lame(0.1, degree), _lame(0.05, degree)
     assert e_coarse < 1.05 * coarse
     assert e_fine < 1.05 * fine
-    assert np.log2(e_coarse / e_fine) > 1.6
+    h_ratio = np.sqrt(n_fine / n_coarse)          # same area, so h ~ cells^(-1/2)
+    assert np.log(e_coarse / e_fine) / np.log(h_ratio) > LAME_ORDER
 
 
 # ----------------------------------------------------------------------------
@@ -287,6 +295,94 @@ def test_a_lithostatic_initial_stress_under_gravity_converges_at_rest():
     solver.add_essential_bc([0.0, None], "Right")
     solver.solve()
     _converged_at_rest(solver, rho_g * H**2 / MU)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("P", [1.0, 1.0e6])
+def test_a_prestress_balanced_by_its_constraints_converges_at_rest(P):
+    r"""A uniform confining stress :math:`-P\mathbf I` with rollers on every wall:
+    the prestress acts only on the constrained normal rows, so :math:`F(0)` is
+    round-off in every row the solve sees, and so are the other loads (there are
+    none). Measured against the loads without the prestress, the solve ran to
+    its iteration cap with :math:`\mathbf u` right (DIVERGED_MAX_IT at P = 1 and
+    1e6, 2026-12-11)."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    solver = uw.systems.Elasticity(mesh, degree=2)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    solver.initial_stress = -P * sympy.eye(2)
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.add_essential_bc([None, 0.0], "Bottom")
+    solver.add_essential_bc([None, 0.0], "Top")
+    solver.solve()
+    _converged_at_rest(solver, P / MU)
+
+
+@pytest.mark.tier_b
+def test_a_lithostatic_prestress_on_rotated_free_slip_converges_at_rest():
+    r"""In SI magnitudes (a 10 km block, :math:`\rho g` = 2.7e4 Pa/m, 30 and 50 GPa),
+    base fixed, free slip on the sides through ``add_rotated_freeslip_bc``. The
+    rotated route took its own reference, without the round-off floor, and stopped
+    with DIVERGED_LINE_SEARCH at :math:`|\mathbf u|` = 1.5e-14; strong rollers
+    converged (2026-12-11)."""
+    L, rho_g, mu, bulk = 1.0e4, 2.7e4, 3.0e10, 5.0e10
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(L, L),
+                                             cellSize=L / 4)
+    y = mesh.X[1]
+    solver = uw.systems.Elasticity(mesh, degree=2)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = mu
+    solver.constitutive_model.Parameters.bulk_modulus = bulk
+    solver.initial_stress = -rho_g * (L - y) * sympy.eye(2)
+    solver.bodyforce = [0.0, -rho_g]
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.add_rotated_freeslip_bc(0.0, "Left")
+    solver.add_rotated_freeslip_bc(0.0, "Right")
+    solver.solve()
+    _converged_at_rest(solver, rho_g * L**2 / mu)
+
+
+@pytest.mark.tier_b
+def test_a_body_held_by_tractions_alone_is_refused():
+    """With no displacement condition the rigid-body motions are undetermined:
+    the solve reported convergence with an arbitrary displacement and a stress
+    right only to 7e-4 (2026-12-11). It is refused."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = _solver(mesh, 2)
+    solver.add_natural_bc([0.0, 1.0], "Top")
+    solver.add_natural_bc([0.0, -1.0], "Bottom")
+    with pytest.raises(ValueError, match="rigid-body"):
+        solver.solve()
+
+
+@pytest.mark.tier_b
+def test_a_fault_condition_is_refused():
+    """``add_fault_bc``'s law is viscous (a slip rate, a viscosity per length):
+    on a displacement it would read a slip as a slip rate. Faults come later."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    with pytest.raises(NotImplementedError, match="fault"):
+        _solver(mesh, 2).add_fault_bc(0.0, "Fault")
+
+
+@pytest.mark.tier_b
+def test_the_default_tolerance_is_the_one_the_solve_uses():
+    """1e-6 (the maintainer's ruling, 2026-12-11): at the solvers' shared 1e-4,
+    run at the SNES default rtol of 1e-3, Lame's cylinder was 7.5e-4 from a tight
+    solve, more than its P2 discretisation error."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = uw.systems.Elasticity(mesh)
+    assert solver.tolerance == 1.0e-6
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.bodyforce = [0.0, -1.0]
+    solver.solve()
+    assert solver.snes.getTolerances()[0] == solver.tolerance
 
 
 @pytest.mark.tier_b

@@ -6255,10 +6255,14 @@ class SolverBaseClass(uw_object):
         Parameters
         ----------
         conds : array-like, float, or sympy.Matrix
-            Boundary condition values representing flux (scalar problems)
-            or traction (vector problems): one value per component, every
-            component set. A natural condition has no free component: give
-            ``0.0`` for no traction on a component; ``None`` is refused.
+            Boundary condition values: the boundary term of the residual,
+            :math:`-F_1\cdot\hat{\mathbf n}` with :math:`\hat{\mathbf n}` the
+            outward normal. For a scalar problem a flux; for a vector problem
+            whose flux is the stress (Stokes, Elasticity), minus the traction,
+            so a pressure :math:`p` on the boundary is :math:`p\hat{\mathbf n}`.
+            One value per component, every component set. A natural condition
+            has no free component: give ``0.0`` for a component with no load;
+            ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -6273,7 +6277,7 @@ class SolverBaseClass(uw_object):
         >>> # Scalar: specify inward heat flux
         >>> diffusion.add_natural_bc(100.0, "Bottom")
 
-        >>> # Vector: apply traction to boundary
+        >>> # Vector: a pressure on the Right boundary, outward normal +x
         >>> normal = stokes.mesh.CoordinateSystem.unit_e_0
         >>> stokes.add_natural_bc(pressure * normal, "Right")
 
@@ -6492,8 +6496,10 @@ class SolverBaseClass(uw_object):
             # Done first: a model that refuses the order is never assigned.
             if self._order > 0:
                 model_or_class.order = self._order
+            # Bound before it is stored: a model that refuses these unknowns
+            # (a solid law on a flow solver) is then never assigned.
+            model_or_class.Unknowns = self.Unknowns
             self._constitutive_model = model_or_class
-            self._constitutive_model.Unknowns = self.Unknowns
             self._constitutive_model._solver_is_setup = False
             # Establish bidirectional reference so parameter changes can propagate to solver
             self._constitutive_model.Parameters._solver = self

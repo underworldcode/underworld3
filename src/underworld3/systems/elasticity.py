@@ -63,25 +63,12 @@ class _SolidMechanics:
         ("initial_stress", "initial stress sigma_0, added to the stress"),
     )
 
-    #: The round-off of a residual assembled from loads of a given size, as a
-    #: fraction of that size. Below it, :math:`F(0)` cannot be told from zero.
-    _ROUNDOFF_OF_THE_LOADS = 1.0e3 * np.finfo(float).eps
-
     def _create_initial_stress(self):
         dim = self.mesh.cdim
         self._initial_stress = expression(
             R"{\boldsymbol{\sigma}_0}",
             sympy.zeros(dim, dim),
             "Initial stress",
-        )
-        # The initial stress enters the flux through this weight, one in every
-        # solve. It is a run-time constant, so the convergence reference can
-        # assemble the loads without the initial stress (weight zero) and with no
-        # recompile: see _reference_residual.
-        self._initial_stress_weight = expression(
-            R"{w_{\boldsymbol{\sigma}_0}}", 1,
-            "Weight of the initial stress in the flux (one; zero only inside the "
-            "convergence reference)",
         )
 
     # ------------------------------------------------------------------
@@ -190,53 +177,111 @@ class _SolidMechanics:
         + \boldsymbol\tau`."""
         return self._flux_closure(self.stress_deviator)
 
-    def _weighted_initial_stress(self):
-        return self._initial_stress_weight * sympy.Matrix(self.initial_stress.sym)
+    def _initial_stress_term(self):
+        return sympy.Matrix(self.initial_stress.sym)
 
     # ------------------------------------------------------------------
     # convergence
     # ------------------------------------------------------------------
 
+    #: The round-off of one assembled residual row, as a fraction of the
+    #: largest row the loads make at rest. Measured 2026-12-11 on prestresses
+    #: balanced at rest (confined, lithostatic; 2-D and 3-D, P1 and P2, unit and
+    #: SI magnitudes, 40 to 11 000 rows): the residual at rest, and after Newton
+    #: steps with the floor off, is at most 0.8 eps (largest row) sqrt(N), with
+    #: no growth under refinement. 1e3 eps leaves a factor of 1250.
+    _ROUNDOFF_OF_THE_LOADS = 1.0e3 * np.finfo(float).eps
+
+    #: Elastic problems are linear and cheap to solve tightly. At the solvers'
+    #: shared 1e-4 (which the vector solver left to the SNES's own rtol of 1e-3)
+    #: the solver error on Lame's cylinder was 7.5e-4, more than the P2
+    #: discretisation error. Maintainer's ruling, 2026-12-11.
+    DEFAULT_TOLERANCE = 1.0e-6
+
+    def _residual_round_off(self, size):
+        r"""The norm below which this problem's residual cannot be told from zero,
+        for a residual of ``size`` rows; zero without an initial stress.
+
+        An initial stress in equilibrium with its loads (a lithostatic state, a
+        prestress balanced on its faces or by its constraints) makes
+        :math:`F(0)` vanish to round-off although each load is finite. Where the
+        balance is with the constraints (a confining stress on rollers), the
+        prestress acts only on the constrained rows, which the solve does not
+        see, so no residual the solve assembles shows its size. The size is read
+        from the local residual at rest instead, constrained rows included
+        (``_assemble_volume_reaction`` with the unknowns zero, restored after):
+        its largest row times :attr:`_ROUNDOFF_OF_THE_LOADS` is the round-off of a
+        row, and :math:`\sqrt{\rm size}` of those the round-off of the norm.
+        Only an initial stress can balance the loads at rest, so without one
+        nothing is assembled. COLLECTIVE."""
+        if sympy.Matrix(self.initial_stress.sym).is_zero_matrix:
+            return 0.0
+        from mpi4py import MPI
+        # every unknown at rest: the displacement, and the pressure of the mixed form
+        fields = list(getattr(self, "fields", None) and self.fields.values()) or [self.Unknowns.u]
+        held = [np.array(var.data, copy=True) for var in fields]
+        for var in fields:
+            var.data[...] = 0.0
+        try:
+            rows = self._assemble_volume_reaction()
+        finally:
+            # the state the solve starts from, exactly as it was
+            for var, values in zip(fields, held):
+                var.data[...] = values
+        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=MPI.MAX)
+        return self._ROUNDOFF_OF_THE_LOADS * largest * np.sqrt(float(size))
+
     def _reference_residual(self, gvec):
         r"""The norm a stationary solve measures its convergence against:
         :math:`\lVert F(0)\rVert`, floored where the loads cancel.
 
-        An initial stress in equilibrium with the body force and the boundary
-        tractions (a lithostatic state, a prestress balanced on its faces) makes
-        :math:`F(0)` vanish to round-off, although each load is finite, and a
-        solve measured against it cannot converge. So the target the reference
-        sets, ``rtol`` times it, is floored at the round-off of the loads taken
-        separately, :attr:`_ROUNDOFF_OF_THE_LOADS` times the norm of
-        :math:`F(0)` without the initial stress. Anything above round-off, such as
-        a small perturbation of a balanced prestress (a rupture problem's load),
-        keeps :math:`\lVert F(0)\rVert` as its reference and is solved to the
-        solver's tolerance. The loads without the initial stress are assembled by
-        setting the initial stress's weight, a run-time constant, to zero: one
-        more residual evaluation, only when there is an initial stress.
-        COLLECTIVE, like the base method."""
+        Where an initial stress balances the loads, :math:`F(0)` is round-off and
+        a solve measured against it cannot converge. The target the reference
+        sets, ``rtol`` times it, is floored at the residual's round-off
+        (:meth:`_residual_round_off`). Anything above round-off, such as a small
+        perturbation of a balanced prestress (a rupture problem's load), keeps
+        :math:`\lVert F(0)\rVert` as its reference and is solved to the solver's
+        tolerance. The rotated free-slip route applies the same floor. COLLECTIVE,
+        like the base method."""
         reference = super()._reference_residual(gvec)
-        if (self._resolved_reference_rule() == "increment"
-                or sympy.Matrix(self.initial_stress.sym).is_zero_matrix):
-            return reference
-        zero = gvec.duplicate()
-        zero.set(0.0)
-        F = gvec.duplicate()
-        self._initial_stress_weight.sym = 0
-        self._update_constants()
-        try:
-            self.snes.computeFunction(zero, F)
-            without = F.norm()
-        finally:
-            self._initial_stress_weight.sym = 1
-            self._update_constants()
-            zero.destroy()
-            F.destroy()
         rtol = self.snes.getTolerances()[0]
-        return max(reference, self._ROUNDOFF_OF_THE_LOADS * without / rtol)
+        if self._resolved_reference_rule() == "increment" or rtol <= 0:
+            return reference
+        return max(reference, self._residual_round_off(gvec.getSize()) / rtol)
 
     # ------------------------------------------------------------------
     # boundary conditions
     # ------------------------------------------------------------------
+
+    def add_fault_bc(self, *args, **kwargs):
+        r"""Not available on Elasticity yet: refused.
+
+        The inherited fault condition's tangential law is viscous (a slip rate, an
+        interface viscosity per unit length); on a displacement it would read a
+        slip as a slip rate. Faults in displacement form (prescribed slip, then
+        friction) come in a later stage (design note, section 6)."""
+        raise NotImplementedError(
+            "add_fault_bc is not available on the elasticity solvers: its law is viscous, written "
+            "for a velocity. Faults in displacement form come in a later stage.")
+
+    @timing.routine_timer_decorator
+    def solve(self, *args, **kwargs):
+        r"""Solve, as the vector solver does, after refusing a problem whose
+        rigid-body motions nothing fixes: with no displacement condition at all
+        (no ``add_essential_bc``, no ``add_rotated_freeslip_bc``) the solve
+        reported convergence with an arbitrary rigid displacement. Fix a point, a
+        side, or the normal component on enough walls; on the mixed form, a
+        declared rigid-body basis (``petsc_velocity_nullspace_basis``) also
+        answers it. A condition that fixes some rigid motions and not others
+        (rollers on one wall only) is not detected."""
+        if (not self.essential_bcs and not getattr(self, "_rotated_freeslip_bcs", None)
+                and not getattr(self, "_petsc_velocity_nullspace_basis", None)):
+            raise ValueError(
+                f"{type(self).__name__.removeprefix('SNES_')} has no displacement condition, so "
+                "its rigid-body motions "
+                "are undetermined: add an essential condition (fix a point or a side) "
+                "or rotated free slip on enough walls to fix them.")
+        return super().solve(*args, **kwargs)
 
     def add_nitsche_bc(self, *args, **kwargs):
         r"""Not available on the elasticity solvers: refused.
@@ -331,6 +376,7 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
         self._create_initial_stress()
         self._constitutive_model = None
         self._needs_function_rewire = True
+        self.tolerance = self.DEFAULT_TOLERANCE
 
     @property
     def constitutive_model(self):
@@ -357,7 +403,7 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
         less the pressure. ``F1`` is this applied to the law's flux; the Newton
         tangent applies it to the law's tangent flux, so the volumetric term
         stays in the tangent."""
-        return (self._weighted_initial_stress() - self.pressure * sympy.eye(self.mesh.cdim)
+        return (self._initial_stress_term() - self.pressure * sympy.eye(self.mesh.cdim)
                 + sympy.Matrix(tau))
 
     F0 = Template(
@@ -451,6 +497,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         super().__init__(mesh, displacementField, pressureField, degree, p_continuous, verbose)
         self._bodyforce.description = "Elasticity body force per unit volume: f_0"
         self._create_initial_stress()
+        self.tolerance = self.DEFAULT_TOLERANCE
 
     @property
     def constitutive_model(self):
@@ -585,7 +632,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         r"""The momentum flux built on a deviatoric stress: the initial stress
         plus the Stokes closure (less the mechanical pressure). ``F1`` is this
         applied to the law's flux; the Newton tangent to the law's tangent flux."""
-        return self._weighted_initial_stress() + SNES_Stokes._flux_closure(self, tau)
+        return self._initial_stress_term() + SNES_Stokes._flux_closure(self, tau)
 
     F0 = Template(
         r"\mathbf{f}_0\left( \mathbf{u} \right)",
