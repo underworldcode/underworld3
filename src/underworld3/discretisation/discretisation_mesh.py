@@ -9109,18 +9109,24 @@ class Mesh(Stateful, uw_object):
         were.
         """
         self._build_kd_tree_index()
-        # Keyed on the kd-tree identity, the chart state and the DM identity:
-        # _refresh_periodic_chart runs before every kd-tree rebuild, but keying
-        # the chart too means a chart refresh that somehow outlived its kd-tree
-        # cannot leave a locator answering from the old geometry.
-        cache_key = (
-            id(self._index),
+        # Keyed on the OBJECTS themselves, held by reference: the kd-tree
+        # identity, the chart state and the DM identity. An id() integer would
+        # not do — the old tree can be freed when the coordinates move and a
+        # new one allocated at the same address, so id() repeats and the cache
+        # would answer from the previous geometry (the old-frame sampler and a
+        # mesh mover both hit this, #1347 CI). Holding the references also
+        # keeps the compared objects alive, which is what made the original
+        # `is` comparison sound. _refresh_periodic_chart runs before every
+        # kd-tree rebuild, but keying the chart too means a chart refresh that
+        # somehow outlived its kd-tree cannot leave a locator answering from
+        # the old geometry.
+        chart_key = (
             bool(getattr(self, "_periodic_chart", False)),
             tuple(getattr(self, "_periodic_lengths", ())),
-            id(self.dm),
         )
         cached = getattr(self, "_simplex_locator_cache", None)
-        if cached is not None and cached[0] == cache_key:
+        if (cached is not None and cached[0][0] is self._index
+                and cached[0][1] is self.dm and cached[0][2] == chart_key):
             return cached[1]
         locator = None
         # Decided from mesh-wide facts only (isSimplex is agreed over ranks at
@@ -9136,7 +9142,7 @@ class Mesh(Stateful, uw_object):
             except ValueError:
                 # not simplices, or not straight-sided: the cell-wall test
                 locator = None
-        self._simplex_locator_cache = (cache_key, locator)
+        self._simplex_locator_cache = ((self._index, self.dm, chart_key), locator)
         return locator
 
     def _walk_to_owning_cells(self, locator, coords):
