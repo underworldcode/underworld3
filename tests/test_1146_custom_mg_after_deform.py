@@ -99,7 +99,7 @@ def test_the_hierarchy_is_installed_once_and_again_after_a_deform(build, monkeyp
 
 def test_a_user_smoother_key_survives_an_install():
     # The FAC keys of a level without a patch are dropped; a smoother the user chose
-    # for that level is not (hyperion's review, M1: jacobi on level 1 became SOR).
+    # for that level is not (jacobi on level 1 became SOR).
     s, _mesh, managed_pc = _poisson()
     s.petsc_options["mg_levels_1_pc_type"] = "jacobi"
     s.solve()

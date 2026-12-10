@@ -377,7 +377,7 @@ def _T_and_constants(mesh):
 @pytest.mark.tier_b
 def test_a_viscosity_contrast_beside_a_unitless_field_is_a_pure_number(units_model):
     """``T * eta1/eta0``: the dimensional leaves reduce to a pure number, so this
-    is not a mix (H1, review of #1182). 2.0 * 1e-3."""
+    is not a mix (the review of #1182). 2.0 * 1e-3."""
     T, e1, e0 = _T_and_constants(_box())
     r = uw.function.evaluate(T.sym[0] * e1 / e0, _PTS)
     assert float(np.asarray(r).ravel()[0]) == pytest.approx(2.0e-3)

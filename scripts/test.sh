@@ -235,6 +235,12 @@ shard_owns() {
     [ "$SHARD_COUNT" -eq 0 ] || [ "$1" -eq "$SHARD" ]
 }
 
+# parallel_batch_owned <k> — the k-th batch of tests/parallel/test_*.py: shard 4
+# runs the even-numbered batches and shard 6 the odd; unsharded, every batch.
+parallel_batch_owned() {
+    if [ $(( $1 % 2 )) -eq 0 ]; then shard_owns 4; else shard_owns 6; fi
+}
+
 export UW_NO_USAGE_METRICS=0
 # A hard crash must print a Python stack, not just "Segmentation fault".
 export PYTHONFAULTHANDLER=1
@@ -333,8 +339,11 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # --deselect, not --ignore: the glob names the file on the command line, and pytest
   # collects a named file even under --ignore. The node id is relative to tests/, the
   # rootdir that tests/pytest.ini sets.
-  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py
-  batch 6 tests/test_0022_rotated_adjoint.py
+  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py \
+    --deselect=test_0022_rotated_adjoint_shell.py
+  # The shell's adjoint against finite differences (about 5 min serial) runs with the
+  # annulus one on shard 6, off shard 4's slow tail.
+  batch 6 tests/test_0022_rotated_adjoint.py tests/test_0022_rotated_adjoint_shell.py
   batch 4 tests/test_0050*py
   # test_006[2-9] and test_007x matched NO batch glob and so never ran in CI:
   # the whole integration-point suite (0064-0067), swarm repopulation,
@@ -356,6 +365,12 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
 
   # Units system tests (0800-0899: unit-aware functions, arrays, and conversions)
   batch 3 tests/test_08*py
+  # the 09xx decade (#940 opened it): on shard 6, not shard 3, the longest (#1245)
+  batch 6 tests/test_09*py
+
+  # 0900-0999 (the spherical generators' refinement, #949). The band had no
+  # line, so a test placed in it matched no glob.
+  batch 5 tests/test_09*py
 
   # Poisson solvers (including Darcy flow)
   batch 4 tests/test_100[0-9]*py tests/test_103*py
@@ -386,6 +401,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1106_fac_cover_partition_parallel.py
   # So is the static mark of a moved base finest (#919).
   batch 3 tests/parallel/test_1132_addon_partition_static_mark_parallel.py
+  # So is a fault cut into an adapt child: every add-on level split, straight or curved, through the add-on partition.
+  batch 3 tests/parallel/test_0913_addon_replay_splits_the_levels_parallel.py
   # So is the FAC patch summary, the same on every rank (test_1133).
   batch 3 tests/parallel/test_1133_fac_patch_summary_parallel.py
   # So is the serial reference child's environment (#922).
@@ -421,18 +438,36 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1154_stokes_active_region_refused_parallel.py
   # So is a constrained Stokes solve with a discontinuous pressure (#1167).
   batch 3 tests/parallel/test_1167_constrained_stokes_discontinuous_pressure_parallel.py
+  # So are a solver's scoped resets, the same on every rank (#1169).
+  batch 3 tests/parallel/test_1169_solver_reset_scopes_parallel.py
+  # So is a constrained Stokes solve with a P3 velocity, the essential-wall solution.
+  batch 3 tests/parallel/test_1200_constrained_stokes_p3_velocity_parallel.py
+  # So is the refusal of a Stokes solve whose pressure preconditioner cannot be factored (#1059).
+  batch 3 tests/parallel/test_1059_stokes_unfactorable_pressure_pc_refused_parallel.py
   # So is #1123's sheared mesh: every inside point owned at any rank count, exact serially.
   batch 3 tests/parallel/test_1123_exact_locator_parallel.py
   # So are the contained points the walk misses on that mesh, found by the exact fallback (#1183).
   batch 3 tests/parallel/test_1183_contained_points_owned_parallel.py
   # So is the line cut on a mesh wound clockwise throughout (#874).
   batch 3 tests/parallel/test_0874_mirrored_mesh_cut_parallel.py
+  # So is a ribbon beside a wall: placed gathered, refused seam-conforming, alike on every rank.
+  batch 3 tests/parallel/test_0904_place_ribbon_beside_the_wall_parallel.py
+  # So is the outcrop sliver warning: the same angle on every rank, printed once.
+  batch 3 tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
   # So are the multigrid levels an adapt keeps, the same at any rank count (#865).
   batch 3 tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
+  # So is a P3 velocity's route off native FMG, which PETSc cannot inject (#821).
+  batch 3 tests/parallel/test_0821_stokes_p3_velocity_fmg_parallel.py
+  # So are custom_mg's builder statistics, per call, counting only nodes a rebuild can place (#885).
+  batch 3 tests/parallel/test_0885_custom_mg_builder_stats_parallel.py
   # So is the monotone clamp by the containing cell, the same bound at any rank count for a point inside a cell (#682).
   batch 3 tests/parallel/test_0682_clamp_by_containing_cell_parallel.py
   # So is adapt's node_budget, one cut for the whole mesh at any rank count (#1122).
   batch 3 tests/parallel/test_1122_adapt_node_budget_global_parallel.py
+  # So is a boundary value refused on one rank, refused on every rank (#1350).
+  batch 3 tests/parallel/test_0794_boundary_value_differs_by_rank_parallel.py
+  # So is a basal traction refused on one rank, refused on every rank (#1372).
+  batch 3 tests/parallel/test_0749_basal_traction_differs_by_rank_parallel.py
   # test_106*/test_107* were held back pending "a triage/deselect decision". That
   # decision is made: the band is not the unit of exclusion. Of the 243 tests in
   # the deferred bands only 26 are level_3 or tier_c; 55 are level_1 AND tier_a —
@@ -445,6 +480,10 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # placement and split-level multigrid tests that follow. Their own shard, 5:
   # 25:47 of shard 3's 56:28 on run 42412307017 (see the header).
   batch 5 tests/test_108*py tests/test_109*py
+  # The docs examples gate (#944 part C): 17 scripts to their first solve,
+  # each in a subprocess, and 5 beginner tutorials run whole as notebooks;
+  # about 45 s with 6 workers on a laptop.
+  batch 5 tests/test_1293_docs_examples_reach_their_first_solve.py
   #
   # test_1072 used to be pulled forward out of test_107* by name, because that
   # band was not batched and it is the ONLY guard on the 3-D free-surface sign
@@ -463,8 +502,13 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # the PRs that bring them.
   batch 4 tests/test_111*py
   batch 4 tests/test_112*py
-  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py
-  batch 3 tests/test_1131*py  # 3-4 min
+  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py \
+    --deselect=test_1131_rotated_shell_warm_start_matches_fresh.py \
+    --deselect=test_1131_rotated_gauge_correction_conditioning.py
+  # The shell warm-start test's cell 0.2 case (level 3, about 17 min serial) stays off
+  # this path; its cells 0.4 and 0.3 (about 2.5 min) run here.
+  batch 3 tests/test_1131*py \
+    "--deselect=test_1131_rotated_shell_warm_start_matches_fresh.py::test_a_warm_re_solve_matches_a_fresh_solve[0.2]"  # 6-7 min
   batch 4 tests/test_114*py --deselect=test_1141_rotated_traction_constrained_node.py \
     --deselect=test_1142_rotated_exact_mode_projected_pc.py
   batch 3 tests/test_1141*py
@@ -474,6 +518,17 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_117*py
   batch 4 tests/test_118*py
   batch 4 tests/test_119*py
+  batch 4 tests/test_120*py
+  batch 4 tests/test_121*py
+  batch 4 tests/test_122*py
+  batch 4 tests/test_123*py
+  batch 4 tests/test_124*py
+  batch 4 tests/test_125*py
+  batch 4 tests/test_126*py
+  batch 4 tests/test_127*py
+  batch 4 tests/test_128*py
+  batch 4 tests/test_129*py --deselect=test_1293_docs_examples_reach_their_first_solve.py
+  batch 4 tests/test_13*py
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
@@ -489,8 +544,8 @@ fi
 
 # Parallel tests (run if --p N specified)
 #
-# The test_* mpirun phase belongs to ONE shard (4), not to each of them, and the
-# ptest_* loop below to shard 2. The phase costs ~4:38 and is the shard's
+# The test_* mpirun phase belongs to TWO shards (4 and 6, alternate batches), not
+# to each of them, and the ptest_* loop below to shard 2. The phase costs ~4:38 and is the shard's
 # smallest component, but running it on every shard
 # would multiply the only part of the suite that holds several MPI ranks at
 # once, which is also the part most likely to contend on a shared runner.
@@ -506,6 +561,7 @@ PTEST_FILES=(
   tests/parallel/ptest_0844_reconnect_parallel.py
   tests/parallel/ptest_0845_fault_split_parallel.py
   tests/parallel/ptest_0845_relax_pinned_band_parallel.py
+  tests/parallel/ptest_0851_fault_network_3d_parallel.py
   tests/parallel/ptest_0852_place_split_contact.py
   tests/parallel/ptest_0853_place_lines_parallel.py
   tests/parallel/ptest_0854_place_sheet_parallel.py
@@ -545,7 +601,7 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 2 && command -v mpirun &> /dev/null; 
   fi
 fi
 
-if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 4; then
+if [ $PARALLEL_RANKS -gt 0 ] && { shard_owns 4 || shard_owns 6; }; then
   if command -v mpirun &> /dev/null; then
     echo ""
     echo "=========================================="
@@ -591,16 +647,80 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 4; then
     PARALLEL_FILES=(tests/parallel/test_*.py)
     echo "Testing parallel operations, swarms and solvers"
     echo "  ${#PARALLEL_FILES[@]} files in batches of $PARALLEL_BATCH"
+    #
+    # Sharded, the batches alternate between shards 4 and 6: even-numbered
+    # batches on shard 4, odd on shard 6. The batch boundaries are the same as
+    # unsharded (a hang has followed a batch boundary before), and a new file
+    # adds to whichever shard its batch falls on, so neither grows alone. On
+    # #1225's run this phase took 26.5 of shard 4's 68.6 minutes, which put it
+    # at its time limit; shard 6 had about 4 minutes of work.
     for ((i = 0; i < ${#PARALLEL_FILES[@]}; i += PARALLEL_BATCH)); do
+      parallel_batch_owned $((i / PARALLEL_BATCH)) || continue
       $SUPERVISE mpirun -n $PARALLEL_RANKS python -m pytest --with-mpi \
         "${PARALLEL_FILES[@]:i:PARALLEL_BATCH}" || status=1
     done
 
+    # The always-on runs at three and four ranks are shard 6's (below).
+
+    # Further passes at three and four ranks, because two is a special case:
+    # the failure this suite exists to catch is a collective entered by some
+    # ranks and not others, and with two ranks the mismatched pair often still
+    # meets. Both #609's conditional collective and #611 passed at np=2 and
+    # hung at np=4. Three adds an odd, uneven split: #1087 passed at np 2 and
+    # 4 and failed at np 3.
+    #
+    # Opt-in via --full-parallel. A CI runner has two cores, so these are
+    # oversubscribed there; they belong in a nightly or a separate job (#573).
+    if [ $FULL_PARALLEL -eq 1 ]; then
+      for ranks in "${FULL_PARALLEL_RANKS[@]}"; do
+        [ "$ranks" -eq "$PARALLEL_RANKS" ] && continue
+        echo "Testing the same set at $ranks ranks..."
+        for ((i = 0; i < ${#PARALLEL_FILES[@]}; i += PARALLEL_BATCH)); do
+          parallel_batch_owned $((i / PARALLEL_BATCH)) || continue
+          $SUPERVISE mpirun -n $ranks python -m pytest --with-mpi \
+            "${PARALLEL_FILES[@]:i:PARALLEL_BATCH}" || status=1
+        done
+      done
+    fi
+
+    echo "Parallel tests complete"
+    echo "=========================================="
+  else
+    echo "⚠️  Warning: --p $PARALLEL_RANKS specified but mpirun not available"
+    echo "⚠️  Skipping parallel tests"
+  fi
+elif [ $PARALLEL_RANKS -gt 0 ]; then
+  # --p N was given, but this shard does not own the mpirun phase. Say which
+  # one does, so a reader of one shard's log does not conclude the parallel
+  # tests were skipped for the whole run.
+  echo ""
+  echo "Parallel tests belong to shards 4 and 6 (alternate batches; the always-on np 3 and np 4 runs to shard 6); this is shard $SHARD."
+else
+  echo ""
+  echo "⚠️  Skipping parallel tests (use --p N to enable)"
+fi
+
+# The always-on runs at three and four ranks: the files whose case needs a rank
+# with no cells, an odd split or a rank holding none of a boundary's faces, so
+# they run at that rank count on every run. They belong to shard 6 (about 3.4
+# minutes there), which also takes the odd-numbered np 2 batches above, so that
+# shard 4 (most serial batches) stays clear of its time limit.
+if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; then
+    echo ""
+    echo "=========================================="
+    echo "Running the always-on parallel runs at 3 and 4 ranks"
+    echo "=========================================="
+    SUPERVISE="python $(dirname "$0")/mpi_supervisor.py --silence ${PARALLEL_SILENCE:-300} --"
     # Three ranks exercise a process owning no prescribed-wall groups. The np 3
     # pass below is opt-in (--full-parallel), so this one file runs at np 3 always.
     # (The variable lets Open MPI start three ranks on a two-slot host; MPICH ignores it.)
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1084_rotated_datum_collectives.py || status=1
+
+    # The shell's warm re-solve against a fresh one at two ranks, cell 0.4 only (about
+    # 35 s): a measure that gathers ranks' values is where np > 1 has gone wrong before.
+    $SUPERVISE mpirun -n 2 python -m pytest --with-mpi \
+      tests/test_1131_rotated_shell_warm_start_matches_fresh.py -k "0.4" || status=1
 
     # An internal boundary's facet on a partition seam once took a normal at
     # three ranks and more, never at two (seeds 1 to 12 measured): this file
@@ -612,6 +732,21 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 4; then
     # to solve for), so the solve on it with a rank without cells runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_0786_stokes_rank_without_cells_parallel.py || status=1
+
+    # At three ranks the outcrop's surgery runs on a rank that is not rank 0, so the
+    # sliver warning's reduction over the ranks is exercised; at two it is not.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_0907_outcrop_sliver_warning_parallel.py || status=1
+
+    # The parallel plotting helpers: the non-plotting ranks join the plotting
+    # rank's global_evaluate with no points; at three ranks two of them do.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1243_parallel_plot_helpers_parallel.py || status=1
+
+    # add_particles_with_coordinates with a rank without cells: the triangle of
+    # cells leaves a rank empty only from np 3, so this file runs at np 3 always.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1260_add_particles_one_owner_per_point_parallel.py || status=1
     # adapt(engine='nvb') with a rank without cells: the box that leaves a rank
     # empty does so from np 3 (at np 2 the test skips), so it runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
@@ -620,6 +755,13 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 4; then
     # onto both ranks and the test skips, so it runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1069_boundary_label_on_some_ranks_parallel.py || status=1
+    # An SLCN step with an empty rank: the fixture empties a rank from np 3 only.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1236_slcn_step_on_an_empty_rank_parallel.py || status=1
+    # A static field under the semi-Lagrangian history, with and without an empty
+    # rank: the same fixture, so np 3 always.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1244_semi_lagrangian_static_field_parallel.py || status=1
     # A free surface with a rank without cells: the shell partition empties a rank
     # from np 3 (at np 2 it would leave one rank holding every cell), so np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
@@ -629,6 +771,10 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 4; then
     # populated ranks beside an empty one runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1222_integration_point_variable_on_an_empty_rank_parallel.py || status=1
+    # The advective-rate estimate on a rank without cells: the fixture keeps a
+    # rank empty beside populated ones from np 3 only.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1362_a_collective_evaluate_is_made_on_every_rank_parallel.py || status=1
 
     # Four ranks give a rank that shares an interface vertex and holds none of the
     # interface's facets, which the pressure split must still be told about: with
@@ -661,41 +807,6 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 4; then
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 4 python -m pytest --with-mpi \
       tests/parallel/test_1097_outcropping_ribbon_partitioned_parallel.py || status=1
 
-    # Further passes at three and four ranks, because two is a special case:
-    # the failure this suite exists to catch is a collective entered by some
-    # ranks and not others, and with two ranks the mismatched pair often still
-    # meets. Both #609's conditional collective and #611 passed at np=2 and
-    # hung at np=4. Three adds an odd, uneven split: #1087 passed at np 2 and
-    # 4 and failed at np 3.
-    #
-    # Opt-in via --full-parallel. A CI runner has two cores, so these are
-    # oversubscribed there; they belong in a nightly or a separate job (#573).
-    if [ $FULL_PARALLEL -eq 1 ]; then
-      for ranks in "${FULL_PARALLEL_RANKS[@]}"; do
-        [ "$ranks" -eq "$PARALLEL_RANKS" ] && continue
-        echo "Testing the same set at $ranks ranks..."
-        for ((i = 0; i < ${#PARALLEL_FILES[@]}; i += PARALLEL_BATCH)); do
-          $SUPERVISE mpirun -n $ranks python -m pytest --with-mpi \
-            "${PARALLEL_FILES[@]:i:PARALLEL_BATCH}" || status=1
-        done
-      done
-    fi
-
-    echo "Parallel tests complete"
-    echo "=========================================="
-  else
-    echo "⚠️  Warning: --p $PARALLEL_RANKS specified but mpirun not available"
-    echo "⚠️  Skipping parallel tests"
-  fi
-elif [ $PARALLEL_RANKS -gt 0 ]; then
-  # --p N was given, but this shard does not own the mpirun phase. Say which
-  # one does, so a reader of one shard's log does not conclude the parallel
-  # tests were skipped for the whole run.
-  echo ""
-  echo "Parallel tests belong to shard 4; this is shard $SHARD."
-else
-  echo ""
-  echo "⚠️  Skipping parallel tests (use --p N to enable)"
 fi
 
 #

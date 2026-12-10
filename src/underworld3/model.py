@@ -45,6 +45,16 @@ except ImportError:
         pass
 
 
+
+# The SI base unit of each fundamental dimension. Any of them the model has no
+# reference for takes it as its scale: amount of substance always, and length,
+# mass, time or temperature when the reference quantities do not fix it (see
+# Model.get_scale_for_dimensionality).
+_SI_BASE_UNITS = {
+    "length": "meter", "mass": "kilogram", "time": "second", "temperature": "kelvin",
+    "substance": "mole", "current": "ampere", "luminosity": "candela",
+}
+
 class _AutoSentinel:
     """Sentinel for "the user has not said where the transcript goes".
 
@@ -422,7 +432,7 @@ class Model(PintNativeModelMixin, BaseModel):
     # Weak, like the swarms below: a strong registry kept every mesh ever
     # built, with its DM hierarchy, its variables' vectors and its solvers'
     # matrices. A driver that rebuilds a faulted mesh at each fault move grew
-    # by ~0.4 GB per rank per rebuild until it was killed (kaiju, 2026-10).
+    # by ~0.4 GB per rank per rebuild until it was killed (an HPC cluster, 2026-10).
     _meshes: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
     _primary_mesh_id: Optional[int] = PrivateAttr(default=None)
     # The primary mesh itself, held weakly: an id alone outlives its mesh and
@@ -2168,10 +2178,12 @@ class Model(PintNativeModelMixin, BaseModel):
             and scale derivation. Default: False.
         nondimensional_scaling : bool, optional
             Enable automatic non-dimensionalization for solvers (default: True).
-            When True (recommended), solver operations work in non-dimensional
-            [0-1] space while user-facing values remain in physical units.
-            Set to False for expert mode (dimensional units only, no scaling).
-            Disabling this may cause numerical conditioning issues.
+            Solver operations work in non-dimensional [0-1] space while
+            user-facing values remain in physical units. ``False`` is refused:
+            scaling off with reference quantities is not supported (values were
+            read in SI in some places and in model units in others). To work in
+            dimensional units with no scaling, set no reference quantities: every
+            value is then SI.
         **quantities : dict
             Named reference quantities using Pint units or UWQuantity objects,
             e.g. ``domain_depth=uw.quantity(2900, "km")``.
@@ -2180,6 +2192,8 @@ class Model(PintNativeModelMixin, BaseModel):
         ------
         RuntimeError
             If called after a mesh has been created (units are locked)
+        ValueError
+            If ``nondimensional_scaling=False``
 
         Notes
         -----
@@ -2192,6 +2206,11 @@ class Model(PintNativeModelMixin, BaseModel):
         """
         # Check if units are locked
         self._check_units_locked()
+
+        # Reference quantities need non-dimensional scaling on
+        if not nondimensional_scaling:
+            import underworld3 as uw
+            raise ValueError(uw._SCALING_OFF_WITH_REFERENCES)
 
         # Store verbose flag for use in helper methods
         self._verbose_units = verbose
@@ -3654,6 +3673,16 @@ class Model(PintNativeModelMixin, BaseModel):
 
             if scale_key in scales:
                 result = result * (scales[scale_key] ** power)
+            elif scale_key in _SI_BASE_UNITS:
+                # No reference for this dimension (amount of substance always;
+                # any other fundamental dimension the references do not fix, a
+                # temperature with no temperature reference among them): its
+                # scale is one SI base unit.
+                # Raising here sent every caller to a raw-number fallback, so an
+                # activation energy over the gas constant (J/mol over
+                # J/(mol K)) never met the temperature reference: 1000 times
+                # too large against 1000 K (#1284).
+                result = result * (ureg.Quantity(1.0, _SI_BASE_UNITS[scale_key]) ** power)
             else:
                 available = list(scales.keys())
                 raise ValueError(
@@ -5985,8 +6014,8 @@ def reset_default_model():
     ``uw.is_nondimensional_scaling_active()`` is still True although the new
     model has no reference quantities. That is the maintainer's decision (#1001,
     2026-11-13), pinned by ``test_0816::test_flag_state_persistence``. To turn it
-    off, call ``uw.use_nondimensional_scaling(False)``, or set the reference
-    quantities with ``nondimensional_scaling=False``. The test suite's
+    off, call ``uw.use_nondimensional_scaling(False)`` after the reset (it is
+    refused while the model has reference quantities). The test suite's
     ``conftest.py`` resets the flag between tests (#1045).
 
     Returns

@@ -42,7 +42,17 @@ def test_a_lid_datum_gradient_matches_central_differences(references, datum):
     stokes.constitutive_model.Parameters.shear_viscosity_0 = (
         uw.quantity(1e21, "Pa*s") if references else 1.0)
     stokes.bodyforce = sympy.Matrix([0, -sympy.sin(sympy.pi * x)])
-    lid = alpha * x * (1 - x)
+    # The lid speed is a velocity: one model velocity times a profile in one
+    # model length (1 and 1 without reference quantities), so every value is
+    # unchanged and the datum has the velocity field's dimension.
+    if references:
+        one = lambda units: uw.dimensionalise(
+            1.0, target_dimensionality=dict((1.0 * uw.units(units)).dimensionality))
+        V = uw.expression(r"V_{lid}", one("m/s"), "one model velocity")
+        L_lid = uw.expression(r"L_{lid}", one("m"), "one model length")
+    else:
+        V, L_lid = 1, 1
+    lid = alpha * V * (x / L_lid) * (1 - x / L_lid)
     if datum == "field":
         g = uw.discretisation.MeshVariable("g_lid", mesh, 1, degree=1)
         g.data[:, 0] = 1.0 + 0.3 * g.coords_nd[:, 0]

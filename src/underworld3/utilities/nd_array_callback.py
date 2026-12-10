@@ -299,6 +299,38 @@ class _DelayCallbacksContext:
         return False
 
 
+_ROWS_LOST = ("an array derived from a mesh variable's values in a way that loses its "
+              "rows (a reshape, a transpose, a numpy function, mixed operands)")
+def mesh_vertex_coordinates(coords, mesh):
+    """``coords`` (``mesh``'s vertex coordinates) tagged with the mesh's rows,
+    so its counting global reductions (sum, mean, size, norm, rms, var) count
+    each vertex once, on the rank that owns it: a vertex on a partition
+    boundary is on every rank that shares it. A view, sharing the values; a
+    plain numpy array (no global reductions) is returned as it is."""
+    import weakref
+    if not isinstance(coords, NDArray_With_Callback):
+        return coords
+    marked = coords.view(type(coords))
+    marked._row_owner = (weakref.ref(mesh), (slice(None),))
+    return marked
+
+
+def _compose_row_owner(owner, key):
+    """The tag of ``tagged[key]``: the row part of ``key`` appended to the
+    chain of row keys, or ``_ROWS_LOST`` when the result has no row axis (an
+    integer row) or the key's first entry is not a row selection (None)."""
+    if not isinstance(owner, tuple):
+        return owner
+    row = key[0] if isinstance(key, tuple) and key else key
+    if isinstance(key, tuple) and not key:
+        row = slice(None)
+    if row is Ellipsis:
+        row = slice(None)
+    if row is None or (isinstance(row, (int, np.integer)) and not isinstance(row, bool)):
+        return _ROWS_LOST
+    return (owner[0], owner[1] + (row,))
+
+
 class NDArray_With_Callback(np.ndarray):
     """A numpy ndarray subclass that triggers callbacks when array data is modified.
 
@@ -368,6 +400,11 @@ class NDArray_With_Callback(np.ndarray):
 
         # Create the ndarray instance
         obj = np.asarray(input_array).view(cls)
+        # re-wrapping keeps the rows: UnitAwareArray(T.data) counts each node
+        # once, as T.data does (#1374)
+        tag = getattr(input_array, "_row_owner", None)
+        if tag is not None:
+            obj._row_owner = tag if obj.shape == np.shape(input_array) else _ROWS_LOST
 
         # Initialize callback system
         obj._callbacks = []
@@ -393,6 +430,12 @@ class NDArray_With_Callback(np.ndarray):
         self._owner = getattr(obj, "_owner", None)
         self._callback_enabled = getattr(obj, "_callback_enabled", True)
         self._disable_inplace_operators = getattr(obj, "_disable_inplace_operators", False)
+        # the rows of a mesh variable's values: kept by a copy or a view of the
+        # same shape, lost by any other shape (a reshape, a transpose); a
+        # slice composes its key in __getitem__ (#1374)
+        tag = getattr(obj, "_row_owner", None)
+        if tag is not None:
+            self._row_owner = tag if self.shape == obj.shape else _ROWS_LOST
 
     # === numpy.ma (masked array) compatibility ===
     # These attributes are needed when numpy's masked array operations
@@ -966,8 +1009,13 @@ class NDArray_With_Callback(np.ndarray):
             temp_view = np.ndarray.view(self, dtype)
             result = np.ndarray.view(temp_view, NDArray_With_Callback)
         else:
-            # Use specified type (may not be our type)
-            result = np.ndarray.view(self, dtype, type)
+            # Use specified type (may not be our type). An explicit dtype=None
+            # would be read by numpy as float64 and reinterpret the data, so a
+            # type alone is passed alone. view(None, np.ndarray) therefore keeps
+            # the dtype where numpy itself would reinterpret: the safer reading,
+            # and the one every caller here means.
+            result = (np.ndarray.view(self, type=type) if dtype is None
+                      else np.ndarray.view(self, dtype, type))
 
         # Copy our attributes to the result if it's our type
         if isinstance(result, NDArray_With_Callback):
@@ -1247,8 +1295,68 @@ class NDArray_With_Callback(np.ndarray):
 
         return global_arr
 
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        owner = getattr(self, "_row_owner", None)
+        if owner is not None and isinstance(result, np.ndarray) and result.ndim > 0:
+            result._row_owner = _compose_row_owner(owner, key)
+        return result
+
+    def _reducible(self, name):
+        """A global reduction that counts values (sum, mean, size, norm, rms,
+        var) assumes each rank's rows are its own. A slice of a mesh
+        variable's ``.array`` / ``.data`` knows its rows and counts each node
+        once, on its owner; an array with no such tag is taken as rows on
+        one rank each, as before. An array derived from one of a variable's
+        in a way that lost the rows, and mesh coordinates (a vertex on a
+        partition boundary is on several ranks), would count values more
+        than once: refused at more than one rank (#1374). Decided on
+        every rank together, so the refusal is collective. min and max do not
+        count and are not checked."""
+        import underworld3 as uw
+        if uw.mpi.size == 1:
+            return
+        tag = getattr(self, "_row_owner", None)
+        reason = tag if isinstance(tag, str) else ""
+        from mpi4py import MPI
+        reasons = [r for r in uw.mpi.comm.allgather(reason) if r]
+        if reasons:
+            raise ValueError(
+                f"{name}() at more than one rank would count values more than once: "
+                f"{reasons[0]}. For a field's values take it on a slice of the "
+                f"variable's .array (T.array[...]) or .data, which count each node "
+                f"once; global_min() and global_max() are not affected")
+
+    def _owned_values(self):
+        """This rank's values for a global reduction: a slice of a mesh
+        variable's ``.array`` carries the variable and its row key, and a
+        node shared by several ranks (a ghost on all but its owner) is
+        counted once, on its owner (#1374: a field of ones summed to
+        56 at np 2 for 49 nodes). Collective (the ownership comes from the
+        variable's sub-DM): call it only from a global reduction, which every
+        rank calls. Anything else: the values as they are."""
+        values = np.asarray(self)
+        owner = getattr(self, "_row_owner", None)
+        if not isinstance(owner, tuple):
+            return values
+        var = owner[0]()
+        if var is None:
+            return values
+        mask = var._owned_row_mask()
+        for key in owner[1]:
+            mask = mask[key]
+        mask = np.atleast_1d(mask)
+        if values.ndim == 0 or mask.ndim != 1 or mask.shape[0] != values.shape[0]:
+            return values
+        return values[mask]
+
     def global_sum(self, axis=None, dtype=None, out=None, keepdims=False):
         """
+
+        This array's rows are taken as this rank's own (each value on one
+        rank). A slice of a mesh variable's ``.array`` or ``.data`` counts
+        each node once, on its owner; an array derived from one that lost its
+        rows, and mesh coordinates, are refused at more than one rank.
         Return sum across all MPI ranks.
 
         For scalar results (axis=None), performs MPI reduction. For array results,
@@ -1270,6 +1378,7 @@ class NDArray_With_Callback(np.ndarray):
         scalar or ndarray
             Global sum value(s)
         """
+        self._reducible("global_sum")
         from mpi4py import MPI
 
         try:
@@ -1278,7 +1387,7 @@ class NDArray_With_Callback(np.ndarray):
         except (ImportError, AttributeError):
             comm = MPI.COMM_WORLD
 
-        local_sum = np.asarray(self).sum(axis=axis, dtype=dtype, out=out, keepdims=keepdims)
+        local_sum = self._owned_values().sum(axis=axis, dtype=dtype, out=out, keepdims=keepdims)
 
         # Scalar result
         if axis is None and not keepdims:
@@ -1300,6 +1409,11 @@ class NDArray_With_Callback(np.ndarray):
 
     def global_mean(self, axis=None, dtype=None, out=None, keepdims=False):
         """
+
+        This array's rows are taken as this rank's own (each value on one
+        rank). A slice of a mesh variable's ``.array`` or ``.data`` counts
+        each node once, on its owner; an array derived from one that lost its
+        rows, and mesh coordinates, are refused at more than one rank.
         Return mean across all MPI ranks.
 
         Computes the true global mean by summing all values across ranks and
@@ -1321,6 +1435,7 @@ class NDArray_With_Callback(np.ndarray):
         scalar or ndarray
             Global mean value(s)
         """
+        self._reducible("global_mean")
         from mpi4py import MPI
 
         try:
@@ -1330,12 +1445,13 @@ class NDArray_With_Callback(np.ndarray):
             comm = MPI.COMM_WORLD
 
         # Get local count
+        owned = self._owned_values()             # a shared node counts once
         if axis is None:
-            local_count = self.size
+            local_count = owned.size
         elif isinstance(axis, int):
-            local_count = self.shape[axis]
+            local_count = owned.shape[axis]
         else:
-            local_count = np.prod([self.shape[ax] for ax in axis])
+            local_count = np.prod([owned.shape[ax] for ax in axis])
 
         # Get global sum and count
         global_sum = self.global_sum(axis=axis, dtype=dtype, keepdims=keepdims)
@@ -1349,6 +1465,11 @@ class NDArray_With_Callback(np.ndarray):
 
     def global_size(self):
         """
+
+        This array's rows are taken as this rank's own (each value on one
+        rank). A slice of a mesh variable's ``.array`` or ``.data`` counts
+        each node once, on its owner; an array derived from one that lost its
+        rows, and mesh coordinates, are refused at more than one rank.
         Return total number of elements across all MPI ranks.
 
         Useful for computing global statistics that require total element count.
@@ -1358,6 +1479,7 @@ class NDArray_With_Callback(np.ndarray):
         int
             Total number of elements summed across all MPI ranks
         """
+        self._reducible("global_size")
         from mpi4py import MPI
 
         try:
@@ -1366,10 +1488,15 @@ class NDArray_With_Callback(np.ndarray):
         except (ImportError, AttributeError):
             comm = MPI.COMM_WORLD
 
-        return comm.allreduce(self.size, op=MPI.SUM)
+        return comm.allreduce(self._owned_values().size, op=MPI.SUM)
 
     def global_norm(self, ord=None):
         """
+
+        This array's rows are taken as this rank's own (each value on one
+        rank). A slice of a mesh variable's ``.array`` or ``.data`` counts
+        each node once, on its owner; an array derived from one that lost its
+        rows, and mesh coordinates, are refused at more than one rank.
         Return 2-norm across all MPI ranks.
 
         Computes sqrt(sum of squares) across all ranks.
@@ -1384,6 +1511,7 @@ class NDArray_With_Callback(np.ndarray):
         float
             Global 2-norm value
         """
+        self._reducible("global_norm")
         from mpi4py import MPI
 
         try:
@@ -1398,7 +1526,7 @@ class NDArray_With_Callback(np.ndarray):
             )
 
         # Compute local sum of squares
-        local_arr = np.asarray(self)
+        local_arr = self._owned_values()
         local_sq_sum = np.sum(local_arr**2)
 
         # Global sum of squares
@@ -1408,6 +1536,11 @@ class NDArray_With_Callback(np.ndarray):
 
     def global_rms(self):
         """
+
+        This array's rows are taken as this rank's own (each value on one
+        rank). A slice of a mesh variable's ``.array`` or ``.data`` counts
+        each node once, on its owner; an array derived from one that lost its
+        rows, and mesh coordinates, are refused at more than one rank.
         Return root mean square across all MPI ranks.
 
         Computes RMS = sqrt(sum of squares / total count) across all ranks.

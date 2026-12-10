@@ -338,8 +338,10 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
         evalf : bool, default False
             Numerical evaluation during the history carry.
         """
-        from underworld3.utilities.fault_contact import warn_unpaired_split_faults
+        from underworld3.utilities.fault_contact import (
+            refuse_essential_conditions_on_law_faults, warn_unpaired_split_faults)
 
+        refuse_essential_conditions_on_law_faults(self)      # #940
         warn_unpaired_split_faults(self)
         _refresh_facet_normal(self.mesh)
         if self.Unknowns.DFDt is None:
@@ -464,8 +466,11 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
         less than a cell a step): the others leave the faceted surface, the
         trace-backs (``"semi_lagrangian"``, ``"integration_point"``) along a
         characteristic and ``"forward"`` and ``"lagrangian"`` with their
-        points. On a flat mesh they may be chosen, but next to a split-node
-        fault a trace-back reads across the slit."""
+        points. On a flat mesh they may be chosen, except where the mesh has a
+        split-node fault: there the tracing flavours (``"semi_lagrangian"``,
+        ``"integration_point"``, ``"forward"``) are refused when the history is
+        made, because a trace next to the slit reads the other side of it
+        (#871)."""
         return super().stress_transport
 
     @stress_transport.setter
