@@ -437,7 +437,7 @@ uw.adaptivity.mesh2mesh_meshVariable(T_old, T_new)
 
 #### Surface Variables
 
-Surface variables (e.g., fault friction) are automatically marked stale after adaptation and recomputed lazily when accessed.
+Surface variables (e.g., fault friction) are marked stale after adaptation. Their proxy mesh variables are refilled where their numbers are next read (a solve or `evaluate`), on every rank together; `.sym` only returns the symbol. Surface data is held whole on every rank, so write it with the same values on every rank: data that differ between ranks are refused at the refill.
 
 
 ### Troubleshooting mmg
@@ -528,8 +528,8 @@ For the mathematically inclined, see the [Developer Design Document](../develope
 The re-meshing examples need a PETSc built with mmg:
 
 - `docs/examples/fluid_mechanics/intermediate/shear_box_2d_fault_adaptive.py`
-- `docs/examples/utilities/advanced/MeshRefine-AdaptiveMetric-Static.py`
-- `docs/examples/utilities/advanced/MeshRefine-AdaptiveMetric-Dynamic.py`
+- `docs/examples/WIP/needs_update/utilities/advanced/MeshRefine-AdaptiveMetric-Static.py`
+- `docs/examples/WIP/needs_update/utilities/advanced/MeshRefine-AdaptiveMetric-Dynamic.py`
 
 These demonstrate fault-based refinement, dynamic adaptation during time-stepping
 and image-based mesh density control.

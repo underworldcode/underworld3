@@ -30,7 +30,7 @@ def _field():
     return T
 
 
-# The sample line of the parallel plotting helpers' check (H1's probe on #1246).
+# The sample line of the parallel plotting helpers' check (a probe on #1246).
 POINTS = np.column_stack((np.linspace(0.1, 0.9, 41), np.linspace(0.2, 0.3, 41)))
 
 

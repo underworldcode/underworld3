@@ -1,27 +1,12 @@
 #!/usr/bin/env bash
-
-# Build script for Underworld3 documentation
-# Builds presentations first (so they can be embedded), then the book
+# Build the Underworld3 documentation and presentations, as ReadTheDocs does:
+# the Sphinx docs into docs/_build/html, then the reveal.js decks in
+# docs/presentations into docs/_build/html/presentations.
+#
+#   ./docs/build-docs.sh      (equivalent to: pixi run -e dev docs-build)
 
 set -e
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
-
-echo "=== Building Underworld3 Documentation ==="
-
-# Build presentations first
-echo ""
-echo "--- Building presentations ---"
-./presentations/build.sh
-
-# Build the book
-echo ""
-echo "--- Building documentation book ---"
-quarto render
-
-echo ""
-echo "=== Build complete ==="
-echo "Output:"
-echo "  - Book:   _build/index.html"
-echo "  - Slides: presentations/_build/"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+pixi run -e dev docs-build
+echo "Docs:   docs/_build/html/index.html"
+echo "Slides: docs/_build/html/presentations/"

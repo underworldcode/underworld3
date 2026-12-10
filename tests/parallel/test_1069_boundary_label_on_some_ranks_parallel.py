@@ -2,7 +2,7 @@
 
 A label made after distribution exists only on the ranks that hold its points.
 ``PetscDSAddBoundary_UW`` then passed a null label to ``DMAddBoundary`` on the
-others, and the solve ended in a segmentation fault (exit 59, measured by H1
+others, and the solve ended in a segmentation fault (exit 59, measured
 at np 2 and 3 for Poisson and Stokes). The ranks now agree that the label
 exists, and a rank without it gets it empty.
 

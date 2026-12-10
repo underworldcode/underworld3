@@ -231,7 +231,8 @@ def _as_float(value):
 
     A quantity is scaled by the active model's reference scales (#701: taking
     its magnitude gave the kernels a dimensional timestep); without reference
-    scales the magnitude is what non-dimensionalisation returns.
+    scales it is its SI value (100 kyr is 3.15576e12 s), which is what
+    non-dimensionalisation returns there (#1325).
     """
     if value is None:
         return None
@@ -523,14 +524,53 @@ def _update_am_values(coeffs, effective_order, theta=0.5):
         coeffs[i].sym = sympy.Integer(0)
 
 
-def _create_exp_coefficients(instance_id):
-    """Create UWexpression objects for the ETD coefficients ``[α, φ]`` of a
-    viscoelastic constitutive model.
+# Below this x = dt/tau the two ETD differences are taken from their series: the
+# direct forms lose about eps/x of their digits, the four-term series about x**4.
+_ETD_SERIES_X = 1.0e-3
 
-    These are named to render as ``α_exp`` and ``φ_exp`` (with the model's
+
+def _etd_one_minus_phi(x):
+    r""":math:`1 - \varphi(x) = (x - 1 + e^{-x})/x`, without the cancellation of
+    the difference as :math:`x \to 0` (where it is :math:`x/2`). ``x`` is a float
+    or a sympy expression (a Maxwell time that varies in space)."""
+    if isinstance(x, sympy.Basic) and not x.is_number:
+        small = x / 2 - x**2 / 6 + x**3 / 24 - x**4 / 120
+        from sympy.codegen.cfunctions import expm1
+        return sympy.Piecewise((small, x < _ETD_SERIES_X), ((x + expm1(-x)) / x, True))
+    x = float(x)
+    if math.isinf(x):
+        return 1.0  # the viscous limit, phi = 0
+    if x < _ETD_SERIES_X:
+        return x / 2 - x**2 / 6 + x**3 / 24 - x**4 / 120
+    return (x + math.expm1(-x)) / x
+
+
+def _etd_phi_minus_alpha(x):
+    r""":math:`\varphi(x) - \alpha(x) = (1 - (1 + x)\,e^{-x})/x`, without the
+    cancellation as :math:`x \to 0` (where it is :math:`x/2`)."""
+    if isinstance(x, sympy.Basic) and not x.is_number:
+        small = x / 2 - x**2 / 3 + x**3 / 8 - x**4 / 30
+        from sympy.codegen.cfunctions import expm1
+        return sympy.Piecewise((small, x < _ETD_SERIES_X),
+                               ((-expm1(-x) - x * sympy.exp(-x)) / x, True))
+    x = float(x)
+    if math.isinf(x):
+        return 0.0  # the viscous limit, phi = alpha = 0
+    if x < _ETD_SERIES_X:
+        return x / 2 - x**2 / 3 + x**3 / 8 - x**4 / 30
+    return (-math.expm1(-x) - x * math.exp(-x)) / x
+
+
+def _create_exp_coefficients(instance_id):
+    """Create UWexpression objects for the ETD coefficients of a viscoelastic
+    constitutive model: ``[α, φ, 1-φ, φ-α]``.
+
+    ``α`` and ``φ`` render as ``α_exp`` and ``φ_exp`` (with the model's
     instance id appended) so they remain visually distinct from BDF/AM
-    coefficients in symbolic output. The model owns them because the
-    Maxwell time they come from is the model's.
+    coefficients in symbolic output. The two differences are coefficients of
+    their own because, formed from ``α`` and ``φ``, they cancel as
+    ``Δt/τ → 0`` and lose the elastic increment of the step. The model owns
+    them because the Maxwell time they come from is the model's.
     """
     alpha = _UWexpression(
         rf"{{\alpha^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
@@ -544,22 +584,41 @@ def _create_exp_coefficients(instance_id):
         description=f"Exp integrator φ = (1-α)/(Δt/τ) (constitutive model {instance_id})",
         _unique_name_generation=True,
     )
-    return [alpha, phi]
+    one_minus_phi = _UWexpression(
+        rf"{{\bar{{\varphi}}^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
+        sym=1.0,
+        description=f"Exp integrator 1-φ, formed without cancellation (constitutive model {instance_id})",
+        _unique_name_generation=True,
+    )
+    phi_minus_alpha = _UWexpression(
+        rf"{{\delta^{{\mathrm{{exp}}}}_{{[{instance_id}]}}}}",
+        sym=0.0,
+        description=f"Exp integrator φ-α, formed without cancellation (constitutive model {instance_id})",
+        _unique_name_generation=True,
+    )
+    return [alpha, phi, one_minus_phi, phi_minus_alpha]
 
 
-def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
+def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None, first_order=False):
     r"""Update exponential-integrator coefficient values for current state.
 
-    Computes :math:`\alpha = e^{-\Delta t/\tau_\mathrm{eff}}` and
-    :math:`\varphi = (1-\alpha)/(\Delta t/\tau_\mathrm{eff})` and stores
-    them in ``coeffs[0]``, ``coeffs[1]`` respectively. The viscous limit
-    (:math:`\Delta t/\tau \to \infty`) gives ``α=0, φ=0``; the elastic
-    limit (:math:`\Delta t/\tau \to 0`) gives ``α=1, φ=1``.
+    Computes :math:`\alpha = e^{-x}` and :math:`\varphi = (1-\alpha)/x`,
+    :math:`x = \Delta t/\tau_\mathrm{eff}`, and the differences
+    :math:`1-\varphi` and :math:`\varphi-\alpha` the stress step is built
+    from, and stores them in ``coeffs[0..3]``. The viscous limit
+    (:math:`x \to \infty`) gives ``α=0, φ=0``; the elastic limit
+    (:math:`x \to 0`) gives ``α, φ → 1`` with ``1-φ`` and ``φ-α`` of order
+    :math:`x` -- formed directly (expm1, or a series for small ``x``), never as
+    differences, so the elastic increment :math:`2\mu\Delta t\,\varphi\,\dot\varepsilon`
+    is kept however large the Maxwell time.
+
+    ``first_order`` is the ETD-1 reduction: ``φ = α``, so ``1-φ = 1-α`` and
+    ``φ-α = 0``.
 
     Parameters
     ----------
     coeffs : list of UWexpression
-        Two-element list ``[α, φ]`` to update.
+        ``[α, φ, 1-φ, φ-α]`` to update.
     dt : float or None
         Current timestep.
     tau_eff : float, sympy expression or None
@@ -569,6 +628,8 @@ def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
     dt_symbol : expression, optional
         The timestep's own atom, used in the symbolic coefficients so that a
         new step value reaches the kernels as a constant.
+    first_order : bool
+        Apply the ETD-1 reduction ``φ = α``.
     """
     dt_f = _as_float(dt)
     if (isinstance(tau_eff, sympy.Basic) and not tau_eff.is_number
@@ -584,23 +645,43 @@ def _update_exp_values(coeffs, dt, tau_eff, dt_symbol=None):
         dt_s = dt_symbol if dt_symbol is not None else sympy.Float(dt_f)
         x = dt_s / sympy.Max(tau_eff, uw.maths.functions.vanishing)
         coeffs[0].sym = sympy.exp(-x)
-        coeffs[1].sym = -expm1(-x) / x
+        if first_order:
+            coeffs[1].sym = sympy.exp(-x)
+            coeffs[2].sym = -expm1(-x)
+            coeffs[3].sym = 0.0
+        else:
+            coeffs[1].sym = -expm1(-x) / x
+            coeffs[2].sym = _etd_one_minus_phi(x)
+            coeffs[3].sym = _etd_phi_minus_alpha(x)
         return
     tau_f = _as_float(tau_eff)
     if dt_f is None or tau_f is None or tau_f <= 0.0 or dt_f <= 0.0:
         alpha, phi = 0.0, 0.0  # viscous limit
+        one_minus_phi, phi_minus_alpha = 1.0, 0.0
+        x = None
     else:
         x = dt_f / tau_f
-        if x < 1e-12:
-            alpha, phi = 1.0, 1.0  # elastic limit
-        elif x > 50.0:
+        if x > 50.0:
             alpha = 0.0
             phi = 1.0 / x  # well-defined small phi, exact for large x
+            one_minus_phi, phi_minus_alpha = 1.0 - phi, phi
+        elif x == 0.0:
+            # dt/tau underflowed: the elastic limit itself
+            alpha, phi = 1.0, 1.0
+            one_minus_phi, phi_minus_alpha = 0.0, 0.0
         else:
-            alpha = float(np.exp(-x))
-            phi = (1.0 - alpha) / x
+            alpha = math.exp(-x)
+            phi = -math.expm1(-x) / x
+            one_minus_phi = _etd_one_minus_phi(x)
+            phi_minus_alpha = _etd_phi_minus_alpha(x)
+    if first_order:
+        # 1 - alpha, from x itself: alpha rounds to 1 long before 1 - alpha is 0
+        one_minus_phi = 1.0 - alpha if x is None else -math.expm1(-x)
+        phi, phi_minus_alpha = alpha, 0.0
     coeffs[0].sym = alpha
     coeffs[1].sym = phi
+    coeffs[2].sym = one_minus_phi
+    coeffs[3].sym = phi_minus_alpha
 
 
 def _build_weighted_sum(coeffs, psi_fn, psi_star_syms):
@@ -1014,10 +1095,7 @@ class _DDtBase(uw_object):
     # ----- velocity-expression snapshots (mid-time trace-back) -----
     def _V_matrix(self):
         """``V_fn`` as a sympy row matrix (a mesh variable contributes its symbol)."""
-        V = self.V_fn
-        if hasattr(V, "sym") and not isinstance(V, sympy.Basic):
-            return sympy.Matrix(V.sym)
-        return sympy.Matrix(V)
+        return _velocity_row(self.V_fn, self.mesh.cdim)
 
     def _velocity_degree(self):
         """Degree of the nodal velocity cache: the highest degree among the
@@ -1412,6 +1490,19 @@ class _DDtBase(uw_object):
 def _as_matrix(R):
     """A residual as a sympy Matrix: a bare scalar becomes ``(1, 1)``."""
     return R if isinstance(R, sympy.MatrixBase) else sympy.Matrix([[R]])
+
+
+def _velocity_row(V, dim):
+    """A velocity expression as a sympy row matrix: a mesh variable contributes
+    its symbol, and a ``(dim, 1)`` column is transposed to the ``(1, dim)`` row
+    it means (the trace reads row components; a column gave its first row, the
+    x component alone)."""
+    if hasattr(V, "sym") and not isinstance(V, sympy.Basic):
+        V = V.sym
+    V = sympy.Matrix(V)
+    if dim > 1 and V.shape == (dim, 1):
+        return V.T
+    return V
 
 
 def _as_row_vector(V_fn, dim):
@@ -2613,10 +2704,7 @@ class CharacteristicTrace:
     # -- the velocity ---------------------------------------------------------
 
     def V_matrix(self):
-        V = self.V_fn
-        if hasattr(V, "sym") and not isinstance(V, sympy.Basic):
-            return sympy.Matrix(V.sym)
-        return sympy.Matrix(V)
+        return _velocity_row(self.V_fn, self.mesh.cdim)
 
     def velocity_degree(self):
         _, varfns, _ = uw.function.expressions.mesh_vars_in_expression(self.V_matrix())
@@ -2765,9 +2853,9 @@ class CharacteristicTrace:
         ``x_mid = x - dt/2 v_start(x)``, ``x_dep = x - dt v_mid(x_mid)``.
 
         ``key`` names the launch node set (a variable's ``_basis_key`` plus
-        a tag for the nudge); ``X_eval`` are the points where the first
-        segment's start velocity is evaluated when they differ from ``X0``
-        (the centroid-nudged nodes of the nodal history). Midpoints are
+        a tag); ``X_eval`` are the points where the first
+        segment's start velocity is evaluated when they differ from ``X0``.
+        Midpoints are
         clamped to the domain; the last point is clamped unless
         ``clamp_final`` is False (old-frame reach-back).
         """
@@ -3624,14 +3712,6 @@ class SemiLagrangian(_DDtBase):
         if getattr(self, "_owns_characteristics", True):
             self.characteristics.finish_step()
 
-    def _centroid_shifted_var_coords(self, var):
-        """ND node coordinates of ``var`` nudged 0.1 % toward their cell
-        centroids (see :meth:`_centroid_shifted_node_coords`)."""
-        coords = np.asarray(var.coords_nd)
-        cellid = self.mesh.get_closest_cells(coords).reshape(-1)
-        cent = np.asarray(self.mesh._centroids)[cellid]
-        return 0.999 * coords + 0.001 * cent
-
     def _velocity_nd_at(
         self,
         coords,
@@ -3761,74 +3841,42 @@ class SemiLagrangian(_DDtBase):
         points = _to_nondim_ndarray(history.coords).reshape(-1, self.mesh.cdim)
         return values, points
 
-    def _centroid_shifted_node_coords(self):
-        r"""ND node coordinates of ``psi_star[0]``, nudged toward cell centroids.
+    def _node_coords_nd(self):
+        r"""ND node coordinates of ``psi_star[0]``, where the trace starts.
 
-        Point-location and FE interpolation are ambiguous exactly on
-        element edges/vertices (worst on quad meshes at the domain
-        boundary), so the sample points are moved 0.1 % of the way toward
-        the centroid of their owning cell: far enough to make cell
-        ownership unambiguous, close enough not to bias the sampled
-        values. Coordinates are plain non-dimensional arrays — never raw
-        ``.magnitude``, which would be dimensional metres (see
-        ``_to_nondim_ndarray`` and issue #267).
+        The exact nodes: a node at rest traces to itself and samples the
+        history at its own vertex, where a continuous field has one value
+        whichever cell is chosen. These used to be nudged 0.1 % toward the
+        centroid of the closest cell; the closest cell a rank can see depends
+        on the partition, so the nudge made the trace's start, and the record
+        step's route, differ between serial and parallel, and it moved a
+        static field by the nudge at every record (#1237). Coordinates are
+        plain non-dimensional arrays -- never raw ``.magnitude``, which would
+        be dimensional metres (see ``_to_nondim_ndarray`` and issue #267).
         """
-        psi_star_0_coords_nd = _to_nondim_ndarray(self.psi_star[0].coords)
+        return _to_nondim_ndarray(self.psi_star[0].coords)
 
-        cellid = self.mesh.get_closest_cells(
-            psi_star_0_coords_nd,
-        )
-        centroid_coords = self.mesh._centroids[cellid]
-
-        shift = 0.001
-        return (1.0 - shift) * psi_star_0_coords_nd[:, :] + shift * centroid_coords[
-            :, :
-        ]
-
-    def _record_current_field_into_history(
-        self, node_coords_nd, evalf, verbose, oldframe_active
-    ):
+    def _record_current_field_into_history(self, node_coords_nd, evalf, verbose):
         r"""Record the current value of :math:`\psi` into ``psi_star[0]``.
 
-        Three routes, in order of preference:
+        Three routes, in order of preference, the same on any number of ranks:
 
-        1. direct nodal copy of the tracked field's data (parallel, or
-           old-frame reach-back);
-        2. pointwise evaluation of ``psi_fn`` at the centroid-shifted
-           node coordinates (the validated serial path);
+        1. direct nodal copy of the tracked field's data, when ``psi_fn`` is
+           a single component of a mesh variable laid out as ``psi_star[0]``;
+        2. pointwise evaluation of ``psi_fn`` at the node coordinates;
         3. an L2 projection for expressions that ``evaluate`` cannot
            handle (e.g. the NS viscous flux, which contains derivatives).
         """
         try:
-            # Use shifted ND coords to avoid quad mesh boundary issues
-            # node_coords_nd is slightly shifted toward cell centroids
-            # evaluate() treats plain numpy as ND [0-1] coordinates.
-            #
-            # PARALLEL band-aid (parallel-singular-corruption, 2026-05):
-            # this "record current field into psi_star" step samples psi_fn
-            # at its OWN node coords. On-vertex sampling + first-pass
-            # get_closest_cells mis-locates at a process seam under MPI,
-            # recording a spurious history value that the implicit solve
-            # then propagates (the seam spike in adaptive advection-
-            # diffusion). When psi_fn is a single mesh-variable component on
-            # this mesh (the SLCN adv-diff case), "evaluate at own nodes" ==
-            # the field's nodal data, so under MPI copy it directly (exact,
-            # no point location). Serial keeps the validated shifted-
-            # evaluate path bit-identically; non-scalar / expression psi_fn
-            # falls back to evaluate(). Proper fix (remap-on-adapt / ALE)
-            # tracked separately.
-            # Old-frame: record the history by a DIRECT nodal carry
-            # of the field rather than re-evaluating psi_fn at the
-            # (centroid-shifted) nodes of the DEFORMED mesh. The
-            # re-evaluate injects boundary-layer interpolation error
-            # that grows with mesh distortion and then rides the
-            # old-geometry sample below — the exact value we want is
-            # the carried nodal value (cf. the lagged-clone "store
-            # primitives" principle). Reuses the parallel direct-copy
-            # path, which returns None for non-scalar / expression
-            # psi_fn (those fall back to evaluate).
-            _direct = (self._record_psi_star_from_field_data()
-                       if (uw.mpi.size > 1 or oldframe_active) else None)
+            # "Evaluate psi_fn at its own nodes" is, for a mesh-variable
+            # component, exactly that variable's nodal data: copy it, with no
+            # point location (which mis-locates on-vertex points at a process
+            # seam, and on a deformed mesh re-injects interpolation error).
+            # The copy used to be taken only in parallel or old-frame, with
+            # serial evaluating at nudged nodes, so serial and parallel took
+            # different routes and differed by the nudge (#1237). The copy
+            # returns None for an expression psi_fn, which is evaluated.
+            _direct = self._record_psi_star_from_field_data()
             # One route on every rank: the routes differ in their collectives.
             if uw.mpi.size > 1 and not uw.mpi.comm.allreduce(_direct is not None,
                                                              op=uw.MPI.LAND):
@@ -3873,7 +3921,7 @@ class SemiLagrangian(_DDtBase):
                         self.psi_star[0].array[:, j, i] = vals
 
     def _trace_departure_points(
-        self, i, node_coords_nd, dt_for_calc, evalf, subtract_v_mesh, oldframe_active
+        self, i, dt_for_calc, evalf, subtract_v_mesh, oldframe_active
     ):
         r"""RK2 midpoint trace-back: departure points for history slot ``i``.
 
@@ -3893,16 +3941,15 @@ class SemiLagrangian(_DDtBase):
         any foot that falls outside the old mesh, matching the validated
         prototype, which omits this clamp).
         """
-        # One RK2 segment from the true nodes, the start velocity taken at
-        # the centroid-nudged coordinates (node_coords_nd). Served from the
-        # shared trace: a second history on the same nodes, or an older slot
-        # of this one, reuses the departure points computed here.
+        # One RK2 segment from the nodes, the start velocity taken there.
+        # Served from the shared trace: a second history on the same nodes,
+        # or an older slot of this one, reuses the departure points computed
+        # here.
         return self.characteristics.departure_points(
-            (_basis_key_of(self.psi_star[i]), "nudged"),
+            (_basis_key_of(self.psi_star[i]), "nodes"),
             np.asarray(self.psi_star[i].coords_nd),
             (("first", 0, dt_for_calc),),
             evalf=evalf,
-            X_eval=node_coords_nd,
             clamp_final=not oldframe_active,
             subtract_v_mesh=subtract_v_mesh,
             v_mesh_var=getattr(self, "_v_mesh_var", None),
@@ -4061,12 +4108,10 @@ class SemiLagrangian(_DDtBase):
         #    When store_result=False (e.g. VE stress history), skip this —
         #    psi_star[0] already contains the projected actual stress from
         #    the previous solve and we want to advect *that*, not the flux.
-        node_coords_nd = self._centroid_shifted_node_coords()
+        node_coords_nd = self._node_coords_nd()
 
         if store_result:
-            self._record_current_field_into_history(
-                node_coords_nd, evalf, verbose, _oldframe_active
-            )
+            self._record_current_field_into_history(node_coords_nd, evalf, verbose)
 
         # 3. Trace the characteristics back and sample each history slot
         #    at its departure points. Work from the oldest slot backwards
@@ -4099,7 +4144,7 @@ class SemiLagrangian(_DDtBase):
             _ale_this_iter = _ale_active and not (store_result and i == 0)
 
             end_pt_coords = self._trace_departure_points(
-                i, node_coords_nd, dt_for_calc, evalf,
+                i, dt_for_calc, evalf,
                 _ale_this_iter, _oldframe_active,
             )
             self._sample_history_at_departure(
@@ -4592,6 +4637,11 @@ class Lagrangian(_DDtBase):
         # would then read a history that is half new (audit SWARM-06, the reason
         # Lagrangian_Swarm computes all its components first).
         psi_star_0 = self.psi_star[0]
+        # Any pending migration runs here, on every rank, before the particle
+        # coordinates are taken: every read below refreshes proxies first,
+        # agreed, and a migration inside one of those would leave ``coords``
+        # describing particles that have since moved.
+        self.swarm._sync_before_assembly()
         coords = np.asarray(self.swarm._particle_coordinates.data)
         updated = {}
         for i in range(psi_star_0.shape[0]):
@@ -4911,10 +4961,10 @@ class Lagrangian_Swarm(_DDtBase):
         no locator round trip); any other proxy through ``evaluate`` of the
         proxy mesh variable's symbol.
         """
-        # The proxy refreshes lazily on access through the SWARM variable's
-        # symbol; reading its mesh variable directly bypasses that, so refresh
-        # first on every path, else the residual is taken against a stale fit.
-        slot._update_proxy_if_stale()
+        # Reading the proxy's numbers: refresh first, on every rank together
+        # (a refresh on this rank's own flag hung when the flags differed),
+        # else the residual is taken against a stale fit.
+        slot._refresh_proxy_collective()
         projector = getattr(slot, "_cell_projector", None)
         if projector is not None and getattr(slot, "_proxy_location", None) == "cells":
             vals = projector.interpolate(np.asarray(slot._meshVar.data), coords)
@@ -4951,6 +5001,11 @@ class Lagrangian_Swarm(_DDtBase):
 
         phi = 1 / self.step_averaging
         psi_star_0 = self.psi_star[0]
+        # Any pending migration runs here, on every rank, before the particle
+        # coordinates are taken: every read below refreshes proxies first,
+        # agreed, and a migration inside one of those would leave ``coords``
+        # describing particles that have since moved.
+        self.swarm._sync_before_assembly()
         coords = np.asarray(self.swarm._particle_coordinates.data)
         if self.particle_update == "flip":
             # The proxy the mesh saw during this solve, at the particles: the
@@ -5449,15 +5504,6 @@ class IntegrationPointSemiLagrangian(_DDtBase):
 
 
     # ------------------------------------------------------------------
-    def _nudged_node_coords(self, var):
-        """ND node coordinates of ``var`` moved 0.1 % toward their cell
-        centroids so boundary nodes locate unambiguously (see
-        :meth:`SemiLagrangian._centroid_shifted_node_coords`)."""
-        coords = np.asarray(var.coords_nd)
-        cellid = self.mesh.get_closest_cells(coords).reshape(-1)
-        cent = np.asarray(self.mesh._centroids)[cellid]
-        return 0.999 * coords + 0.001 * cent
-
     def _record_current(self):
         """Snapshot slot 0 <- the current solution and velocity."""
         ps = self.psi_snap[0]
@@ -5467,7 +5513,7 @@ class IntegrationPointSemiLagrangian(_DDtBase):
         ):
             ps.data[...] = self._psi_meshVar.data[...]
         else:
-            self._write_components(ps, self.psi_fn, self._nudged_node_coords(ps))
+            self._write_components(ps, self.psi_fn, np.asarray(ps.coords_nd))
 
     def _write_components(self, var, expr, coords, evaluate=None, **kwargs):
         """Evaluate ``expr`` at ``coords`` and store it component by component.

@@ -2,7 +2,7 @@
 
 A coarse level is small by construction, so on a large run most ranks own none
 of its cells, and the fine mesh of a placed fault is gathered onto one rank, so
-most ranks own none of the finest cells either. Found on kaiju at np 104 (a
+most ranks own none of the finest cells either. Found on an HPC cluster at np 104 (a
 124-cell coarsest level, the faulted annulus): ``_colocate_level`` shaped its
 centroid arrays from the cells it found, an empty rank raised IndexError, and
 the ranks that had cells waited in the next all-gather for ever.

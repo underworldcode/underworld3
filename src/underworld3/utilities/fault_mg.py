@@ -313,6 +313,9 @@ _WEAK_COPY = 0.1
 # parallel transfer): weak copy columns found, rows taken from the recorded
 # parent, and fine nodes whose star held no same-side candidate.
 last_parent_rows = None
+# cells of the last recorded-parent pair, both levels, that touch both copies of
+# one fault (rank-local; summed over the ranks in ``last_parent_rows``)
+last_side_conflicts = 0
 
 
 def _split_record(mesh):
@@ -346,21 +349,33 @@ def _built_cell_table(mesh, moved=None):
 
 
 def _cell_fault_sides(mesh):
-    """``(n_cells, n_faults)``: +1 for a cell touching the Plus copy of a point of
-    that fault, -1 the Minus copy, 0 neither (topological, from
-    ``_fault_point_pairs``: keys Minus, values Plus)."""
+    """``(side, names, conflicts)``. ``side`` is ``(n_cells, n_faults)``: +1 for a
+    cell touching the Plus copy of a point of that fault, -1 the Minus copy, 0
+    neither (topological, from ``_fault_point_pairs``: keys Minus, values Plus).
+
+    A cell touching both copies of one fault has no side: it is given 0, so the
+    side filter excludes nothing for it, and is counted in ``conflicts`` (summed
+    over the faults). No such cell has been seen; one could arise at a tip or a
+    junction, where the order the copies were visited in decided its side.
+    Rank-local."""
     dm = mesh.dm
     cS, cE = dm.getHeightStratum(0)
     pairs = getattr(mesh, "_fault_point_pairs", None) or {}
     names = sorted(pairs)
     side = np.zeros((cE - cS, len(names)), dtype=np.int64)
+    conflicts = 0
     for j, name in enumerate(names):
+        touches = {-1: np.zeros(cE - cS, dtype=bool), 1: np.zeros(cE - cS, dtype=bool)}
         for q_minus, q_plus in pairs[name].items():
             for q, sign in ((q_minus, -1), (q_plus, 1)):
                 star = np.asarray(dm.getTransitiveClosure(int(q), useCone=False)[0])
-                cells = star[(star >= cS) & (star < cE)] - cS
-                side[cells, j] = sign
-    return side, names
+                touches[sign][star[(star >= cS) & (star < cE)] - cS] = True
+        both = touches[-1] & touches[1]
+        side[touches[1], j] = 1
+        side[touches[-1], j] = -1
+        side[both, j] = 0
+        conflicts += int(both.sum())
+    return side, names, conflicts
 
 
 def _fault_copy_nodes(mesh, degree, continuous):
@@ -418,8 +433,10 @@ def _recorded_parent_cells(coarse, fine, Xf, fn, vxy_c, cv_c, vxy_f, cv_f,
     # the cut pieces of each coarse host cell
     order = np.argsort(pc, kind="stable")
     sorted_pc = pc[order]
-    side_f, names_f = _cell_fault_sides(fine)
-    side_c, names_c = _cell_fault_sides(coarse)
+    global last_side_conflicts
+    side_f, names_f, conflicts_f = _cell_fault_sides(fine)
+    side_c, names_c, conflicts_c = _cell_fault_sides(coarse)
+    last_side_conflicts = conflicts_f + conflicts_c
     common = [n for n in names_f if n in names_c]
     sf = side_f[:, [names_f.index(n) for n in common]]
     sc = side_c[:, [names_c.index(n) for n in common]]
@@ -442,7 +459,7 @@ def _recorded_parent_cells(coarse, fine, Xf, fn, vxy_c, cv_c, vxy_f, cv_f,
         cand = pieces(nest[h]) if h >= 0 and nest[h] >= 0 else np.zeros(0, np.int64)
         cands.append(same_side(k, cand))
     # a cell whose candidates are all across the fault borrows its face
-    # neighbours' (W1's rule): the split separates the two sides, so a face
+    # neighbours': the split separates the two sides, so a face
     # neighbour is on the same side
     dm = fine.dm
     cS = dm.getHeightStratum(0)[0]
@@ -559,7 +576,7 @@ def _recorded_rows_where_weak(coarse, fine, degree, continuous, Xf, Xc, cn, fn,
     rotated pair's mean and jump columns proportional, and the Galerkin level
     singular. Only those rows change: the parent rule everywhere puts nodes in
     the thin pieces the coarse cut leaves, which costs smoother work for no
-    gain (W1's decision on #1120). Serial."""
+    gain (decided on #1120). Serial."""
     global last_parent_rows
     last_parent_rows = None
     copies = _fault_copy_nodes(coarse, degree, continuous)
@@ -596,7 +613,8 @@ def _recorded_rows_where_weak(coarse, fine, degree, continuous, Xf, Xc, cn, fn,
     bar = _WEAK_COPY * float(np.median(norms[copies]))
     remaining = int((after[weak] < bar).sum())
     last_parent_rows = dict(weak_copies=int(weak.size), rows=int(rows.size),
-                            stranded_cells=int(stranded), remaining=remaining)
+                            stranded_cells=int(stranded), remaining=remaining,
+                            side_conflicts=int(last_side_conflicts))
     _warn_unrepaired(remaining, int(weak.size))
     return cells, W
 
@@ -859,6 +877,7 @@ def _recorded_rows_where_weak_parallel(coarse, fine, degree, continuous, Xf, Xc,
     n_weak = int(weak_cols.size)
     rows_taken = 0
     stranded = None
+    side_conflicts = 0
     # the hosts' built geometry is read collectively, on every rank, before
     # anything rank-local can fail: the record is on every rank or on none
     tables = None
@@ -885,6 +904,7 @@ def _recorded_rows_where_weak_parallel(coarse, fine, degree, continuous, Xf, Xc,
                                          host_tables=tables)
             if rec is not None:
                 pcells, stranded = rec
+                side_conflicts = last_side_conflicts
                 pc_nodes = pcells[nodes]
                 have = np.flatnonzero(pc_nodes >= 0)
                 if have.size:
@@ -925,7 +945,8 @@ def _recorded_rows_where_weak_parallel(coarse, fine, degree, continuous, Xf, Xc,
         weak_copies=n_weak,
         rows=int(m4.allreduce(rows_taken)),
         stranded_cells=int(m4.allreduce(int(stranded or 0))),
-        remaining=remaining)
+        remaining=remaining,
+        side_conflicts=int(m4.allreduce(int(side_conflicts))))
     _warn_unrepaired(remaining, n_weak)
     return Wall, Call
 
@@ -1219,6 +1240,48 @@ def _assemble_owned_rows(nodes, Wall, Call, l2g_f, fstart, fend, cstart, cend,
 # --------------------------------------------------------------------------- #
 #  Splitting the add-on levels
 # --------------------------------------------------------------------------- #
+def _resample_for_level(dm, P):
+    """The 2-D trace ``P`` resampled at the cell size of the level ``dm``.
+
+    ``add_fault`` pulls a vertex onto every sample of a 2-D trace. The finest
+    trace is sampled at about the finest cell, so on a coarser level two or
+    three vertices of one cell were pulled onto the line: the cell went flat,
+    or the snapping inverted cells, and the level stayed welded.
+    Here each piece of the trace between kept points (the tips, and the turns
+    of more than 45 degrees that ``add_fault`` keeps a vertex on) gets
+    ``floor(L / h)`` equal steps along its arc length ``L``, at least one,
+    where ``h`` is the level's cell size along the piece (the median of
+    :func:`fault_split._base_cell_size` at its samples): no two samples closer
+    than the level's cell. The kept points are the trace's own, exactly, and
+    every new sample lies on the trace. A piece sampled no finer than that is
+    left as it is, so a trace no finer than the level comes back unchanged
+    (the same object). COLLECTIVE (the cell size is agreed over the ranks).
+    """
+    from underworld3.utilities.fault_split import _base_cell_size, _turns
+
+    P = np.asarray(P, dtype=float)
+    if len(P) < 3:
+        return P
+    h = _base_cell_size(dm, P)
+    keep = _turns(P)
+    keep[[0, -1]] = True
+    anchors = np.flatnonzero(keep)
+    out = [P[:1]]
+    changed = False
+    for a, b in zip(anchors[:-1], anchors[1:]):
+        piece = P[a:b + 1]
+        s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(piece, axis=0), axis=1))])
+        n = max(1, int(np.floor(s[-1] / float(np.median(h[a:b + 1])))))
+        if n >= len(piece) - 1:
+            out.append(piece[1:])
+            continue
+        changed = True
+        t = np.linspace(0.0, s[-1], n + 1)[1:-1]
+        inner = np.column_stack([np.interp(t, s, piece[:, d]) for d in range(P.shape[1])])
+        out.append(np.vstack([inner, piece[-1:]]))
+    return np.vstack(out) if changed else P
+
+
 def split_tail_levels(levels, fault_specs, verbose=False):
     """Replay the finest mesh's faults on each add-on level; return the levels
     (same order), split where the replay succeeds.
@@ -1238,6 +1301,11 @@ def split_tail_levels(levels, fault_specs, verbose=False):
     hand the welded level's single trace node one side's value). The hierarchy
     then has split levels down to the finest coarsening the geometry allows,
     and a warning says where the replay stopped and why.
+
+    A 2-D trace is replayed resampled at each level's own cell size
+    (:func:`_resample_for_level`: its tips and turns kept), not at the finest
+    level's sampling, which pulled several vertices of one coarse cell onto
+    the line and left a straight fault welded.
     """
     import warnings
 
@@ -1255,11 +1323,19 @@ def split_tail_levels(levels, fault_specs, verbose=False):
     for k in range(len(levels) - 1, -1, -1):
         level = levels[k]
         problem = None
+        # a 2-D trace at this level's own cell size; collective, so before the
+        # try, on every rank alike
+        here = [(entry[0], _resample_for_level(level.dm, entry[1]))
+                if spec[0] == "line" else entry
+                for spec, entry in zip(fault_specs, entries)]
         try:
             # the level arrives partitioned with the finest (the add-on
             # partition ran once, for every level): no second partition
-            split = add_fault(level, entries, verbose=verbose, partition=False,
-                              **kwargs)
+            # the trace may still be sampled finer than this level where its
+            # turns are close: control points sharing a vertex are recorded
+            # on the level, not warned
+            split = add_fault(level, here, verbose=verbose, partition=False,
+                              on_shared="note", **kwargs)
         except Exception as exc:   # sanctioned: agreed below, the level stays welded
             problem = f"{type(exc).__name__}: {exc}"
         # the split's refusals are collective; a failure on one rank after its

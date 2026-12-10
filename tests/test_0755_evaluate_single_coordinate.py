@@ -188,6 +188,7 @@ class TestEvaluateSingleCoordinateNondimensional:
 
         yield
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_user_bug_report_case(self):

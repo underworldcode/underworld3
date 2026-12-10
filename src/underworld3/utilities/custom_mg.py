@@ -56,13 +56,22 @@ __all__ = ["barycentric_prolongation", "rbf_prolongation", "inject_custom_mg",
 # --------------------------------------------------------------------------- #
 #  Prolongation builders (return scipy CSR matrices)
 # --------------------------------------------------------------------------- #
-#: What the last barycentric build saw: fine nodes outside the coarse hull
-#: (snapped to the nearest coarse node — a wrong row, not an empty one) and the
-#: orphan columns it repaired. Read by the parallel builders right after a call.
-last_builder_stats = {"outside_hull": 0, "orphans_repaired": 0}
+def _record(stats, outside, orphans_repaired=0):
+    """Fill a caller's ``stats`` dict, if it passed one, with what a build saw:
+    ``outside_hull``, the number of fine nodes outside the coarse hull (snapped to
+    the nearest coarse node: a wrong row, not an empty one), ``outside``, their
+    indices, and ``orphans_repaired``, the orphan columns repaired. The statistics
+    belong to the call; a module-level record was read after an RBF build that
+    never wrote it (#885)."""
+    if stats is not None:
+        outside = np.asarray(outside, dtype=np.int64)
+        stats["outside_hull"] = int(outside.size)
+        stats["outside"] = outside
+        stats["orphans_repaired"] = int(orphans_repaired)
 
 
-def barycentric_prolongation(coarse_coords, fine_coords, repair_orphans=True):
+def barycentric_prolongation(coarse_coords, fine_coords, repair_orphans=True,
+                             stats=None):
     """Prolongation by linear interpolation over a Delaunay triangulation of the
     coarse DOF cloud. Partition of unity (row sums = 1) and linear fields are
     reproduced exactly; fine points outside the coarse hull fall back to the
@@ -105,8 +114,6 @@ def barycentric_prolongation(coarse_coords, fine_coords, repair_orphans=True):
     tri = Delaunay(coarse_coords)
     simp = tri.find_simplex(fine_coords)
     tree = cKDTree(coarse_coords)
-    last_builder_stats["outside_hull"] = int((simp < 0).sum())
-    last_builder_stats["orphans_repaired"] = 0
     dim = coarse_coords.shape[1]
     rows, cols, vals = [], [], []
     for i in range(fine_coords.shape[0]):
@@ -152,7 +159,7 @@ def barycentric_prolongation(coarse_coords, fine_coords, repair_orphans=True):
     # against 4 in serial). Genuine orphans are dropped at install instead.
     orphans = (np.nonzero(np.asarray((P != 0).sum(axis=0)).ravel() == 0)[0]
                if repair_orphans else np.zeros(0, dtype=np.int64))
-    last_builder_stats["orphans_repaired"] = int(orphans.size)
+    _record(stats, np.nonzero(simp < 0)[0], orphans.size)
     if orphans.size:
         k = int(min(orphans.size + 8, fine_coords.shape[0]))
         _, cand = cKDTree(fine_coords).query(coarse_coords[orphans], k=k)
@@ -632,7 +639,7 @@ def _fac_patch_summary(patch_rows, comm):
     block), and a rank holding no part of a zone carries an empty pair. A
     caller that sums it itself must make the same collectives on every rank
     whatever its own entry is. One that loops a reduction over its own blocks
-    hangs, as the add-on matrix's row 5 driver did at np 4.
+    hangs, as the driver of the add-on matrix's TI-band case (a TI band keyed beside a split fault) did at np 4.
 
     Parameters
     ----------
@@ -961,7 +968,7 @@ def _gathered_patch_blocks(zones, structural, max_rows, rstart, comm):
                 # they gain nothing, and faults a coarse cell or two apart are
                 # coupled in the operator, which separate blocks would drop:
                 # parallel faults 0.12 apart took 4 velocity iterations against
-                # 3, and their two pieces always landed on one rank (H1's review).
+                # 3, and their two pieces always landed on one rank (a review).
                 on_rank = {}
                 for piece in _connected_pieces(sub, *links):
                     on_rank.setdefault(_majority_rank(piece, starts), []).append(piece)
@@ -1203,7 +1210,7 @@ def _coarse_dof_layout(solver, coarse_mesh, field_id=None):
     return _level_dof_layout(cdm, field_id)
 
 
-def _node_transfer_no_repair(builder, coarse_coords, fine_coords):
+def _node_transfer_no_repair(builder, coarse_coords, fine_coords, stats=None):
     """The node-level transfer for a parallel build: the barycentric builder
     with its serial orphan repair switched off (see the note in
     :func:`barycentric_prolongation`); any other builder as it is.
@@ -1211,19 +1218,21 @@ def _node_transfer_no_repair(builder, coarse_coords, fine_coords):
     A rank can hold none of a small level. With no fine node it has no rows.
     With too few coarse nodes to span a simplex it cannot place its fine nodes
     locally: they count as outside the local hull, which is what sends the
-    "auto" build across partitions, where the coarse cloud is the whole level."""
+    "auto" build across partitions, where the coarse cloud is the whole level.
+    ``stats``, if given, is filled as :func:`_record` says; a builder other than
+    the barycentric one places every node, so it reports none outside."""
     import scipy.sparse as sp
     n_fine, n_coarse = fine_coords.shape[0], coarse_coords.shape[0]
     if n_fine == 0 or n_coarse <= coarse_coords.shape[1]:
-        last_builder_stats["outside_hull"] = n_fine
-        last_builder_stats["orphans_repaired"] = 0
+        _record(stats, np.arange(n_fine))
         return sp.csr_matrix((n_fine, n_coarse))
     if builder is barycentric_prolongation:
-        return builder(coarse_coords, fine_coords, repair_orphans=False)
+        return builder(coarse_coords, fine_coords, repair_orphans=False, stats=stats)
+    _record(stats, np.zeros(0, dtype=np.int64))
     return builder(coarse_coords, fine_coords)
 
 
-def _agreed_node_transfer(builder, coarse_coords, fine_coords, comm):
+def _agreed_node_transfer(builder, coarse_coords, fine_coords, comm, stats=None):
     """The rank-local node transfer of a parallel build, with one verdict for
     every rank: if the builder raised on any rank, :class:`CollectiveBuildError`
     is raised on all of them. The builders do no communication, so every rank
@@ -1241,7 +1250,8 @@ def _agreed_node_transfer(builder, coarse_coords, fine_coords, comm):
     problem = None
     try:
         Pn = _drop_structural_zeros(
-            _node_transfer_no_repair(builder, coarse_coords, fine_coords))
+            _node_transfer_no_repair(builder, coarse_coords, fine_coords,
+                                     stats=stats))
     except Exception as exc:    # sanctioned: the verdict below raises it on every rank
         Pn, problem = None, f"rank {comm.getRank()}: {exc}"
     _collective_raise(problem, error=CollectiveBuildError, builder_failure=True)
@@ -1293,8 +1303,41 @@ def _assemble_node_transfer(Pn, coarse_cols, fine_layout, coarse_layout, ncomp,
     return P
 
 
+def _misplaced_outside_global_hull(coarse_coords, fine_coords, stats, comm):
+    """How many fine nodes, over all ranks, lie outside their rank's local coarse
+    hull but inside the hull of the whole coarse level: the nodes a
+    cross-partition build would place, and a co-partitioned one placed wrongly.
+    Collective (agreed reductions and one agreed gather).
+
+    The global hull is the convex hull of every rank's local hull vertices, so
+    each rank sends only its hull's vertices, not its node cloud. Nothing is
+    gathered when no rank has a node outside its local hull."""
+    from scipy.spatial import Delaunay
+    from underworld3.utilities.agreed_build import (allgather as agreed_allgather,
+                                                    allreduce as agreed_allreduce)
+    m4 = comm.tompi4py()
+    outside = np.asarray((stats or {}).get("outside", np.zeros(0, dtype=np.int64)),
+                         dtype=np.int64)
+    if agreed_allreduce(m4, int(outside.size)) == 0:
+        return 0
+    dim = fine_coords.shape[1]
+    vertices = np.zeros((0, dim))
+    if coarse_coords.shape[0] > dim:
+        try:
+            vertices = coarse_coords[np.unique(Delaunay(coarse_coords).convex_hull)]
+        except Exception:      # a degenerate local cloud: send it whole
+            vertices = np.asarray(coarse_coords, dtype=float)
+    else:
+        vertices = np.asarray(coarse_coords, dtype=float)
+    cloud = np.vstack(agreed_allgather(m4, np.ascontiguousarray(vertices, dtype=float)))
+    inside = 0
+    if outside.size:
+        inside = int((Delaunay(cloud).find_simplex(fine_coords[outside]) >= 0).sum())
+    return int(agreed_allreduce(m4, inside))
+
+
 def _build_parallel_transfer(coarse_coords, fine_coords, coarse_layout,
-                             fine_layout, ncomp, builder, comm):
+                             fine_layout, ncomp, builder, comm, stats=None):
     """One reduced->reduced prolongation as an MPIAIJ matrix.
 
     Node-level barycentric/RBF weights are built rank-locally (coarse LOCAL coords
@@ -1303,7 +1346,8 @@ def _build_parallel_transfer(coarse_coords, fine_coords, coarse_layout,
     coarse ``l2g`` to global columns (off-rank columns are fine for MPIAIJ).
     Constrained coarse DOFs (``l2g == -1``) drop out -> reduced->reduced."""
     l2g_c = coarse_layout.l2g
-    Pn = _agreed_node_transfer(builder, coarse_coords, fine_coords, comm)  # (n_f_nodes, n_c_nodes), local
+    Pn = _agreed_node_transfer(builder, coarse_coords, fine_coords, comm,
+                               stats=stats)  # (n_f_nodes, n_c_nodes), local
     return _assemble_node_transfer(
         Pn, np.asarray(l2g_c, dtype=np.int64).reshape(-1, ncomp), fine_layout,
         coarse_layout, ncomp, comm)
@@ -1599,7 +1643,7 @@ def _configure_pcmg(pc, Ps, coarse="redundant", smoother="robust", owned=None,
     # configuration a previous install left: its pc_type when that is "composite"
     # with no member list of its own (a composite the user built names its members
     # in pc_composite_pcs), and that composite's block keys. Any other smoother key
-    # on the level is the user's, and stays (hyperion's review, M1).
+    # on the level is the user's, and stays.
     for l in range(1, nlev):
         if patch_rows and l < len(patch_rows) and patch_rows[l] is not None:
             continue
@@ -1700,9 +1744,9 @@ def _configure_pcmg(pc, Ps, coarse="redundant", smoother="robust", owned=None,
             # cuts it 25-58 times and makes it nearly the same at any rank count
             # (4.1e8 at np 8 and 16); the block's triangular solves, which every
             # smoother application pays, ran 3.5-6 times faster and the solve
-            # 2.3-4 times, with the same iterations and slip (kaiju, #895; rcm was
+            # 2.3-4 times, with the same iterations and slip (an HPC cluster, #895; rcm was
             # worse than nd). On blocks that are not bands it cost nothing: 1.2 to
-            # 3 times less fill on every block measured (hyperion's review).
+            # 3 times less fill on every block measured (a review).
             # An ordering already in the database (the user's) is left in place,
             # and is not one of the keys a caller drops.
             key = _sub_key.replace("sub_pc_type", "sub_pc_factor_mat_ordering_type")
@@ -1786,8 +1830,8 @@ def _release_fac_keys(solver, force=False):
     no members (PETSc error 73). Not collective.
 
     After the drop, a ``setFromOptions`` on the FAC level's own smoother KSP takes it
-    back to the default smoother: the composite is gone from the database (hyperion
-    measured 3 to 5 iterations). No library path makes that call."""
+    back to the default smoother: the composite is gone from the database (measured on a
+    Linux workstation: 3 to 5 iterations). No library path makes that call."""
     names = getattr(solver, "_custom_mg_fac_keys", None)
     if not names:
         return
@@ -2351,7 +2395,8 @@ class CustomMGHierarchy:
                     P = _build_crosspart_transfer(*args)
                 else:
                     agree()
-                    P = _build_parallel_transfer(*args)
+                    built = {}
+                    P = _build_parallel_transfer(*args, stats=built)
                     # "auto": a zero-column transfer means the coarse level is NOT
                     # co-partitioned with the fine level (a fine leaf sits in an
                     # off-rank coarse cell). Rebuild it spanning partitions —
@@ -2371,8 +2416,19 @@ class CustomMGHierarchy:
                     # fault star was moved to one rank (measured: 3026 of 7500
                     # nodes on that rank, 2192 wrong rows). Such a level is
                     # rebuilt across partitions whatever its column count.
-                    n_out = agreed_allreduce(
-                        comm.tompi4py(), int(last_builder_stats.get("outside_hull", 0)))
+                    #
+                    # Only a node inside the GLOBAL coarse hull can be placed by
+                    # the rebuild. A curved boundary's snapping puts refined
+                    # boundary nodes outside the coarse chords, and so outside the
+                    # global hull as well: counting them rebuilt every level of an
+                    # annulus for nothing (#885). Where the global hull still
+                    # holds some of a rank's outside nodes (a 3-D shell at np 4
+                    # rebuilds one level), the rebuild runs and does no harm.
+                    # The check is collective and only "auto" reads it; the
+                    # setting is the same on every rank.
+                    n_out = (_misplaced_outside_global_hull(
+                        coarse_nodes[l], built_nodes[l], built, comm)
+                        if self.cross_partition == "auto" else 0)
                     if self.cross_partition == "auto" and (n_zero > 0 or n_out > 0):
                         agree()
                         P_x = _build_crosspart_transfer(*args)
@@ -2588,7 +2644,7 @@ class CustomMGHierarchy:
         accuracy"). Its blocks are the masked cells' rows, which a node move leaves in
         place: a mover changes coordinates, not the cells, their DOF numbering or the
         partition, and the patch is only a preconditioner, so a stale one could cost
-        iterations but not change the solution. Hyperion measured 2-3 velocity
+        iterations but not change the solution. Measured on a Linux workstation: 2-3 velocity
         iterations at every one of 6 MMPDE moves at np 1, 2 and 4 with the patch kept,
         the same as a fresh registration with the zone recomputed, and 14-28 with it
         killed. What a move still kills on a zone-keyed level is what the coincidence
@@ -2602,7 +2658,7 @@ class CustomMGHierarchy:
         ``_move_version``, which every committed move bumps (``mesh.deform`` and every
         mover) and a trial move inside ``ephemeral_coords`` does not. Nor does a
         snapshot restore: it puts the coarse levels back with the fine mesh, and the
-        patch built before the move applies again (hyperion measured 3 iterations kept
+        patch built before the move applies again (measured on a Linux workstation: 3 iterations kept
         against 6 killed on the fault fixture, 2 against 15 on a zone patch, with the
         same solution). Collective: a mover's no-move test is rank-local, so a version
         could move on some ranks only, and the verdict is taken over all of them."""
@@ -2809,6 +2865,11 @@ class _DMLevelView:
         self.cdim = fine_mesh.cdim
         self.isSimplex = fine_mesh.isSimplex
         self.qdegree = fine_mesh.qdegree
+        # The boundary enum, which every level of a refine() hierarchy shares:
+        # the rotated and fault walls read their labels by it
+        # (fault_mg.level_wall_rotation), and a P3 velocity on a refined mesh
+        # reaches them through this view (#821).
+        self.boundaries = fine_mesh.boundaries
         # A level under the finest moves with it
         # (Mesh._move_coarse_levels_with_the_finest), and ``built_vertices`` is
         # then where it was made: the view answers fault_mg.as_built_nodes as
