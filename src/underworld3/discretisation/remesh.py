@@ -340,7 +340,7 @@ def remesh_with_field_transfer(
         do_move()
         return True
     # A failure list left by an earlier call that never reached its raise must
-    # not raise on this one (H4's review of #960). Only the outer call clears it:
+    # not raise on this one (the review of #960). Only the outer call clears it:
     # a nested call returns above and leaves the outer call's list alone.
     mesh._remesh_failed_transfer = None
     mesh._in_remesh_transfer = True

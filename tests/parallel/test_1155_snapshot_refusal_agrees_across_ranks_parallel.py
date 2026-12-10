@@ -4,7 +4,7 @@ The mesh's solver register holds its solvers weakly, so a solver the user drops 
 collected, with its history manager. A snapshot that captured that history cannot be
 restored, and says so. When a reference to the dropped solver survives on only some
 ranks, those ranks found the history and restored it while the others raised, and the
-job hung in the next collective (hyperion, np 2 and 4, PR #1050 review round 2). The
+job hung in the next collective (a Linux workstation, np 2 and 4, PR #1050 review round 2). The
 verdict is now agreed before anything is written: every rank raises, and the model is
 left as it was.
 

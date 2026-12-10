@@ -344,6 +344,23 @@ def _collect_mesh_varfns(mesh):
     return varfns
 
 
+# An exact zero that varies with x. Every entry of an evaluated Matrix must be
+# an array (numpy cannot form a Matrix of mixed constants and arrays), so a zero
+# that depends on x is added before lambdify. It was the coordinate system's
+# independent_of_N, 1e-18*x*y: a real addition (2.5e-19 at (0.5, 0.5)), which a
+# non-dimensional result of 1e-14 read as a 1e-5 error, and one of 1e-25 lost
+# entirely. uw_zeros_like(x) is lambdified as numpy.zeros_like(x).
+_uw_zeros_like = sympy.Function("uw_zeros_like")
+_ZEROS_LIKE = {"uw_zeros_like": np.zeros_like}
+
+
+def _evaluation_zero(shape, coordinate):
+    """A Matrix of ``shape`` of exact zeros that depend on ``coordinate`` (a
+    BaseScalar), for evaluation only (the JIT does not know uw_zeros_like)."""
+    zero = _uw_zeros_like(coordinate)
+    return sympy.Matrix(*shape, lambda i, j: zero)
+
+
 def _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys=None, mesh=None):
     """
     Substitute interpolated values and evaluate expression via lambdify.
@@ -426,7 +443,8 @@ def _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys=None, m
         subbedexpr = subbedexpr.to_matrix(N)[0:dim, 0:dim]
 
     # 4. Create lambdified function and evaluate
-    lambfn = lambdify((r, varfns_symbols.values()), subbedexpr, docstring_limit=0)
+    lambfn = lambdify((r, varfns_symbols.values()), subbedexpr, docstring_limit=0,
+                      modules=[_ZEROS_LIKE, "scipy", "numpy"])
 
     coords_list = [coords[:, i] for i in range(dim)]
     results = lambfn(coords_list, interpolated_results.values())
@@ -489,6 +507,117 @@ def _agreed_on_every_rank(call):
             "global_evaluate: the local evaluation failed on another rank; "
             "every rank stops here (#960)")
     return result
+
+
+# Absolute floor on the rank-box widening in _hand_points_to_containing_rank:
+# above the cell-wall containment test's rounding slab (a few times 1e-14).
+_CELL_WALL_SLAB_FLOOR = 1.0e-12
+
+
+def _local_cell_box(mesh):
+    """The bounding box of this rank's cells, from their vertex coordinates, as
+    ``(lo, hi)``; an empty rank's box is inverted (``lo > hi``) and holds
+    nothing. Mesh coordinates are of degree 1 (#978), so a cell lies inside the
+    box of its vertices. Rank-local."""
+    cdim = mesh.cdim
+    cStart, cEnd = mesh.dm.getHeightStratum(0)
+    if cEnd == cStart:
+        return np.full(cdim, np.inf), np.full(cdim, -np.inf)
+    vertices = np.asarray(mesh.dm.getCoordinatesLocal().array).reshape(-1, cdim)
+    return vertices.min(axis=0), vertices.max(axis=0)
+
+
+def _hand_points_to_containing_rank(evaluation_swarm, mesh):
+    """Move each evaluation point to a rank whose cell contains it (#1178).
+
+    The swarm's migration lets a rank keep a point that none of its cells
+    contains but that lies within the evaluation face tolerance of one of
+    them. Near a partition seam the neighbour rank's cell contains that point,
+    and evaluating it in the keeping rank's cell is off by about |grad f| times
+    its distance from that cell. Here each point a rank holds without
+    containing it is sent to the ranks whose cells' bounding box holds it, each
+    of those tests it for exact containment
+    (:meth:`Mesh._contained_in_local_cells`), and the point goes to the lowest
+    rank that contains it. A point no rank contains (on or just outside the
+    domain boundary) stays where the migration put it, under the face
+    tolerance.
+
+    Only the ranks whose box holds a point are asked about it, so the work per
+    rank follows the points near its own cells, not the global count. That is
+    exact: a rank whose cell contains a point has the point inside that cell's
+    box, so inside the rank's box (its own cells; on a 2-manifold, whose
+    containment test also takes the navigation overlap, the owning rank's
+    box). The boxes are widened by a small fraction of the domain's extent,
+    with an absolute floor, so by more than the containment test's rounding
+    allowance at every scale, and a point a cell accepts to rounding is asked
+    about too; the widening only adds ranks to ask, and the answer is still
+    each rank's own exact test.
+
+    Collective: every rank reaches the box gather, the two all-to-all
+    exchanges, the reductions and the migration, which are guarded only by
+    reduced counts.
+    """
+    from mpi4py import MPI
+
+    comm = uw.mpi.comm
+    if comm.size == 1:
+        return
+    cdim = mesh.cdim
+    coords = np.array(evaluation_swarm.dm.getField("DMSwarmPIC_coor")).reshape(-1, cdim)
+    evaluation_swarm.dm.restoreField("DMSwarmPIC_coor")
+    uncontained = np.flatnonzero(~mesh._contained_in_local_cells(coords))
+    if comm.allreduce(int(uncontained.shape[0]), op=MPI.SUM) == 0:
+        return
+
+    lo, hi = _local_cell_box(mesh)
+    boxes = np.empty((comm.size, 2, cdim))
+    comm.Allgather(np.ascontiguousarray(np.stack([lo, hi])), boxes)
+    held = np.isfinite(boxes[:, 0, 0])
+    extent = (boxes[held, 1].max(axis=0) - boxes[held, 0].min(axis=0)).max()
+    # The widening must exceed the containment test's rounding allowance at
+    # every scale. On simplices that allowance is relative to the cell, well
+    # inside 1e-8 of the extent. The cell-wall test (quads, hexes,
+    # 2-manifolds) accepts points a few times 1e-14 outside in absolute
+    # terms (3e-14 accepted, 1e-13 rejected, measured), which 1e-8 of the
+    # extent falls below on a domain under about 5e-6 across; the floor of
+    # 1e-12 is ten times the largest distance it accepts. Widening only adds
+    # ranks to ask.
+    widen = max(1.0e-8 * extent, _CELL_WALL_SLAB_FLOOR)
+    lo_all, hi_all = boxes[:, 0] - widen, boxes[:, 1] + widen
+
+    # The ranks each point is sent to: those whose box holds it, other than
+    # this one (its own test already said no).
+    points = coords[uncontained]
+    inside = np.all((points[:, None, :] >= lo_all[None]) & (points[:, None, :] <= hi_all[None]),
+                    axis=2)
+    inside[:, comm.rank] = False
+    rank_of, point_of = np.nonzero(inside.T)  # pairs ordered by destination rank
+    send_counts = np.bincount(rank_of, minlength=comm.size).astype(np.int64)
+    recv_counts = np.empty_like(send_counts)
+    comm.Alltoall(send_counts, recv_counts)
+
+    send = np.ascontiguousarray(points[point_of], dtype=np.float64)
+    received = np.empty((int(recv_counts.sum()), cdim), dtype=np.float64)
+    comm.Alltoallv([send, (send_counts * cdim, None), MPI.DOUBLE],
+                   [received, (recv_counts * cdim, None), MPI.DOUBLE])
+    claims = np.ascontiguousarray(mesh._contained_in_local_cells(received), dtype=np.int32)
+    answers = np.empty(rank_of.shape[0], dtype=np.int32)
+    comm.Alltoallv([claims, (recv_counts, None), MPI.INT],
+                   [answers, (send_counts, None), MPI.INT])
+
+    # The lowest rank that contains each point; comm.size where none does.
+    destination = np.full(points.shape[0], comm.size, dtype=np.int64)
+    claimed = answers.astype(bool)
+    np.minimum.at(destination, point_of[claimed], rank_of[claimed])
+    moving = destination < comm.size
+    if comm.allreduce(int(moving.sum()), op=MPI.SUM) == 0:
+        return
+    ranks = evaluation_swarm.dm.getField("DMSwarm_rank").reshape(-1)
+    ranks[...] = comm.rank
+    ranks[uncontained[moving]] = destination[moving]
+    evaluation_swarm.dm.restoreField("DMSwarm_rank")
+    evaluation_swarm.dm.migrate(remove_sent_points=True)
+    evaluation_swarm._invalidate_canonical_data()
 
 
 def global_evaluate_nd(   expr,
@@ -670,6 +799,7 @@ def global_evaluate_nd(   expr,
     n_input_points = coords_array.shape[0]
 
     evaluation_swarm.migrate(remove_sent_points=True, delete_lost_points=False)
+    _hand_points_to_containing_rank(evaluation_swarm, mesh)
     local_coords = evaluation_swarm._particle_coordinates.array[...].reshape(-1,evaluation_swarm.cdim)
     # Forward `simplify`: without it the local evaluator's default (True) ran
     # sympy.simplify on every call for any expression holding a mesh variable
@@ -919,7 +1049,11 @@ def _project_to_work_variable(expr, mesh, smoothing=1e-6):
         # the O(100 MiB) leak guarded by tests/test_0006_memory_leak.py. If a
         # genuine cache-staleness recurs, invalidate the cached projector
         # targetedly rather than rebuilding on every call (issue #215, Bug 2).
-        projector.solve(zero_init_guess=False)
+        # Cold: an evaluator's answer must not depend on what an earlier call
+        # (evaluate or global_evaluate, any expression) left in the cached
+        # projector. Warm, it stopped on its increment from that state (#1298),
+        # and evaluate and global_evaluate of one expression differed by 3e-6.
+        projector.solve(zero_init_guess=True)
 
         # Fan flat result back to the tensor work variable
         for idx in range(n_components):
@@ -947,8 +1081,9 @@ def _project_to_work_variable(expr, mesh, smoothing=1e-6):
     projector.uw_function = scalar_expr
     projector.smoothing = smoothing
     # _force_setup=True: rebuild solver state to avoid stale cached
-    # projector after Stokes/DM modifications (issue #215, Bug 2).
-    projector.solve(zero_init_guess=False, _force_setup=True)
+    # projector after Stokes/DM modifications (issue #215, Bug 2). Cold, as
+    # above: the answer must not depend on an earlier call's state (#1298).
+    projector.solve(zero_init_guess=True, _force_setup=True)
 
     return work_var
 
@@ -1087,11 +1222,13 @@ def _clement_to_work_variable(expr, mesh, derivfns):
         var = varfn.meshvar()
         comp = varfn.component
         # Get nodal values directly from mesh variable data
-        if var.degree == 1:
-            # P1 - data is at nodes
+        if var.degree == 1 and getattr(var, "continuous", True):
+            # continuous P1 - data is at nodes
             nodal_values[varfn] = var.data[:, comp].flatten()
         else:
-            # Higher degree - need to evaluate at node coords. Evaluate the
+            # Higher degree, or discontinuous (its data are on the cells, so
+            # not nodal even at degree 1: reading them as nodal raised a
+            # shape mismatch, #1363) - need to evaluate at node coords. Evaluate the
             # component's own applied function directly: var.sym is a row
             # matrix (1, cdim) for vectors (and (rows, cols) for tensors), so
             # indexing it by the flat data-column index is wrong / can raise.
@@ -1347,6 +1484,14 @@ def evaluate_nd(   expr,
                                 mesh,
                                 simplify=simplify,
                                 verbose=verbose, )
+            # A rank holding no cells has nothing to extrapolate from: the
+            # RBF gives zeros there, which read as a real 0.0. Those points are
+            # NaN instead; the caller is still warned, each being flagged (row
+            # 140). Rank-local, after the call above.
+            _cS, _cE = mesh.dm.getHeightStratum(0)
+            if _cE == _cS:
+                evaluation_exterior = np.full(
+                    np.shape(evaluation_exterior), np.nan)
         else:
             evaluation_exterior = None
 
@@ -1518,7 +1663,7 @@ def petsc_interpolate(   expr,
     # the fix for this. We add it here (so it is not visible in the user-space)
 
     if mesh is not None:
-        expr = expr + mesh.CoordinateSystem.zero_matrix(expr.shape)
+        expr = expr + _evaluation_zero(expr.shape, mesh.N.base_scalars()[0])
         ## NOTE: Use _unwrap_expressions (not fn_substitute_expressions) to prevent double-scaling
         expr = uw.function.expressions._unwrap_expressions(expr, keep_constants=False)
 
@@ -1910,12 +2055,12 @@ def rbf_evaluate(  expr,
         expr = sympy.simplify(expr)
 
     if mesh is not None:
-        expr = expr + mesh.CoordinateSystem.zero_matrix(expr.shape)
+        expr = expr + _evaluation_zero(expr.shape, mesh.N.base_scalars()[0])
         expr = uw.function.expressions._unwrap_expressions(expr, keep_constants=False)
     else:
         try:
             any_basis_vector = tuple(expr.atoms(sympy.vector.scalar.BaseScalar))[0]
-            expr = expr + any_basis_vector.CS.zero_matrix(expr.shape)
+            expr = expr + _evaluation_zero(expr.shape, any_basis_vector)
             expr = uw.function.expressions._unwrap_expressions(expr, keep_constants=False)
         except IndexError:
             pass

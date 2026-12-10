@@ -374,6 +374,7 @@ def test_4_flock_serialises_disk_writes():
     # All ranks try to publish at roughly the same time
     _jc.store_module(bogus_hash, "fn_ptr_ext_flock", str(fake_dir), [(0, _FakeExpr())])
     COMM.Barrier()
+    shutil.rmtree(fake_dir, ignore_errors=True)      # the store copied it, or not
 
     if RANK == 0:
         so_path = cache_dir / f"{bogus_hash}.so"

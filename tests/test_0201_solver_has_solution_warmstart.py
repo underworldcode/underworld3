@@ -139,7 +139,7 @@ def test_force_setup_cold_starts_through_the_public_path():
     """`_force_setup=True` is a structural invalidation, so the solve it is passed to
     must COLD start.
 
-    Regression (adversarial review, M1): `zero_init_guess` was resolved at the top of
+    Regression: `zero_init_guess` was resolved at the top of
     solve(), before the `_force_setup` block that clears `has_solution`, so the call
     that triggered the invalidation warm-started off the flag it was about to clear.
     Driven through the public `solve()` rather than the private resolver, so it

@@ -28,6 +28,7 @@ This clean separation ensures:
 import warnings
 
 import numpy as np
+import sympy
 import underworld3 as uw
 
 
@@ -53,6 +54,16 @@ def _validate_coords_not_sequence(coords):
             "np.asarray(coords, dtype=float) for plain model-unit numbers, "
             "or uw.non_dimensionalise(quantity) per dimensional coordinate."
         )
+
+
+def _already_dimensional(expr, scaling_is_active):
+    """Whether ``expr`` evaluates to dimensional values already, so its result
+    is labelled with its units rather than re-dimensionalised: a named
+    expression with units, with scaling off. evaluate and global_evaluate
+    decide this alike."""
+    from .expressions import UWexpression
+    return (not scaling_is_active and isinstance(expr, UWexpression)
+            and expr.has_units)
 
 
 def _evaluate_impl(
@@ -91,7 +102,7 @@ def _evaluate_impl(
 
     from ._function import evaluate_nd as _evaluate_nd
     from .unit_conversion import has_units
-    from underworld3.units import get_units
+    from underworld3.units import get_units, _evaluated_units
     from .expressions import unwrap_for_evaluate  # NEW: Use evaluate-specific unwrapper
     from .quantities import quantity, UWQuantity
     from ..utilities.unit_aware_array import UnitAwareArray
@@ -151,11 +162,7 @@ def _evaluate_impl(
     # where T_left, T_right are UWQuantity with units 'K'.
     # Without scaling: unwrap returns dimensional values (300 K) - don't re-dim
     # With scaling: unwrap returns ND values (0.3 if T_scale=1000K) - MUST re-dim
-    expr_already_dimensional = (
-        not scaling_is_active
-        and isinstance(expr, UWexpression)
-        and expr.has_units
-    )
+    expr_already_dimensional = _already_dimensional(expr, scaling_is_active)
 
     # Step 2: OPTIMIZE - Check if unwrapped form is pure sympy (no mesh data)
     # If so, use fast lambdified evaluation instead of full RBF machinery
@@ -186,7 +193,7 @@ def _evaluate_impl(
 
         # Step 3: Re-dimensionalize and wrap with units
         # GATEWAY PRINCIPLE: evaluate() ALWAYS returns dimensional values when units are known
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             if expr_already_dimensional:
                 # Expression was built from UWQuantity arithmetic - values are ALREADY dimensional
@@ -253,6 +260,13 @@ def _evaluate_impl(
     # - Dimensionality: Tracked for re-dimensionalization
     scaling_is_active = uw.is_nondimensional_scaling_active()
     expr_unwrapped, result_dimensionality = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)
+
+    # A swarm proxy the expression reads is refreshed here, on every rank
+    # together, for every mode: .sym does not refresh, and the
+    # rbf, evalf and derivative paths read the proxy before, or without, the
+    # update_lvec of the default path.
+    from underworld3.swarm import _sync_swarms_read_by
+    _sync_swarms_read_by(expr_unwrapped)
 
     # Step 2: Convert dimensional coordinates to non-dimensional [0-1] form
     # Internal mesh KDTrees are built with non-dimensional [0-1] coordinates from PETSc
@@ -324,7 +338,7 @@ def _evaluate_impl(
 
     if result_dimensionality is not None:
         # We have unit information - re-dimensionalize and wrap the result
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
                 # Re-dimensionalize: ND value → dimensional value
@@ -436,7 +450,7 @@ def _global_evaluate_impl(
     _validate_coords_not_sequence(coords)
 
     from ._function import global_evaluate_nd as _global_evaluate_nd
-    from ..units import get_units
+    from ..units import get_units, _evaluated_units
     from .quantities import quantity, UWQuantity
     from ..utilities.unit_aware_array import UnitAwareArray
     from .pure_sympy_evaluator import is_pure_sympy_expression, evaluate_pure_sympy
@@ -493,7 +507,7 @@ def _global_evaluate_impl(
         if uw.is_nondimensional_scaling_active():
             return raw_result
 
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is None:
             return raw_result
 
@@ -536,14 +550,25 @@ def _global_evaluate_impl(
     scaling_is_active = uw.is_nondimensional_scaling_active()
     _, result_dimensionality = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)
 
-    # Every rank calls this, whatever its own points: it is collective (#786).
+    # Every rank calls both, whatever its own points: they are collective (#786).
+    _refuse_non_finite_points(expr, coords_for_cython)
     if not check_extrapolated:
         _refuse_points_far_outside(expr, coords_for_cython, collective=True)
 
     # Call the original Cython implementation with all parameters
-    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly
+    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly.
+    # An expression that reads no mesh data (named constants only) goes as its
+    # reduced form: the Cython path lambdifies it as given, and a named
+    # constant's symbol was not defined there (NameError; #1331).
+    from .expressions import mesh_vars_in_expression, unwrap
+    # the agreed refresh of any swarm proxy read, as in evaluate
+    from underworld3.swarm import _sync_swarms_read_by
+    _sync_swarms_read_by(unwrap(_as_symbolic(expr)))
+    expr_for_nd = expr
+    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
+        expr_for_nd = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)[0]
     raw_result = _global_evaluate_nd(
-        expr,  # Use original expression - Cython handles it
+        expr_for_nd,
         coords=coords_for_cython,
         coord_sys=coord_sys,
         other_arguments=other_arguments,
@@ -565,9 +590,17 @@ def _global_evaluate_impl(
 
     if result_dimensionality is not None:
         # We have unit information - re-dimensionalize and wrap the result
-        result_units = get_units(expr)
+        result_units = _evaluated_units(expr)
         if result_units is not None:
             try:
+                # A named expression with units is already dimensional with
+                # scaling off: it is labelled, as evaluate labels it, rather
+                # than re-dimensionalised (a dimensionless one would come back
+                # unlabelled where evaluate says dimensionless)
+                if _already_dimensional(expr, scaling_is_active):
+                    if np.isscalar(raw_result):
+                        return quantity(float(raw_result), result_units)
+                    return UnitAwareArray(raw_result, units=result_units)
                 # Re-dimensionalize: ND value → dimensional value
                 dimensional_result = uw.dimensionalise(raw_result, target_dimensionality=result_dimensionality)
                 return dimensional_result
@@ -576,7 +609,7 @@ def _global_evaluate_impl(
                 pass
 
     # Fallback: Try to get units from expression and wrap
-    result_units = get_units(expr)
+    result_units = _evaluated_units(expr)
 
     if result_units is None:
         # No units - return as-is
@@ -1152,6 +1185,52 @@ def _refuse_mixed_unit_leaves(expr):
         "for a pure multiplier), or evaluate the pieces separately (#771, #904)."
     )
 
+
+def _refuse_non_finite_points(expr, coords_nd):
+    """Refuse query points with a NaN or infinite coordinate, on every rank.
+
+    Such a point lies in no cell and cannot be located. A NaN passes the
+    far-outside refusal (a comparison with NaN is false), so before this it
+    reached the swarm migration of ``global_evaluate``, where the ranks parted:
+    one raised from the point location while another waited in the migration's
+    barrier. Each rank counts its own non-finite points and the count is
+    reduced over the ranks before any other collective, so a rank whose own
+    points are finite raises the same error. Only expressions that read mesh
+    data are checked, as in :func:`_refuse_points_far_outside`: a pure sympy
+    expression is evaluated pointwise and returns NaN for NaN. COLLECTIVE:
+    every rank calls it, a rank with no points contributing none.
+    """
+    from mpi4py import MPI
+    from .expressions import mesh_vars_in_expression, unwrap
+
+    # Unwrapped, so a field inside a named expression is seen too.
+    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
+        return
+    n_bad, n_all = 0, 0
+    if coords_nd is not None:
+        try:
+            pts = np.asarray(coords_nd, dtype=np.float64)
+        except (TypeError, ValueError):
+            # Unit-aware tuples are converted later, in global_evaluate_nd; this
+            # rank contributes nothing here rather than raising alone before the
+            # reduction.
+            pts = None
+        if pts is not None and pts.ndim >= 1 and pts.size:
+            pts = pts.reshape(-1, pts.shape[-1])
+            n_bad = int(np.count_nonzero(~np.isfinite(pts).all(axis=1)))
+            n_all = int(pts.shape[0])
+    if uw.mpi.size > 1:
+        n_bad = uw.mpi.comm.allreduce(n_bad, op=MPI.SUM)
+        n_all = uw.mpi.comm.allreduce(n_all, op=MPI.SUM)
+    if n_bad == 0:
+        return
+    raise ValueError(
+        f"global_evaluate: {n_bad} of {n_all} query points have non-finite "
+        "coordinates (NaN or infinite), over all ranks. Such a point lies in no "
+        "cell; remove it before evaluating."
+    )
+
+
 def _refuse_points_far_outside(expr, coords_nd, collective):
     """Refuse query points further outside the mesh than its largest cell (#786).
 
@@ -1173,7 +1252,7 @@ def _refuse_points_far_outside(expr, coords_nd, collective):
         return
     from .expressions import unwrap
     # Unwrapped, so a field inside a named expression is seen too.
-    mesh = mesh_vars_in_expression(unwrap(_as_symbolic(expr)))[0]
+    mesh = mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0]
     if mesh is None:
         return
     nodes = np.asarray(mesh._coords, dtype=np.float64).reshape(-1, mesh.cdim)
@@ -1239,6 +1318,14 @@ def evaluate(
     automatically. With the default ``monotone=False`` the result is
     bit-identical to the historical ``evaluate``.
 
+    .. note::
+       The answer is rank-local (below), but the call is collective: every
+       rank makes it, together, when the expression reads mesh data in the
+       default mode, and in every mode (``rbf=True`` and ``evalf=True``
+       included) when it reads a swarm variable. A swarm variable's proxy is
+       refreshed here, agreed over the ranks, and a migration that was
+       pending runs first (see ``docs/developer/subsystems/data-access.md``).
+
     .. warning::
        **This is RANK-LOCAL.** It answers from this rank's portion of the
        mesh. In serial that is the whole mesh. In parallel, a point owned by
@@ -1253,6 +1340,9 @@ def evaluate(
        Use :func:`global_evaluate` for points that may be owned elsewhere. A
        parallel call that extrapolates any point now emits a
        ``RuntimeWarning`` naming the count.
+
+       On a rank that holds no cells there is nothing to extrapolate from:
+       its points are returned as NaN, not as a value (and still warned).
 
     Parameters
     ----------
