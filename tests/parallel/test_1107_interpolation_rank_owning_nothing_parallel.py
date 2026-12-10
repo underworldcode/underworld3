@@ -9,7 +9,7 @@ shared point belongs to the highest rank that holds it, so a rank whose cells
 sit wholly inside higher ranks' regions owns nothing. Its entries then reach
 owners that never preallocated them: the owner raises "New nonzero caused a
 malloc" inside ``MatAssemblyEnd``, and the rank that did not raise waits in the
-assembly's own collective for ever. Found on kaiju at np 32 and 52 on the
+assembly's own collective for ever. Found on an HPC cluster at np 32 and 52 on the
 124-cell coarsest level of the faulted annulus, where custom-P multigrid reads
 each level's node coordinates (#902), and on a 3-D notch mesh at np 16.
 

@@ -58,44 +58,62 @@ from underworld3.utilities.facet_normals import facet_measure_and_normal
 _VELOCITY_FIELD = 0
 
 
-def _collective_raise(problem, error=RuntimeError, **error_kwargs):
-    """One synchronisation point for rank-local failures in collective paths.
+# One synchronisation point for rank-local failures in collective paths; it
+# lives in underworld3.mpi (it is not specific to faults). The private name is
+# kept for the callers that import it from here.
+from underworld3.mpi import collective_raise as _collective_raise  # noqa: E402
 
-    ``problem`` is ``None`` or an error message string. The verdicts are
-    allgathered and, if any rank failed, the SAME error is raised on EVERY
-    rank — the same contract as fault_split's refusals. Without this, a
-    rank-local raise inside the rotation build or the interface assembler
-    leaves the other ranks blocked in the next collective (Q assembly, the
-    trace-mass exchange, the Newton loop) instead of aborting: a deadlock
-    where an error was meant. COLLECTIVE — every rank must reach it.
 
-    ``error`` (with ``error_kwargs``) is the class raised: a hierarchy build
-    passes ``custom_mg.CollectiveBuildError`` so the ranks retry or degrade
-    together, as its other checks do.
+def _constrains_a_component(bc):
+    """True when an essential condition fixes at least one component; one
+    written ``(None, None)`` leaves every component free."""
+    comps = getattr(bc, "components", None)
+    return comps is None or len(comps) > 0
 
-    Every rank raises the class of the FIRST failing rank's call, with that
-    rank's message: two calls that pair can pass different classes (an
-    ``agreed_build`` exit and a guard inside the build), and the ranks must
-    still raise one class, or a caller that catches one of them parts the
-    ranks (#874, W1's review of #1218).
 
-    The exchange is a one-integer flag first, and the messages are gathered
-    only when some rank failed, so a healthy path costs one small allreduce.
-    World-collective: the verdict communicator is a duplicate of the world.
+def refuse_essential_conditions_on_law_faults(solver):
+    """Refuse an essential condition on a fault that also carries a law (#940).
+
+    The interface law (``add_fault_bc``) reads the slip and the normal
+    traction at the fault's pair nodes from pooled local vectors filled by
+    ``globalToLocal``, which does not write a DOF an essential condition
+    constrains. A condition on ``<name>Plus``, ``<name>Minus`` or the fault's
+    own label left those reads to whatever the pool last held (sigma_nn 1e-10
+    or 2.1e4 at one node, for pool contents 0 or 1e3), and the solve then
+    crashed. A law and conditions on the sides are the two ways to drive a
+    split fault, and they are exclusive on one fault. The check reads the
+    solver's registrations only, the same on every rank, so every rank refuses
+    together. Natural conditions are not refused: they constrain no DOF; nor
+    is an essential condition on another field (pressure) or one that leaves
+    every component free. A frictionless law reads nothing there, but is lost:
+    the solve equals the one with no law and that side pinned.
     """
-    # on the verdict communicator (mpi.first_verdict): a rank still inside a
-    # collective of the path cannot be paired with this exchange
-    first = mpi.first_verdict(problem, site="fault_contact._collective_raise",
-                              error=error, kwargs=error_kwargs)
-    if first is None:
+    split = getattr(solver.mesh, "_fault_point_pairs", None) or {}
+    if not split:
         return
-    problem, error, error_kwargs = first.message, first.error, first.kwargs
-    if problem is not None:
-        exc = error(problem, **error_kwargs)
-        # every rank raises this one together: an agreed_build context passes
-        # it through rather than agreeing a second time (#874)
-        exc.agreed = True
-        raise exc
+    mechanisms = dict(solver._constraint_mechanisms())
+    with_law = set(mechanisms.get("fault_contact") or [])
+    # only a condition that constrains a velocity component reaches the read:
+    # the law reads the velocity slip and the velocity reaction, so a pressure
+    # condition, or one with every component left free ((None, None)), does not
+    essential = {bc.boundary for bc in mechanisms.get("essential") or []
+                 if getattr(bc, "f_id", _VELOCITY_FIELD) == _VELOCITY_FIELD
+                 and _constrains_a_component(bc)}
+    clashes = [(name, where) for name in sorted(with_law & set(split))
+               for where in (name, f"{name}Plus", f"{name}Minus") if where in essential]
+    if not clashes:
+        return
+    name, where = clashes[0]
+    others = "" if len(clashes) == 1 else f" ({len(clashes) - 1} more: " + ", ".join(
+        f"{w!r} on {n!r}" for n, w in clashes[1:]) + ")"
+    raise ValueError(
+        f"an essential condition on {where!r} constrains the pair nodes of fault {name!r}, "
+        f"which also carries a law (add_fault_bc){others}. A law with a coefficient reads "
+        f"the slip and the normal traction at those nodes, and a constrained node leaves "
+        f"them undefined; a frictionless law is lost there, the solve equal to one with no "
+        f"law (#940). Drive the fault one way: either keep the law and put the condition on "
+        f"the domain's walls, or remove add_fault_bc for {name!r} and put a condition on "
+        f"each of {name + 'Plus'!r} and {name + 'Minus'!r} (fault_split.split_fault).")
 
 
 def warn_unpaired_split_faults(solver):
@@ -622,6 +640,7 @@ def solve_with_fault(solver, verbose=False, zero_init_guess=True, picard=0):
         raise RuntimeError(
             "no fault contact registered on this solver; call "
             "add_frictionless_fault_bc first.")
+    refuse_essential_conditions_on_law_faults(solver)
     warn_unpaired_split_faults(solver)
     info = solve_rotated_freeslip(
         solver, list(getattr(solver, "_rotated_freeslip_bcs", [])),

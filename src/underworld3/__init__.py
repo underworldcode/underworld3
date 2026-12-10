@@ -369,6 +369,25 @@ from contextlib import contextmanager
 _USE_NONDIMENSIONAL_SCALING = False
 
 
+_SCALING_OFF_WITH_REFERENCES = (
+    "Non-dimensional scaling switched off in a model with reference quantities is "
+    "not supported: in that mode values are read in SI in some places and in model "
+    "units in others, so a value can come back scaled twice (a 300 K wall read back "
+    "as 300,000 K). Keep scaling on, the default, or work without reference "
+    "quantities, where every value is SI.")
+
+
+def _model_has_references():
+    return bool(getattr(get_default_model(), "_fundamental_scales", None))
+
+
+def _refuse_scaling_off_with_references(enabled):
+    """Refuse switching non-dimensional scaling off while the default model has
+    reference quantities."""
+    if not enabled and _model_has_references():
+        raise ValueError(_SCALING_OFF_WITH_REFERENCES)
+
+
 def use_nondimensional_scaling(enabled=True):
     """
     Enable or disable non-dimensional scaling globally.
@@ -385,6 +404,15 @@ def use_nondimensional_scaling(enabled=True):
     enabled : bool, default=True
         True to enable non-dimensional scaling, False to disable
 
+    Raises
+    ------
+    ValueError
+        On ``False`` while the default model has reference quantities: scaling
+        off with reference quantities is not supported (values were read in SI
+        in some places and in model units in others, so a value could come back
+        scaled twice). Work with scaling on, or without reference quantities,
+        where every value is SI.
+
     Notes
     -----
     - Scaling coefficients are ALWAYS computed from model.set_reference_quantities()
@@ -393,31 +421,29 @@ def use_nondimensional_scaling(enabled=True):
 
     Examples
     --------
-    Setup problem with reference quantities:
+    A model with reference quantities works with scaling on (switched on by
+    ``set_reference_quantities``):
 
-    >>> model = uw.Model()
+    >>> model = uw.get_default_model()
     >>> model.set_reference_quantities(
     ...     domain_depth=uw.quantity(100, "km"),
     ...     temperature_diff=uw.quantity(1000, "kelvin")
     ... )
-    >>> T = uw.discretisation.MeshVariable('T', mesh, 1, units='kelvin')
+    >>> uw.is_nondimensional_scaling_active()
+    True
+    >>> uw.use_nondimensional_scaling(False)
+    Traceback (most recent call last):
+    ...
+    ValueError: Non-dimensional scaling switched off in a model with reference quantities is not supported: ...
 
-    Solve with dimensional form (default):
+    A model without reference quantities works in SI with scaling off:
 
-    >>> uw.use_nondimensional_scaling(False)  # Default
-    >>> poisson.solve()
-    >>> u_dimensional = T.array.copy()
+    >>> uw.reset_default_model()
+    >>> uw.use_nondimensional_scaling(False)
 
-    Solve with non-dimensional form (for comparison):
-
-    >>> uw.use_nondimensional_scaling(True)
-    >>> poisson.is_setup = False  # Force recompilation with new scaling
-    >>> poisson.solve()
-    >>> u_nondimensional = T.array.copy()
-    >>>
-    >>> # Solutions should be identical
-    >>> import numpy as np
-    >>> assert np.allclose(u_dimensional, u_nondimensional)
+    To compare the two, solve the same problem in each model, SI without
+    reference quantities and scaled with them; the answers agree (see
+    ``tests/test_0817_poisson_nd.py``).
 
     See Also
     --------
@@ -425,6 +451,7 @@ def use_nondimensional_scaling(enabled=True):
     model.set_reference_quantities : Set reference scales
     """
     global _USE_NONDIMENSIONAL_SCALING
+    _refuse_scaling_off_with_references(enabled)
     _USE_NONDIMENSIONAL_SCALING = bool(enabled)
 
 
@@ -499,6 +526,20 @@ def nondimensional_scaling_context(enabled=True):
     enabled : bool, default=True
         True to enable non-dimensional scaling within context
 
+    Raises
+    ------
+    ValueError
+        On ``False`` while the default model has reference quantities, as
+        :func:`use_nondimensional_scaling` does.
+
+    Notes
+    -----
+    If reference quantities are set inside the context and the state before it
+    was "off", scaling stays on after it: the model now has reference
+    quantities, which need scaling on (``set_reference_quantities`` switches it
+    on itself). Restoring "off" would leave the refused mode; raising on exit
+    would hide any exception from the body and leave the flag unrestored.
+
     Examples
     --------
     >>> # Temporarily enable non-dimensional mode
@@ -513,12 +554,14 @@ def nondimensional_scaling_context(enabled=True):
     is_nondimensional_scaling_active : Check current state
     """
     global _USE_NONDIMENSIONAL_SCALING
+    _refuse_scaling_off_with_references(enabled)
     old_value = _USE_NONDIMENSIONAL_SCALING
     _USE_NONDIMENSIONAL_SCALING = bool(enabled)
     try:
         yield
     finally:
-        _USE_NONDIMENSIONAL_SCALING = old_value
+        # references set inside the context need scaling on after it
+        _USE_NONDIMENSIONAL_SCALING = old_value or _model_has_references()
 
 
 # ============================================================================
@@ -693,10 +736,14 @@ def synchronised_array_update(context_info="user operations"):
 
     Writes made inside the context land in the local arrays immediately;
     the parallel synchronisation of each touched variable happens once, at
-    context exit, in the same order on every rank. Ranks do not need to
-    make the same writes — one rank updating a masked subset while others
-    write nothing is safe — but every rank must enter and leave the
-    context together (it is a collective operation, like a solve).
+    context exit, in the same order on every rank. For mesh variables the
+    ranks do not need to make the same writes — one rank updating a masked
+    subset while others write nothing is safe — but every rank must enter
+    and leave the context together (it is a collective operation, like a
+    solve). Swarm variables are not covered: each rank synchronises only the
+    swarm variables it wrote, and a swarm proxy refresh is collective, so a
+    swarm variable is written on every rank here, or unevenly only inside
+    ``swarm.migration_control()``.
 
     If the context body raises, the deferred synchronisation is skipped
     (ranks unwind exceptions asymmetrically); the written values remain in

@@ -437,7 +437,7 @@ uw.adaptivity.mesh2mesh_meshVariable(T_old, T_new)
 
 #### Surface Variables
 
-Surface variables (e.g., fault friction) are automatically marked stale after adaptation and recomputed lazily when accessed.
+Surface variables (e.g., fault friction) are marked stale after adaptation. Their proxy mesh variables are refilled where their numbers are next read (a solve or `evaluate`), on every rank together; `.sym` only returns the symbol. Surface data is held whole on every rank, so write it with the same values on every rank: data that differ between ranks are refused at the refill.
 
 
 ### Troubleshooting mmg

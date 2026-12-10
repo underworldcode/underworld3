@@ -167,7 +167,7 @@ def _killed_and_said_so(s):
 def test_a_deform_kills_the_patch_on_the_rotated_fault_route():
     # add_fault_bc configures the velocity block in utilities.rotated_bc, not through
     # install(); the route recorded no geometry, and a deform there declined the moved
-    # patch silently at the cover gate (H1's review of bundle A, M1)
+    # patch silently at the cover gate
     s, mesh, _managed_pc = _stokes()
     s.add_fault_bc(0, "Flt")
     s.solve()
@@ -187,8 +187,7 @@ def test_a_deform_kills_the_patch_on_the_rotated_fault_route():
 def test_a_mover_kills_the_patch_too():
     # A mover commits through remesh_with_field_transfer as mesh.deform does, and
     # the patch was keyed on _mesh_version, which only mesh.deform moves: a smoothed
-    # mesh kept its patch version and the moved patch was declined silently (H1's
-    # review, M2)
+    # mesh kept its patch version and the moved patch was declined silently
     s, mesh, managed_pc = _poisson()
     s.solve()
     uw.meshing.smooth_mesh_interior(mesh, n_iters=2)
@@ -273,8 +272,8 @@ def _live_ksps():
 @pytest.mark.parametrize("guarded", [False, True], ids=["gauge", "guard_armed"])
 def test_a_rebuilt_stokes_snes_lets_its_ksps_go(guarded):
     # Reassigning bodyforce rebuilds the SNES on every solve. The old outer KSP and
-    # its two fieldsplit blocks stayed alive: +3 KSPs per solve before the fix (H1,
-    # #1012). With the guard armed the deadline test held the entry too.
+    # its two fieldsplit blocks stayed alive: +3 KSPs per solve before the fix
+    # (#1012). With the guard armed the deadline test held the entry too.
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0, 0), maxCoords=(1, 1),
                                              cellSize=0.25, qdegree=2)
     x, y = mesh.X

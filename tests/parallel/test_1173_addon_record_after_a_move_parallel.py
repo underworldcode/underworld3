@@ -70,7 +70,7 @@ def _smooth(mesh):
 # bound half of each for the two movers, whose grid at another rank count has
 # not been measured; and 19, 19 and 15 pressure iterations at 3 velocity
 # iterations an application. After mesh.deform the count is 19 in serial and
-# at np 2 and 20 at np 3, 4 and 5 (hyperion), and the slip the same at every
+# at np 2 and 20 at np 3, 4 and 5 (a Linux workstation), and the slip the same at every
 # rank count.
 MOVERS = [pytest.param(_deform, True, 0.03, 19, 0.159472, id="deform"),
           pytest.param(_redistribute, True, 0.023, 19, 0.159522,

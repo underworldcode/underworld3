@@ -1024,19 +1024,21 @@ def getext(
                         )
                     try:
                         module, tmpdir = compile_and_load(
-                            real_modname, codeguys_final, verbose=verbose
+                            real_modname, codeguys_final, verbose=verbose,
+                            keep=_keep_build(debug)
                         )
                     except Exception as error:
                         build_error = error
                     else:
                         if verbose:
-                            print(f"Location of compiled module: {tmpdir}", flush=True)
+                            print(f"Location of compiled module: {tmpdir}{_kept_note(debug)}", flush=True)
                         try:
                             _jc.store_module(
                                 source_hash, real_modname, tmpdir, constants_manifest
                             )
                         except Exception as error:
                             store_error = error
+                        _discard_build(tmpdir, keep=_keep_build(debug))
                 # Rank 0 has now published the entry, or failed to; the bcast
                 # waits for it, so no barrier is needed before it.
                 verdict = comm.bcast(
@@ -1064,10 +1066,13 @@ def getext(
                         # fail here alone, so its outcome is agreed too.
                         try:
                             module, _tmpdir = compile_and_load(
-                                real_modname, codeguys_final, verbose=verbose
+                                real_modname, codeguys_final, verbose=verbose,
+                                keep=_keep_build(debug)
                             )
                         except Exception as error:
                             fallback_error = error
+                        else:
+                            _discard_build(_tmpdir, keep=_keep_build(debug))
                 _raise_if_any_rank_failed(comm, real_modname, fallback_error)
             else:
                 if verbose and underworld3.mpi.rank == 0:
@@ -1079,7 +1084,8 @@ def getext(
                 if module is None:
                     try:
                         module, tmpdir = compile_and_load(
-                            real_modname, codeguys_final, verbose=verbose
+                            real_modname, codeguys_final, verbose=verbose,
+                            keep=_keep_build(debug)
                         )
                         compiled = True
                     except Exception as error:
@@ -1091,15 +1097,30 @@ def getext(
                                               build_error)
                 elif build_error is not None:
                     raise build_error
+                store_error = None
                 if compiled:
                     if verbose and underworld3.mpi.rank == 0:
                         # Tests in test_0004_pointwise_fns parse this exact
                         # prefix to find the per-call build directory.
-                        print(f"Location of compiled module: {tmpdir}", flush=True)
-                    if cache:
-                        _jc.store_module(
-                            source_hash, real_modname, tmpdir, constants_manifest
-                        )
+                        print(f"Location of compiled module: {tmpdir}{_kept_note(debug)}", flush=True)
+                    try:
+                        if cache:
+                            _jc.store_module(
+                                source_hash, real_modname, tmpdir, constants_manifest
+                            )
+                    except Exception as error:
+                        store_error = error
+                    finally:
+                        _discard_build(tmpdir, keep=_keep_build(debug))
+                # store_module writes on rank 0 only, so it can fail there alone
+                # (this branch runs when some rank has no cache directory but
+                # rank 0 has one); every rank enters this branch, so the outcome
+                # is agreed here, before the next collective
+                if multi_rank:
+                    _raise_if_any_rank_failed(underworld3.mpi.comm, real_modname,
+                                              store_error, what="cache write")
+                elif store_error is not None:
+                    raise store_error
 
         if cache:
             _ext_dict[source_hash] = module
@@ -2139,20 +2160,58 @@ def _describe(error):
     return None if error is None else f"{type(error).__name__}: {error}"
 
 
-def _raise_if_any_rank_failed(comm, modname, error):
-    """Raise on every rank if the local build failed on any. Collective (#842).
+def _raise_if_any_rank_failed(comm, modname, error, what="build"):
+    """Raise on every rank if the local build (or, ``what="cache write"``, the
+    store into the disk cache) failed on any. Collective (#842).
 
     The failing rank's own exception is chained, so its traceback is kept there;
     the others carry its message."""
     failed = comm.allgather(_describe(error))
     ranks = [r for r, e in enumerate(failed) if e is not None]
     if ranks:
+        what_failed = (f"JIT build of {modname} failed" if what == "build" else
+                       f"JIT build of {modname} succeeded but storing it in the JIT "
+                       f"cache failed")
         raise RuntimeError(
-            f"JIT build of {modname} failed on rank(s) {ranks}, so it fails on every "
+            f"{what_failed} on rank(s) {ranks}, so it fails on every "
             f"rank:\n{_describe(error) or failed[ranks[0]]}") from error
 
 
-def compile_and_load(modname, codeguys, verbose=False):
+def _keep_build(debug):
+    """Whether a build directory is kept: ``debug=True``, or ``UW_JIT_KEEP_BUILD=1``
+    to keep the sources of the kernels a run actually compiles (``debug`` also
+    changes them, adding a trace to every kernel)."""
+    return bool(debug) or os.environ.get("UW_JIT_KEEP_BUILD", "").lower() in ("1", "true", "yes")
+
+
+def _kept_note(debug):
+    """What the verbose build line adds about the directory it names."""
+    return "" if _keep_build(debug) else "\n(removed once loaded; UW_JIT_KEEP_BUILD=1 keeps it)"
+
+
+def _discard_build(tmpdir, keep=False):
+    """Remove a build directory once its module is loaded (and cached).
+
+    The loaded module does not need it: the dynamic loader holds the mapped
+    ``.so`` open, and an unlinked file stays readable for as long as it is
+    mapped, on Linux and on macOS. Kept were one directory, and a dozen or more
+    inodes, per compile per rank, for good, and they filled a server's ``/tmp``.
+    Rank-local and best-effort: a directory that cannot be removed is left, and
+    nothing is decided on it, so the ranks cannot diverge here.
+
+    What is lost: a debugger reads no symbols from the deleted mapping, so
+    native frames inside a kernel show as ``??``, and a traceback through
+    ``cy_ext.pyx`` has no source lines; keep the build to have them. With
+    ``TMPDIR`` on NFS the client renames the mapped ``.so`` to ``.nfsXXXX``
+    rather than removing it, so an empty directory stays per compile; keep
+    ``TMPDIR`` on a local disk.
+    """
+    if keep or tmpdir is None:
+        return
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def compile_and_load(modname, codeguys, verbose=False, keep=False):
     """Write ``codeguys`` files to a temp directory, build with Cython, and dynamically load.
 
     Split out of the former ``_createext`` so that generation and compilation
@@ -2166,6 +2225,12 @@ def compile_and_load(modname, codeguys, verbose=False):
         Source files from :func:`generate_c_source`.
     verbose : bool, optional
         Print build diagnostics on failure.
+    keep : bool, optional
+        Keep the build directory when the build fails (``_keep_build``:
+        ``debug=True`` or ``UW_JIT_KEEP_BUILD=1``). Otherwise a failed build's
+        directory is removed: the error carries the compiler's output. A
+        successful build's directory is returned either way; the caller
+        removes it once the module is loaded and cached (``_discard_build``).
 
     Returns
     -------
@@ -2176,20 +2241,21 @@ def compile_and_load(modname, codeguys, verbose=False):
     """
     import os
     import sys
-    import time
-    import random
+    import tempfile
     import importlib.machinery
     from importlib._bootstrap import _load
 
-    unique_suffix = f"{os.getpid()}_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
-    tmpdir = os.path.join("/tmp", f"{modname}_{unique_suffix}")
-
+    # Under the temporary directory Python is pointed at (TMPDIR), unique to
+    # this call. The caller removes it once the module is loaded and cached
+    # (_discard_build); a failed build removes it here unless ``keep``, and its
+    # error carries the compiler's output instead.
     try:
-        os.makedirs(tmpdir, exist_ok=True)
+        tmpdir = tempfile.mkdtemp(prefix=f"{modname}_")
     except OSError as e:
         if verbose:
-            print(f"Warning: Failed to create tmpdir {tmpdir}: {e}")
-        raise RuntimeError(f"Cannot create temporary directory {tmpdir}") from e
+            print(f"Warning: Failed to create a build directory: {e}")
+        raise RuntimeError(
+            f"Cannot create a temporary build directory under {tempfile.gettempdir()}") from e
 
     for thing in codeguys:
         filename = thing[0]
@@ -2231,23 +2297,34 @@ def compile_and_load(modname, codeguys, verbose=False):
         return _load(spec)
 
     module = None
-    if os.path.exists(tmpdir):
-        for _file in os.listdir(tmpdir):
-            if _file.endswith(".so"):
-                module = load_dynamic(modname, os.path.join(tmpdir, _file))
-                break
-    elif verbose:
-        print(f"Warning: tmpdir {tmpdir} does not exist - build process may have failed")
+    try:
+        if os.path.exists(tmpdir):
+            for _file in os.listdir(tmpdir):
+                if _file.endswith(".so"):
+                    module = load_dynamic(modname, os.path.join(tmpdir, _file))
+                    break
+        elif verbose:
+            print(f"Warning: tmpdir {tmpdir} does not exist - build process may have failed")
+    except BaseException:
+        # a module that built but will not load: nothing returns the directory
+        _discard_build(tmpdir, keep=keep)
+        raise
 
     if module is None:
-        raise RuntimeError(
-            f"The Underworld extension module does not appear to have been built successfully. "
-            f"The generated module may be found at:\n    {str(tmpdir)}\n"
+        _discard_build(tmpdir, keep=keep)
+        where = (
+            f"The generated module is kept at:\n    {str(tmpdir)}\n"
             f"To investigate, you may attempt to build it manually by running\n"
             f"    python3 setup.py build_ext --inplace\n"
             f"from the above directory. Note that a new module will always be written by "
             f"Underworld and therefore any modifications to the above files will not persist into "
             f"your Underworld runtime.\n"
+            if keep else
+            f"Its build directory has been removed; set UW_JIT_KEEP_BUILD=1 (or pass "
+            f"debug=True) to keep the sources of a failed build.\n")
+        raise RuntimeError(
+            f"The Underworld extension module does not appear to have been built successfully. "
+            f"{where}"
             f"Please contact the developers if you are unable to resolve the issue."
             f"{build_output}"
         )
