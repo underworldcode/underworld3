@@ -150,6 +150,9 @@ class MaterialSwarm(MaterialDistribution, Swarm):
     def populate(self, fill_param=None):
         """Create the particles and the level sets, and apply any painting.
 
+        Collective: every rank calls it, together, including on the first read
+        of the materials that calls it for you.
+
         Called automatically the first time anything reads the materials; call
         it explicitly to fix the moment, or to override ``fill_param``.
         """

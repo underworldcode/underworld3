@@ -148,6 +148,190 @@ def test_a_healthy_job_is_left_alone(tmp_path):
         "the job's own output was not forwarded")
 
 
+# The temporary directories, serially: a shell running one python process stands
+# in for mpirun and its rank (the supervisor dumps the job's descendants).
+# Every supervised job made a handler directory (uw-supervisor-*) and, without
+# --artifacts, a stacks directory (uw-stacks-*) holding an empty placeholder per
+# Python process, and kept both; a Linux server's /tmp filled with them.
+N_SUPERVISED = 3
+
+
+def _supervise_without_artifacts(job, tmp, silence=SILENCE):
+    env = dict(os.environ, TMPDIR=str(tmp))
+    return subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", str(silence), "--",
+         "/bin/sh", "-c", f'"{sys.executable}" "{job}"; exit $?'],
+        capture_output=True, text=True, timeout=BUDGET, env=env)
+
+
+def test_supervised_jobs_leave_the_temporary_directory_as_they_found_it(tmp_path):
+    job = tmp_path / "quick_job.py"
+    job.write_text("print('done', flush=True)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    for _ in range(N_SUPERVISED):
+        completed = _supervise_without_artifacts(job, tmp)
+        assert completed.returncode == 0, f"{completed.stdout}\n{completed.stderr}"
+        assert "done" in completed.stdout
+    assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
+
+
+def _two_ranks(tmp_path, rank0, rank1):
+    """A shell standing in for a launcher: two python processes, each with a rank
+    variable, as Open MPI's would carry."""
+    for name, body in (("rank0.py", rank0), ("rank1.py", rank1)):
+        (tmp_path / name).write_text(body)
+    py = sys.executable
+    return ["/bin/sh", "-c",
+            f'OMPI_COMM_WORLD_RANK=0 "{py}" "{tmp_path / "rank0.py"}" & '
+            f'OMPI_COMM_WORLD_RANK=1 "{py}" "{tmp_path / "rank1.py"}" & wait']
+
+
+def test_a_supervised_hang_keeps_its_stacks_and_a_silent_ranks_record(tmp_path):
+    """The cleanup's counter-test: a job that was dumped keeps what it dumped, and
+    a rank that did not answer keeps its empty stack file, the record that it was
+    there and silent. A rank's own python subprocess (as a build would run) has
+    exited by then, and its empty file goes, so it cannot bury that record."""
+    helper = tmp_path / "helper_pid"
+    rank0 = ("import subprocess, sys, time\n"
+             f"p = subprocess.run([sys.executable, '-c', 'import os; print(os.getpid())'],\n"
+             "                   capture_output=True, text=True)\n"
+             f"open({str(helper)!r}, 'w').write(p.stdout.strip())\n"
+             "print('rank 0 started', flush=True)\ntime.sleep(600)\n")
+    rank1 = ("import signal, time\nsignal.signal(signal.SIGUSR1, signal.SIG_IGN)\n"
+             "print('rank 1 started', flush=True)\ntime.sleep(600)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    completed = subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", "5", "--", *_two_ranks(tmp_path, rank0, rank1)],
+        capture_output=True, text=True, timeout=BUDGET, env=dict(os.environ, TMPDIR=str(tmp)))
+    assert completed.returncode == 124, f"{completed.stdout}\n{completed.stderr}"
+    kept = [d for d in tmp.iterdir() if d.name.startswith("uw-stacks-")]
+    assert len(kept) == 1, sorted(os.listdir(tmp))
+    stacks = {p.name.split("_pid_")[0]: p for p in kept[0].glob("rank_*_pid_*.stack")}
+    assert sorted(stacks) == ["rank_0", "rank_1"], sorted(p.name for p in kept[0].iterdir())
+    assert stacks["rank_0"].stat().st_size > 0
+    assert stacks["rank_1"].stat().st_size == 0, "the silent rank's record was not kept empty"
+    assert not list(kept[0].glob(f"*_pid_{helper.read_text()}_*.stack"))
+    assert not [d for d in tmp.iterdir() if d.name.startswith("uw-supervisor-")]
+    # the report names the rank that did not answer
+    assert "rank 1 (pid" in completed.stdout and "did not answer" in completed.stdout, \
+        completed.stdout
+
+
+def _hang(tmp_path, command):
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    completed = subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", "5", "--", *command],
+        capture_output=True, text=True, timeout=BUDGET, env=dict(os.environ, TMPDIR=str(tmp)))
+    assert completed.returncode == 124, f"{completed.stdout}\n{completed.stderr}"
+    files = [p for d in tmp.iterdir() if d.name.startswith("uw-stacks-")
+             for p in d.glob("rank_*_pid_*.stack")]
+    return completed, files
+
+
+def test_a_python_driver_is_not_asked_or_counted_as_a_rank(tmp_path):
+    """A Python driver that starts its ranks itself is a launcher: it is not
+    asked for a stack, so it cannot be named as the rank somewhere the others
+    are not."""
+    rank = tmp_path / "rank.py"
+    rank.write_text("import time\nprint('rank started', flush=True)\ntime.sleep(600)\n")
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import os, subprocess, sys\n"
+        "import signal\n"
+        "print('driver', os.getpid(), flush=True)\n"
+        f"kids = [subprocess.Popen([sys.executable, {str(rank)!r}],\n"
+        "                         env=dict(os.environ, OMPI_COMM_WORLD_RANK=str(r))) for r in (0, 1)]\n"
+        # a dump of its own from some other SIGUSR1 (a user's kill to the group)
+        "os.kill(os.getpid(), signal.SIGUSR1)\n"
+        "[k.wait() for k in kids]\n")
+    completed, files = _hang(tmp_path, [sys.executable, str(driver)])
+    driver_pid = completed.stdout.split("driver ", 1)[1].split()[0]
+    ranks = sorted(p.name.split("_pid_")[0] for p in files if f"_pid_{driver_pid}_" not in p.name)
+    assert ranks == ["rank_0", "rank_1"], [p.name for p in files]
+    assert all(p.stat().st_size > 0 for p in files if f"_pid_{driver_pid}_" not in p.name)
+    assert "rank(s) unknown" not in completed.stdout and "rank unknown" not in completed.stdout, \
+        completed.stdout
+
+
+def test_a_launcher_that_forwards_the_signal_is_not_asked(tmp_path):
+    """mpirun forwards SIGUSR1 to its ranks. Asked as well, it would make each rank
+    dump twice per sample; a shell that forwards it stands in for mpirun."""
+    rank = tmp_path / "rank.py"
+    rank.write_text("import time\nprint('rank started', flush=True)\ntime.sleep(600)\n")
+    forwarder = tmp_path / "forwarder.sh"
+    forwarder.write_text(
+        f'OMPI_COMM_WORLD_RANK=0 "{sys.executable}" "{rank}" &\n'
+        "child=$!\n"
+        "trap 'kill -USR1 $child' USR1\n"
+        "while kill -0 $child 2>/dev/null; do wait $child; done\n")
+    # "; exit $?" keeps the outer shell from exec'ing the forwarder: the
+    # forwarder must be a descendant of the job, as mpirun is of a batch script
+    _completed, files = _hang(tmp_path, ["/bin/sh", "-c", f'/bin/sh "{forwarder}"; exit $?'])
+    assert len(files) == 1, files
+    # two samples, one thread: two dumps, not four
+    assert files[0].read_text().count("most recent call first") == 2, files[0].read_text()
+
+
+def test_a_serial_supervised_hang_dumps_its_stack(tmp_path):
+    """No launcher: the supervisor starts the Python job itself, which is then the
+    job, not a descendant of it, and must be asked for its stack too."""
+    job = tmp_path / "serial_job.py"
+    job.write_text("import time\nprint('started', flush=True)\ntime.sleep(600)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    completed = subprocess.run(
+        [sys.executable, str(SUPERVISOR), "--silence", "5", "--", sys.executable, str(job)],
+        capture_output=True, text=True, timeout=BUDGET, env=dict(os.environ, TMPDIR=str(tmp)))
+    assert completed.returncode == 124, f"{completed.stdout}\n{completed.stderr}"
+    stacks = [p for d in tmp.iterdir() if d.name.startswith("uw-stacks-")
+              for p in d.glob("rank_*_pid_*.stack")]
+    assert len(stacks) == 1 and stacks[0].stat().st_size > 0, stacks
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def test_a_supervisor_ended_by_sigterm_ends_the_job_then_tidies(tmp_path):
+    """A walltime, a `timeout` or a cancelled CI job ends the supervisor with
+    SIGTERM. The job goes first (it ran on for a minute or more), its stack file
+    still in place while it ran, then the directories, and the supervisor dies
+    of the signal it was sent."""
+    import signal
+    report = tmp_path / "report"
+    job = tmp_path / "slow_job.py"
+    job.write_text(
+        "import glob, os, signal, sys, time\n"
+        "def ended(*_):\n"
+        "    mine = glob.glob(os.path.join(os.environ['TMPDIR'], 'uw-stacks-*',\n"
+        "                                  '*_pid_%d_*.stack' % os.getpid()))\n"
+        f"    open({str(report)!r}, 'w').write('present' if mine else 'gone')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, ended)\n"
+        "print(os.getpid(), os.getppid(), flush=True)\n"
+        "time.sleep(60)\n")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    supervisor = subprocess.Popen(
+        [sys.executable, str(SUPERVISOR), "--silence", str(SILENCE), "--",
+         "/bin/sh", "-c", f'"{sys.executable}" "{job}"; exit $?'],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env=dict(os.environ, TMPDIR=str(tmp)))
+    pid, shell = (int(x) for x in supervisor.stdout.readline().split())
+    supervisor.send_signal(signal.SIGTERM)
+    assert supervisor.wait(timeout=60) == -signal.SIGTERM
+    assert _gone(pid) and _gone(shell), "the job outlived its supervisor"
+    assert report.read_text() == "present", "the stack file went before the job did"
+    assert sorted(os.listdir(tmp)) == [], f"left in the temporary directory: {os.listdir(tmp)}"
+
+
 # The native path, serially: a script stands in for gdb.
 TRANSCRIPT = """Thread 2 (Thread 0x7f (LWP 2) "async"):
 #0  __GI___poll (fds=0x1) at poll.c:29
@@ -214,7 +398,8 @@ def test_two_samples_tell_a_rank_still_working_from_one_that_is_not(supervisor, 
                                                                     monkeypatch):
     counter = tmp_path / "count"
     _fake_gdb(tmp_path, monkeypatch,
-              f'echo x >> {counter}; echo "#0  frame_$(wc -l < {counter}) ()"')
+              # tr: BSD wc pads the count with spaces, which the frame parser stops at
+              f'echo x >> {counter}; echo "#0  frame_$(wc -l < {counter} | tr -d \' \') ()"')
     moved = supervisor._collect_native_stacks({"0": (101, [])}, tmp_path)
     assert any("moved between samples on rank(s) 0" in line for line in moved), moved
 
@@ -227,3 +412,16 @@ def test_no_gdb_is_one_line_and_no_stack(supervisor, tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor.shutil, "which", lambda name: None)
     assert supervisor._collect_native_stacks(DUMPS, tmp_path) == [
         "    no gdb on PATH: Python stacks only"]
+
+
+def test_a_reused_pid_keeps_only_the_asked_processs_record(supervisor, tmp_path):
+    """Two processes of one job held pid 4242 in turn. The tidy keys on the file
+    the dump request went to (the newer start token), not on the pid."""
+    stacks = tmp_path / "stacks"
+    stacks.mkdir()
+    earlier, live = stacks / "rank_0_pid_4242_100.stack", stacks / "rank_0_pid_4242_200.stack"
+    earlier.touch()
+    live.touch()
+    assert supervisor._stack_name(live) == ("0", 4242, 200)
+    supervisor._tidy(tmp_path / "no-handler", stacks, ours=False, asked={live.name})
+    assert sorted(p.name for p in stacks.iterdir()) == [live.name]

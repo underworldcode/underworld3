@@ -18,7 +18,7 @@ Which of the two happened depended on the rounding, so the failure looked random
   Schur solve's own terms, not in the outer residual's units. A first fix scaled
   it by the convergence reference, and on this annulus at forcing 1e8 it cut
   genuine sub-solves short, 9.3e-7 off the direct solve where development is
-  1.7e-8 (hyperion's review).
+  1.7e-8 (a review).
 """
 import numpy as np
 import pytest
@@ -103,6 +103,6 @@ def test_a_cold_solve_at_a_large_forcing_is_untouched():
     a, b = np.asarray(v.array).ravel(), np.asarray(v_lu.array).ravel()
     err = np.sqrt(uw.mpi.comm.allreduce(float(((a - b) ** 2).sum()))
                   / uw.mpi.comm.allreduce(float((b ** 2).sum())))
-    # the reference-scaled floor: 9.3e-7; development and this test: 1.2e-8 (wombat)
+    # the reference-scaled floor: 9.3e-7; development and this test: 1.2e-8 (a laptop, Apple M4 Max)
     assert err < 5.0e-8, err
     assert stokes._rotated_linear_cache["ctx"]["schur_roundoff"].fired == 0

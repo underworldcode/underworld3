@@ -382,7 +382,7 @@ def _boundary_reads_of(solver, variables):
             # unwrap_expression, not _peel: a bare named expression as the
             # element (b = 2 a, a wrapping f) is not expanded by _peel, which
             # substitutes only the expressions found inside it
-            found |= set(unwrap_expression(sympy.sympify(element)).atoms(sympy.Function))
+            found |= set(sympy.sympify(unwrap_expression(sympy.sympify(element))).atoms(sympy.Function))
         atoms.append((kind, found))
     out = []
     for var in variables:
@@ -425,7 +425,7 @@ def _datum_reads_gradient(solver, var):
     derivative = re.compile(re.escape(_token_of(var)) + r"_\{ ?(\d*),(\d+)\}\(")
     for bc in (getattr(solver, "essential_bcs", None) or []):
         for element in sympy.Matrix(bc.fn):
-            found = unwrap_expression(sympy.sympify(element)).atoms(sympy.Function)
+            found = sympy.sympify(unwrap_expression(sympy.sympify(element))).atoms(sympy.Function)
             if any(derivative.match(str(a)) for a in found):
                 return True
     return False

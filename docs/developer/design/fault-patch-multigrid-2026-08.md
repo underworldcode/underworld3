@@ -295,7 +295,7 @@ to permit it.)
    > band beside a split fault), its blocks took the velocity solve from 4
    > iterations serially to 118 at np 2 and past 200 at np 4. The structural
    > patch alone, cut the same way, took 67 iterations serially and 445 at
-   > np 16 (row 5, n_rungs 320). Both are now built from every rank's rows
+   > np 16 (the same TI-band case, n_rungs 320). Both are now built from every rank's rows
    > (#925, `test_1139`).
 2. **PCASM is rank-local.** Blocks become per-rank lists with local
    indices; faultless ranks carry `nsd = 0`, and every IS-building path

@@ -55,7 +55,7 @@ def reraise_agreed(err):
     """Inside a handler that would swallow an exception: re-raise ``err`` if it
     is an agreed error (one every rank raised together). A broad ``except``
     around an agreement point would otherwise swallow it on the healthy ranks,
-    while the failed rank left: those then wait in their next agreement (H1's
+    while the failed rank left: those then wait in their next agreement (the
     review of #1218). Call it first in every sanctioned swallow that can see
     an agreement point."""
     if getattr(err, "agreed", False):
@@ -91,7 +91,7 @@ class agreed_build:
         # (a CollectiveBuildError from a check on allreduced counts, raised on
         # every rank but not through an agreement point) keeps its own verdict:
         # forcing builder_failure=True onto a check that said False would
-        # trigger a futile rebuild before degrading (H1, round 3)
+        # trigger a futile rebuild before degrading (review round 3)
         builder_failure = getattr(err, "builder_failure", self.builder_failure)
         try:
             _raise_agreed(f"{self.what}: {kind.__name__}: {err}", builder_failure)

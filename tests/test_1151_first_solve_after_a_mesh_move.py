@@ -20,8 +20,8 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 def _fixture():
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0, 0), maxCoords=(1, 1),
                                              cellSize=1 / 12, regular=False, qdegree=2)
-    # varying in x, so that an x move changes every interior value (hyperion's
-    # review: a DG0 band whose centroids do not cross it, or a field an x move does
+    # varying in x, so that an x move changes every interior value (a review:
+    # a DG0 band whose centroids do not cross it, or a field an x move does
     # not change, passes whatever the assembly reads)
     weak = uw.discretisation.MeshVariable("weak1151", mesh, 1, degree=1)
     c = np.asarray(weak.coords)

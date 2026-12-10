@@ -171,7 +171,7 @@ def test_the_rotated_loop_s_last_increment_stops_at_the_floor():
     # takes: a transversely isotropic power law in an annulus, rotated free slip on
     # the outer wall, tolerance 1e-11. The last increment's linear solve was asked for
     # 1e-11 of an already small residual, below round-off, and ran into its cap of
-    # 300. Each increment now stops at max(0.1 T, the round-off floor): on wombat its
+    # 300. Each increment now stops at max(0.1 T, the round-off floor): on a laptop (Apple M4 Max) its
     # linear iterations are [1, 2, 1, 1, 1, 1].
     mesh = uw.meshing.Annulus(radiusInner=0.5, radiusOuter=1.0, cellSize=0.15, qdegree=3)
     x, y = mesh.X
@@ -250,7 +250,7 @@ def test_a_datum_that_starts_at_zero_counts_from_the_start():
     # Read by its value, a lid ramped up from zero, or a Robin ambient set later, was
     # cached as "no datum" and kept the stationary rule: the ramped lid's warm
     # re-solves were 6.4e-3 and 2.7e-3 off, against 1.1e-6 for the same lid built at
-    # speed 1 (hyperion's review of the branch, M1).
+    # speed 1.
     lid = uw.expression(r"U_{0028z}", 0.0, "lid speed, ramped from zero")
     stokes = _weak_lid(lid)
     assert stokes._weak_datum()
