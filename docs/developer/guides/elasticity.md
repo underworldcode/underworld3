@@ -106,12 +106,12 @@ plain nonzero number for a body force or an initial stress is refused as
 ambiguous, and so is a modulus given as a quantity without units. A value of
 the wrong dimension (a modulus in Pa s, an initial stress in Pa s, a body force
 in Pa) is refused in either mode. A displacement solved this way equals the SI
-one to the solver's tolerance (`tests/test_1392_elasticity_units.py`).
+one to the solver's tolerance (`tests/test_1402_elasticity_units.py`).
 
 ## What is validated
 
-`tests/test_1390_solid_laws.py`, `tests/test_1391_elasticity_static.py`,
-`tests/test_1392_elasticity_units.py`: affine patch tests (exact), Lamé's cylinder
+`tests/test_1400_solid_laws.py`, `tests/test_1401_elasticity_static.py`,
+`tests/test_1402_elasticity_units.py`: affine patch tests (exact), Lamé's cylinder
 and a manufactured solution against their closed forms (second order at P1;
 third order at P2 on a box, second on the polygonal boundary of the cylinder), an
 initial stress relaxing to its closed-form strain, and the SI and scaled solves

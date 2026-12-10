@@ -66,7 +66,7 @@ Nitsche condition (`add_nitsche_bc`). Two rulings come with it:
 the boundary term of the residual, which is **minus the traction**,
 $-\boldsymbol\sigma\cdot\hat{\mathbf n}$ with $\hat{\mathbf n}$ outward: a pressure $p$ on
 a boundary is `p * n`. Measured on Lamé's cylinder, and pinned for the vector
-solvers by the traction patch tests in `tests/test_1391_elasticity_static.py` and
+solvers by the traction patch tests in `tests/test_1401_elasticity_static.py` and
 for Stokes by `tests/test_1393_compressible_saddle_point_tangent.py`.
 `mesh.Gamma` in the
 expression resolves to the facet normal: exact per quadrature point on an
