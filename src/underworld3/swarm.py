@@ -372,6 +372,14 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         ``"cells"`` fits a polynomial per cell and takes ``"reconstruct"``
         only; ``"share"`` needs the cell-major integration-point layout. An
         unavailable combination raises rather than being quietly ignored.
+    proxy_empty : float, optional
+        ``proxy_location="cells"`` only. The value of a cell that holds no
+        particles (and of every cell on a rank that holds none). By default an
+        empty cell keeps its previous fit, which is right for a swarm that fills
+        the mesh and is momentarily thin. A SPARSE swarm, seeded only where a
+        field is non-zero (damage made along a fault, say), states the value
+        that absence means: ``proxy_empty=0.0``. A cell with particles but too
+        few for its own fit still takes the patch fit to its nearest particles.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
@@ -418,6 +426,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         proxy_continuous=True,
         proxy_location="nodes",
         proxy_sampling="reconstruct",
+        proxy_empty=None,
         _register=True,
         _proxy=True,
         varsymbol=None,
@@ -620,6 +629,12 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._cell_projector = None
         self._proxy_location = proxy_location
         self._proxy_sampling = _validate_proxy_sampling(proxy_location, proxy_sampling)
+        if proxy_empty is not None and proxy_location != "cells":
+            raise ValueError(
+                "proxy_empty is only available for proxy_location='cells' "
+                f"(not {proxy_location!r}): it is the value of a cell that holds no particles"
+            )
+        self._proxy_empty = proxy_empty
         self._create_proxy_variable()
 
         # Inert: kept for backward compatibility with the removed
@@ -1577,8 +1592,14 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 raise RuntimeError("Cannot map a swarm to a different mesh")
 
         current_values = np.array(meshVar.data[...], copy=True)
+        empty = getattr(self, "_proxy_empty", None)
 
-        if self.swarm.local_size <= 1:
+        if empty is not None and self.swarm.local_size <= 0:
+            # A sparse swarm (particles only where the field is defined): a rank
+            # holding none has no information, and every cell it holds takes the
+            # stated value rather than keeping a stale fit.
+            Values = np.full_like(current_values, float(empty))
+        elif self.swarm.local_size <= 1 and empty is None:
             if self.swarm._population_generation > 0:
                 import warnings
 
@@ -1601,7 +1622,8 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 self._cell_projector = projector
             raw_data = self.unpack_raw_data_from_petsc(squeeze=False)
             Values = projector.fit(
-                self.swarm._particle_coordinates.data, raw_data, old=current_values
+                self.swarm._particle_coordinates.data, raw_data, old=current_values,
+                empty=empty,
             )
 
         meshVar.data[...] = Values[...]
