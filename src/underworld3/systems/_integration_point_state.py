@@ -63,69 +63,64 @@ def evaluate_at_integration_points(expression, mesh):
         ``(ncells, Nq)`` for a scalar, ``(ncells, Nq, rows, cols)`` for a
         Matrix, in model (nondimensional) units.
 
-    Collective: every rank calls it with the same expression.
+    Collective: every rank calls it with the same expression. A failure on one
+    rank is raised on every rank.
     """
+    is_matrix = isinstance(expression, sympy.MatrixBase)
+    matrix = sympy.Matrix(expression) if is_matrix else sympy.Matrix([[expression]])
+    (out,) = _evaluate(mesh, [matrix])
+    return out if is_matrix else out[..., 0, 0]
+
+
+def _evaluate(mesh, matrices):
+    """Each Matrix of ``matrices`` at every integration point, ``(ncells, Nq,
+    rows, cols)`` apiece, the fields sampled once for all of them.
+
+    In three parts. What depends only on the expressions (the refusals) runs
+    first, alike on every rank. Then the one collective step, the fields'
+    values into the mesh's local vector. Then rank-local work: the geometry,
+    each field sampled on this rank's own cells at the rule's points, the
+    expressions evaluated. A failure there is agreed across ranks before
+    anything returns, so no rank is left waiting in a later collective."""
+    import underworld3 as uw
+    from mpi4py import MPI
     from underworld3.function._function import (UnderworldAppliedFunction,
                                                 UnderworldAppliedFunctionDeriv)
     from underworld3.function.expressions import unwrap_expression
 
     _refuse_a_manifold(mesh)
-    is_matrix = isinstance(expression, sympy.MatrixBase)
-    matrix = sympy.Matrix(expression) if is_matrix else sympy.Matrix([[expression]])
-    matrix = matrix.applyfunc(lambda e: sympy.sympify(unwrap_expression(e, mode="nondimensional")))
-    if any(entry.atoms(sympy.Derivative) for entry in matrix):
+    matrices = [m.applyfunc(lambda e: sympy.sympify(unwrap_expression(e, mode="nondimensional")))
+                for m in matrices]
+    entries = [entry for m in matrices for entry in m]
+    if any(entry.atoms(sympy.Derivative) for entry in entries):
         raise ValueError(
             "evaluate_at_integration_points: the expression holds an unevaluated "
             "derivative; differentiate a field through its symbol (u.sym.jacobian, "
             "u.sym.diff), which the update reads at each cell's own points.")
-
-    points = integration_points(mesh)
-    ncells, Nq, cdim = points.shape
-    flat = points.reshape(-1, cdim)
-    n = flat.shape[0]
-
     atoms = set()
-    for entry in matrix:
+    for entry in entries:
         atoms |= entry.atoms(UnderworldAppliedFunction)
     atoms = sorted(atoms, key=lambda a: (a.meshvar().clean_name, str(a)))
-    # the one collective step, on every rank before any can raise: the fields'
-    # values into the mesh's local vector. Each field is then sampled on this
-    # rank's own cells, with no point location and no communication.
-    mesh.update_lvec()
-
-    sampled = {}            # a continuous field -> (values, gradients) at the points
-    arguments, values = [], []
     for atom in atoms:
         var = atom.meshvar()
         if var.mesh is not mesh:
             raise ValueError(
                 f"evaluate_at_integration_points: {var.name} lives on another mesh "
                 f"than the one whose integration points were asked for.")
-        derivative = isinstance(atom, UnderworldAppliedFunctionDeriv)
-        if getattr(var, "is_integration_point", False):
-            if derivative:
-                raise ValueError(
-                    f"evaluate_at_integration_points: {var.name} is stored at the "
-                    "integration points and has no gradient; an update may read its "
-                    "value, not its derivative.")
-            column = np.asarray(var.data).reshape(-1, var.num_components)[:, atom.component]
-        else:
-            if var not in sampled:
-                sampled[var] = _sample_on_cells(var, mesh)
-            B, D = sampled[var]
-            column = D[:, atom.component, atom.diffindex] if derivative else B[:, atom.component]
-        arguments.append(atom)
-        values.append(np.asarray(column, dtype=float))
-
-    coordinates = list(mesh.CoordinateSystem.N)[:cdim]
-    arguments += coordinates
-    values += [flat[:, i] for i in range(cdim)]
-
+        if (getattr(var, "is_integration_point", False)
+                and isinstance(atom, UnderworldAppliedFunctionDeriv)):
+            raise ValueError(
+                f"evaluate_at_integration_points: {var.name} is stored at the "
+                "integration points and has no gradient; an update may read its "
+                "value, not its derivative.")
+    coordinates = list(mesh.CoordinateSystem.N)[:mesh.cdim]
+    arguments = atoms + coordinates
     dummies = [sympy.Dummy() for _ in arguments]
-    replaced = matrix.xreplace(dict(zip(arguments, dummies)))
+    replaced = [m.xreplace(dict(zip(arguments, dummies))) for m in matrices]
     leftover = set()
-    for entry in replaced:
-        leftover |= entry.free_symbols
+    for m in replaced:
+        for entry in m:
+            leftover |= entry.free_symbols
     leftover -= set(dummies)
     if leftover:
         raise ValueError(
@@ -133,12 +128,44 @@ def evaluate_at_integration_points(expression, mesh):
             f"{sorted(map(str, leftover))}, which is neither a field of the mesh nor "
             "a coordinate.")
 
-    out = np.empty((n,) + matrix.shape, dtype=float)
-    for (i, j), entry in np.ndenumerate(np.array(replaced.tolist(), dtype=object)):
-        function = sympy.lambdify(dummies, entry, modules="numpy")
-        out[:, i, j] = np.broadcast_to(np.asarray(function(*values), dtype=float), (n,))
-    out = out.reshape((ncells, Nq) + matrix.shape)
-    return out if is_matrix else out[..., 0, 0]
+    mesh.update_lvec()                   # the one collective step
+
+    failure, outputs = None, []
+    try:
+        from underworld3.function._dmfield_wrapper import cell_geometry
+        points, inverse = cell_geometry(mesh, mesh.integration_rule)
+        ncells, Nq, cdim = points.shape
+        flat = points.reshape(-1, cdim)
+        n = flat.shape[0]
+        sampled = {}
+        values = []
+        for atom in atoms:
+            var = atom.meshvar()
+            if getattr(var, "is_integration_point", False):
+                column = np.asarray(var.data).reshape(-1, var.num_components)[:, atom.component]
+            else:
+                if var not in sampled:
+                    sampled[var] = _sample_on_cells(var, mesh, inverse)
+                B, D = sampled[var]
+                column = (D[:, atom.component, atom.diffindex]
+                          if isinstance(atom, UnderworldAppliedFunctionDeriv)
+                          else B[:, atom.component])
+            values.append(np.asarray(column, dtype=float))
+        values += [flat[:, i] for i in range(cdim)]
+        for m in replaced:
+            out = np.empty((n,) + m.shape, dtype=float)
+            for (i, j), entry in np.ndenumerate(np.array(m.tolist(), dtype=object)):
+                function = sympy.lambdify(dummies, entry, modules="numpy")
+                out[:, i, j] = np.broadcast_to(np.asarray(function(*values), dtype=float), (n,))
+            outputs.append(out.reshape((ncells, Nq) + m.shape))
+    except Exception as error:           # agreed below, then raised on every rank
+        failure = error
+    if uw.mpi.comm.allreduce(int(failure is not None), op=MPI.MAX):
+        if failure is not None:
+            raise failure
+        raise RuntimeError("evaluate_at_integration_points: another rank failed "
+                           "while evaluating; its error is raised there.")
+    return outputs
 
 
 def _dofs_per_cell(path, name):
@@ -158,29 +185,68 @@ def _refuse_a_manifold(mesh):
             f"{mesh.dim}-D manifold in {mesh.cdim}-D.")
 
 
-def _refuse_another_dimension(name, var, expression):
-    """Raise if both the state and the value carry units, of different
-    dimensions. A value without units is taken in model units, as everywhere."""
+def _refuse_another_dimension(name, var, entries):
+    """Raise if the state carries units and any entry of its value carries
+    units of another dimension. An entry without units is taken in model units,
+    as everywhere; zero entries have none."""
     import underworld3 as uw
-    declared, given = uw.get_units(var), uw.get_units(expression)
-    if declared is None or given is None:
+    declared = uw.get_units(var)
+    if declared is None:
         return
-    declared, given = uw.units(str(declared)), uw.units(str(given))
-    if declared.dimensionality != given.dimensionality:
-        raise ValueError(
-            f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
-            f"and its value is in {given:~}, of another dimension.")
+    declared = uw.units(str(declared))
+    for entry in entries:
+        given = uw.get_units(entry)
+        if given is None:
+            continue
+        given = uw.units(str(given))
+        if declared.dimensionality != given.dimensionality:
+            raise ValueError(
+                f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
+                f"and its value holds {given:~}, of another dimension.")
 
 
-def _sample_on_cells(var, mesh):
+def _as_matrix(value):
+    """A value as a sympy Matrix whose entries are expressions; a quantity
+    (``uw.quantity``) is kept as an entry with its units, through ``sympify``."""
+    import underworld3 as uw
+    from underworld3.function.quantities import from_raw_pint
+
+    def entry(item):
+        item = from_raw_pint(item)
+        if isinstance(item, sympy.Basic):
+            return item
+        if uw.get_units(item) is not None:          # a quantity: keep it, with its units
+            return item
+        return sympy.sympify(item)
+
+    if isinstance(value, sympy.MatrixBase):
+        return value, list(value)
+    rows = value if isinstance(value, (list, tuple)) else [[value]]
+    rows = [row if isinstance(row, (list, tuple)) else [row] for row in rows]
+    items = [[entry(item) for item in row] for row in rows]
+    flat = [item for row in items for item in row]
+    nondimensional = [[_nondimensional(item) for item in row] for row in items]
+    return sympy.Matrix(nondimensional), flat
+
+
+def _nondimensional(item):
+    """An entry as a sympy expression; a quantity as its model-unit number."""
+    if isinstance(item, sympy.Basic):
+        return item
+    from underworld3.function.expressions import unwrap_expression
+    return sympy.sympify(unwrap_expression(item, mode="nondimensional"))
+
+
+def _sample_on_cells(var, mesh, inverse_jacobian):
     """A field's values ``(n, nc)`` and gradients ``(n, nc, dim)`` at the
     integration points, in local cell order, point-minor: each cell's own basis
-    at the rule's reference points."""
+    at the rule's reference points, gradients mapped with each point's inverse
+    Jacobian (``cell_geometry``)."""
     from underworld3.function._dmfield_wrapper import DMFieldEvaluator
     evaluator = DMFieldEvaluator()
     try:
         evaluator.create(mesh, var)
-        B, D = evaluator.evaluate_on_cells(mesh, var, mesh.integration_rule, gradient=True)
+        B, D = evaluator.evaluate_on_cells(mesh, var, mesh.integration_rule, inverse_jacobian)
     finally:
         evaluator.destroy()
     nc, dim = var.num_components, mesh.dim
@@ -263,14 +329,26 @@ class IntegrationPointState:
         onto this state's mesh (the mesh read back from
         ``<filename>.mesh.<index>.h5``, on any number of ranks). A file written
         with another number of points per cell (another quadrature degree) is
-        refused: its values would land on the wrong points. Collective."""
+        refused: its values would land on the wrong points. A file rank 0
+        cannot read (missing, or not a native checkpoint of this variable) is
+        refused on every rank. Collective."""
         import os
         import underworld3 as uw
         for var in self._variables.values():
             path = os.path.join(outputPath, f"{filename}.mesh.{var.clean_name}.{index:05d}.h5")
             expected = var.num_points_per_cell * var.num_components
-            stored = uw.mpi.comm.bcast(
-                _dofs_per_cell(path, var.clean_name) if uw.mpi.rank == 0 else None, root=0)
+            found = None
+            if uw.mpi.rank == 0:
+                try:
+                    found = (_dofs_per_cell(path, var.clean_name), None)
+                except (OSError, KeyError) as error:   # told to every rank, raised there
+                    found = (None, (type(error).__name__, str(error)))
+            stored, error = uw.mpi.comm.bcast(found, root=0)
+            if error is not None:
+                kind = {"FileNotFoundError": FileNotFoundError, "KeyError": KeyError}.get(
+                    error[0], OSError)
+                raise kind(f"IntegrationPointState.read_checkpoint: cannot read "
+                           f"{var.clean_name!r} from {path}: {error[1]}")
             if stored != expected:
                 raise ValueError(
                     f"IntegrationPointState.read_checkpoint: {path} holds {stored} values "
@@ -287,18 +365,15 @@ class IntegrationPointState:
         if unknown:
             raise KeyError(f"IntegrationPointState has no {unknown}; it holds "
                            f"{sorted(self._variables)}")
-        new = {}
+        expressions = {}
         for name in self._variables:            # declaration order, on every rank
             if name not in values:
                 continue
             var = self._variables[name]
-            value = values[name]
-            if isinstance(value, sympy.MatrixBase):
-                expression = value
-            elif isinstance(value, (list, tuple)):
-                expression = sympy.Matrix(value)
-            else:
-                expression = sympy.Matrix([[value]])
+            expression, entries = _as_matrix(values[name])
+            if isinstance(values[name], (list, tuple)) and expression.shape[0] > 1 \
+                    and expression.shape[1] == 1:
+                expression = expression.T            # a list is a row
             if expression.shape == (1, 1) and var.sym.shape != (1, 1):
                 raise ValueError(f"IntegrationPointState.update: {name!r} is "
                                  f"{var.sym.shape}, the value is a scalar.")
@@ -309,12 +384,13 @@ class IntegrationPointState:
                     raise ValueError(
                         f"IntegrationPointState.update: {name!r} has shape "
                         f"{var.sym.shape}; the value has {expression.shape}.")
+            _refuse_another_dimension(name, var, entries)
             import underworld3 as uw
             if var.vtype == uw.VarType.SYM_TENSOR:
                 expression = (expression + expression.T) / 2
-            _refuse_another_dimension(name, var, expression)
-            new[name] = evaluate_at_integration_points(expression, self.mesh)
-        for name, value in new.items():
+            expressions[name] = expression
+        new = dict(zip(expressions, _evaluate(self.mesh, list(expressions.values()))))
+        for name, value in new.items():             # every rank, the same order
             var = self._variables[name]
             data = np.asarray(var.data).reshape(-1, var.num_components)
             flat = value.reshape((data.shape[0],) + var.sym.shape)

@@ -123,8 +123,9 @@ def test_the_update_is_each_cells_own_gradient(kind):
 
 
 def _move_interior_vertices(mesh, amplitude):
-    """Move the interior vertices of the unit cube by a smooth pattern of the
-    given size, the same for a vertex on every rank; the boundary stays put."""
+    """Move the interior vertices of the unit square or cube by a smooth pattern
+    of the given size, the same for a vertex on every rank; the boundary stays
+    put."""
     X = np.asarray(mesh.X.coords).copy()
     interior = np.all((X > 1.0e-9) & (X < 1.0 - 1.0e-9), axis=1)
     pattern = np.sin(37.0 * X[:, :1] + 11.0 * X[:, 1:2] * (1 + np.arange(X.shape[1]))
@@ -133,6 +134,8 @@ def _move_interior_vertices(mesh, amplitude):
 
 
 CURVED = {
+    "deformed quadrilaterals": lambda: uw.meshing.StructuredQuadBox(
+        elementRes=(8, 8), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3),
     "deformed hexahedra": lambda: uw.meshing.StructuredQuadBox(
         elementRes=(5, 5, 5), minCoords=(0.0, 0.0, 0.0), maxCoords=(1.0, 1.0, 1.0), qdegree=3),
     "cubed sphere": lambda: uw.meshing.CubedSphere(numElements=4, qdegree=3),
@@ -141,7 +144,7 @@ CURVED = {
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("kind", list(CURVED))
-def test_every_point_reads_its_own_cell_on_curved_hexahedra(kind):
+def test_every_point_reads_its_own_cell_on_cells_that_are_not_affine(kind):
     """A cell-constant field holding each cell's index reads back as that index
     at every one of the cell's points; a field linear in the coordinates, which
     an isoparametric element holds exactly, has its exact gradient at every
@@ -150,15 +153,16 @@ def test_every_point_reads_its_own_cell_on_curved_hexahedra(kind):
     moved by 0.01, and failed to locate any on the cubed sphere (PETSc error 62;
     measured 2026-12-11): faces that are not planar."""
     mesh = CURVED[kind]()
-    if kind == "deformed hexahedra":
+    if kind.startswith("deformed"):
         _move_interior_vertices(mesh, 0.01)
+    dim = mesh.dim
     tag = kind.replace(" ", "_")
     cells = uw.discretisation.MeshVariable(f"t5_cells_{tag}", mesh, 1, degree=0,
                                            continuous=False)
     start, end = mesh.dm.getHeightStratum(0)
     cells.data[:, 0] = np.arange(end - start, dtype=float)
-    A = np.array([[0.3, -1.2, 0.7], [2.0, 0.5, -0.4], [-0.9, 1.1, 0.2]])
-    linear = uw.discretisation.MeshVariable(f"t5_linear_{tag}", mesh, 3, degree=2)
+    A = np.array([[0.3, -1.2, 0.7], [2.0, 0.5, -0.4], [-0.9, 1.1, 0.2]])[:dim, :dim]
+    linear = uw.discretisation.MeshVariable(f"t5_linear_{tag}", mesh, dim, degree=2)
     linear.data[...] = np.asarray(linear.coords) @ A.T
     state = IntegrationPointState(
         mesh, {"cell": (uw.VarType.SCALAR, "the owning cell's index"),
@@ -208,6 +212,19 @@ def test_a_value_of_another_dimension_is_refused():
         length = uw.expression(r"L_{t7}", uw.quantity(2, "km"), "a length")
         with pytest.raises(ValueError, match="another dimension"):
             state.update({"stress": length})
+        # every entry is checked, not the first only (a vector, a tensor)
+        tensors = IntegrationPointState(
+            mesh, {"traction": (uw.VarType.VECTOR, "a traction", "Pa"),
+                   "stress": (uw.VarType.SYM_TENSOR, "a stress", "Pa")}, prefix="t7b")
+        with pytest.raises(ValueError, match="another dimension"):
+            tensors.update({"traction": [modulus, length]})
+        with pytest.raises(ValueError, match="another dimension"):
+            tensors.update({"stress": sympy.Matrix([[modulus, 0], [0, length]])})
+        # a quantity as the value: in model units (30 GPa is 3 reference moduli)
+        state.update({"stress": uw.quantity(30, "GPa")})
+        assert np.allclose(np.asarray(state["stress"].data), 3.0)
+        with pytest.raises(ValueError, match="another dimension"):
+            state.update({"stress": uw.quantity(2, "km")})
     finally:
         uw.reset_default_model()
         uw.use_nondimensional_scaling(False)
@@ -261,6 +278,11 @@ def test_what_the_update_refuses():
         IntegrationPointState(mesh, {"d": ("scalar", "not a VarType")}, prefix="t3d")
     with pytest.raises(ValueError, match="unevaluated derivative"):
         state.update({"a": sympy.Derivative(N[0] ** 2, N[0])})
+    manifold = uw.meshing.SphericalManifold(radius=1.0, cellSize=0.5)
+    with pytest.raises(NotImplementedError, match="manifold"):
+        IntegrationPointState(manifold, {"a": (uw.VarType.SCALAR, "a scalar")}, prefix="t3m")
+    with pytest.raises(NotImplementedError, match="manifold"):
+        evaluate_at_integration_points(sympy.Integer(1), manifold)
 
 
 @pytest.mark.tier_b
@@ -295,6 +317,9 @@ def test_the_state_reloads_on_the_mesh_read_back_from_its_file(tmp_path):
     other = IntegrationPointState(coarser, declarations, prefix="t4")
     with pytest.raises(ValueError, match="quadrature degree"):
         other.read_checkpoint("state", 0, outputPath=str(directory))
+    # a file that is not there is refused on every rank, not on rank 0 alone
+    with pytest.raises(FileNotFoundError, match="cannot read"):
+        restored.read_checkpoint("state", 1, outputPath=str(directory))
 
 
 @pytest.mark.tier_b
