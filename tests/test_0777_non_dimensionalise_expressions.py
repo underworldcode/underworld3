@@ -1,4 +1,4 @@
-r"""Non-dimensionalising an expression (UNFILED 41).
+r"""Non-dimensionalising an expression.
 
 ``uw.scaling.non_dimensionalise`` took a ``uw.quantity`` but not a
 ``uw.expression`` holding one: it looked for ``.unitless``, then multiplied by a

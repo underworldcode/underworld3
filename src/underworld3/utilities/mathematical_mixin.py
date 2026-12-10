@@ -824,7 +824,7 @@ class UnitAwareDerivativeMatrix:
         """
         return self._matrix
 
-    # Arithmetic (UNFILED 40): the result is the plain sympy Matrix of the same
+    # Arithmetic: the result is the plain sympy Matrix of the same
     # arithmetic on the underlying derivatives, so s.diff(x) + s.diff(y) equals
     # s.sym.diff(x) + s.sym.diff(y); get_units reads its units from the
     # derivatives in it. A scalar applies to every entry (sympy itself refuses

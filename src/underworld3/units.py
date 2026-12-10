@@ -898,8 +898,8 @@ def non_dimensionalise(expression, model=None) -> Any:
 
     # An expression built from fields, coordinates and quantities, or a Matrix
     # of them (temperature / velocity[0]): its model-unit form, every constant
-    # as its model value and every field as the model-unit value it stores
-    # (UNFILED 41). A named expression holding a quantity or a number goes to
+    # as its model value and every field as the model-unit value it stores.
+    # A named expression holding a quantity or a number goes to
     # its .data below.
     import sympy
     from underworld3.function.expressions import UWexpression, unwrap

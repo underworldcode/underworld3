@@ -1,4 +1,4 @@
-r"""Arithmetic on a variable's derivative (UNFILED 40).
+r"""Arithmetic on a variable's derivative.
 
 ``MeshVariable.diff()`` returns a ``UnitAwareDerivativeMatrix``, which indexes
 into unit-aware elements but supported no arithmetic, with or without a units

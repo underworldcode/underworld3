@@ -204,7 +204,7 @@ def non_dimensionalise(dimValue):
     # A named expression holding a quantity or a number takes that value's path
     # (Annulus(radiusOuter=uw.expression("r_o", uw.quantity(6370, "km"), ...)));
     # any other expression, or a Matrix, is non-dimensionalised as an
-    # expression by uw.non_dimensionalise (UNFILED 41).
+    # expression by uw.non_dimensionalise.
     import sympy
     from underworld3.function.expressions import UWexpression
     if isinstance(dimValue, UWexpression):
