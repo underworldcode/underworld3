@@ -425,7 +425,7 @@ def _datum_reads_gradient(solver, var):
     derivative = re.compile(re.escape(_token_of(var)) + r"_\{ ?(\d*),(\d+)\}\(")
     for bc in (getattr(solver, "essential_bcs", None) or []):
         for element in sympy.Matrix(bc.fn):
-            found = unwrap_expression(sympy.sympify(element)).atoms(sympy.Function)
+            found = sympy.sympify(unwrap_expression(sympy.sympify(element))).atoms(sympy.Function)
             if any(derivative.match(str(a)) for a in found):
                 return True
     return False
