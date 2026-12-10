@@ -590,6 +590,24 @@ def _not_real(val):
     coordinate) is not judged here."""
     if isinstance(val, np.ndarray) and val.ndim == 0:
         val = val.item()
+    if isinstance(val, sympy.Basic) and not val.is_number:
+        # a named expression is judged by what it holds; a value with fields or
+        # coordinates in it, by its form with them as nonzero real symbols
+        # (I*x is not real wherever x is not 0)
+        from underworld3.function.expressions import unwrap
+        try:
+            val = sympy.sympify(unwrap(val, keep_constants=False))
+        except (TypeError, ValueError, AttributeError, sympy.SympifyError):
+            return None                      # not reduced here: not judged
+        if val in (sympy.oo, -sympy.oo):         # zoo is refused below, as not real
+            return ("holds an infinity, which is not a value; use sympy.oo or None "
+                    "directly as the free marker")
+        if not val.is_number:
+            leaves = {a: sympy.Dummy(real=True, nonzero=True)
+                      for a in val.atoms(sympy.core.function.AppliedUndef)}
+            leaves.update({x: sympy.Dummy(real=True, nonzero=True) for x in val.free_symbols})
+            return ("is not a real number"
+                    if val.xreplace(leaves).is_extended_real is False else None)
     if isinstance(val, (complex, np.complexfloating)):
         if val.imag != 0:
             return "is not a real number"
@@ -5696,10 +5714,19 @@ class SolverBaseClass(uw_object):
             if isinstance(q, pint.Quantity):
                 q = uw.quantity(q.magnitude, str(q.units))
             si = q._pint_qty.to_base_units()
+            if np.ndim(si.magnitude) == 0 and np.isinf(si.magnitude):
+                # uw.quantity(inf, "m/s") is not finite; it was a free marker
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not finite. Mark a "
+                    f"free component with None (or sympy.oo).")
             if np.ndim(si.magnitude) == 0 and si.magnitude != si.magnitude:
-                # uw.quantity(nan, "K"): its value is nan, refused with the others
-                # below, on every rank alike (#1350)
-                return float("nan")
+                # uw.quantity(nan, "K") (#1350); add_condition agrees it
+                where = f" component {index}" if n_values > 1 else ""
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {q} is not a real number.")
             from_quantity.add(index)
             if c_type == 'dirichlet':
                 # The value of an essential condition is a value of the field: on
@@ -5741,16 +5768,39 @@ class SolverBaseClass(uw_object):
             return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
 
         def is_quantity(x):
+            # a quantity with units (uw.quantity(0.5) has none: it is its number)
             import pint
             return (isinstance(x, pint.Quantity)
                     or (isinstance(x, uw.function.quantities.UWQuantity)
-                        and hasattr(x, "_pint_qty")))
+                        and getattr(x, "_pint_qty", None) is not None))
 
-        lone = None
+        def not_a_number(x, where):
+            """True (np.bool_) and a string are not numbers; True was taken as 1,
+            and a string failed only when the JIT compiled. A float or numpy
+            infinity is not finite: it was read as a free component, silently
+            ((0, float('inf'))). The free markers are None and sympy.oo."""
+            if isinstance(x, np.ndarray) and x.ndim == 0:
+                x = x.item()
+            if isinstance(x, (float, np.floating)) and np.isinf(x):
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x} is not finite. Mark a free "
+                    f"component with None (or sympy.oo).")
+            if isinstance(x, (bool, np.bool_)) or isinstance(x, str):
+                kind = "a boolean" if not isinstance(x, str) else "a str"
+                raise ValueError(
+                    f"{'essential (Dirichlet)' if c_type == 'dirichlet' else 'natural (Neumann)'} "
+                    f"condition on '{label}'{where}: the value {x!r} is {kind}, not a number.")
+
+        if not isinstance(conds, (tuple, list, str)):
+            not_a_number(conds, "")         # a lone string meets "Unsupported BC conds"
         if isinstance(conds, (tuple, list)):
             # None is a free component (sympy.oo); a quantity becomes its value
             processed_conds = []
             for index, x in enumerate(conds):
+                not_a_number(x, f" component {index}" if n_values > 1 else "")
+                if isinstance(x, (complex, np.complexfloating)) and x.imag == 0:
+                    x = float(x.real)                # 1+0j is 1: it meets the checks below
                 if x is None:
                     processed_conds.append(sympy.oo)
                 elif is_quantity(x):
@@ -5761,11 +5811,11 @@ class SolverBaseClass(uw_object):
                     processed_conds.append(x)
             conds = processed_conds
         elif isinstance(conds, (float, int, np.floating, np.integer)):
-            lone = conds
             conds = (conds,)
         elif isinstance(conds, np.ndarray) and conds.ndim == 0:
-            lone = conds.item()
-            conds = (lone,)                 # a 0-d array is its number
+            conds = (conds.item(),)         # a 0-d array is its number
+        elif isinstance(conds, (complex, np.complexfloating)) and conds.imag == 0:
+            conds = (float(conds.real),)    # 1+0j is 1, as in a tuple
         elif is_quantity(conds):
             conds = (quantity_value(conds, 0),)
         elif isinstance(conds, uw.function.quantities.UWQuantity):
@@ -5800,6 +5850,7 @@ class SolverBaseClass(uw_object):
                 if fn != sympy.oo and fn != -sympy.oo:
                     cpts_list.append(i)
 
+            # none left: refused below, as an all-free condition (#1309)
             components = np.array(cpts_list, dtype=PETSc.IntType, ndmin=1)
         else:
             raise TypeError("Unsupported BC 'components' argument")
@@ -5892,17 +5943,15 @@ class SolverBaseClass(uw_object):
                 f"rather than a short value with components=.")
 
         # A value that is not a real number (nan, zoo, a complex constant) is
-        # refused in every model, with or without units. (A lone infinity frees
-        # every component and is refused above, as an all-free condition.)
-        # add_condition agrees the refusal on every rank (#1350).
+        # refused in every model, with or without units (a value that frees every
+        # component is refused above). add_condition agrees the refusal on every
+        # rank (#1350).
         kind_nr = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
         refusal = None
         for index, val in enumerate(list(conds)):
             if refusal is not None:
                 break
             if isinstance(val, sympy.Basic) and val in (sympy.oo, -sympy.oo):
-                continue
-            if isinstance(val, (float, np.floating)) and val in (float("inf"), -float("inf")):
                 continue
             why = _not_real(val)
             if why is not None:
@@ -12367,7 +12416,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._pu_G1 = sympy.ImmutableMatrix(G1.reshape(dim*dim))  # non-zero
         fns_jacobian += [self._pu_G0, self._pu_G1]
 
-        ## PP block is a preconditioner term, not auto-constructed
+        ## PP block. The preconditioner's term approximates the pressure Schur
+        ## complement (1/mu); it is not part of the Jacobian.
 
         if self.saddle_preconditioner is not None:
             self._pp_G0 = self.saddle_preconditioner
@@ -12375,6 +12425,42 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             self._pp_G0 = 1 / self.constitutive_model.K
 
         fns_jacobian.append(self._pp_G0)
+
+        # The Jacobian's own (1,1) block is the constraint's dependence on the
+        # pressure, dh0/dp (g0), and on its gradient, dh0/d(grad p) (g1). Both are
+        # zero for the incompressible constraint, which then assembles exactly
+        # what it did before. A compressible constraint, div u + p/kappa = 0
+        # (kappa a bulk modulus), has dh0/dp = 1/kappa: without it Newton's step
+        # is wrong in the pressure and the iteration degrades to a fixed point
+        # (84 iterations on a linear problem with the cap raised, DIVERGED_MAX_IT
+        # at the default cap; test_1393). The same term is the Schur complement's
+        # extra part, so the pressure's preconditioner gains its magnitude (a row
+        # written with the opposite sign must not cancel the 1/mu term);
+        # _pp_G0 itself is kept for the multiplier rows that reuse it.
+        PF0_flat = sympy.Array(PF0_jac).reshape(1)
+        dPF0_dp = diff_wrt_field(PF0_flat, p_scalar)[0]
+        dPF0_dGp = [diff_wrt_field(PF0_flat, Gp[0, dg])[0] for dg in range(dim)]
+        self._pp_J_G0 = None
+        self._pp_J_G1 = None
+        self._pp_P_G0 = self._pp_G0
+        if dPF0_dp != 0 or any(term != 0 for term in dPF0_dGp):
+            self._pp_J_G0 = dPF0_dp
+            fns_jacobian.append(self._pp_J_G0)
+            if any(term != 0 for term in dPF0_dGp):
+                self._pp_J_G1 = sympy.ImmutableMatrix(1, dim, dPF0_dGp)
+                fns_jacobian.append(self._pp_J_G1)
+            if dPF0_dp != 0:
+                # a saddle_preconditioner given as a 1x1 matrix is its element
+                if isinstance(self._pp_G0, sympy.MatrixBase):
+                    if self._pp_G0.shape != (1, 1):
+                        raise ValueError(
+                            f"saddle_preconditioner is a {self._pp_G0.shape} matrix; the "
+                            "pressure is a scalar, so it is a scalar or a 1x1 matrix.")
+                    pp_base = self._pp_G0[0, 0]
+                else:
+                    pp_base = self._pp_G0
+                self._pp_P_G0 = pp_base + sympy.Abs(dPF0_dp)
+                fns_jacobian.append(self._pp_P_G0)
 
         self._forward_kernels = (self._uu_G0, self._uu_G1, self._uu_G2, self._uu_G3,
                                  self._up_G0, self._up_G1, self._up_G2, self._up_G3,
@@ -13116,7 +13202,17 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]], ext.fns_jacobian[i_jac[self._pu_G2]], ext.fns_jacobian[i_jac[self._pu_G3]])
         else:
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]],                                 NULL,                                 NULL)
-        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_G0]],                                 NULL,                                 NULL,                                 NULL)
+        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_P_G0]],                                 NULL,                                 NULL,                                 NULL)
+        if self._pp_J_G0 is not None:
+            # a constraint that depends on the pressure: its (1,1) tangent. The
+            # gradient term is g1 (value test, gradient trial); in the adjoint's
+            # transposed operator it is g2, the same scalar block's other slot.
+            if self._pp_J_G1 is None:
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL,                                 NULL,                                 NULL)
+            elif getattr(self, "_adjoint_kernels", False):
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL, ext.fns_jacobian[i_jac[self._pp_J_G1]],           NULL)
+            else:
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]], ext.fns_jacobian[i_jac[self._pp_J_G1]],           NULL,                                 NULL)
 
         # Lagrange-multiplier rows (block-constrained Stokes). Guarded: no-op
         # for ordinary Stokes. Register the interior screening residual and the

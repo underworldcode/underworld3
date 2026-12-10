@@ -466,6 +466,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1122_adapt_node_budget_global_parallel.py
   # So is a boundary value refused on one rank, refused on every rank (#1350).
   batch 3 tests/parallel/test_0794_boundary_value_differs_by_rank_parallel.py
+  # So is a basal traction refused on one rank, refused on every rank (#1372).
+  batch 3 tests/parallel/test_0749_basal_traction_differs_by_rank_parallel.py
   # test_106*/test_107* were held back pending "a triage/deselect decision". That
   # decision is made: the band is not the unit of exclusion. Of the 243 tests in
   # the deferred bands only 26 are level_3 or tier_c; 55 are level_1 AND tier_a —

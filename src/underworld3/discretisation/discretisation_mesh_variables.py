@@ -4784,6 +4784,18 @@ class _BaseMeshVariable(Stateful, uw_object):
 
     @property
     def coords(self) -> numpy.ndarray:
+        """The coordinates of this variable's nodes (see ``_coords_of_nodes``),
+        carrying the variable's rows: a global reduction of them counts each
+        node once, on its owner."""
+        import weakref
+        from underworld3.utilities import NDArray_With_Callback
+        values = self._coords_of_nodes()
+        if isinstance(values, NDArray_With_Callback):
+            held = self if hasattr(self, "_owned_row_mask") else self.mesh.vars[self.name]
+            values._row_owner = (weakref.ref(held), (slice(None),))
+        return values
+
+    def _coords_of_nodes(self) -> numpy.ndarray:
         """
         Spatial coordinates of this variable's degree-of-freedom locations.
 

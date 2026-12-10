@@ -1291,6 +1291,11 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __mul__(self, other):
         """Multiplication with unit handling."""
+        # a uw.quantity in an offset unit is stored in kelvin, so its units do
+        # not show the offset: it refuses being scaled itself (#1376)
+        refuse = getattr(other, "_refuse_scaling_an_offset_temperature", None)
+        if refuse is not None:
+            refuse("multiplication")
         if _involves_offset(self, other):
             # pint refuses 20 degC * 2: the answer depends on the scale's zero
             raise _offset_refusal("a product or quotient", next(
@@ -1363,6 +1368,11 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __truediv__(self, other):
         """Division with unit handling."""
+        # a uw.quantity in an offset unit is stored in kelvin, so its units do
+        # not show the offset: it refuses being scaled itself (#1376)
+        refuse = getattr(other, "_refuse_scaling_an_offset_temperature", None)
+        if refuse is not None:
+            refuse("division")
         if _involves_offset(self, other):
             # pint refuses 20 degC * 2: the answer depends on the scale's zero
             raise _offset_refusal("a product or quotient", next(
