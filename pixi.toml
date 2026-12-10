@@ -288,7 +288,7 @@ PETSC_DIR = "$PIXI_PROJECT_ROOT/petsc-custom/petsc"
 # Pure Python only — base dependencies cover all pure-Python needs.
 # mpi4py, h5py, petsc, petsc4py are built from source against the
 # cluster's MPI using petsc-custom/build-petsc.sh (UW_CLUSTER auto-detected).
-# See: docs/developer/guides/kaiju-cluster-setup.md
+# See: docs/developer/guides/hpc-cluster-setup.md
 
 [feature.hpc]
 platforms = ["linux-64"]
@@ -355,10 +355,31 @@ assess = "*"
 [feature.dev.tasks]
 install-claude = "npm install -g @anthropic-ai/claude-code"
 claude = "claude"
-docs-build = { cmd = "python -m sphinx -b html docs docs/_build/html", description = "Build documentation with Sphinx" }
+docs-sphinx = { cmd = "python -m sphinx -b html docs docs/_build/html", description = "Build the Sphinx documentation only" }
+# The Sphinx docs, then the decks into their output (served at presentations/NAME/).
+# The decks build in the small `slides` environment.
+docs-build = { depends-on = ["docs-sphinx", { task = "docs-slides-html", environment = "slides" }], description = "Build documentation with Sphinx, then the presentations" }
 api-docs-build = { cmd = "python -m sphinx -b html docs/api docs/api/_build/html" }
 api-docs-clean = { cmd = "rm -rf docs/api/_build" }
 docs-audit = { cmd = "python scripts/docs_audit.py", description = "Audit API documentation coverage" }
+
+# ============================================
+# SLIDES FEATURE (presentations in docs/presentations)
+# ============================================
+# reveal.js decks built with MkSlides, as in the Computational Geodynamics
+# Primer and EMSC3002. A separate environment: MkSlides needs Python 3.13 and
+# none of the PETSc stack.
+
+[feature.slides.dependencies]
+python = "3.13.*"
+
+[feature.slides.pypi-dependencies]
+mkslides = ">=2.0,<3"
+
+[feature.slides.tasks]
+docs-slides = { cmd = "python -I docs/presentations/build_slides.py", description = "Build the presentations into docs/presentations/_build" }
+docs-slides-html = { cmd = "python -I docs/presentations/build_slides.py docs/_build/html/presentations", description = "Build the presentations into the Sphinx output" }
+docs-slides-serve = { cmd = "python -I docs/presentations/build_slides.py --serve", description = "Live preview of a deck: docs-slides-serve [NAME] [--addr=localhost:8000]" }
 
 # ============================================
 # ENVIRONMENT DEFINITIONS
@@ -397,3 +418,6 @@ amr-openmpi-dev = { features = ["amr-openmpi", "runtime", "dev"], solve-group = 
 # Pure Python from pixi; MPI/PETSc/h5py built from source against cluster MPI.
 # UW_CLUSTER (or hostname) selects kaiju/gadi config in build-petsc.sh.
 hpc = { features = ["hpc"], solve-group = "hpc" }
+
+# --- Presentations only (docs/presentations): Python 3.13 + MkSlides ---
+slides = { features = ["slides"], no-default-feature = true }

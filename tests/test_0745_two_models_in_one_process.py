@@ -33,7 +33,7 @@ def _first_model():
 
 
 def _free_surface_built_but_not_solved():
-    """A first model that only builds a FreeSurface (H1's case): its derived
+    """A first model that only builds a FreeSurface (a review's case): its derived
     solves copy a coordinate-dependent viscosity through unwrap."""
     _free_surface_on_a_new_mesh(solve=False)
 

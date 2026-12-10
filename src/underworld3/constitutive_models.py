@@ -49,7 +49,8 @@ from underworld3.swarm import IndexSwarmVariable
 from underworld3.discretisation import MeshVariable
 from underworld3.systems.ddt import SemiLagrangian as SemiLagrangian_DDt
 from underworld3.systems.ddt import _bdf_coefficients, _as_float
-from underworld3.systems.ddt import _create_exp_coefficients, _update_exp_values
+from underworld3.systems.ddt import (
+    _create_exp_coefficients, _update_exp_values, _etd_one_minus_phi, _etd_phi_minus_alpha)
 from underworld3.function.quantities import UWQuantity
 from underworld3.systems.ddt import Lagrangian as Lagrangian_DDt
 
@@ -2061,11 +2062,26 @@ class _ExponentialCoefficients:
         r"""The ETD :math:`\varphi` coefficient UWexpression."""
         return self._exp_coeffs[1]
 
-    def _update_exp_coefficients(self, maxwell_time):
-        """Refresh ``[alpha, phi]`` for this step from ``maxwell_time``; the step
-        enters as the ``dt_elastic`` atom, so a field Maxwell time stays symbolic."""
+    @property
+    def _exp_one_minus_phi(self):
+        r"""The ETD :math:`1-\varphi` coefficient UWexpression, formed without
+        the cancellation of the difference as :math:`\Delta t/\tau \to 0`."""
+        return self._exp_coeffs[2]
+
+    @property
+    def _exp_phi_minus_alpha(self):
+        r"""The ETD :math:`\varphi-\alpha` coefficient UWexpression, formed
+        without the cancellation of the difference as :math:`\Delta t/\tau \to 0`."""
+        return self._exp_coeffs[3]
+
+    def _update_exp_coefficients(self, maxwell_time, first_order=False):
+        """Refresh ``[alpha, phi, 1-phi, phi-alpha]`` for this step from
+        ``maxwell_time``; the step enters as the ``dt_elastic`` atom, so a field
+        Maxwell time stays symbolic. ``first_order`` is the ETD-1 reduction
+        ``phi = alpha``."""
         dt = self.Parameters.dt_elastic
-        _update_exp_values(self._exp_coeffs, _etd_timestep(dt), maxwell_time, dt_symbol=dt)
+        _update_exp_values(self._exp_coeffs, _etd_timestep(dt), maxwell_time,
+                           dt_symbol=dt, first_order=first_order)
 
 
 class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
@@ -2566,12 +2582,11 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
         """
         if self._integrator == "etd":
             params = self.Parameters
+            # ETD-1 reduction (order 1): φ = α makes the (φ-α)·ε̇* term zero
+            # AND turns (1-φ)·ε̇ into (1-α)·ε̇.
             self._update_exp_coefficients(
-                _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus))
-            if self._order == 1:
-                # ETD-1 reduction: φ = α makes the (φ-α)·ε̇* term zero
-                # AND turns (1-φ)·ε̇ into (1-α)·ε̇.
-                self._exp_phi.sym = self._exp_alpha.sym
+                _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus),
+                first_order=(self._order == 1))
         else:
             self._update_bdf_coefficients()
 
@@ -2686,8 +2701,11 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
             # ETD-1 (order=1): φ = α (set in _update_history_coefficients),
             # so the (φ-α)·ε̇* term zeros out and (1-φ)·ε̇ → (1-α)·ε̇ — same
             # expression tree, no separate code path needed.
+            # 1-φ and φ-α are coefficients of their own: as differences of α
+            # and φ they cancel as dt/τ -> 0, losing the elastic increment
             alpha = self._exp_alpha
-            phi = self._exp_phi
+            one_minus_phi = self._exp_one_minus_phi
+            phi_minus_alpha = self._exp_phi_minus_alpha
             sigma_star = self._carried_stress_sym(0)
             if DDt.forcing_star is not None:
                 edot_star = DDt.forcing_star.sym
@@ -2698,15 +2716,15 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
                 # the stress carried through the step at the chosen order
                 # replaces sigma* + dt S(sigma*)
                 E_eff = (
-                    (1 - phi) * E
+                    one_minus_phi * E
                     + (alpha / (2 * eta_raw)) * self._carried_through_step(sigma_star)
-                    + (phi - alpha) * edot_star
+                    + phi_minus_alpha * edot_star
                 )
             else:
                 E_eff = (
-                    (1 - phi) * E
+                    one_minus_phi * E
                     + (alpha / (2 * eta_raw)) * sigma_star
-                    + (phi - alpha) * edot_star
+                    + phi_minus_alpha * edot_star
                     # objective rate: the flux gains alpha * dt * S(sigma*)
                     + alpha * self.Parameters.dt_elastic * self._objective_term(sigma_star) / (2 * eta_raw)
                 )
@@ -2717,13 +2735,15 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
                 # adding (b^2/(1-a)) L L^T makes it the product
                 # (sqrt(1-a) I + b L/sqrt(1-a))(...)^T, positive semi-definite,
                 # without touching the first-order part. Written in x, not in the
-                # integrator's alpha, which is clamped to one in the elastic limit.
+                # integrator's coefficients (ETD-1 sets phi = alpha), and with
+                # 1 - (1+x) e^-x = x (phi - alpha) and 1 - a = -expm1(-x) formed
+                # without cancellation, which as x -> 0 left b noise and 1 - a zero.
+                from sympy.codegen.cfunctions import expm1
                 L = sympy.Matrix(self.Unknowns.u.sym).jacobian(self.Unknowns.u.mesh.X)
                 lam = eta_raw / self.Parameters.shear_modulus
                 x = self.Parameters.dt_elastic / lam
-                decay = sympy.exp(-x)
-                b = lam * (1 - (1 + x) * decay)
-                E_eff = E_eff + (b ** 2 / (1 - decay)) * L * L.T / (2 * lam)
+                b = lam * x * _etd_phi_minus_alpha(x)
+                E_eff = E_eff + (b ** 2 / -expm1(-x)) * L * L.T / (2 * lam)
             self._E_eff.sym = E_eff
             return self._E_eff
 
@@ -3809,19 +3829,27 @@ class TransverseIsotropicFlowModel(ViscousFlowModel):
 
     .. math::
 
-        \tau_{ij} = \eta_{ijkl} \cdot \frac{1}{2} \left[ \frac{\partial u_k}{\partial x_l}
+        \tau_{ij} = 2 \eta_{ijkl} \dot{\varepsilon}_{kl}, \qquad
+        \dot{\varepsilon}_{kl} = \frac{1}{2} \left[ \frac{\partial u_k}{\partial x_l}
         + \frac{\partial u_l}{\partial x_k} \right]
 
-    where :math:`\eta` is the viscosity tensor defined as:
+    where :math:`\eta` is the viscosity tensor (Moresi & Mühlhaus, 2006):
 
     .. math::
 
-        \eta_{ijkl} = \eta_0 \cdot I_{ijkl} + (\eta_0-\eta_1) \left[ \frac{1}{2} \left[
-        n_i n_l \delta_{jk} + n_j n_k \delta_{il} + n_i n_l \delta_{jk}
-        + n_j n_l \delta_{ik} \right] - 2 n_i n_j n_k n_l \right]
+        \eta_{ijkl} = \eta_0 I_{ijkl} - (\eta_0-\eta_1) \Lambda_{ijkl},
 
-    and :math:`\hat{\mathbf{n}} \equiv \{n_i\}` is the unit vector defining
-    the local orientation of the weak plane (a.k.a. the director).
+        \Lambda_{ijkl} = \frac{1}{2} \left( n_i n_k \delta_{jl} + n_j n_k \delta_{il}
+        + n_i n_l \delta_{jk} + n_j n_l \delta_{ik} \right) - 2 n_i n_j n_k n_l
+
+    :math:`I_{ijkl} = \frac{1}{2}(\delta_{ik}\delta_{jl} + \delta_{il}\delta_{jk})`
+    is the symmetric rank-4 identity and :math:`\hat{\mathbf{n}} \equiv \{n_i\}` is
+    the unit normal to the weak plane (the director). :math:`\Lambda` projects a
+    strain rate onto its shear on the weak plane, so shear along the plane sees
+    :math:`\eta_1` and every other component sees :math:`\eta_0`: for a unit
+    tangent :math:`\hat{\mathbf{t}}` in the plane,
+    :math:`\tau_{nt} = 2 \eta_1 \dot{\varepsilon}_{nt}`.
+    The model's tensor ``viscous_model.c`` is :math:`2\eta_{ijkl}`.
 
     The Mandel constitutive matrix is available in ``viscous_model.C`` and the
     rank-4 tensor form is in ``viscous_model.c``.
@@ -4326,11 +4354,13 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
             return min(self._order, ddt_eff)
         return self._order
 
-    def _update_etd_coefficients(self):
-        """Refresh the model's (α, φ) UWexpressions from τ_eff = η_1/μ."""
+    def _update_etd_coefficients(self, first_order=False):
+        """Refresh the model's (α, φ, 1-φ, φ-α) UWexpressions from τ_eff = η_1/μ;
+        ``first_order`` is the ETD-1 reduction φ = α."""
         params = self.Parameters
         self._update_exp_coefficients(
-            _etd_maxwell_time(params.shear_viscosity_1, params.shear_modulus))
+            _etd_maxwell_time(params.shear_viscosity_1, params.shear_modulus),
+            first_order=first_order)
 
     def _update_history_coefficients(self):
         r"""Pre-solve hook — dispatches BDF, ETD (order 1/2), or hybrid.
@@ -4341,11 +4371,9 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
         refresh both BDF and ETD-2 — flux uses both per-spatial weight.
         """
         if self._integrator == "etd":
-            self._update_etd_coefficients()
-            if self._order == 1:
-                # ETD-1 reduction: φ = α zeros (φ-α)·ε̇* and turns
-                # (1-φ)·ε̇ into (1-α)·ε̇.
-                self._exp_phi.sym = self._exp_alpha.sym
+            # ETD-1 reduction (order 1): φ = α zeros (φ-α)·ε̇* and turns
+            # (1-φ)·ε̇ into (1-α)·ε̇.
+            self._update_etd_coefficients(first_order=(self._order == 1))
         elif self._integrator == "hybrid":
             # Hybrid uses BOTH integrators with spatial blend; update
             # both coefficient sets each step.
@@ -4471,7 +4499,6 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
 
         if integrator_mode == "etd":
             alpha = self._exp_alpha
-            phi = self._exp_phi
             sigma_star = DDt.psi_star[0].sym
             if DDt.forcing_star is not None:
                 edot_star = DDt.forcing_star.sym
@@ -4479,9 +4506,9 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
                 edot_star = sympy.zeros(*E.shape)
             eta_1 = self.Parameters.shear_viscosity_1
             return (
-                (1 - phi) * E
+                self._exp_one_minus_phi * E
                 + (alpha / (2 * eta_1)) * sigma_star
-                + (phi - alpha) * edot_star
+                + self._exp_phi_minus_alpha * edot_star
             )
 
         # BDF default
@@ -5181,7 +5208,8 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
 
         # Matrix branch: the model's scalar (α_⊥, φ_⊥)
         alpha_perp = self._exp_alpha
-        phi_perp = self._exp_phi
+        one_minus_phi_perp = self._exp_one_minus_phi
+        phi_minus_alpha_perp = self._exp_phi_minus_alpha
         eta_perp = params.shear_viscosity_0
         eta_perp_sym = eta_perp.sym
 
@@ -5221,7 +5249,10 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         else:
             x_par = x_par_natural
         alpha_par = sympy.exp(-x_par)
-        phi_par = (1 - alpha_par) / x_par
+        # 1-φ_∥ and φ_∥-α_∥ formed without the cancellation of the differences
+        # as x_∥ -> 0 (the elastic limit)
+        one_minus_phi_par = _etd_one_minus_phi(x_par)
+        phi_minus_alpha_par = _etd_phi_minus_alpha(x_par)
 
         # C_∥ uses the natural lagged η (no cap) — preserves the
         # σ_∥ ≈ τ_y enforcement on the yield surface. The cap only
@@ -5237,17 +5268,17 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
 
         # E_eff_⊥ = (1-φ_⊥)·ε̇ + α_⊥/(2η_⊥)·σ* + (φ_⊥-α_⊥)·ε̇*
         e_eff_perp = (
-            (1 - phi_perp) * E
+            one_minus_phi_perp * E
             + (alpha_perp / (2 * eta_perp)) * sigma_star
-            + (phi_perp - alpha_perp) * edot_star
+            + phi_minus_alpha_perp * edot_star
         )
         # E_eff_∥ uses lagged α_∥, φ_∥ but current η_∥_eff in the
         # σ*-projection denominator (so the projected history reads
         # off the same modulus the next step's flux is built on).
         e_eff_par = (
-            (1 - phi_par) * E
+            one_minus_phi_par * E
             + (alpha_par / (2 * eta_par_current)) * sigma_star
-            + (phi_par - alpha_par) * edot_star
+            + phi_minus_alpha_par * edot_star
         )
 
         def _contract(c, x):

@@ -89,5 +89,21 @@ source of whichever worktree you run it from, into that worktree's environment.
 So: enter the worktree first, then build, then run. Building from the main
 checkout does nothing for a worktree.
 
+Use a worktree for any multi-file change: concurrent sessions sharing one checkout
+overwrite each other.
+
 See [Branching and Release Strategy](branching-strategy.md) for the worktree
 lifecycle and the branch policy.
+
+## Sessions with an AI assistant
+
+Prefer the assistant's own file-search tools (in Claude Code, Glob and Grep) to `find`
+and `grep` in a shell: they are faster and need no approval prompt.
+
+A background monitor stays quiet unless something needs attention, and then raises a
+desktop notification:
+
+```bash
+osascript -e 'display notification "msg" with title "title" sound name "Glass"'   # macOS
+notify-send "title" "msg"                                                         # Linux
+```

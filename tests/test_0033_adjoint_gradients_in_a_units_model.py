@@ -51,7 +51,15 @@ def _box(case, references):
     else:
         stokes.constitutive_model.Parameters.shear_viscosity_0 = model_units(1.0, "Pa*s")
     stokes.bodyforce = sympy.Matrix([0, -sympy.sin(sympy.pi * x / model_length())])
-    lid = alpha * x * (1 - x) if case == "datum" else 0.0
+    # The lid speed is a velocity: one model velocity times a profile in one
+    # model length (1 and 1 without reference quantities), so every value is
+    # unchanged and the datum has the velocity field's dimension.
+    if references:
+        V = uw.expression(r"V_{lid}", model_units(1.0, "m/s"), "one model velocity")
+        L = uw.expression(r"L_{lid}", model_units(1.0, "m"), "one model length")
+    else:
+        V, L = 1, 1
+    lid = alpha * V * (x / L) * (1 - x / L) if case == "datum" else 0.0
     free_top = case in ("traction", "dimensional traction")
     stokes.add_dirichlet_bc((lid, None if free_top else 0.0), "Top")
     for wall in ("Bottom", "Left", "Right"):

@@ -5,7 +5,7 @@ Mesh vectors are (1, dim) rows. ``V_fn=sympy.Matrix([vx, vy])`` is a (dim, 1)
 column, and the trace read only its first row (``v[:, 0, :]`` of a
 (N, dim, 1) evaluation): the x component alone, then a reshape failure
 (docs/examples/convection/advanced/Ex_AdvectionDiffusion_1dBlock.py, the
-example sweep for #944, W1 2026-11-21). The column is now transposed to the
+example sweep for #944, 2026-11-21). The column is now transposed to the
 row, as EulerianSUPG already does, and the solve matches the row form.
 """
 import numpy as np

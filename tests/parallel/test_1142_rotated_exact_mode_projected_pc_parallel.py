@@ -10,7 +10,7 @@ check). Here, on every rank:
 - destroying the solve's workspace destroys the multigrid the projection wraps. In
   parallel petsc4py defers the destruction of a dropped reference, and before the fix
   the whole hierarchy outlived every solve: 533 to 1106 MB over 31 adjoint solves at
-  np 2, against 535 to 551 MB without the projection (hyperion, on 108f9dee).
+  np 2, against 535 to 551 MB without the projection (a Linux workstation, on 108f9dee).
 
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1142_rotated_exact_mode_projected_pc_parallel.py
 """

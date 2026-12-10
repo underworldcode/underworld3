@@ -1,9 +1,11 @@
-r"""Interface conditions on a split-node fault: the frictionless contact.
+r"""Interface conditions on a split-node fault: contact, slip and friction.
 
 A split fault (:mod:`underworld3.utilities.fault_split`) carries two
 geometrically coincident boundaries, ``<name>Plus`` / ``<name>Minus``, whose
 degrees of freedom pair exactly through the split's clone map. This module
-imposes the **frictionless (perfectly slippery) contact** on those pairs:
+imposes the contact condition on those pairs and, on top of it, a law for the
+shear traction. The base case is the **frictionless (perfectly slippery)
+contact**:
 
 .. math::
 
@@ -22,22 +24,35 @@ orthogonal :math:`2\,\mathrm{dim}\times 2\,\mathrm{dim}` block that transforms
 :math:`(\hat n,\hat t)`. The jump-normal row is strongly constrained to zero;
 every other row — the two mean rows and the slip row — is left free, and a
 free slip row IS the zero-shear-traction condition (its conjugate reaction is
-the shear traction, and an unconstrained row carries none). Friction, later,
-is a nonlinear relation placed on that same slip row; prescribed jump-only
-slip is a datum on it.
+the shear traction, and an unconstrained row carries none). An interface law
+is a relation placed on that same slip row,
+
+.. math::
+
+    \hat t\cdot\sigma\cdot\hat n = \tau(V, \sigma_n, \theta),
+
+with :math:`\sigma_n` the effective normal stress and :math:`\theta` a
+state variable. The laws provided are viscous (:func:`add_viscous_fault_bc`,
+:math:`\tau = \eta_f V`), regularised Coulomb
+(:func:`add_coulomb_fault_bc`) and regularised rate-and-state
+(:func:`add_rate_state_fault_bc`); :class:`SymbolicFaultLaw` takes any other.
+:math:`\sigma_n` is either prescribed or taken per node from the no-opening
+constraint's reaction. Prescribed jump-only slip is a datum on the slip row.
 
 Both points of a pair are rank-local (a seam-touching fault is
 redistributed onto one rank before the split; a direct low-level split of
 one is refused), so every pair block sits inside one rank's diagonal
 portion of ``Q``, exactly like the single-node wall blocks.
 
-Until the interface lands in the solver API proper, the entry points are
-module functions::
+The frictionless and viscous cases are the solver method
+``stokes.add_fault_bc(conds, boundary)`` (``conds = 0`` frictionless,
+``conds > 0`` the interface viscosity :math:`\eta_f`). The frictional laws
+are, for now, module functions::
 
     child = split_fault(cut_mesh, "Fault")
     stokes = uw.systems.Stokes(child, ...)
     ... wall BCs ...
-    add_frictionless_fault_bc(stokes, "Fault")
+    add_coulomb_fault_bc(stokes, 0.6, "Fault", sigma_n="reaction", V0=1e-5)
     info = solve_with_fault(stokes)
     s, V, leak = fault_slip(stokes, "Fault", info)
 """
@@ -58,44 +73,62 @@ from underworld3.utilities.facet_normals import facet_measure_and_normal
 _VELOCITY_FIELD = 0
 
 
-def _collective_raise(problem, error=RuntimeError, **error_kwargs):
-    """One synchronisation point for rank-local failures in collective paths.
+# One synchronisation point for rank-local failures in collective paths; it
+# lives in underworld3.mpi (it is not specific to faults). The private name is
+# kept for the callers that import it from here.
+from underworld3.mpi import collective_raise as _collective_raise  # noqa: E402
 
-    ``problem`` is ``None`` or an error message string. The verdicts are
-    allgathered and, if any rank failed, the SAME error is raised on EVERY
-    rank — the same contract as fault_split's refusals. Without this, a
-    rank-local raise inside the rotation build or the interface assembler
-    leaves the other ranks blocked in the next collective (Q assembly, the
-    trace-mass exchange, the Newton loop) instead of aborting: a deadlock
-    where an error was meant. COLLECTIVE — every rank must reach it.
 
-    ``error`` (with ``error_kwargs``) is the class raised: a hierarchy build
-    passes ``custom_mg.CollectiveBuildError`` so the ranks retry or degrade
-    together, as its other checks do.
+def _constrains_a_component(bc):
+    """True when an essential condition fixes at least one component; one
+    written ``(None, None)`` leaves every component free."""
+    comps = getattr(bc, "components", None)
+    return comps is None or len(comps) > 0
 
-    Every rank raises the class of the FIRST failing rank's call, with that
-    rank's message: two calls that pair can pass different classes (an
-    ``agreed_build`` exit and a guard inside the build), and the ranks must
-    still raise one class, or a caller that catches one of them parts the
-    ranks (#874, W1's review of #1218).
 
-    The exchange is a one-integer flag first, and the messages are gathered
-    only when some rank failed, so a healthy path costs one small allreduce.
-    World-collective: the verdict communicator is a duplicate of the world.
+def refuse_essential_conditions_on_law_faults(solver):
+    """Refuse an essential condition on a fault that also carries a law (#940).
+
+    The interface law (``add_fault_bc``) reads the slip and the normal
+    traction at the fault's pair nodes from pooled local vectors filled by
+    ``globalToLocal``, which does not write a DOF an essential condition
+    constrains. A condition on ``<name>Plus``, ``<name>Minus`` or the fault's
+    own label left those reads to whatever the pool last held (sigma_nn 1e-10
+    or 2.1e4 at one node, for pool contents 0 or 1e3), and the solve then
+    crashed. A law and conditions on the sides are the two ways to drive a
+    split fault, and they are exclusive on one fault. The check reads the
+    solver's registrations only, the same on every rank, so every rank refuses
+    together. Natural conditions are not refused: they constrain no DOF; nor
+    is an essential condition on another field (pressure) or one that leaves
+    every component free. A frictionless law reads nothing there, but is lost:
+    the solve equals the one with no law and that side pinned.
     """
-    # on the verdict communicator (mpi.first_verdict): a rank still inside a
-    # collective of the path cannot be paired with this exchange
-    first = mpi.first_verdict(problem, site="fault_contact._collective_raise",
-                              error=error, kwargs=error_kwargs)
-    if first is None:
+    split = getattr(solver.mesh, "_fault_point_pairs", None) or {}
+    if not split:
         return
-    problem, error, error_kwargs = first.message, first.error, first.kwargs
-    if problem is not None:
-        exc = error(problem, **error_kwargs)
-        # every rank raises this one together: an agreed_build context passes
-        # it through rather than agreeing a second time (#874)
-        exc.agreed = True
-        raise exc
+    mechanisms = dict(solver._constraint_mechanisms())
+    with_law = set(mechanisms.get("fault_contact") or [])
+    # only a condition that constrains a velocity component reaches the read:
+    # the law reads the velocity slip and the velocity reaction, so a pressure
+    # condition, or one with every component left free ((None, None)), does not
+    essential = {bc.boundary for bc in mechanisms.get("essential") or []
+                 if getattr(bc, "f_id", _VELOCITY_FIELD) == _VELOCITY_FIELD
+                 and _constrains_a_component(bc)}
+    clashes = [(name, where) for name in sorted(with_law & set(split))
+               for where in (name, f"{name}Plus", f"{name}Minus") if where in essential]
+    if not clashes:
+        return
+    name, where = clashes[0]
+    others = "" if len(clashes) == 1 else f" ({len(clashes) - 1} more: " + ", ".join(
+        f"{w!r} on {n!r}" for n, w in clashes[1:]) + ")"
+    raise ValueError(
+        f"an essential condition on {where!r} constrains the pair nodes of fault {name!r}, "
+        f"which also carries a law (add_fault_bc){others}. A law with a coefficient reads "
+        f"the slip and the normal traction at those nodes, and a constrained node leaves "
+        f"them undefined; a frictionless law is lost there, the solve equal to one with no "
+        f"law (#940). Drive the fault one way: either keep the law and put the condition on "
+        f"the domain's walls, or remove add_fault_bc for {name!r} and put a condition on "
+        f"each of {name + 'Plus'!r} and {name + 'Minus'!r} (fault_split.split_fault).")
 
 
 def warn_unpaired_split_faults(solver):
@@ -360,12 +393,18 @@ def add_viscous_fault_bc(solver, conds, boundary, normal=None):
     .. math::  \hat t\cdot\sigma\cdot\hat n = \eta_f\, V,
                \qquad V = [\mathbf v]\cdot\hat t,
 
-    with ``conds`` = :math:`\eta_f`, the interface viscosity (viscosity per
-    unit length: the zero-thickness limit of a shear band is
-    :math:`\eta_f = \eta_{band}/w` with :math:`\eta_{band}` the band's OWN
-    — weak-zone — viscosity and :math:`w` its width. Not the background
-    viscosity: matching a layer means :math:`V = \tau w/\eta_{band}`, and
-    with the background value the layer would not be weak). The
+    with ``conds`` = :math:`\eta_f`, the interface viscosity. :math:`V` is
+    the slip rate, a velocity jump (m/s), not a strain rate, so
+    :math:`\eta_f` is a viscosity per unit length (Pa s/m). It is the
+    zero-thickness limit of a shear band of width :math:`w`: across the band
+    the slip is a shear rate :math:`\dot\gamma = V/w`, so
+    :math:`\tau = \eta_{band}\dot\gamma` gives
+
+    .. math::  \eta_f = \frac{\eta_{band}}{w},
+
+    with :math:`\eta_{band}` the band's own weak-zone viscosity, not the
+    background viscosity (with the background value the layer would not be
+    weak). The
     no-opening constraint rides along as always. Limits: ``conds = 0`` is the
     frictionless contact; ``conds`` large welds the fault. The natural scale
     is :math:`\eta/a` (bulk viscosity over fault half-length), at which the
@@ -374,8 +413,8 @@ def add_viscous_fault_bc(solver, conds, boundary, normal=None):
     This is the linear member of the interface-law family: the term enters
     the rotated system as :math:`2\eta_f M` on the slip rows (:math:`M` the
     1-D trace mass), which is exactly the tangent structure a friction law
-    occupies with :math:`2\,(\partial\tau/\partial V)\,M` — so everything
-    downstream of this hook is what friction will reuse.
+    occupies with :math:`2\,(\partial\tau/\partial V)\,M`; the frictional
+    laws use the same path.
     """
     add_frictionless_fault_bc(solver, boundary, normal=normal)
     eta_f = float(conds)
@@ -418,8 +457,9 @@ state_variable = sympy.Symbol(r"\theta_{state}", real=True, positive=True)
 
 
 class SymbolicFaultLaw:
-    r"""An interface law :math:`\tau(V)` given as a sympy expression in
-    :data:`slip_rate`.
+    r"""An interface law :math:`\tau(V, \sigma_n, \theta)` given as a sympy
+    expression in :data:`slip_rate` and, optionally, :data:`normal_stress`
+    and :data:`state_variable`.
 
     The consistent tangent :math:`d\tau/dV` is derived symbolically and
     both are lambdified ONCE at registration into fast numpy callables —
@@ -457,7 +497,11 @@ class SymbolicFaultLaw:
 
 
 def ViscousFaultLaw(eta_f):
-    r"""The linear member, :math:`\tau = \eta_f V`, as a symbolic law."""
+    r"""The linear member, :math:`\tau = \eta_f V`, as a symbolic law.
+
+    :math:`V` is the slip rate (m/s), so :math:`\eta_f` is a viscosity per
+    unit length (Pa s/m); see :func:`add_viscous_fault_bc`.
+    """
     return SymbolicFaultLaw(float(eta_f) * slip_rate)
 
 
@@ -474,10 +518,16 @@ def CoulombFaultLaw(mu, sigma_n, V0, background=0.0):
     Smooth, bounded by the strength :math:`\mu\sigma_n`, monotone. Below
     the regularisation velocity :math:`V_0` the fault sticks (residual
     creep :math:`\sim V_0`); above it the shear traction saturates and the
-    fault slides at constant stress drop. ``sigma_n`` is PRESCRIBED here;
-    feeding it from the no-opening constraint's reaction (Picard-lagged) is
-    the follow-up increment. The tangent comes from ``sympy.diff``, not a
-    hand-coded derivative.
+    fault slides at constant stress drop.
+
+    ``sigma_n`` is either a prescribed effective normal stress (positive in
+    compression) or ``"reaction"``. With ``"reaction"`` it is taken per node
+    from the no-opening constraint's reaction, updated once per Newton
+    iteration, and the strength is clamped at zero,
+    :math:`\mu\max(\sigma_n + \sigma_b, 0)`, so a cohesionless fault loses
+    its strength when the normal stress turns tensile. ``background`` is
+    :math:`\sigma_b` in either case. The tangent comes from ``sympy.diff``,
+    not a hand-coded derivative.
     """
     if sigma_n == "reaction":
         # the strength clamp is the law's own: bare friction loses all
@@ -494,9 +544,14 @@ def add_coulomb_fault_bc(solver, conds, boundary, sigma_n=None, V0=1.0e-5,
     """Regularised Coulomb friction on the split fault ``boundary``
     (value-first: ``conds`` is the friction coefficient mu).
 
-    ``sigma_n`` is the effective normal stress, prescribed and required in
-    this version (reaction-fed sigma_n is the next increment). ``V0`` is the
-    regularisation velocity — choose it well below the slip rates the flow
+    ``sigma_n`` is required: either a prescribed effective normal stress
+    (positive in compression) or ``"reaction"``, which takes it per node from
+    the no-opening constraint's reaction, updated once per Newton iteration
+    (see :data:`normal_stress`). ``background`` adds a constant effective
+    normal stress, compression positive, to either. Where the reaction-fed
+    value is tensile and the strength has fallen to zero, the constraint holds
+    the fault shut with a tensile reaction; check the sign of
+    :func:`fault_normal_traction`. ``V0`` is the regularisation velocity — choose it well below the slip rates the flow
     produces; below it the fault sticks (creep ~ V0), above it the shear
     traction saturates at mu*sigma_n and the fault slides at constant
     stress drop.
@@ -622,6 +677,7 @@ def solve_with_fault(solver, verbose=False, zero_init_guess=True, picard=0):
         raise RuntimeError(
             "no fault contact registered on this solver; call "
             "add_frictionless_fault_bc first.")
+    refuse_essential_conditions_on_law_faults(solver)
     warn_unpaired_split_faults(solver)
     info = solve_rotated_freeslip(
         solver, list(getattr(solver, "_rotated_freeslip_bcs", [])),
