@@ -118,7 +118,7 @@ class CellPolynomialProjector:
 
     # -- the fit ------------------------------------------------------------
 
-    def fit(self, coords, values, nmin=None, patch_nnn=None, old=None, cond_max=1.0e6):
+    def fit(self, coords, values, nmin=None, patch_nnn=None, old=None, cond_max=1.0e6, empty=None):
         """Fit every cell; returns nodal values shaped like ``meshVar.data``.
 
         Parameters
@@ -131,6 +131,8 @@ class CellPolynomialProjector:
         old : current proxy values, shaped like ``meshVar.data``; after the
             first fit a cell with no particles keeps them (on the first fit,
             or without ``old``, it takes the linear patch fit).
+        empty : the value of a cell with no particles (overrides ``old``): for a
+            sparse swarm, where no particles means the field's background value.
         cond_max : a cell whose Gram matrix has a condition number above this
             is treated as thin (patch fit) however many particles it holds.
             Count is not enough: particles clamped onto a wall by the
@@ -170,7 +172,10 @@ class CellPolynomialProjector:
 
         self.n_empty = int((npc == 0).sum())
         held = np.zeros(self.ncells, dtype=bool)
-        if old is not None and getattr(self, "_has_fit", False):
+        if empty is not None:
+            held = npc == 0
+            U[held] = float(empty)
+        elif old is not None and getattr(self, "_has_fit", False):
             held = npc == 0
             U[held] = np.asarray(old, dtype=np.float64).reshape(self.ncells, self.Nb, nc)[held]
         thin = np.nonzero(~dense & ~held)[0]
