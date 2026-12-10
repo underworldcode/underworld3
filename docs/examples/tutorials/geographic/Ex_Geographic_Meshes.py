@@ -220,8 +220,9 @@ x, y, z = mesh.X
 # Convert center location to Cartesian. In a units model to_cartesian takes and
 # returns model lengths (200 km / 1000 km = 0.2), plain numbers; x, y and z are
 # lengths, so the centre is given its length: model lengths of L_0, the length
-# reference set above. (A dimensionless quantity beside a coordinate is refused
-# as ambiguous: model lengths, or metres?)
+# reference set above. A plain number beside a coordinate would also be read in
+# model lengths; giving the centre its length states that, and keeps the squared
+# distance below a length squared.
 depth_center = uw.quantity(200, "km")
 L_0 = uw.expression(r"L_0", uw.quantity(1000, "km"), "the model's length reference")
 geo_center = [float(c) * L_0 for c in geo.to_cartesian(140, -34, uw.non_dimensionalise(depth_center))]
