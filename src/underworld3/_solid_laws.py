@@ -36,9 +36,10 @@ class _SolidParameters(_ParameterBase):
     r"""Parameters of a solid law. A value that carries units must have the
     dimension its parameter declares: a modulus given in Pa s (a viscosity, the
     flow laws' parameter) is refused when it is set, not found later as a wrong
-    answer. Plain numbers and unitless expressions pass, as for every law; in a
-    model with reference quantities a unitless quantity is refused, as a bare
-    number is (the 2026-11-13 units ruling)."""
+    answer. A plain number, or an expression without units, passes, as for every
+    law, and is read in model units: in a model with reference quantities
+    ``30.0e9`` is 3e10 reference moduli, not 30 GPa. A *quantity* without units
+    is refused in such a model as ambiguous (the 2026-11-13 units ruling)."""
 
     def __setattr__(self, name, value):
         if not name.startswith("_"):

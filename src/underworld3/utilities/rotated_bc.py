@@ -2180,6 +2180,13 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         if r0 is None:
             r0 = rnorm
             ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
+            # An equation whose loads can balance at rest (an initial stress in
+            # equilibrium) declares its residual's round-off, and the reference
+            # is floored there as on the classic route (_reference_residual).
+            # Solvers that declare none are unchanged.
+            round_off = getattr(solver, "_residual_round_off", None)
+            if round_off is not None and rtol > 0:
+                ref = max(ref, round_off(u.getSize()) / rtol)
         if verbose:
             mpi.pprint(f"[rotated_bc] nonlinear iter {iters:2d}  |F̂|={rnorm:.6e}  "
                        f"rel={rnorm/(ref+1e-300):.3e}  [{phase}]")
