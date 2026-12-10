@@ -14,7 +14,8 @@ x also kept its digits only above x ~ 1e-16 (1 - exp(-c x) with no expm1).
 Checked in simple shear u = (y, 0), E_xy = 1/2, mu = 1, eta_0 = eta_1 = eta, no
 yield, over several steps from x = 3 to x = 1e-32: simple shear across the
 director is the parallel branch's, so the stress takes the Maxwell step on that
-branch's x, capped (the default, x -> (1 - e^-cx)/c, c = 1) or not. And the stretch term of ``convected_step="deformation"``,
+branch's x, capped (the default, x -> (1 - e^-cx)/c, c = 1) or not; pure
+shear is the matrix branch's, which takes the exact Maxwell step. And the stretch term of ``convected_step="deformation"``,
 b^2 / ((1 - a) 2 lambda) in E_eff with b = lambda (1 - (1 + x) e^-x),
 lambda = eta / mu: formed without cancellation (#1382), it is checked in the
 first step from rest, beside the carried unit conformation, from x = 1e-2 to
@@ -38,8 +39,9 @@ def _reset():
     uw.reset_default_model()
 
 
-def _simple_shear(build, dt, steps, component=(0, 1)):
-    """The stored stress component after each of ``steps`` steps of u = (y, 0)."""
+def _simple_shear(build, dt, steps, component=(0, 1), flow=None):
+    """The stored stress component after each of ``steps`` steps of u = (y, 0)
+    (or ``flow(x, y)``)."""
     uw.reset_default_model()
     mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0))
     x, y = mesh.X
@@ -51,8 +53,9 @@ def _simple_shear(build, dt, steps, component=(0, 1)):
     stokes.tolerance = 1.0e-10
     # the step's stiffness, ~ mu dt in the elastic limit
     stokes.saddle_preconditioner = 1.0 / (MU * dt)
+    velocity = (y, 0.0) if flow is None else flow(x, y)
     for wall in ("Left", "Right", "Top", "Bottom"):
-        stokes.add_dirichlet_bc((y, 0.0), wall)
+        stokes.add_dirichlet_bc(velocity, wall)
     out = []
     for k in range(steps):
         stokes.solve(timestep=dt, zero_init_guess=(k == 0))
@@ -61,13 +64,14 @@ def _simple_shear(build, dt, steps, component=(0, 1)):
     return np.array(out)
 
 
-def _maxwell_steps(eta, dt, steps, cap=0.0):
-    """sigma_xy after each Maxwell step under E_xy = 1/2: exact, or with the
-    split model's parallel-branch cap, x -> (1 - e^-cx)/c."""
+def _maxwell_steps(eta, dt, steps, cap=0.0, strain_rate=0.5):
+    """2 eta E-scaled stress after each Maxwell step under a constant strain-rate
+    component (E_xy = 1/2 by default): exact, or with the split model's
+    parallel-branch cap, x -> (1 - e^-cx)/c."""
     x = MU * dt / eta
     if cap > 0.0:
         x = -np.expm1(-cap * x) / cap
-    alpha, gain = np.exp(-x), eta * -np.expm1(-x)
+    alpha, gain = np.exp(-x), 2 * eta * strain_rate * -np.expm1(-x)
     sigma, out = 0.0, []
     for _ in range(steps):
         sigma = alpha * sigma + gain
@@ -96,6 +100,16 @@ def test_the_split_model_takes_the_maxwell_step(eta, dt, steps, cap):
     Maxwell step on its (capped) x."""
     expected = _maxwell_steps(eta, dt, steps, cap)
     got = _simple_shear(_split(eta, cap), dt, steps)
+    assert np.abs(got - expected).max() <= 1.0e-7 * np.abs(expected).max(), (got, expected)
+
+
+@pytest.mark.parametrize("eta,dt,steps", [(1.0, 3.0, 4), (1.0, 1.0, 4), (1.0e4, 1.0, 3), (1.0e30, 0.01, 2)],
+                         ids=["x=3", "x=1", "x=1e-4", "x=1e-32"])
+def test_the_split_model_matrix_branch_takes_the_maxwell_step(eta, dt, steps):
+    """Pure shear u = (x, -y), E_xx = 1, with the director (0, 1) is the matrix
+    branch's (eta_0, uncapped): sigma_xx takes the exact Maxwell step."""
+    expected = _maxwell_steps(eta, dt, steps, strain_rate=1.0)
+    got = _simple_shear(_split(eta, 1.0), dt, steps, component=(0, 0), flow=lambda x, y: (x, -y))
     assert np.abs(got - expected).max() <= 1.0e-7 * np.abs(expected).max(), (got, expected)
 
 

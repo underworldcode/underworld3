@@ -5041,13 +5041,13 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         if self._integrator != "etd":
             return super()._update_history_coefficients()
         params = self.Parameters
-        # at order 1 (as built: there is no strain-rate history for the
-        # (phi - alpha) E* term) the ETD-1 reduction phi = alpha, as the parallel
+        # built at order 1 (there is no strain-rate history for the
+        # (phi - alpha) E* term): the ETD-1 reduction phi = alpha, as the parallel
         # branch in stress(); the second-order coefficients without that term
         # loaded at half the elastic rate
         self._update_exp_coefficients(
             _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus),
-            first_order=(self._order == 1))
+            first_order=True)
 
     def _eta_par_eff(self):
         """Yield-clipped ``η_∥_eff`` — same softmin/min/harmonic as parent.
@@ -5259,14 +5259,11 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         alpha_par = sympy.exp(-x_par)
         # 1-φ_∥ and φ_∥-α_∥ formed without the cancellation of the differences
         # as x_∥ -> 0 (the elastic limit)
-        if self._order == 1:
-            # the ETD-1 reduction phi = alpha, as the matrix branch
-            from sympy.codegen.cfunctions import expm1
-            one_minus_phi_par = -expm1(-x_par)
-            phi_minus_alpha_par = sympy.Integer(0)
-        else:
-            one_minus_phi_par = _etd_one_minus_phi(x_par)
-            phi_minus_alpha_par = _etd_phi_minus_alpha(x_par)
+        # the model is built at order 1 (no strain-rate history): the ETD-1
+        # step phi = alpha, as the matrix branch
+        from sympy.codegen.cfunctions import expm1
+        one_minus_phi_par = -expm1(-x_par)
+        phi_minus_alpha_par = sympy.Integer(0)
 
         # C_∥ uses the natural lagged η (no cap) — preserves the
         # σ_∥ ≈ τ_y enforcement on the yield surface. The cap only
