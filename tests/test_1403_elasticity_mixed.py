@@ -207,8 +207,9 @@ def test_a_lithostatic_initial_stress_under_gravity_converges_at_rest():
 
 @pytest.mark.tier_b
 def test_what_the_mixed_form_refuses():
-    """The constraint is the law's, the pressure has no null space (the 1/K term
-    removes it), and the DEVSS split, a flow law and Nitsche do not apply."""
+    """The constraint is the law's, the pressure has no null space (the
+    constraint's P term removes it), and the DEVSS split, a flow law and Nitsche
+    do not apply."""
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.5)
     solver = _mixed(mesh, 5.0 / 3.0)
@@ -231,6 +232,73 @@ def test_what_the_mixed_form_refuses():
     with pytest.raises(ValueError, match="above K/mu"):
         solver.penalty = 2.0 * (5.0 / 3.0) / MU
     assert "displacement" in uw.systems.Elasticity_Mixed.describe_class()["facts"]["unknown"]
+
+
+@pytest.mark.tier_b
+def test_the_penalty_is_checked_against_the_moduli_at_every_solve():
+    """A penalty above :math:`K/\\mu` is refused when the solve starts, however it
+    got there: set before the law, made so by changing a modulus afterwards, or
+    given as a named expression changed afterwards. A negative penalty is refused
+    when set. A shear modulus of zero is not divided by."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    before_the_law = uw.systems.Elasticity_Mixed(mesh)
+    before_the_law.penalty = 10.0
+    before_the_law.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    before_the_law.constitutive_model.Parameters.shear_modulus = MU
+    before_the_law.constitutive_model.Parameters.bulk_modulus = 5.0 / 3.0
+    with pytest.raises(ValueError, match="above K/mu"):
+        before_the_law.solve()
+
+    softened = _mixed(mesh, 5000.0)
+    softened.penalty = 100.0
+    softened.constitutive_model.Parameters.bulk_modulus = 5.0 / 3.0
+    with pytest.raises(ValueError, match="above K/mu"):
+        softened.solve()
+
+    named = _mixed(mesh, 5.0 / 3.0)
+    with pytest.raises(ValueError, match="above K/mu"):
+        named.penalty = uw.expression(r"\lambda_{\rm aug}", 10.0, "a penalty")
+    changed = uw.expression(r"\lambda_{\rm aug,2}", 1.0, "a penalty")
+    named.penalty = changed
+    changed.sym = 10.0
+    with pytest.raises(ValueError, match="above K/mu"):
+        named.solve()
+
+    with pytest.raises(ValueError, match="negative"):
+        named.penalty = -1.0
+
+    rigidless = _mixed(mesh, 5.0 / 3.0)
+    rigidless.constitutive_model.Parameters.shear_modulus = 0.0
+    rigidless.penalty = 1.0
+
+
+@pytest.mark.tier_b
+def test_the_default_pressure_preconditioner_holds_a_bulk_modulus_jump():
+    """The default preconditioner term :math:`K/\\mu` scales the pressure block to
+    the Schur complement of the row written in stress, so the pressure sub-solve
+    does not grow with :math:`K`. Across a jump from :math:`K = 5/3` to 5000 the
+    last pressure sub-solve takes 9 iterations with the default and 53 with a
+    constant term (175 at half the cell size; measured 2026-12-11)."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.2)
+    x, y = mesh.X
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = (
+        5.0 / 3.0 + (5000.0 - 5.0 / 3.0) * (1 + sympy.tanh(40 * (x - 0.5))) / 2)
+    solver.bodyforce = [0.3 * sympy.sin(2 * y), -1.0 + 0.5 * x]
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.add_natural_bc([0.0, 1.0e-2], "Top")
+    solver.solve()
+    assert solver.snes.getConvergedReason() > 0
+    pressure = [k for k in solver.snes.getKSP().getPC().getFieldSplitSubKSP()
+                if k.getOptionsPrefix().endswith("pressure_")]
+    assert len(pressure) == 1
+    assert pressure[0].getIterationNumber() <= 20
 
 
 def _column(K, q, tolerance=None, prestress=False):

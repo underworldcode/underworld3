@@ -276,9 +276,9 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
     mesh : Mesh
         A volume mesh, 2-D (plane strain) or 3-D.
     displacementField : MeshVariable, optional
-        The displacement, ``dim`` components. Created if not supplied. In a model
-        with reference quantities, give it units (``units="m"``) to read it in
-        physical units.
+        The displacement, ``dim`` components. Created if not supplied, in metres in
+        a model with reference quantities; a field you pass needs units
+        (``units="m"``) to read in metres.
     degree : int, default 2
         Polynomial degree of the displacement.
     verbose : bool, default False
@@ -393,11 +393,12 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     modulus :math:`K` and any inelastic strain. The pressure does not lock as
     :math:`K/\mu` grows, as it does in the displacement form on low-order elements:
     this is the form for a material that relaxes or yields. The constraint row is
-    written in stress, and its pressure preconditioner is :math:`(1 + K/\mu)M`. A
-    linear problem takes one Newton step at a tight tolerance (the saddle point
-    assembles the constraint's pressure tangent); at the default tolerance a
-    nearly incompressible one may take two or three, with the displacement within
-    the tolerance. The constraint row is the law's: ``constraints`` is read-only.
+    written in stress, and its pressure preconditioner is :math:`(1 + K/\mu)M`. The
+    saddle point assembles the constraint's pressure tangent, so a linear problem
+    takes one Newton step when its inner solves are exact; with the inexact inner
+    solves a nearly incompressible problem may take two or three, and the
+    displacement is within the tolerance. The constraint row is the law's:
+    ``constraints`` is read-only.
 
     Parameters
     ----------
@@ -416,7 +417,8 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     Notes
     -----
     The boundary conditions, loads and initial stress are those of
-    :class:`SNES_Elasticity`. The pressure has no null space (the :math:`P/K` term
+    :class:`SNES_Elasticity`. The pressure has no null space (the constraint's
+    :math:`P` term
     removes it), so ``petsc_use_pressure_nullspace`` is refused; the DEVSS split,
     a viscoelastic flow device, is refused too.
     """
@@ -520,22 +522,42 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
 
     @penalty.setter
     def penalty(self, value):
-        law = self.constitutive_model
-        if law is not None:
-            ratio = _numeric_ratio(law.Parameters.bulk_modulus, law.K)
-            try:
-                penalty = float(value)
-            except (TypeError, ValueError):
-                penalty = None             # an expression: the docstring's limit applies
-            if ratio is not None and penalty is not None and penalty > ratio * (1 + 1.0e-12):
-                raise ValueError(
-                    f"Elasticity_Mixed.penalty = {penalty:g} is above K/mu = {ratio:g}: the "
-                    "constraint's coefficient of trace(eps) would change sign. At K/mu the "
-                    "multiplier vanishes and the solution is the displacement form's.")
+        self._refuse_a_penalty_out_of_range(value)
         SNES_Stokes.penalty.fset(self, value)
 
+    def _refuse_a_penalty_out_of_range(self, value):
+        """Raise if the penalty, with the moduli in force, is negative (a negative
+        grad-div term makes the momentum operator indefinite) or above K/mu (the
+        row's coefficient of trace(eps) changes sign). A penalty or modulus that is
+        not a number (a field, an expression of the unknowns) is not checked; the
+        docstring's limit applies to it."""
+        penalty = _numeric_value(value)
+        if penalty is None:
+            return
+        if penalty < 0:
+            raise ValueError(f"Elasticity_Mixed.penalty = {penalty:g} is negative: a negative "
+                             "grad-div term makes the momentum operator indefinite.")
+        law = self.constitutive_model
+        if law is None:
+            return
+        K, mu = _numeric_value(law.Parameters.bulk_modulus), _numeric_value(law.K)
+        if K is None or mu is None or mu <= 0:
+            return
+        if penalty > (K / mu) * (1 + 1.0e-12):
+            raise ValueError(
+                f"Elasticity_Mixed.penalty = {penalty:g} is above K/mu = {K / mu:g}: the "
+                "constraint's coefficient of trace(eps) would change sign. At K/mu the "
+                "multiplier vanishes and the solution is the displacement form's.")
+
+    def solve(self, *args, **kwargs):
+        r"""Solve, as ``Stokes.solve``, after checking the penalty against the
+        moduli now in force (they, or a named penalty, can change after the
+        penalty was set)."""
+        self._refuse_a_penalty_out_of_range(self.penalty)
+        return super().solve(*args, **kwargs)
+
     def set_pressure_gauge(self, boundary, reference=0.0):
-        r"""Not available: the :math:`P/K` term fixes the pressure, which has no
+        r"""Not available: the constraint's :math:`P` term fixes the pressure, which has no
         gauge to choose. Removing a surface mean would violate the constraint."""
         raise NotImplementedError(
             "Elasticity_Mixed's pressure is fixed by its constraint; it has no gauge.")
@@ -574,27 +596,31 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     F1 = Template(
         r"\mathbf{F}_1\left( \mathbf{u} \right)",
         lambda self: self._flux_closure(self.stress_deviator),
-        r"""Momentum equation flux: the total stress
+        r"""Momentum equation flux: the total stress, initial stress less the
+        mechanical pressure plus the deviatoric stress,
         :math:`\boldsymbol\sigma_0 - P\mathbf I + \boldsymbol\tau`.""",
     )
 
     PF0 = Template(
         r"\mathbf{h}_0\left( \mathbf{p} \right)",
         lambda self: sympy.Matrix((self.constraints)),
-        r"""Constraint row, in stress: :math:`K(\operatorname{tr}\boldsymbol\varepsilon
+        r"""Constraint row, in units of stress: the bulk modulus times the
+        elastic volumetric strain, plus the mechanical pressure,
+        :math:`K(\operatorname{tr}\boldsymbol\varepsilon
         - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}) + P = 0`.""",
     )
 
     @property
     def petsc_use_pressure_nullspace(self):
-        r"""Always ``False``: the :math:`P/K` term removes the pressure's null space."""
+        r"""Always ``False``: the constraint's :math:`P` term removes the pressure's
+        null space."""
         return False
 
     @petsc_use_pressure_nullspace.setter
     def petsc_use_pressure_nullspace(self, value):
         if value:
             raise ValueError(
-                "Elasticity_Mixed's pressure has no null space: the P/K term of its "
+                "Elasticity_Mixed's pressure has no null space: the P term of its "
                 "constraint fixes the pressure.")
 
     @property
@@ -629,23 +655,26 @@ def _solver_displacement(mesh, degree, owner):
     from underworld3.discretisation.discretisation_mesh_variables import (_mark_made_by,
                                                                          _owned_name)
     units = "m" if uw.get_default_model().has_units() else None
+    # a name a user's own field is unlikely to take: a user variable declared
+    # later under the same name would share this one's storage
     displacement = uw.discretisation.MeshVariable(
-        _owned_name(mesh, "displacement", lambda k: f"displacement_{k}", owner),
-        mesh, mesh.cdim, vtype=uw.VarType.VECTOR, degree=degree, units=units)
+        _owned_name(mesh, "elasticity_displacement",
+                    lambda k: f"elasticity_displacement_{k}", owner),
+        mesh, mesh.cdim, vtype=uw.VarType.VECTOR, degree=degree, units=units,
+        varsymbol=r"\mathbf{u}")
     _mark_made_by(displacement, owner)
     return displacement
 
 
-def _numeric_ratio(numerator, denominator):
-    """The ratio of two parameters as a number in model units, or ``None`` when
-    either is not a number (a field, an expression)."""
+def _numeric_value(value):
+    """A number, a quantity or a named expression as a number in model units, or
+    ``None`` when it is not a number (a field, an expression of the unknowns)."""
     from underworld3.function.expressions import unwrap_expression
     try:
-        values = [unwrap_expression(p, mode="nondimensional") for p in (numerator, denominator)]
-        values = [float(getattr(v, "magnitude", v)) for v in values]
+        value = unwrap_expression(value, mode="nondimensional")
+        return float(getattr(value, "magnitude", value))
     except (TypeError, ValueError):
         return None
-    return values[0] / values[1]
 
 
 def _refuse_a_manifold(mesh):

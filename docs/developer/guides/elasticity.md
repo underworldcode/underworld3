@@ -137,9 +137,11 @@ It does not lock as $K/\mu$ grows: on Lamé's cylinder at $\nu = 0.4999$ its err
 that of $\nu = 1/4$. Use it once a material relaxes or yields, where the effective
 Poisson ratio tends to one half. Its laws, loads, initial stress and boundary
 conditions are the displacement form's; it takes P2–P1 (Taylor–Hood) by default.
-A linear problem takes one Newton step at a tight tolerance; at the default one, the
-inexact inner solves of a nearly incompressible problem take two or three, and the
-displacement is within the tolerance (a confined column at $K/\mu = 5000$: 1.2e-6).
+A linear problem takes one Newton step when the inner solves are exact; with the
+inexact inner solves a nearly incompressible problem may take two or three, and the
+displacement is within the tolerance (a confined column at $K/\mu = 5000$ at the
+default tolerance: 1.2e-6). The penalty is checked against the moduli at every
+solve: negative, or above $K/\mu$, it is refused where both are numbers.
 
 ```python
 solver = uw.systems.Elasticity_Mixed(mesh, degree=2)
@@ -149,7 +151,7 @@ solver.constitutive_model.Parameters.bulk_modulus = 1.0e4
 ```
 
 The constraint row is the law's, so `constraints` is read-only. The pressure has no
-null space (the $P/K$ term removes it), so `petsc_use_pressure_nullspace` is
+null space (the constraint's $P$ term removes it), so `petsc_use_pressure_nullspace` is
 refused; a rigid-body displacement basis, if a problem needs one, is
 `petsc_velocity_nullspace_basis`; a pressure gauge is refused too. The penalty
 moves the discrete solution between the two forms: at $\lambda = K/\mu$ the
