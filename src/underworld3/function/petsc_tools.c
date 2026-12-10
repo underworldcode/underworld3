@@ -217,6 +217,308 @@ PetscErrorCode DMInterpolationSetUp_UW(DMInterpolationInfo ctx, DM dm, PetscBool
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/*
+  Reference coordinates of a point in the cell's LOCALIZED coordinate chart.
+
+  A periodic DM keeps, in its cell-coordinate DM, a per-cell copy of the
+  coordinates of the cells that straddle the seam, unwrapped so that each cell
+  is contiguous (DMLocalizeCoordinates, reported by
+  DMGetCoordinatesLocalized). DMPlexGetCellCoordinates returns that chart, and
+  PETSc's own geometry readers use it: DMLocatePoints locates in it and
+  DMPlexComputeCellGeometryFEM integrates in it.
+
+  DMPlexCoordinatesToReference does not. For a tensor cell it solves against
+  DMGetCoordinatesLocal, the raw vertex chart, in which a seam cell spans the
+  whole domain; a query inside the seam element then maps outside the
+  reference cell and the caller's clamp collapses it onto one vertex. This
+  solves the same multilinear map the tensor path solves, against the
+  localized coordinates. Corner k of that chart is reference corner k, with
+  bit l of k the direction l (x fastest) — the permutation
+  DMPlexCoordinatesToReference_Tensor applies.
+
+  Falls back to DMPlexCoordinatesToReference when the cell carries no
+  cell-wise coordinates (every cell of a non-periodic mesh), and for layouts
+  other than a 2-D or 3-D tensor cell, so those paths are unchanged.
+*/
+/*
+  Tolerances for DMInterpolationCoordinatesToReference.
+
+  All three are relative to the CELL's extent, never to the coordinate origin:
+  a 0.05-wide cell at y ~ 1e9 must have the same tolerances as one at the
+  origin. The chart tolerance is shared with
+  Mesh._localized_cell_vertices (_CHART_SHIFT_REL_TOL in
+  discretisation_mesh.py); the two readers must agree on when the chart has
+  gone stale, or the locator and the interpolator disagree about which
+  geometry they are answering from.
+*/
+#define DMINTERP_CHART_SHIFT_RTOL 1e-9
+#define DMINTERP_NEWTON_RTOL      1e-10
+#define DMINTERP_PIVOT_RTOL       1e-12
+#define DMINTERP_NEWTON_MAX_ITS   12
+
+/*
+  Reference coordinates of a point in the cell's LOCALIZED coordinate chart.
+
+  A periodic DM keeps, in its cell-coordinate DM, a per-cell copy of the
+  coordinates of the cells that straddle the seam, unwrapped so that each cell
+  is contiguous (DMLocalizeCoordinates, reported by
+  DMGetCoordinatesLocalized). DMPlexGetCellCoordinates returns that chart, and
+  PETSc's own geometry readers use it: DMLocatePoints locates in it and
+  DMPlexComputeCellGeometryFEM integrates in it.
+
+  DMPlexCoordinatesToReference does not. For a tensor cell it solves against
+  DMGetCoordinatesLocal, the raw vertex chart, in which a seam cell spans the
+  whole domain; a query inside the seam element then maps outside the
+  reference cell and the caller's clamp collapses it onto one vertex. This
+  solves the same multilinear map the tensor path solves, against the
+  localized coordinates. Corner k of that chart is reference corner k, with
+  bit l of k the direction l (x fastest) — the permutation
+  DMPlexCoordinatesToReference_Tensor applies.
+
+  Falls back to DMPlexCoordinatesToReference when the cell carries no
+  cell-wise coordinates (every cell of a non-periodic mesh), when the chart no
+  longer matches the mesh (see the freshness test below), when the layout is
+  not a 2-D or 3-D tensor cell, and when the Newton solve does not converge.
+  The fallback is a documented answer — PETSc's own solve, which is what every
+  non-periodic cell gets — not a silent guess.
+*/
+static PetscErrorCode DMInterpolationCoordinatesToReference(DM dm, PetscInt cell, const PetscReal point[], PetscReal xi[])
+{
+  const PetscInt     zToPlex2[4] = {0, 1, 3, 2};
+  const PetscInt     zToPlex3[8] = {0, 3, 1, 2, 4, 5, 7, 6};
+  const PetscInt    *zToPlex = NULL;
+  const PetscReal   *maxCell, *Lstart, *L = NULL;
+  PetscBool          isDG, converged = PETSC_FALSE, genuine = PETSC_TRUE;
+  PetscBool          simplicial;
+  PetscInt           dimR, dimC, numV, numCoords, rawSize, k, l, m, n, its, ncorner;
+  const PetscScalar *readHandle = NULL;
+  PetscScalar       *cellCoords = NULL, *rawHandle = NULL;
+  PetscReal          loc[8][3], P[8][3], J[3][3], res[3], step[3], origin[3], q[3];
+  PetscReal          Js[3][3], invJ[3][3], rhs[3], piv;
+  PetscReal          extent = 0.0, tol;
+  DM                 cdm;
+  PetscSection       cs;
+  Vec                rawCoords = NULL;
+
+  PetscFunctionBegin;
+  PetscCall(DMGetDimension(dm, &dimR));
+  PetscCall(DMGetCoordinateDim(dm, &dimC));
+  PetscCall(DMPlexGetCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
+  numV = 1 << dimR;
+  switch (dimR) {
+  case 2:
+    zToPlex = zToPlex2;
+    break;
+  case 3:
+    zToPlex = zToPlex3;
+    break;
+  default:
+    break;
+  }
+  /* The cell kinds whose localized chart this solve understands: a 2-D or
+   * 3-D tensor cell (2^dim corners) and a simplex (dim+1 corners). The
+   * simplex branch below is affine and direct; without it PETSc's own solve
+   * runs through the coordinate FE, which reads the RAW vertex chart and so
+   * misplaces the seam cell's far vertex. */
+  simplicial = (PetscBool)(dimR >= 1 && dimR <= 3 && dimC == dimR && numCoords == (dimR + 1) * dimC);
+  if (!isDG || dimC != dimR || (!simplicial && (!zToPlex || numCoords != numV * dimC))) {
+    PetscCall(DMPlexRestoreCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
+    PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+  ncorner = simplicial ? dimR + 1 : numV;
+  for (k = 0; k < ncorner; ++k)
+    for (l = 0; l < dimC; ++l) loc[k][l] = PetscRealPart(cellCoords[dimC * k + l]);
+  PetscCall(DMPlexRestoreCellCoordinates(dm, cell, &isDG, &numCoords, &readHandle, &cellCoords));
+
+  /* The cell's own size: the scale every tolerance below is measured against. */
+  for (k = 1; k < ncorner; ++k)
+    for (l = 0; l < dimC; ++l) extent = PetscMax(extent, PetscAbsReal(loc[k][l] - loc[0][l]));
+
+  /* Freshness. A chart fresh from DMLocalizeCoordinates displaces a vertex by
+   * zero or by one whole period, and nothing else. Any other displacement
+   * means the vertex coordinates moved after PETSc built the chart — it does
+   * not refresh it on DMSetCoordinates — and the raw chart is the honest
+   * answer. Same rule and same relative tolerance as
+   * Mesh._localized_cell_vertices, so both readers make the same choice. */
+  PetscCall(DMGetPeriodicity(dm, &maxCell, &Lstart, &L));
+  PetscCall(DMGetCoordinatesLocal(dm, &rawCoords));
+  PetscCall(DMGetCoordinateDM(dm, &cdm));
+  PetscCall(DMGetCoordinateSection(dm, &cs));
+  PetscCall(DMPlexVecGetClosure(cdm, cs, rawCoords, cell, &rawSize, &rawHandle));
+  if (!L || extent <= 0.0 || rawSize != numCoords) {
+    genuine = PETSC_FALSE;
+  } else {
+    const PetscReal shiftTol = DMINTERP_CHART_SHIFT_RTOL * extent;
+
+    for (k = 0; k < ncorner && genuine; ++k) {
+      for (l = 0; l < dimC; ++l) {
+        const PetscReal shift = PetscAbsReal(loc[k][l] - PetscRealPart(rawHandle[dimC * k + l]));
+
+        if (L[l] > 0.0) {
+          if (shift > shiftTol && PetscAbsReal(shift - L[l]) > shiftTol) genuine = PETSC_FALSE;
+        } else if (shift > shiftTol) genuine = PETSC_FALSE;
+      }
+    }
+  }
+  PetscCall(DMPlexVecRestoreClosure(cdm, cs, rawCoords, cell, &rawSize, &rawHandle));
+  if (!genuine) {
+    PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  if (simplicial) {
+    /* Direct affine solve against the localized chart, in the cell's own
+     * frame. PETSc's simplex reference solve (DMPlexCoordinatesToReference ->
+     * DMPlexComputeCellGeometryAffineFEM -> DMPlexCoordinatesToReference_FE)
+     * runs through the coordinate FE and reads the raw vertex chart, so in a
+     * seam cell it maps a query in the strip outside the reference simplex and
+     * the caller's clamp collapses it onto the far vertex. Reference corners
+     * are -1 and +1 along each axis (PETSc's convention), so
+     * x = loc[0] + J (xi + 1) with J[:, c] = (loc[c+1] - loc[0]) / 2. */
+    for (l = 0; l < dimR; ++l) {
+      for (k = 0; k < dimR; ++k) Js[l][k] = 0.5 * (loc[k + 1][l] - loc[0][l]);
+      rhs[l] = point[l] - loc[0][l];
+      for (k = 0; k < dimR; ++k) invJ[l][k] = (l == k) ? 1.0 : 0.0;
+    }
+    for (k = 0; k < dimR; ++k) { /* Gauss-Jordan inverse, dimR <= 3 */
+      PetscInt p = k;
+
+      for (l = k + 1; l < dimR; ++l)
+        if (PetscAbsReal(Js[l][k]) > PetscAbsReal(Js[p][k])) p = l;
+      if (PetscAbsReal(Js[p][k]) < DMINTERP_PIVOT_RTOL * extent) {
+        PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+        PetscFunctionReturn(PETSC_SUCCESS);
+      }
+      if (p != k) {
+        for (l = 0; l < dimR; ++l) {
+          PetscReal swap = Js[k][l];
+
+          Js[k][l] = Js[p][l];
+          Js[p][l] = swap;
+          swap     = invJ[k][l];
+          invJ[k][l] = invJ[p][l];
+          invJ[p][l] = swap;
+        }
+      }
+      piv = Js[k][k];
+      for (l = 0; l < dimR; ++l) {
+        Js[k][l] /= piv;
+        invJ[k][l] /= piv;
+      }
+      for (l = 0; l < dimR; ++l) {
+        const PetscReal factor = (l == k) ? 0.0 : Js[l][k];
+
+        if (l == k) continue;
+        for (m = 0; m < dimR; ++m) {
+          Js[l][m] -= factor * Js[k][m];
+          invJ[l][m] -= factor * invJ[k][m];
+        }
+      }
+    }
+    for (l = 0; l < dimR; ++l) {
+      xi[l] = -1.0;
+      for (k = 0; k < dimR; ++k) xi[l] += invJ[l][k] * rhs[k];
+      /* The query must be inside this cell's chart. A point on a shared seam
+       * edge is contained in two cells whose charts place it at opposite ends
+       * of the period; the locator's star tie-break can hand it to the one
+       * whose chart does not hold the given coordinate (x = 0 given, seam cell
+       * at x = L expected). PETSc's solve, which reads the raw chart, gives the
+       * pre-existing answer for those; take it. */
+      if (xi[l] < -1.0 - DMINTERP_NEWTON_RTOL || xi[l] > 1.0 + DMINTERP_NEWTON_RTOL) {
+        PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+        PetscFunctionReturn(PETSC_SUCCESS);
+      }
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+
+  /* Newton on the reference cell, in the cell's own frame: corners and query
+   * are taken relative to corner 0, so every quantity is O(extent) and the
+   * tolerances mean the same at the origin and at 1e9. Without this the
+   * residual of a query on a translated mesh is O(|x|), the convergence test
+   * is satisfied by the initial guess, and the answer is the cell centre. */
+  for (l = 0; l < dimC; ++l) origin[l] = loc[0][l];
+  for (k = 0; k < numV; ++k)
+    for (l = 0; l < dimC; ++l) P[k][l] = loc[zToPlex[k]][l] - origin[l];
+  for (l = 0; l < dimC; ++l) q[l] = point[l] - origin[l];
+  tol = DMINTERP_NEWTON_RTOL * extent;
+  for (l = 0; l < dimR; ++l) xi[l] = 0.5; /* reference centre */
+  for (its = 0; its < DMINTERP_NEWTON_MAX_ITS && !converged; ++its) {
+    PetscReal maxres = 0.0;
+
+    for (l = 0; l < dimC; ++l) res[l] = -q[l];
+    for (l = 0; l < dimR; ++l)
+      for (m = 0; m < dimR; ++m) J[l][m] = 0.0;
+    for (k = 0; k < numV; ++k) {
+      PetscReal ext = 1.0, dExt[3];
+
+      /* Multilinear LAGRANGE basis on the reference cell, corner k the corner
+       * whose bit l is direction l. (PETSc's tensor path expands the same map
+       * in the monomial basis, having shuffled the corner values into
+       * coefficients first; the Lagrange form needs no shuffle.) */
+      for (l = 0; l < dimR; ++l) {
+        const PetscInt dep = (k >> l) & 1;
+
+        ext *= dep ? xi[l] : 1.0 - xi[l];
+        dExt[l] = dep ? 1.0 : -1.0;
+        for (m = 0; m < dimR; ++m) {
+          if (m != l) dExt[l] *= ((k >> m) & 1) ? xi[m] : 1.0 - xi[m];
+        }
+      }
+      for (l = 0; l < dimC; ++l) {
+        res[l] += P[k][l] * ext;
+        for (m = 0; m < dimR; ++m) J[l][m] += P[k][l] * dExt[m];
+      }
+    }
+    for (l = 0; l < dimC; ++l) maxres = PetscMax(maxres, PetscAbsReal(res[l]));
+    if (maxres <= tol) {
+      converged = PETSC_TRUE;
+      break;
+    }
+    /* Gaussian elimination with partial pivoting; dimR is at most 3 */
+    for (l = 0; l < dimR; ++l) {
+      PetscInt p = l;
+
+      for (m = l + 1; m < dimR; ++m)
+        if (PetscAbsReal(J[m][l]) > PetscAbsReal(J[p][l])) p = m;
+      if (PetscAbsReal(J[p][l]) < DMINTERP_PIVOT_RTOL * extent) break;
+      if (p != l) {
+        PetscReal swap;
+
+        for (m = 0; m < dimR; ++m) {
+          swap    = J[l][m];
+          J[l][m] = J[p][m];
+          J[p][m] = swap;
+        }
+        swap   = res[l];
+        res[l] = res[p];
+        res[p] = swap;
+      }
+      for (m = l + 1; m < dimR; ++m) {
+        const PetscReal factor = J[m][l] / J[l][l];
+
+        for (n = l; n < dimR; ++n) J[m][n] -= factor * J[l][n];
+        res[m] -= factor * res[l];
+      }
+    }
+    if (l < dimR) break; /* singular Jacobian */
+    for (l = dimR - 1; l >= 0; --l) {
+      PetscReal sum = res[l];
+
+      for (m = l + 1; m < dimR; ++m) sum -= J[l][m] * step[m];
+      step[l] = sum / J[l][l];
+    }
+    for (l = 0; l < dimR; ++l) xi[l] -= step[l];
+  }
+  if (!converged) {
+    PetscCall(DMPlexCoordinatesToReference(dm, cell, 1, point, xi));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+  for (l = 0; l < dimR; ++l) xi[l] = 2.0 * xi[l] - 1.0; /* [0,1]^d -> [-1,1]^d */
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 /*@C
   DMInterpolationEvaluate - Using the input from dm and x, calculates interpolated field values at the interpolation points.
 
@@ -291,7 +593,7 @@ PetscErrorCode DMInterpolationEvaluate_UW(DMInterpolationInfo ctx, DM dm, Vec x,
         continue;
       }
       for (d = 0; d < cdim; ++d) pcoords[d] = PetscRealPart(coords[p * cdim + d]);
-      PetscCall(DMPlexCoordinatesToReference(dm, ctx->cells[p], 1, pcoords, xi));
+      PetscCall(DMInterpolationCoordinatesToReference(dm, ctx->cells[p], pcoords, xi));
       // Clamp reference coords to the cell's valid range. When a
       // hint cell was used (via SetUp's owning_cell fallback) for a
       // point sitting on a shared face, the physical-to-reference
@@ -415,6 +717,29 @@ PetscErrorCode DMInterpolationGetCells_UW(DMInterpolationInfo ctx, PetscInt n, P
   PetscCheck(n == ctx->n, PETSC_COMM_SELF, PETSC_ERR_ARG_SIZ,
              "Cell array length %" PetscInt_FMT " != %" PetscInt_FMT " owned points", n, ctx->n);
   for (PetscInt p = 0; p < ctx->n; ++p) cells[p] = (PetscInt64)ctx->cells[p];
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+/*
+  DMPeriodicityIsSet_UW - whether DMGetPeriodicity has anything to report.
+
+  DMGetPeriodicity copies dm->maxCell/Lstart/L out as pointers and does not
+  dereference them; unless DMSetPeriodicity ran, all three are NULL. petsc4py's
+  wrapper turns the returned pointer into an array and segfaults on NULL, so a
+  caller that needs the periods must ask this first. A gmsh-imported DM is the
+  motivating case: the reader acts on a $Periodic section (merging the
+  identified nodes and localizing the chart) but never calls DMSetPeriodicity,
+  so DMGetCoordinatesLocalized is true while DMGetPeriodicity returns NULL.
+*/
+PetscErrorCode DMPeriodicityIsSet_UW(DM dm, int *isSet)
+{
+  const PetscReal *maxCell, *Lstart, *L;
+
+  PetscFunctionBegin;
+  PetscValidHeaderSpecific(dm, DM_CLASSID, 1);
+  PetscAssertPointer(isSet, 2);
+  PetscCall(DMGetPeriodicity(dm, &maxCell, &Lstart, &L));
+  *isSet = (int)(L != NULL);
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
