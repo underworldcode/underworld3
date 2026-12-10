@@ -83,6 +83,28 @@ def test_a_flow_solver_refuses_a_solid_law(mesh2d):
 
 
 @pytest.mark.tier_b
+def test_a_refused_law_is_not_kept(mesh2d):
+    """A solid law bound to an elasticity solver's displacement, given to Stokes,
+    is refused and leaves Stokes as it was, and the law bound where it was. It
+    stayed on Stokes, reading the other solver's unknown, when the setter stored
+    the law before binding it (2026-12-11). The same both ways."""
+    elastic = uw.systems.Elasticity(mesh2d)
+    law = uw.constitutive_models.solid.LinearElastic(elastic.Unknowns)
+    stokes = uw.systems.Stokes(mesh2d)
+    before = stokes.constitutive_model
+    with pytest.raises(TypeError, match="Elasticity"):
+        stokes.constitutive_model = law
+    assert stokes.constitutive_model is before
+    assert law.Unknowns is elastic.Unknowns
+
+    elastic.constitutive_model = law
+    flow = uw.constitutive_models.ViscousFlowModel(stokes.Unknowns)
+    with pytest.raises(TypeError, match="solid"):
+        elastic.constitutive_model = flow
+    assert elastic.constitutive_model is law
+
+
+@pytest.mark.tier_b
 def test_an_elasticity_solver_refuses_a_flow_law(mesh2d):
     """A flow law fed a displacement would read a strain as a strain rate:
     the elasticity solver refuses it."""
