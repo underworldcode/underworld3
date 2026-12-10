@@ -4036,7 +4036,7 @@ class Swarm(Stateful, uw_object):
         Assign swarm to a new mesh with dimensional validation and proxy updates.
 
         Collective: every rank sets it, together. The particles are migrated
-        onto the new mesh's partition (each rank then holds the particles in
+        onto the new mesh's partition, inside ``migration_disabled()`` too (each rank then holds the particles in
         its part of the new mesh; any outside the new mesh are handled as
         ``migrate()`` handles them), cells found on the old mesh are dropped,
         and the proxy mesh variables are made again on the new mesh.
@@ -4110,9 +4110,18 @@ class Swarm(Stateful, uw_object):
         # owning cell. Drop what was found on the old mesh, then migrate,
         # collectively as this setter is, so each rank holds the particles in
         # its part of the new mesh, before the proxies are made there.
+        # Migrate inside migration_disabled() too, as
+        # _force_migration_after_mesh_change does: migrate() would return at
+        # once, and the geometry version stamped below would stop anything
+        # from moving the swarm later, leaving particles outside the new mesh
+        # with no cell, and proxies that are never fitted there.
         self._owning_cells_cache = None
         self._kdtree = None
-        self.migrate()
+        disabled, self._migration_disabled = self._migration_disabled, False
+        try:
+            self.migrate()
+        finally:
+            self._migration_disabled = disabled
 
         # Recreate all proxy variables for new mesh
         for var in self._vars.values():
