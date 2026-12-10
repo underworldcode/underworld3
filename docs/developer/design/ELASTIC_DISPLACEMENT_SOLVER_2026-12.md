@@ -81,10 +81,15 @@ fault path. It works for a compressible problem. The constraint row is a settabl
 The augmented-Lagrangian penalty $\lambda$ needs one reinterpretation. With a penalty, the
 flux carries the mechanical pressure $P = p - \lambda\mu\,\nabla\cdot\mathbf u$ (the Stokes
 `stress` already forms it), and the constraint must be written in $P$:
-$\nabla\cdot\mathbf u + P/K = 0$. Eliminating $p$ then gives the same displacement problem for
-any $\lambda$. At $\lambda = K/\mu$ the multiplier $p$ is identically zero, and the system is
-the displacement form. With the penalty at zero (the Stokes default), $P = p$. Whether a
-penalty improves the compressible solve is for measurement, not assumption.
+$\nabla\cdot\mathbf u + P/K = 0$. Eliminating $p$ then gives the same continuous problem for
+any $\lambda$. Discretely the penalty moves the solution between the two forms: at zero
+the pressure term is $-K\,\Pi\nabla\cdot\mathbf u$, projected onto the pressure space (the
+mixed form), and at $\lambda = K/\mu$ the multiplier is identically zero and the solution is
+the displacement form's, exactly (measured: the same displacement as `Elasticity` on the
+same mesh, to the solver tolerance; between the two, a relative difference of 1.7e-4 on
+Lamé's cylinder at $h = 0.1$, the size of the discretisation error). With the penalty at
+zero (the Stokes default), $P = p$. Whether a penalty improves the compressible solve is
+for measurement, not assumption.
 
 **Plane strain.** Use the 3-D bulk modulus $K = \lambda + \tfrac23\mu$ and the 3-D deviator.
 Then $\nabla\cdot\mathbf u = \operatorname{tr}\boldsymbol\varepsilon$ (since
@@ -496,7 +501,8 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
 1. **Linear elasticity, static.** In both forms against the same closed forms: a
    manufactured solution (convergence order), and a pressurised thick-walled cylinder (Lamé).
    Then $\nu \to \tfrac12$ to show the mixed form does not lock, and the penalty
-   reinterpretation (any $\lambda$ gives the same displacement). Also the state-store
+   reinterpretation (at $\lambda = K/\mu$ the mixed solution is the displacement form's).
+   Also the state-store
    acceptance test of section 3. Then a uniform initial stress in equilibrium with its
    tractions leaves $\mathbf u = 0$ to round-off. Finally the state written and reloaded on a
    different rank count is the same state. Plane strain and 3-D.

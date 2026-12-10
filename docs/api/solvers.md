@@ -33,6 +33,17 @@ the laws of `uw.constitutive_models.solid`.
    :show-inheritance:
 ```
 
+### SNES_Elasticity_Mixed
+
+The mixed displacement-pressure form, exported as `uw.systems.Elasticity_Mixed`, for
+nearly incompressible materials.
+
+```{eval-rst}
+.. autoclass:: underworld3.systems.elasticity.SNES_Elasticity_Mixed
+   :members:
+   :show-inheritance:
+```
+
 ## Scalar Equations
 
 ### Integrated Boundary Flux

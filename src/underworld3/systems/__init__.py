@@ -58,6 +58,7 @@ from .solvers import SNES_Darcy as SteadyStateDarcy
 from .solvers import SNES_Stokes as Stokes
 from .thin_sheet import SNES_ThinSheet as ThinSheet
 from .elasticity import SNES_Elasticity as Elasticity
+from .elasticity import SNES_Elasticity_Mixed as Elasticity_Mixed
 from .solvers import SNES_Stokes_Constrained as Stokes_Constrained
 from .solvers import SNES_VE_Stokes as VE_Stokes
 from .solvers import SNES_Projection as Projection

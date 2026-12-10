@@ -1,0 +1,225 @@
+r"""Mixed displacement-pressure elasticity, ``uw.systems.Elasticity_Mixed``.
+
+The saddle-point form of the elasticity solver: the pressure is an unknown, and
+the constraint row is the compressible one,
+
+.. math::
+
+    \operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}
+        + P/K = 0, \qquad P = p - \lambda_{\rm pen}\,\mu\,\nabla\cdot\mathbf u ,
+
+with :math:`P` the mechanical pressure (the solved :math:`p` itself when the
+augmented-Lagrangian penalty is zero). It is the form for a nearly
+incompressible material, where the displacement form locks. Its laws, loads,
+initial stress and boundary conditions are the displacement form's.
+
+Every test asserts against a closed form or an exactness property:
+
+- the traction patch test, exact to solver precision, in 2-D and 3-D;
+- Lamé's cylinder, at :math:`\nu = 1/4` and at :math:`\nu = 0.4999`, where the
+  error stays that of the compressible case (no locking);
+- one Newton step for the linear problem (the saddle point assembles the
+  constraint's pressure tangent);
+- the penalty: in the continuum it changes nothing but the multiplier; discretely
+  it moves the solution from the mixed form's (zero penalty, the pressure term
+  :math:`-K\,\Pi\nabla\cdot\mathbf u` projected onto the pressure space) to the
+  displacement form's (:math:`K/\mu`, where the multiplier vanishes): at
+  :math:`K/\mu` the solution is the displacement form's, exactly;
+- an initial stress relaxing to its closed-form strain, and a balanced one
+  converging at rest;
+- the refusals: a constraint, a pressure null space, the DEVSS split, a flow
+  law, Nitsche.
+"""
+
+import numpy as np
+import pytest
+import sympy
+
+import underworld3 as uw
+from test_1401_elasticity_static import AFFINE_2D, AFFINE_3D, TIGHT, _max_rel, _rel_l2
+
+# The saddle point's iterative solve leaves the pressure of an exact problem at
+# about 1e-9 relative (measured 1.1e-9 on the 3-D patch at tolerance 1e-10).
+PRESSURE_TIGHT = 1.0e-8
+
+pytestmark = pytest.mark.level_2
+
+MU = 1.0
+# Lamé's cylinder at h = 0.1, P2-P1: relative L2 error 2.9111e-4, measured by the
+# compressible Stokes route (viscosity mu, constraint div u + p/lambda; the same
+# continuous problem, test_1393). Within 5%.
+LAME_BOUND = 1.05 * 2.9111e-4
+
+
+def _mixed(mesh, K, degree=2, tolerance=1.0e-10):
+    solver = uw.systems.Elasticity_Mixed(mesh, degree=degree)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    solver.tolerance = tolerance
+    return solver
+
+
+def _hooke(u_exact, X, K):
+    """The stress of a displacement written in the coordinates, plane strain or 3-D."""
+    dim = len(X)
+    grad = sympy.Matrix(u_exact).reshape(1, dim).jacobian(sympy.Matrix(X))
+    eps = (grad + grad.T) / 2
+    lam = K - sympy.Rational(2, 3) * MU
+    return lam * eps.trace() * sympy.eye(dim) + 2 * MU * eps
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("dim", [2, 3])
+def test_affine_displacement_with_tractions_is_exact(dim):
+    """Dirichlet data on the faces through the origin, minus the traction on the
+    others: the solve is the affine field, and the pressure its constant
+    :math:`-K\\operatorname{tr}\\boldsymbol\\varepsilon`."""
+    K = 5.0 / 3.0
+    A = AFFINE_2D if dim == 2 else AFFINE_3D
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0,) * dim, maxCoords=(1.0,) * dim,
+                                             cellSize=0.25 if dim == 2 else 0.5)
+    exact = sympy.Matrix(A) * sympy.Matrix(mesh.X).T
+    sigma = _hooke(exact, list(mesh.X), K)
+    solver = _mixed(mesh, K)
+    fixed = ("Left", "Bottom") if dim == 2 else ("Left", "Front", "Bottom")
+    loaded = ((("Right", [1, 0]), ("Top", [0, 1])) if dim == 2 else
+              (("Right", [1, 0, 0]), ("Back", [0, 1, 0]), ("Top", [0, 0, 1])))
+    for name in fixed:
+        solver.add_essential_bc(exact.T, name)
+    for name, n in loaded:
+        solver.add_natural_bc(-(sigma * sympy.Matrix(n)).T, name)
+    solver.solve()
+    assert _max_rel(solver.u, lambda c: c @ A.T) < TIGHT
+    pressure = -K * float(np.trace(A))
+    p = np.asarray(solver.p.array).reshape(-1)
+    assert np.abs(p - pressure).max() < PRESSURE_TIGHT * abs(pressure)
+
+
+A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
+
+
+def _lame(K, penalty=None):
+    mesh = uw.meshing.QuarterAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angle=45,
+                                     cellSize=0.1, qdegree=4)
+    x, y = mesh.X
+    r = sympy.sqrt(x**2 + y**2)
+    lam = K - 2.0 * MU / 3.0
+    A = P_IN * A_IN**2 / (B_OUT**2 - A_IN**2)
+    B = P_IN * A_IN**2 * B_OUT**2 / (B_OUT**2 - A_IN**2)
+    u_r = A / (2 * (lam + MU)) * r + B / (2 * MU) / r
+    exact = sympy.Matrix([[u_r * x / r, u_r * y / r]])
+    solver = _mixed(mesh, K)
+    if penalty is not None:
+        solver.penalty = penalty
+    solver.add_natural_bc(-P_IN * sympy.Matrix([[x / r, y / r]]), "Lower")
+    for name in ("Upper", "Left", "Right"):
+        solver.add_essential_bc(exact, name)
+    solver.solve()
+    return solver, mesh, exact
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("nu", [0.25, 0.4999])
+def test_lame_cylinder_does_not_lock(nu):
+    """:math:`K = 2\\mu(1+\\nu)/(3(1-2\\nu))`: :math:`5\\mu/3` at :math:`\\nu = 1/4` and
+    :math:`8332.8\\mu` at 0.4999. One Newton step, and the displacement error of the
+    compressible case at both (the displacement form, locking, has no such bound
+    at P1)."""
+    K = 2 * MU * (1 + nu) / (3 * (1 - 2 * nu))
+    solver, mesh, exact = _lame(K)
+    assert solver.snes.getConvergedReason() > 0
+    assert solver.snes.getIterationNumber() == 1
+    assert _rel_l2(mesh, solver.u, exact) < LAME_BOUND
+
+
+@pytest.mark.tier_b
+def test_at_the_penalty_k_over_mu_the_mixed_form_is_the_displacement_form():
+    """With the constraint written in the mechanical pressure, the penalty
+    :math:`K/\\mu` makes the constraint row :math:`p/K = 0`: the multiplier vanishes
+    and the momentum flux is the displacement form's. The displacement then equals
+    ``Elasticity``'s on the same mesh, to the solver tolerance; a penalty of one
+    lies between the two forms and is as accurate as either."""
+    K = 5.0 / 3.0
+    mixed, mesh, exact = _lame(K, penalty=K / MU)
+    u_mixed = np.asarray(mixed.u.array).copy()
+    assert np.abs(np.asarray(mixed.p.array)).max() < 1.0e-8 * K * np.abs(u_mixed).max()
+
+    x, y = mesh.X
+    r = sympy.sqrt(x**2 + y**2)
+    displacement = uw.systems.Elasticity(mesh, degree=2)
+    displacement.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    displacement.constitutive_model.Parameters.shear_modulus = MU
+    displacement.constitutive_model.Parameters.bulk_modulus = K
+    displacement.tolerance = 1.0e-10
+    displacement.add_natural_bc(-P_IN * sympy.Matrix([[x / r, y / r]]), "Lower")
+    for name in ("Upper", "Left", "Right"):
+        displacement.add_essential_bc(exact, name)
+    displacement.solve()
+    u_displacement = np.asarray(displacement.u.array)
+    assert np.abs(u_mixed - u_displacement).max() < 1.0e-8 * np.abs(u_displacement).max()
+
+    between, mesh_b, exact_b = _lame(K, penalty=1.0)
+    assert _rel_l2(mesh_b, between.u, exact_b) < LAME_BOUND
+
+
+@pytest.mark.tier_b
+def test_initial_stress_relaxes_to_the_closed_form_strain():
+    """As in the displacement form: a prestress diag(s_x, s_y) on rollers relaxes
+    to the uniform strain that cancels it, which the space contains."""
+    K = 5.0 / 3.0
+    lam = K - 2.0 * MU / 3.0
+    s_x, s_y = 0.3, -0.5
+    tr = -(s_x + s_y) / (2 * (lam + MU))
+    e_xx, e_yy = -(s_x + lam * tr) / (2 * MU), -(s_y + lam * tr) / (2 * MU)
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    solver = _mixed(mesh, K)
+    solver.initial_stress = sympy.Matrix([[s_x, 0], [0, s_y]])
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([None, 0.0], "Bottom")
+    solver.solve()
+    assert _max_rel(solver.u, lambda c: np.column_stack([e_xx * c[:, 0], e_yy * c[:, 1]])) < TIGHT
+
+
+@pytest.mark.tier_b
+def test_a_lithostatic_initial_stress_under_gravity_converges_at_rest():
+    """A lithostatic prestress balancing gravity leaves the body at rest, and the
+    solve converges at its default tolerance."""
+    H, rho_g, K = 1.0, 2.0, 5.0 / 3.0
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, H),
+                                             cellSize=0.25)
+    y = mesh.X[1]
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = K
+    solver.initial_stress = -rho_g * (H - y) * sympy.eye(2)
+    solver.bodyforce = [0.0, -rho_g]
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.solve()
+    assert solver.snes.getConvergedReason() > 0
+    assert np.abs(np.asarray(solver.u.array)).max() < 1.0e-10 * rho_g * H**2 / MU
+
+
+@pytest.mark.tier_b
+def test_what_the_mixed_form_refuses():
+    """The constraint is the law's, the pressure has no null space (the 1/K term
+    removes it), and the DEVSS split, a flow law and Nitsche do not apply."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = _mixed(mesh, 5.0 / 3.0)
+    with pytest.raises(AttributeError, match="constraint"):
+        solver.constraints = sympy.Matrix([solver.div_u])
+    with pytest.raises(ValueError, match="null space"):
+        solver.petsc_use_pressure_nullspace = True
+    with pytest.raises(ValueError, match="null space"):
+        solver.petsc_use_nullspace = True
+    with pytest.raises(NotImplementedError, match="DEVSS"):
+        solver.devss_viscosity = 1.0
+    with pytest.raises(NotImplementedError, match="rotated_freeslip"):
+        solver.add_nitsche_bc(0.0, "Right")
+    with pytest.raises(TypeError, match="solid"):
+        solver.constitutive_model = uw.constitutive_models.ViscousFlowModel
