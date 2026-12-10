@@ -229,8 +229,10 @@ things in the Stokes class assume $\nabla\cdot\mathbf u = 0$, and each is handle
   (section 1);
 - the DEVSS split and the VEP models are refused.
 
-The Schur preconditioner is scaled by $1/\mu + 1/K$. A stage-1 probe confirms that the
-pressure–pressure tangent picks up the $1/K$ term.
+The pressure–pressure tangent of a compressible constraint, $\partial h_0/\partial p = 1/K$,
+is assembled by the saddle-point solver when the constraint depends on the pressure, and
+the pressure preconditioner gains its magnitude, $1/\mu + 1/K$ (#1389). Without it a
+linear compressible solve took 83 Newton iterations; with it, one.
 
 The end-of-step order matters: the state update reads $\mathbf u$ and the stored state, so
 it runs before $\mathbf u_n \leftarrow \mathbf u$.
