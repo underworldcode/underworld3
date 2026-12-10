@@ -3014,7 +3014,14 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
 
     @property
     def K(self):
-        """Effective stiffness parameter (viscosity for visco-elastic-plastic flow)."""
+        r"""Effective stiffness parameter: the step's, which scales the pressure
+        preconditioner and the penalties. With BDF the viscosity already carries
+        the step (:math:`\eta\mu\Delta t/(c_0\eta+\mu\Delta t)`); with ETD
+        the step's factor :math:`1-\varphi` lives in ``E_eff``, so it is
+        applied here -- the raw :math:`\eta` tends to infinity in the elastic
+        limit where the step's stiffness tends to :math:`\mu\Delta t`."""
+        if self._integrator == "etd":
+            return self.viscosity * self._exp_one_minus_phi
         return self.viscosity
 
     @property
@@ -4559,8 +4566,16 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
 
     @property
     def K(self):
-        """Effective stiffness for preconditioner."""
-        return self.Parameters.shear_viscosity_0
+        r"""Effective stiffness for the preconditioner and the penalties: the
+        bulk (matrix) viscosity :math:`\eta_0` over one step -- with BDF its
+        viscoelastic value (``_eta_for_tensor``), with ETD
+        :math:`\eta_0 (1-\varphi)`, the factor ``E_eff`` carries. The raw
+        :math:`\eta_0` tends to infinity in the elastic limit where the step's
+        stiffness tends to :math:`\mu\Delta t`."""
+        if self._integrator == "etd":
+            return self.Parameters.shear_viscosity_0 * self._exp_one_minus_phi
+        eta_0, _ = self._eta_for_tensor("bdf", apply_yield=False)
+        return eta_0
 
     @property
     def _plastic_effective_viscosity(self):
