@@ -700,7 +700,7 @@ def test_the_hint_for_a_power_shows_the_power(units_model):
 def _temperature_field(mesh):
     """1400 K. The model has no temperature reference, so kelvin runs at scale
     1 and the model value is written directly. (With a temperature reference
-    E/R is not divided by it, a separate defect: UNFILED item 17.)"""
+    E/R was not divided by it; that was fixed by #1284.)"""
     T = uw.discretisation.MeshVariable("T_a", mesh, 1, degree=1, units="K")
     T.data[:] = 1400.0
     return T
