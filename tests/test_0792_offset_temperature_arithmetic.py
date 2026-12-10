@@ -14,6 +14,7 @@ depend on the offset scale the point was written on, and refuse where it would
 - A point plus or minus an absolute temperature (``5 K``) is refused.
 - A point less a point is a difference (``delta_degC``), which scales.
 """
+import numpy as np
 import pytest
 import underworld3 as uw
 
@@ -154,3 +155,25 @@ def test_a_refusal_of_an_array_is_a_message():
         q * 2
     with pytest.raises(ValueError, match="does not add"):
         q + q
+
+
+@pytest.mark.parametrize("make", [
+    lambda q: q + 0, lambda q: 0 + q, lambda q: q - 0, lambda q: q + 0.0,
+    lambda q: np.float64(0) + q, lambda q: sum([q]),
+], ids=["q+0", "0+q", "q-0", "q+0.0", "numpy-0+q", "sum"])
+def test_a_plain_zero_keeps_the_point(make):
+    """pint takes a plain zero beside a quantity; the result dropped the point's
+    mark, so sum([q]) * 2 gave 586.3 K. It is the same point, still marked."""
+    kept = make(uw.quantity(20, "degC"))
+    assert float(kept.to("degC").magnitude) == pytest.approx(20.0)
+    with pytest.raises(ValueError, match="cannot be multiplied"):
+        kept * 2
+    with pytest.raises(ValueError, match="cannot be negated"):
+        -kept
+
+
+@pytest.mark.parametrize("zero", [0, 0.0, np.float64(0)], ids=["int", "float", "numpy"])
+def test_zero_less_a_point_is_refused_as_a_negation(zero):
+    """0 - q is -q, which is refused: it gave -293.15 K."""
+    with pytest.raises(ValueError, match="cannot be negated"):
+        zero - uw.quantity(20, "degC")

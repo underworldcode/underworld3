@@ -390,7 +390,7 @@ class UWQuantity:
         # Scalar addition
         if self._pint_qty is not None:
             result = self._pint_qty + other
-            return UWQuantity(result.magnitude, result.units)
+            return self._same_point(UWQuantity(result.magnitude, result.units))
         else:
             return UWQuantity(self._value + other)
 
@@ -448,7 +448,7 @@ class UWQuantity:
 
         if self._pint_qty is not None:
             result = self._pint_qty - other
-            return UWQuantity(result.magnitude, result.units)
+            return self._same_point(UWQuantity(result.magnitude, result.units))
         else:
             return UWQuantity(self._value - other)
 
@@ -483,6 +483,10 @@ class UWQuantity:
                 return other - self._value
 
         if self._pint_qty is not None:
+            if getattr(self, "_offset_unit", None) is not None:
+                # pint takes only a plain zero here, and 0 - q is -q: refused
+                # as a negation (it gave -293.15 K)
+                return -self
             result = other - self._pint_qty
             return UWQuantity(result.magnitude, result.units)
         else:
@@ -499,6 +503,13 @@ class UWQuantity:
                 and other.dimensionality == other._REGISTRY.kelvin.dimensionality):
             return UWQuantity(other.magnitude, str(other.units))
         return other
+
+    def _same_point(self, result):
+        """``result`` of ``self`` plus or minus a plain number (pint takes only a
+        zero beside a temperature): the same point, so marked as ``self`` is. It
+        lost the mark, and sum([q]) * 2 doubled the absolute temperature."""
+        unit = getattr(self, "_offset_unit", None)
+        return result if unit is None else result._marked_point(unit)
 
     def _marked_point(self, unit):
         """``self`` marked as a point on the offset scale ``unit`` (degC, degF)."""
