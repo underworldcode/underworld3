@@ -25,8 +25,7 @@ def adapted_2d(k, base=None):
     base = base_2d() if base is None else base
     pts = np.column_stack([np.linspace(TIP_A[0], TIP_B[0], 9),
                            np.linspace(TIP_A[1], TIP_B[1], 9), np.zeros(9)])
-    guide = uw.meshing.Surface(f"guide_{k}", base, pts)
-    guide.discretize()
+    guide = uw.meshing.Surface(f"guide_{k}", base, pts)   # geometry only
     return base.adapt(guide.refinement_metric_function(
         h_near=H_BASE / 2**k, h_far=H_BASE, width=0.08, profile="linear"),
         max_levels=k)
@@ -116,7 +115,7 @@ def parents_contain_centroids(below, lev, centroids=None, as_built=False):
     par = np.asarray(lev._addon_parent).reshape(-1, 2)
     vxy_b, cv_b = _cell_vertex_table(below, as_built=as_built)
     # explicit widths, from the mesh and not the arrays: a rank with no cell
-    # has empty arrays, and reshape(0, -1) cannot infer a width (H5: test_1173
+    # has empty arrays, and reshape(0, -1) cannot infer a width (test_1173
     # raised on the empty rank at np 3 while the others waited)
     nv, cdim = below.dm.getDimension() + 1, below.cdim
     nb = cv_b.shape[0] if cv_b.ndim == 2 else 0

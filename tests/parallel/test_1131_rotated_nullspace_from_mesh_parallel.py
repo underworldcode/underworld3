@@ -14,9 +14,9 @@ wall; a rank-local verdict would keep the mode there and drop it elsewhere.
 - An add_fault child keeps the declaration and the exemption on every rank. At np > 1
   the add-on partition can move the level the fault is cut on into a new mesh, which
   must inherit the declaration too: without that, a conforming sheet on a shell gave
-  v_rms 1.79e-3 at np 1 and 3.45e-3 at np 4 (hyperion, on b7030602).
+  v_rms 1.79e-3 at np 1 and 3.45e-3 at np 4 (a Linux workstation, on b7030602).
 - The fixture has its power: at each rank count it was measured at, some rank holds no
-  deformed wall vertex. Measured on Linux (hyperion, 2026-11-06), the ranks untouched
+  deformed wall vertex. Measured on a Linux workstation (2026-11-06), the ranks untouched
   were 1, 2, 2, 3, 4, 6 at np 2, 3, 4, 5, 6, 8. With the reduction made rank-local, the
   ranks disagree and the solve hangs into the supervisor at np 2, 3, 4 and 8. If a
   partitioner change makes the power assert fail, the fixture has lost its power, not
@@ -118,7 +118,7 @@ def test_a_wall_deformed_on_some_ranks_drops_the_mode_on_every_rank():
 
 
 # the rank counts at which the add-on partition was measured to move the level the
-# fault is cut on (hyperion, 2026-11-06: not at np 2 or 6)
+# fault is cut on (a Linux workstation, 2026-11-06: not at np 2 or 6)
 MOVES_AT = (3, 4, 5, 8)
 
 

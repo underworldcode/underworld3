@@ -1284,20 +1284,13 @@ def split_along_label_3d(dm, name, value, plus_name, plus_value,
         # mis-fire with a misleading message where the true verdict is
         # the seam. (The union rim | interior used here is
         # fragment-correct even though the classification is not.)
-        if problem is None and bool(shared.any()):
-            patch_verts = rim_verts | interior_verts
-            for i, tet in enumerate(cell_verts):
-                if not (set(int(t) for t in tet) & patch_verts):
-                    continue
-                closure, _ = dm.getTransitiveClosure(cS + i)
-                if shared[np.asarray(closure, dtype=np.int64)
-                          - pStart].any():
-                    problem = (RuntimeError,
-                               "fault_split: the fault patch's cell star "
-                               "touches the partition seam. 3-D faults must "
-                               "be rank-interior in this version — "
-                               "partition around the fault.")
-                    break
+        if problem is None and _patch_star_touches_seam(
+                dm, rim_verts | interior_verts, shared, cell_verts):
+            problem = (RuntimeError,
+                       "fault_split: the fault patch's cell star "
+                       "touches the partition seam. 3-D faults must "
+                       "be rank-interior in this version — "
+                       "partition around the fault.")
 
         if problem is None and any(
                 dm.getSupportSize(f) != 2 for f in fault_faces):
@@ -1551,8 +1544,9 @@ def _label_embedded_edges(dm, segments, values, exclude=None, verbose=False,
     """Label the mesh edges already lying on each polyline; return a CLONE.
 
     The label-only form of the cut (``add_fault(cut=False)``): an edge is
-    the fault's when both its ends and its midpoint lie on the line (the
-    chord rule of :func:`line_cut._label_cut_edges`). Edges with a support
+    the fault's when both its ends lie on the line, consecutive along it,
+    with its chord at least half the line's length between them (the rule of
+    :func:`line_cut._label_cut_edges`). Edges with a support
     cell in the ``exclude`` label are left out — the seam ligament's base
     cells, where the band was clipped and the fault is deliberately uncut.
     A chain end that is not an end of the trace is a CLIPPED end, at the
@@ -1609,6 +1603,248 @@ def _label_embedded_edges(dm, segments, values, exclude=None, verbose=False,
             uw.pprint(f"[add_fault {name!r}] {n_total} embedded facets "
                       f"labelled (no cut)")
     return new
+
+
+# the largest distance from the trace to its chain, as a fraction of the local
+# cell size, that a cut may leave. No measured distribution has a gap to put it
+# in (on the 480-trace box grid, sound faults reach 0.52 cells and wrong ones
+# start at 0, the pull's distortion of the cells mixing the two), so it stays
+# at half a cell. The piece count and the tips' vertices are the exact checks;
+# this one is left with the corners
+_COVERAGE_FRACTION = 0.5
+
+# the cell size at a trace point: the median length of this many base-mesh edges
+# nearest it (by midpoint); see _base_cell_size
+_CELL_SIZE_EDGES = 6
+
+
+def _base_cell_size(base_dm, points, k=_CELL_SIZE_EDGES):
+    """The BASE mesh's edge length at each of ``points``: the median length of
+    the ``k`` edges whose midpoints are nearest the point.
+
+    Measured on the mesh before the pull and the cut, so neither the cut's own
+    short edges nor the gap being judged can move it (a radius that grew with the
+    distance to the nearest edge let half a cell reach 0.56-0.75 cells at a tip or
+    a corner). COLLECTIVE: each rank offers its k nearest OWNED edges, the offers
+    are gathered, and every rank takes the same k nearest (ties by global point
+    number), so the answer does not move with the partition."""
+    from scipy.spatial import cKDTree
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
+
+    comm = uw.mpi.comm
+    n = len(points)
+    X = _coords(base_dm)
+    ends = _edge_vertices(base_dm)
+    eS, eE = base_dm.getDepthStratum(1)
+    pS, _pE = base_dm.getChart()
+    gnum = np.asarray(base_dm.createPointNumbering().getIndices(), dtype=np.int64)
+    gid = gnum[np.arange(eS, eE) - pS]
+    owned = gid >= 0
+    mid = 0.5 * (X[ends[owned, 0]] + X[ends[owned, 1]])
+    L = np.linalg.norm(X[ends[owned, 0]] - X[ends[owned, 1]], axis=1)
+    gid = gid[owned]
+    kk = min(k, len(mid))
+    if kk and n:
+        dist, idx = cKDTree(mid).query(points, k=kk)
+        dist = np.asarray(dist, dtype=float).reshape(n, kk)
+        idx = np.asarray(idx).reshape(n, kk)
+        mine = (dist, L[idx], gid[idx].astype(float))
+    else:
+        mine = (np.zeros((n, 0)), np.zeros((n, 0)), np.zeros((n, 0)))
+    offers = comm.allgather(mine)
+    dist = np.hstack([o[0] for o in offers])
+    lens = np.hstack([o[1] for o in offers])
+    ids = np.hstack([o[2] for o in offers])
+    out = np.full(n, np.nan)
+    for j in range(n):
+        if dist.shape[1]:
+            order = np.lexsort((ids[j], dist[j]))[:k]
+            out[j] = float(np.median(lens[j, order]))
+    return out
+
+
+def _refuse_an_empty_or_partial_cut(dm, name, value, poly, caller="add_fault",
+                                    domain=None, base_dm=None, split_faults=()):
+    """Refuse a cut whose chain labels no facet, or misses part of the trace.
+
+    A sample left without a vertex (a trace sampled finer than the mesh) could
+    leave the fault with no facet, or stopping short of the trace's end, and
+    nothing said so. The chain must come within a fraction
+    (``_COVERAGE_FRACTION``) of the base mesh's local edge length
+    (:func:`_base_cell_size` on ``base_dm``, the mesh before the pull and the
+    cut; ``dm`` when not given) of every point of the trace, ten points per
+    segment. For add_fault the chain must also end on the tips' vertices and
+    pass through the turns'; beside the slit of a fault in ``split_faults`` (the
+    faults already split into the mesh) that refusal is RETURNED, for add_fault
+    to raise once the checks after the cut have had their say, and None
+    otherwise.
+    ``domain``, a Mesh, restricts the test to the trace's points inside
+    it, for a surface that runs past the walls (add_conforming_surface).
+    COLLECTIVE: every count and distance is reduced, so every rank decides
+    alike."""
+    from underworld3.utilities.line_cut import _coords, _edge_vertices
+
+    comm = uw.mpi.comm
+    X = _coords(dm)
+    eS, _eE = dm.getDepthStratum(1)
+    ends = _edge_vertices(dm)
+    lab = dm.getLabel(name)
+    marked = (np.asarray(lab.getStratumIS(int(value)).getIndices(), dtype=np.int64) - eS
+              if lab is not None and lab.getStratumSize(int(value)) else
+              np.zeros(0, dtype=np.int64))
+    n_facets = int(comm.allreduce(int(marked.size), op=MPI.SUM))
+
+    t = np.linspace(0.0, 1.0, 11)
+    dense = np.vstack([poly[:-1] + x * (poly[1:] - poly[:-1]) for x in t])
+    h = _base_cell_size(dm if base_dm is None else base_dm, dense)
+    seg = np.linalg.norm(np.diff(poly, axis=0), axis=1)
+    spacing = float(np.median(seg)) if seg.size else float("nan")
+
+    def advice(h_here):
+        if caller == "add_fault":
+            return (f"The trace's samples are {spacing:.3g} apart (median), against "
+                    f"cells of about {h_here:.3g} here; resample the trace to about "
+                    f"one cell ({h_here:.3g}) apart and add the fault again.")
+        return (f"Cells there are about {h_here:.3g}; refine the mesh along the "
+                f"surface, or smooth the trace there (a kink inside one cell much "
+                f"sharper than 100 degrees is not cut).")
+
+    if n_facets == 0:
+        raise ValueError(f"{caller}: the cut along {name!r} labelled no facet, so "
+                         f"there would be no surface. {advice(float(np.nanmedian(h)))}")
+
+    pending = None
+    if caller == "add_fault":
+        # one polyline cuts to ONE connected chain, which ENDS on the vertices
+        # the tips were pulled onto and passes THROUGH those the turns were:
+        # exact, by mesh point, with no tolerance. Every rank's labelled edges
+        # are gathered (they are few) and keyed by GLOBAL vertex number, each
+        # edge ONCE (an edge on a partition seam is held by both its ranks), so
+        # a chain crossing a seam counts as one and its ends are seen there too.
+        # Measured: a chain in pieces can pass the distance test below when the
+        # trace runs within half a cell of another piece (the split then split
+        # one piece and left the other); a tip or a turn that lost its vertex
+        # left the fault a sample spacing short, or cutting its corner.
+        vS, _vE = dm.getDepthStratum(0)
+        vnum = np.asarray(dm.getVertexNumbering().getIndices(), dtype=np.int64)
+        vnum = np.where(vnum >= 0, vnum, -vnum - 1)
+        local = [(int(vnum[a]), int(vnum[b])) for a, b in ends[marked]]
+        chain = {tuple(sorted(e)) for edges in comm.allgather(local) for e in edges}
+        parent = {}
+
+        def root(v):
+            while parent.get(v, v) != v:
+                v = parent[v]
+            return v
+
+        degree = {}
+        for a, b in chain:
+            degree[a] = degree.get(a, 0) + 1
+            degree[b] = degree.get(b, 0) + 1
+            ra, rb = root(a), root(b)
+            parent.setdefault(ra, ra)
+            parent.setdefault(rb, rb)
+            if ra != rb:
+                parent[ra] = rb
+        pieces = len({root(v) for v in parent})
+
+        def marked_vertices(label_name):
+            # whether the label exists is decided over the ranks first: a rank
+            # without it must still join the gather
+            if not comm.allreduce(int(dm.hasLabel(label_name)), op=MPI.MAX):
+                return None
+            mine = []
+            if dm.hasLabel(label_name):
+                lab = dm.getLabel(label_name)
+                if lab.getStratumSize(1):
+                    mine = [int(vnum[int(v) - vS]) for v in lab.getStratumIS(1).getIndices()]
+            return {g for ids in comm.allgather(mine) for g in ids}
+
+        problems = []
+        if pieces > 1:
+            problems.append(f"is in {pieces} pieces, not one chain: it misses part of "
+                            f"the trace")
+        tips = marked_vertices(_TIP_LABEL)
+        if tips is not None:
+            stray = sorted(g for g, k in degree.items() if k == 1 and g not in tips)
+            if stray:
+                problems.append(f"does not end at the trace's tips: {len(stray)} end(s) "
+                                f"of the chain are not the vertices the tips were put on")
+        turns = marked_vertices(_TURN_LABEL)
+        if turns is not None:
+            missed = sorted(turns - set(degree))
+            if missed:
+                problems.append(f"does not pass through the trace's turns: "
+                                f"{len(missed)} vertex(es) a turn of more than "
+                                f"{_TURN_DEG:g} degrees was put on are not on the chain")
+        if problems:
+            # beside the slit of a fault already split into this mesh the chain
+            # is cut there: a touching or crossing junction. The checks that
+            # follow the cut (the fault records, the split) name what they
+            # find; this refusal is handed back, and raised if they pass
+            slits = {f"{n}{side}" for names in comm.allgather(sorted(split_faults or ()))
+                     for n in names for side in ("Plus", "Minus")}
+            slit_labels = [lname for lname in sorted(slits) if dm.hasLabel(lname)]
+            chain_vertices = {int(v) for v in ends[marked].ravel()}
+            on_slit = bool(slit_labels) and any(
+                dm.getLabelValue(lname, int(p)) >= 0
+                for v in chain_vertices
+                for p in dm.getTransitiveClosure(int(v) + vS, useCone=False)[0]
+                for lname in slit_labels)
+            on_slit = bool(comm.allreduce(int(on_slit), op=MPI.MAX))
+            if not on_slit:
+                # the sides of a fault this mesh does not record as split (a
+                # mesh read back from a file): ANY pair of labels <n>Plus and
+                # <n>Minus is taken as a fault's sides, by name alone. When the
+                # chain touches one, the advice is about the crossing
+                stems = sorted({lname[:-4] for lname in
+                                (dm.getLabelName(i) for i in range(dm.getNumLabels()))
+                                if lname.endswith("Plus")
+                                and dm.hasLabel(lname[:-4] + "Minus")} - set(split_faults or ()))
+                touched = [stem for stem in stems if any(
+                    dm.getLabelValue(stem + side, int(p)) >= 0
+                    for side in ("Plus", "Minus")
+                    for v in chain_vertices
+                    for p in dm.getTransitiveClosure(int(v) + vS, useCone=False)[0])]
+                touched = sorted({t for names in comm.allgather(touched) for t in names})
+                if touched:
+                    raise ValueError(f"{caller}: the cut along {name!r} crosses or touches "
+                                     f"the sides of an existing fault "
+                                     f"({', '.join(map(repr, touched))}), and so it "
+                                     f"{problems[0]}. A fault cannot cross or end on "
+                                     f"another; use the offset form "
+                                     f"(uw.meshing.prepare_fault_network).")
+                raise ValueError(f"{caller}: the cut along {name!r} {problems[0]}. "
+                                 f"{advice(float(np.nanmedian(h)))}")
+            pending = (f"{caller}: the cut along {name!r} meets an already-split "
+                       f"fault's slit and {problems[0]} (a touching or crossing "
+                       f"junction). A shared point would clamp every arm's slip to "
+                       f"zero there, stiffer than a true junction. Use the offset "
+                       f"form (uw.meshing.prepare_fault_network), which brackets the "
+                       f"true branch.")
+
+    d = np.full(len(dense), np.inf)
+    for a, b in zip(X[ends[marked, 0]], X[ends[marked, 1]]):
+        e = b - a
+        L = float(e @ e)
+        u = np.clip(((dense - a) @ e) / L, 0.0, 1.0) if L > 0 else np.zeros(len(dense))
+        d = np.minimum(d, np.linalg.norm(dense - (a + u[:, None] * e), axis=1))
+    comm.Allreduce(MPI.IN_PLACE, d, op=MPI.MIN)
+    if domain is not None:
+        inside = np.asarray(domain.points_in_domain(dense), dtype=np.int64).ravel().copy()
+        comm.Allreduce(MPI.IN_PLACE, inside, op=MPI.MAX)
+        d = np.where(inside.astype(bool), d, 0.0)
+    excess = d / np.where(np.isfinite(h) & (h > 0), h, np.inf)
+    worst = int(np.argmax(excess))
+    if excess[worst] > _COVERAGE_FRACTION:
+        where = tuple(float(x) for x in dense[worst])
+        fraction = "half" if _COVERAGE_FRACTION == 0.5 else f"{_COVERAGE_FRACTION:g} of"
+        raise ValueError(f"{caller}: the cut along {name!r} misses part of the trace: "
+                         f"the labelled chain is {d[worst]:.3g} from the trace at {where}, "
+                         f"more than {fraction} the local cell side "
+                         f"({_COVERAGE_FRACTION * h[worst]:.3g}). "
+                         f"{advice(float(h[worst]))}")
+    return pending
 
 
 def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
@@ -1689,6 +1925,28 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
     -------
     Mesh
         The split mesh, carrying every fault's side boundaries and pairing.
+
+    Raises
+    ------
+    ValueError
+        When a cut labels no facet, is in more than one piece, does not end on
+        the vertices the tips were put on or pass through those the turns (more
+        than 45 degrees) were put on, or leaves a point of the trace
+        farther from its chain than half the local cell side (the base mesh's,
+        before the cut). A chain that cuts across a corner by less than half a
+        cell is added. When such a chain crosses or touches an earlier fault's
+        sides, the message names that fault: one split here, or any pair of
+        labels ``<n>Plus`` and ``<n>Minus`` on the mesh (a mesh read back from
+        a file), which is taken as a fault's sides by name alone.
+
+    Notes
+    -----
+    A turn of the trace is a vertex of the fault, and the fault's constraint
+    holds the two sides together along ONE normal there. At a sharp turn that
+    normal cannot match both arms, and the apex can open against them: at a
+    150-degree hairpin the slip reported at the apex vertex was 1.6 times the
+    refined fault's largest slip, while a cell away the two agreed. Read a
+    fault's slip more than about a cell from its sharp turns.
     """
     from enum import Enum
 
@@ -1764,6 +2022,7 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
     dm, tracked = _track_fault_records(mesh)
     hosts_marked = bool(cut)
     n_shared = 0
+    junctions = []
     from underworld3.utilities import line_cut as line_cut_module
     if cut:
         # each cell of the mesh being cut carries its own index through the cut
@@ -1775,16 +2034,32 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
         if dm is mesh.dm:
             dm = dm.clone()
         _mark_host_cells(dm)
+        base_dm = dm
         for name, poly in segments:
             # EVERY control point gets a vertex, not just the tips: an
             # interior kink is the same problem as a tip — a distinguished
             # point of the geometry that must coincide with a mesh vertex,
             # or the cut leaves the chain fragmented at the turn.
-            dm = pull_vertex_onto(dm, np.asarray(poly, dtype=float),
-                                  on_shared=on_shared)
+            # the turns are pulled after the other samples and the tips last:
+            # two targets choosing one vertex leave it to the later, and a tip
+            # or a turn that lost it to the next sample left the fault a
+            # sample spacing short of its tip, or cutting its corner
+            P = np.asarray(poly, dtype=float)
+            dm = pull_vertex_onto(dm, _in_pull_order(P), on_shared=on_shared)
+            _mark_tip_vertices(dm, P[[0, -1]])
+            _mark_turn_vertices(dm, P)
             n_shared += line_cut_module.last_shared_targets["count"]
             dm, info = cut_along_lines(dm, [poly], label=name,
                                        label_value=values[name], **snap)
+            pending = _refuse_an_empty_or_partial_cut(
+                dm, name, values[name], np.asarray(poly, dtype=float),
+                base_dm=base_dm,
+                split_faults=(getattr(mesh, "_fault_point_pairs", None) or {}).keys())
+            if pending is not None:
+                junctions.append(pending)
+            for label_name in (_TIP_LABEL, _TURN_LABEL):
+                if dm.hasLabel(label_name):
+                    dm.removeLabel(label_name)
             if verbose:
                 uw.pprint(f"[add_fault {name!r}] {info['n_cut_edges']} "
                           f"facets, min angle {info['min_angle']:.2f} deg")
@@ -1818,7 +2093,8 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
     cut = Mesh(dm, simplex=mesh.dm.isSimplex(),
                coordinate_system_type=mesh.CoordinateSystem.coordinate_type,
                qdegree=mesh.qdegree,
-               boundaries=Enum("boundaries", members), verbose=False)
+               boundaries=Enum("boundaries", members), verbose=False,
+               _preserve_partition=True)        # the add-on partition's (#1307)
     cut.parent = mesh
     cut._relationship_kind = "refinement"
     cut._refine_dofs_coincide = False
@@ -1853,6 +2129,9 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
     for name, poly in segments:
         out = split_fault(out, name, orientation=poly[-1] - poly[0],
                           verbose=verbose, across_seams=across_seams)
+    # a junction the checks after the cut let through is refused here
+    if junctions:
+        raise ValueError(junctions[0])
     # the traces themselves, for trace-smoothed fault normals
     # (add_fault_bc(..., normal="trace")) and for rendering overlays;
     # Surface OBJECTS ride along too, so normal="surface" spells the
@@ -1883,6 +2162,74 @@ def add_fault(mesh, faults, verbose=False, cut=True, exclude=None,
 
 
 _HOST_CELL_LABEL = "UW_HostCell"
+
+
+_TIP_LABEL = "UW_FaultTip"
+
+
+def _mark_tip_vertices(dm, tips):
+    """Label the vertices the trace's tips were just pulled onto. The pull writes
+    a tip's coordinates into its vertex, so they are the stored value itself,
+    matched exactly; the cut carries the label to the same vertex."""
+    from underworld3.utilities.line_cut import _coords
+
+    if dm.hasLabel(_TIP_LABEL):
+        dm.removeLabel(_TIP_LABEL)
+    dm.createLabel(_TIP_LABEL)
+    label = dm.getLabel(_TIP_LABEL)
+    X = _coords(dm)
+    vS, _vE = dm.getDepthStratum(0)
+    for tip in np.asarray(tips, dtype=float):
+        for v in np.flatnonzero(np.all(X == tip, axis=1)):
+            label.setValue(int(v) + vS, 1)
+
+
+# a sample of the trace whose direction changes by more than this is a TURN:
+# it is pulled after the plain samples, and the chain must pass through it
+_TURN_DEG = 45.0
+_TURN_LABEL = "UW_FaultTurn"
+
+
+def _turns(P):
+    """Mask of the samples of ``P`` that are turns (never the tips)."""
+    P = np.asarray(P, dtype=float)
+    out = np.zeros(len(P), dtype=bool)
+    if len(P) > 2:
+        a = P[1:-1] - P[:-2]
+        b = P[2:] - P[1:-1]
+        cos = np.einsum("ij,ij->i", a, b) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
+        out[1:-1] = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))) > _TURN_DEG
+    return out
+
+
+def _in_pull_order(P):
+    """The samples of ``P`` in the order add_fault pulls them: the plain samples,
+    then the turns, then the two tips, so a tip or a turn keeps the vertex it
+    shares with a neighbour (the later target keeps it)."""
+    P = np.asarray(P, dtype=float)
+    if len(P) <= 2:
+        return P
+    turn = _turns(P)
+    inner = np.arange(1, len(P) - 1)
+    return np.vstack([P[inner[~turn[inner]]], P[inner[turn[inner]]], P[[0, -1]]])
+
+
+def _mark_turn_vertices(dm, P):
+    """Label the vertices the trace's turns were just pulled onto, matched exactly
+    as the tips are (:func:`_mark_tip_vertices`). A turn that went without its
+    vertex (one shared with a tip) is not labelled."""
+    from underworld3.utilities.line_cut import _coords
+
+    if dm.hasLabel(_TURN_LABEL):
+        dm.removeLabel(_TURN_LABEL)
+    dm.createLabel(_TURN_LABEL)
+    label = dm.getLabel(_TURN_LABEL)
+    X = _coords(dm)
+    vS, _vE = dm.getDepthStratum(0)
+    P = np.asarray(P, dtype=float)
+    for q in P[_turns(P)]:
+        for v in np.flatnonzero(np.all(X == q, axis=1)):
+            label.setValue(int(v) + vS, 1)
 
 
 def _mark_host_cells(dm):
@@ -1986,7 +2333,8 @@ def _add_fault_sheets(mesh, faults, verbose=False, partition=True,
                    else _carried_fault_records(cut_dm, tracked, [name]))
         child = Mesh(cut_dm, simplex=cut.dm.isSimplex(),
                      coordinate_system_type=cut.CoordinateSystem.coordinate_type,
-                     qdegree=cut.qdegree, boundaries=boundaries, verbose=False)
+                     qdegree=cut.qdegree, boundaries=boundaries, verbose=False,
+                     _preserve_partition=True)
         child.parent = cut
         child._relationship_kind = "refinement"
         child._refine_dofs_coincide = False
@@ -2062,7 +2410,12 @@ def _fault_labels_touch_seam(dm, labels):
     or has a shared cone vertex, would put a chain vertex on the seam —
     the configuration the add-on partition
     (:func:`~underworld3.utilities.addon_partition.partition_addon`)
-    dissolves. Every rank returns the same verdict (allreduce), so the
+    dissolves. In 3-D the split refuses on more: any shared point in the
+    closure of a cell with a vertex on the patch
+    (:func:`_patch_star_touches_seam`, the refusal's own test), so a 3-D
+    patch is tested on that set too; testing the facets alone let a star
+    whose outer vertices lie on the seam through unpartitioned, to be
+    refused by the split. Every rank returns the same verdict (allreduce), so the
     caller's partition-or-not decision is collective by construction.
     """
     if uw.mpi.size == 1:
@@ -2071,6 +2424,19 @@ def _fault_labels_touch_seam(dm, labels):
     shared = _shared_points(dm)
     pStart, _pEnd = dm.getChart()
     fS, fE = dm.getHeightStratum(1)
+    if dm.getDimension() == 3:
+        # the 3-D split reads every cell as a tetrahedron (its vertex array is
+        # four wide and its rebuilt cones are four), so another cell type raised
+        # there on the ranks holding cells while the rest went on. Refused here
+        # instead, on every rank: a rank holding no cells has no say, and every
+        # rank reaches this reduction before the per-label loop, where a rank
+        # without a label skips ahead
+        cS, cE = dm.getHeightStratum(0)
+        simplex = cE == cS or bool(dm.isSimplex())
+        if not uw.mpi.comm.allreduce(simplex, op=MPI.LAND):
+            raise ValueError(
+                "fault_split: a 3-D fault split needs a tetrahedral mesh; "
+                "this mesh's cells are not simplices")
     touch = False
     for name, value in labels:
         if touch:
@@ -2087,7 +2453,39 @@ def _fault_labels_touch_seam(dm, labels):
         below = [closure_points(dm, f, d) for d in range(dm.getDimension() - 1)]
         pts = np.concatenate([f] + [b[b >= 0] for b in below])
         touch = bool(shared[pts - pStart].any())
+        if not touch and dm.getDimension() == 3:
+            # the 3-D split refuses on the closure of the patch's whole cell
+            # star, so that is what decides the repartition
+            vS, vE = dm.getDepthStratum(0)
+            verts = pts[(pts >= vS) & (pts < vE)]
+            touch = _patch_star_touches_seam(dm, set(int(v) for v in verts), shared)
     return bool(uw.mpi.comm.allreduce(touch, op=MPI.LOR))
+
+
+def _patch_star_touches_seam(dm, patch_verts, shared, cell_verts=None):
+    """Whether any point in the closure of a cell with a vertex in ``patch_verts``
+    is shared: the 3-D split's seam rule, and the test
+    :func:`_fault_labels_touch_seam` applies in 3-D, so the gate and the refusal
+    read one set. ``shared`` is chart-indexed (:func:`_shared_points`);
+    ``cell_verts`` the cells' vertex 4-tuples when the caller has them. Local:
+    the caller reduces."""
+    if not patch_verts or not np.asarray(shared).any():
+        return False
+    pStart, _pEnd = dm.getChart()
+    cS, cE = dm.getHeightStratum(0)
+    if cell_verts is None:
+        # tetrahedra only, as the split: the gate refuses other cells first
+        vS, vE = dm.getDepthStratum(0)
+        cell_verts = np.empty((cE - cS, 4), dtype=np.int64)
+        for c in range(cS, cE):
+            closure = dm.getTransitiveClosure(c)[0]
+            cell_verts[c - cS] = [int(p) for p in closure if vS <= int(p) < vE]
+    star = np.isin(cell_verts, np.fromiter(patch_verts, dtype=np.int64)).any(axis=1)
+    for i in np.flatnonzero(star):
+        closure = np.asarray(dm.getTransitiveClosure(cS + int(i))[0], dtype=np.int64)
+        if shared[closure - pStart].any():
+            return True
+    return False
 
 
 def _redistribute_fault_interior(dm, labels, verbose=False):
@@ -2746,6 +3144,10 @@ def split_fault(mesh, name, orientation=None, verbose=False,
         qdegree=mesh.qdegree,
         boundaries=boundaries,
         verbose=False,
+        # the split is rank-local on the partition it was made on: a DM with
+        # every cell on one rank reads as not distributed and would be
+        # distributed afresh (#1307)
+        _preserve_partition=True,
     )
     child.parent = mesh
     child._relationship_kind = "refinement"

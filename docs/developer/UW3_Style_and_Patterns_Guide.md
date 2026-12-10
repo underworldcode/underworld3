@@ -411,8 +411,8 @@ def test_callback_triggering():
 ## Documentation Files
 
 - **Developer docs**: `underworld3/docs/developer/`
-- **Format**: MyST Markdown (`.md`), built with Sphinx — see the
-  "Documentation Requests" section of `CLAUDE.md` for admonition/math syntax
+- **Format**: MyST Markdown (`.md`), built with Sphinx: code in ` ```python ` blocks,
+  `{note}` and `{warning}` admonitions, `$inline$` and `$$display$$` math
 - **Naming**: Descriptive names with purpose (e.g., `UW3_Developers_NDArrays.md`)
 - **Integration**: add new documents to the appropriate `toctree` in the parent
   `index.md` and verify with `pixi run docs-build`
