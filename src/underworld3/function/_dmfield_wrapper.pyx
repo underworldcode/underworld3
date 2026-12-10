@@ -33,6 +33,20 @@ from petsc4py.PETSc cimport Vec, PetscVec
 
 include "../cython/petsc_extras.pxi"
 
+from petsc4py.PETSc cimport Quad
+
+# Cell-wise evaluation at a reference rule: declared here, used only here.
+cdef extern from "petscdmfield.h" nogil:
+    PetscErrorCode DMFieldEvaluateFE(_p_DMField *dmf, PetscIS cellIS, PetscQuadrature points,
+                                     PetscInt dt, void *B, void *D, void *H)
+
+cdef extern from "petsc.h" nogil:
+    PetscErrorCode DMPlexGetHeightStratum(PetscDM, PetscInt, PetscInt *, PetscInt *)
+    PetscErrorCode DMPlexComputeCellGeometryFEM(PetscDM, PetscInt, PetscQuadrature, PetscReal *,
+                                                PetscReal *, PetscReal *, PetscReal *)
+    PetscErrorCode PetscQuadratureGetData(PetscQuadrature, PetscInt *, PetscInt *, PetscInt *,
+                                          const PetscReal **, const PetscReal **)
+
 
 cdef class DMFieldEvaluator:
     """Thin wrapper for a PETSc DMField — create, evaluate, destroy.
@@ -141,6 +155,69 @@ cdef class DMFieldEvaluator:
                  if H_arr is not None else None)
 
         return B_out, D_out, H_out
+
+    def evaluate_on_cells(self, mesh, source_var, Quad quad, gradient=True):
+        """Evaluate at the points of ``quad`` in every local cell, return ``(B, D)``.
+
+        ``DMFieldEvaluateFE`` on all local cells: each cell's own basis at the
+        rule's reference points, no point location. It returns derivatives in
+        the reference coordinates; each point's are mapped to physical ones with
+        that point's inverse Jacobian (``DMPlexComputeCellGeometryFEM`` on the
+        same rule, so a cell that is not affine uses its own map at each point).
+        Not collective: no rank waits on another, and a rank with no cells
+        returns empty arrays.
+
+        Returns
+        -------
+        B : ndarray (ncells, Nq, nc)
+        D : ndarray (ncells, Nq, nc, dim) or None
+            ``D[c, q, j, i]`` = partial(component *j*) / partial x_i, as
+            :meth:`evaluate` returns it.
+        """
+        cdef PetscInt cStart = 0, cEnd = 0, qdim = 0, qNc = 0, Nq = 0
+        cdef const PetscReal *qpoints = NULL
+        cdef const PetscReal *qweights = NULL
+        cdef int dim = mesh.dim
+        cdef int nc = source_var.num_components
+        CHKERRQ(DMPlexGetHeightStratum((<DM>mesh.dm).dm, 0, &cStart, &cEnd))
+        CHKERRQ(PetscQuadratureGetData(quad.quad, &qdim, &qNc, &Nq, &qpoints, &qweights))
+        cdef PetscInt ncells = cEnd - cStart
+        B_arr = np.full(max(ncells * Nq * nc, 1), np.nan, dtype=np.float64)
+        D_arr = (np.full(max(ncells * Nq * nc * dim, 1), np.nan, dtype=np.float64)
+                 if gradient else None)
+        if ncells == 0:
+            return (np.empty((0, Nq, nc)),
+                    np.empty((0, Nq, nc, dim)) if gradient else None)
+        cells = PyPETSc.IS().createStride(ncells, first=cStart, step=1, comm=PyPETSc.COMM_SELF)
+        cdef PetscScalar* B_cptr = <PetscScalar*>np.PyArray_DATA(B_arr)
+        cdef PetscScalar* D_cptr = (<PetscScalar*>np.PyArray_DATA(D_arr)
+                                    if D_arr is not None else NULL)
+        cdef PetscErrorCode ierr
+        ierr = DMFieldEvaluateFE(self._dmf, (<IS>cells).iset, quad.quad, PETSC_REAL,
+                                 B_cptr, D_cptr, NULL)
+        cells.destroy()
+        CHKERRQ(ierr)
+        B_out = B_arr.reshape(ncells, Nq, nc)
+        if D_arr is None:
+            return B_out, None
+        reference = D_arr.reshape(ncells, Nq, nc, dim)
+        # invJ[c, q, d, e] = d xi_d / d x_e at each point: physical = reference @ invJ
+        inverse = np.empty((ncells, Nq, dim, dim), dtype=np.float64)
+        vbuf = np.empty(Nq * dim, dtype=np.float64)
+        Jbuf = np.empty(Nq * dim * dim, dtype=np.float64)
+        iJbuf = np.empty(Nq * dim * dim, dtype=np.float64)
+        dJbuf = np.empty(Nq, dtype=np.float64)
+        cdef double[::1] vv = vbuf
+        cdef double[::1] Jv = Jbuf
+        cdef double[::1] iJv = iJbuf
+        cdef double[::1] dJv = dJbuf
+        cdef PetscInt c
+        for c in range(cStart, cEnd):
+            CHKERRQ(DMPlexComputeCellGeometryFEM((<DM>mesh.dm).dm, c, quad.quad, &vv[0],
+                                                 &Jv[0], &iJv[0], &dJv[0]))
+            inverse[c - cStart] = iJbuf.reshape(Nq, dim, dim)
+        D_out = np.einsum("cqjd,cqde->cqje", reference, inverse)
+        return B_out, D_out
 
     def destroy(self):
         """Release the DMField.  Idempotent — safe to call multiple times."""

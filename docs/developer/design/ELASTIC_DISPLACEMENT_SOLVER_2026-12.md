@@ -192,13 +192,20 @@ So stage 1 builds a small **integration-point state store**: the laws' declared 
 integration-point variables, and an update that evaluates the law's expression at the rule's
 points from each cell's own field values and gradients. The first plan assembled the
 delta-element residual once and divided it by its diagonal mass $w_q\lvert J\rvert$. As built,
-the update evaluates the fields at the points with PETSc's `DMFieldEvaluate` (the element's
-basis at the point; an integration point lies strictly inside its cell, so its cell is the
-one located), substitutes them into the expression, and writes the result. That is the same
-value the diagonal-mass division would give, with no assembly and no new compiled code. There
-is no solve, no projection and no transport, so the update is exact to round-off, and nothing
-reads across a fault's slit. Every new value is evaluated before any is written, so an update
-reads the start-of-step state.
+the update evaluates each field on every cell at the rule's reference points with PETSc's
+`DMFieldEvaluateFE` (the cell's own basis there), maps the gradients to physical coordinates
+with each point's own inverse Jacobian (`DMPlexComputeCellGeometryFEM` on the same rule),
+substitutes them into the expression, and writes the result. That is the value the
+diagonal-mass division would give, with no assembly. There is no point location, no solve, no
+projection and no transport, so the update is exact to round-off, nothing reads across a
+fault's slit, and no rank waits on another. Every new value is evaluated before any is
+written, so an update reads the start-of-step state.
+
+A first build located each integration point again (`DMFieldEvaluate`). PETSc's locator treats
+a cell's faces as planes, so on hexahedra with non-planar faces it put points in a neighbouring
+cell (11 of 8000 on a box whose interior vertices were moved by 0.01) or failed to locate them
+(the cubed sphere), and a failure on one rank left the others waiting. The cell-wise
+evaluation removed all three; `tests/test_1404` keeps both meshes.
 
 Measured (2026-12-11), against an independent oracle: a per-cell polynomial fit of exactly
 interpolated values, differentiated. On a P2 field whose gradient jumps between cells, the
@@ -207,7 +214,8 @@ gradient misses by 1.0e-2, 1.8e-1 and 8.6e-3, and a store that projects fails th
 three. The state checkpoints with the native writer (`write_timestep(..., petsc_reload=True,
 create_xdmf=False)`; XDMF output refuses integration-point fields) and reloads exactly on the
 mesh read back from its file, also across rank counts (written at 1 and 2 ranks, read at 1,
-3 and 4), with the same quadrature degree on both sides.
+3 and 4). The store's reader refuses a file written with another quadrature degree, whose
+values would land on other points (0.19 off).
 
 **Acceptance test, written first and able to fail** (`tests/test_1404`, the first part). On a
 spatially varying field, the stored state at every integration point must equal the law's

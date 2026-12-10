@@ -122,6 +122,97 @@ def test_the_update_is_each_cells_own_gradient(kind):
     assert _global_max(np.abs(projected - E).max(initial=0.0)) > 1.0e-3 * scale
 
 
+def _move_interior_vertices(mesh, amplitude):
+    """Move the interior vertices of the unit cube by a smooth pattern of the
+    given size, the same for a vertex on every rank; the boundary stays put."""
+    X = np.asarray(mesh.X.coords).copy()
+    interior = np.all((X > 1.0e-9) & (X < 1.0 - 1.0e-9), axis=1)
+    pattern = np.sin(37.0 * X[:, :1] + 11.0 * X[:, 1:2] * (1 + np.arange(X.shape[1]))
+                     + 5.0 * X[:, -1:])
+    mesh.deform(X + amplitude * pattern * interior[:, None])
+
+
+CURVED = {
+    "deformed hexahedra": lambda: uw.meshing.StructuredQuadBox(
+        elementRes=(5, 5, 5), minCoords=(0.0, 0.0, 0.0), maxCoords=(1.0, 1.0, 1.0), qdegree=3),
+    "cubed sphere": lambda: uw.meshing.CubedSphere(numElements=4, qdegree=3),
+}
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("kind", list(CURVED))
+def test_every_point_reads_its_own_cell_on_curved_hexahedra(kind):
+    """A cell-constant field holding each cell's index reads back as that index
+    at every one of the cell's points; a field linear in the coordinates, which
+    an isoparametric element holds exactly, has its exact gradient at every
+    point. Locating the points again, as the first build of this store did, put
+    11 of 8000 points in a neighbouring cell on hexahedra with interior vertices
+    moved by 0.01, and failed to locate any on the cubed sphere (PETSc error 62;
+    measured 2026-12-11): faces that are not planar."""
+    mesh = CURVED[kind]()
+    if kind == "deformed hexahedra":
+        _move_interior_vertices(mesh, 0.01)
+    tag = kind.replace(" ", "_")
+    cells = uw.discretisation.MeshVariable(f"t5_cells_{tag}", mesh, 1, degree=0,
+                                           continuous=False)
+    start, end = mesh.dm.getHeightStratum(0)
+    cells.data[:, 0] = np.arange(end - start, dtype=float)
+    A = np.array([[0.3, -1.2, 0.7], [2.0, 0.5, -0.4], [-0.9, 1.1, 0.2]])
+    linear = uw.discretisation.MeshVariable(f"t5_linear_{tag}", mesh, 3, degree=2)
+    linear.data[...] = np.asarray(linear.coords) @ A.T
+    state = IntegrationPointState(
+        mesh, {"cell": (uw.VarType.SCALAR, "the owning cell's index"),
+               "gradient": (uw.VarType.TENSOR, "the gradient of a linear field")},
+        prefix=f"t5_{tag}")
+    state.update({"cell": cells.sym[0],
+                  "gradient": linear.sym.jacobian(mesh.CoordinateSystem.N)})
+    Nq = integration_points(mesh).shape[1]
+    misplaced = np.count_nonzero(_stored(state["cell"])[:, 0, 0]
+                                 != np.repeat(np.arange(end - start), Nq))
+    assert uw.mpi.comm.allreduce(int(misplaced)) == 0
+    error = np.abs(_stored(state["gradient"]) - A).max(initial=0.0)
+    assert _global_max(error) < ROUNDOFF * np.abs(A).max()
+
+
+@pytest.mark.tier_b
+def test_a_symmetric_state_stores_the_symmetric_part():
+    """A symmetric-tensor state given a value that is not symmetric stores its
+    symmetric part, not one triangle of it."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5, qdegree=2)
+    x, y = mesh.CoordinateSystem.N[0], mesh.CoordinateSystem.N[1]
+    state = IntegrationPointState(mesh, {"s": (uw.VarType.SYM_TENSOR, "a tensor")},
+                                  prefix="t6")
+    state.update({"s": sympy.Matrix([[x, 2 * y], [0, y]])})
+    P = integration_points(mesh).reshape(-1, 2)
+    expected = np.stack([np.stack([P[:, 0], P[:, 1]], axis=1),
+                         np.stack([P[:, 1], P[:, 1]], axis=1)], axis=1)
+    assert np.abs(_stored(state["s"]) - expected).max(initial=0.0) < ROUNDOFF
+
+
+@pytest.mark.tier_b
+def test_a_value_of_another_dimension_is_refused():
+    """A state declared in Pa takes a value in GPa, and refuses one in km."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.5, qdegree=2)
+        state = IntegrationPointState(mesh, {"stress": (uw.VarType.SCALAR, "a stress", "Pa")},
+                                      prefix="t7")
+        modulus = uw.expression(r"G_{t7}", uw.quantity(30, "GPa"), "a modulus")
+        state.update({"stress": modulus})
+        length = uw.expression(r"L_{t7}", uw.quantity(2, "km"), "a length")
+        with pytest.raises(ValueError, match="another dimension"):
+            state.update({"stress": length})
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)
+
+
 @pytest.mark.tier_b
 def test_an_update_reads_the_start_of_step_state():
     """Every new value is evaluated before any is written, whatever the order
@@ -168,6 +259,8 @@ def test_what_the_update_refuses():
         state.update({"c": 1.0})
     with pytest.raises(ValueError, match="SCALAR, VECTOR"):
         IntegrationPointState(mesh, {"d": ("scalar", "not a VarType")}, prefix="t3d")
+    with pytest.raises(ValueError, match="unevaluated derivative"):
+        state.update({"a": sympy.Derivative(N[0] ** 2, N[0])})
 
 
 @pytest.mark.tier_b
@@ -191,11 +284,17 @@ def test_the_state_reloads_on_the_mesh_read_back_from_its_file(tmp_path):
 
     reloaded = uw.discretisation.Mesh(str(directory / "state.mesh.00000.h5"), qdegree=3)
     restored = IntegrationPointState(reloaded, declarations, prefix="t4")
+    restored.read_checkpoint("state", 0, outputPath=str(directory))
     var = restored["strain"]
-    var.read_checkpoint(str(directory / f"state.mesh.{var.clean_name}.00000.h5"),
-                        data_name=var.clean_name)
     error = np.abs(var.cell_data - exact(integration_points(reloaded))).max(initial=0.0)
     assert _global_max(error) < ROUNDOFF
+
+    # another quadrature degree has other points: its values would land on the
+    # wrong ones (0.19 off, measured 2026-12-11), so it is refused
+    coarser = uw.discretisation.Mesh(str(directory / "state.mesh.00000.h5"), qdegree=2)
+    other = IntegrationPointState(coarser, declarations, prefix="t4")
+    with pytest.raises(ValueError, match="quadrature degree"):
+        other.read_checkpoint("state", 0, outputPath=str(directory))
 
 
 @pytest.mark.tier_b

@@ -5,10 +5,13 @@ weak form reads it: one value per integration point of the mesh rule, in
 :class:`~underworld3.discretisation.IntegrationPointVariable` fields, which the
 pointwise functions read with no interpolation. At the end of a step the law's
 closed-form update is evaluated at those points, from each cell's own values
-and gradients of the fields it reads (PETSc's ``DMFieldEvaluate``: the
-element's basis at the point, no projection), and written back.
+and gradients of the fields it reads (PETSc's ``DMFieldEvaluateFE`` on every
+cell at the rule's reference points: the element's basis there, no point
+location and no projection), and written back.
 
-Every other route projects a derivative onto a continuous field first.
+Every other route projects a derivative onto a continuous field first, and
+locating the points again (``DMFieldEvaluate``) put some in a neighbouring cell
+on hexahedra with non-planar faces.
 Measured on a P2 field: at the integration points the projected gradient
 differs from the element's own by 1.0e-2 of its size on triangles at
 :math:`h = 1/8`, 1.8e-1 on tetrahedra at :math:`h = 1/3` and 8.6e-3 on
@@ -23,11 +26,10 @@ another partition by cell::
                         meshVars=state.variables, petsc_reload=True,
                         create_xdmf=False)
     # later, on the mesh read back from <name>.mesh.<index>.h5:
-    var.read_checkpoint(f"{path}/{name}.mesh.{var.clean_name}.{index:05d}.h5",
-                        data_name=var.clean_name)
+    state.read_checkpoint(name, index, outputPath=path)
 
 (XDMF output refuses integration-point fields, so ``create_xdmf=False``. The
-same quadrature degree must be used on both sides.)
+reader refuses a file written with another quadrature degree.)
 """
 
 import numpy as np
@@ -66,11 +68,16 @@ def evaluate_at_integration_points(expression, mesh):
     from underworld3.function._function import (UnderworldAppliedFunction,
                                                 UnderworldAppliedFunctionDeriv)
     from underworld3.function.expressions import unwrap_expression
-    from underworld3.function._dmfield_evaluate import dmfield_evaluate
 
+    _refuse_a_manifold(mesh)
     is_matrix = isinstance(expression, sympy.MatrixBase)
     matrix = sympy.Matrix(expression) if is_matrix else sympy.Matrix([[expression]])
     matrix = matrix.applyfunc(lambda e: sympy.sympify(unwrap_expression(e, mode="nondimensional")))
+    if any(entry.atoms(sympy.Derivative) for entry in matrix):
+        raise ValueError(
+            "evaluate_at_integration_points: the expression holds an unevaluated "
+            "derivative; differentiate a field through its symbol (u.sym.jacobian, "
+            "u.sym.diff), which the update reads at each cell's own points.")
 
     points = integration_points(mesh)
     ncells, Nq, cdim = points.shape
@@ -80,8 +87,11 @@ def evaluate_at_integration_points(expression, mesh):
     atoms = set()
     for entry in matrix:
         atoms |= entry.atoms(UnderworldAppliedFunction)
-    # the same order on every rank: dmfield_evaluate is collective
     atoms = sorted(atoms, key=lambda a: (a.meshvar().clean_name, str(a)))
+    # the one collective step, on every rank before any can raise: the fields'
+    # values into the mesh's local vector. Each field is then sampled on this
+    # rank's own cells, with no point location and no communication.
+    mesh.update_lvec()
 
     sampled = {}            # a continuous field -> (values, gradients) at the points
     arguments, values = [], []
@@ -101,8 +111,7 @@ def evaluate_at_integration_points(expression, mesh):
             column = np.asarray(var.data).reshape(-1, var.num_components)[:, atom.component]
         else:
             if var not in sampled:
-                B, D, _ = dmfield_evaluate(var, flat, gradient=True)
-                sampled[var] = (B, D)
+                sampled[var] = _sample_on_cells(var, mesh)
             B, D = sampled[var]
             column = D[:, atom.component, atom.diffindex] if derivative else B[:, atom.component]
         arguments.append(atom)
@@ -132,6 +141,52 @@ def evaluate_at_integration_points(expression, mesh):
     return out if is_matrix else out[..., 0, 0]
 
 
+def _dofs_per_cell(path, name):
+    """The largest number of values a mesh point holds for ``name`` in a native
+    checkpoint file: for an integration-point field, the values per cell."""
+    import h5py
+    import numpy as np
+    with h5py.File(path, "r") as handle:
+        group = handle[f"restart/petsc/topologies/uw_mesh/dms/{name}/section"]
+        return int(np.asarray(group["atlasDof"]).max(initial=0))
+
+
+def _refuse_a_manifold(mesh):
+    if mesh.dim != mesh.cdim:
+        raise NotImplementedError(
+            f"integration-point state is for a volume mesh; this mesh is a "
+            f"{mesh.dim}-D manifold in {mesh.cdim}-D.")
+
+
+def _refuse_another_dimension(name, var, expression):
+    """Raise if both the state and the value carry units, of different
+    dimensions. A value without units is taken in model units, as everywhere."""
+    import underworld3 as uw
+    declared, given = uw.get_units(var), uw.get_units(expression)
+    if declared is None or given is None:
+        return
+    declared, given = uw.units(str(declared)), uw.units(str(given))
+    if declared.dimensionality != given.dimensionality:
+        raise ValueError(
+            f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
+            f"and its value is in {given:~}, of another dimension.")
+
+
+def _sample_on_cells(var, mesh):
+    """A field's values ``(n, nc)`` and gradients ``(n, nc, dim)`` at the
+    integration points, in local cell order, point-minor: each cell's own basis
+    at the rule's reference points."""
+    from underworld3.function._dmfield_wrapper import DMFieldEvaluator
+    evaluator = DMFieldEvaluator()
+    try:
+        evaluator.create(mesh, var)
+        B, D = evaluator.evaluate_on_cells(mesh, var, mesh.integration_rule, gradient=True)
+    finally:
+        evaluator.destroy()
+    nc, dim = var.num_components, mesh.dim
+    return B.reshape(-1, nc), D.reshape(-1, nc, dim)
+
+
 class IntegrationPointState:
     r"""Named state at the integration points, and its update.
 
@@ -156,6 +211,7 @@ class IntegrationPointState:
 
     def __init__(self, mesh, declarations, prefix="state"):
         import underworld3 as uw
+        _refuse_a_manifold(mesh)
         self.mesh = mesh
         self._variables = {}
         self._descriptions = {}
@@ -200,6 +256,29 @@ class IntegrationPointState:
         """The declared description of ``name``."""
         return self._descriptions[name]
 
+    def read_checkpoint(self, filename, index, outputPath=""):
+        r"""Read every state variable back from the files that
+        ``mesh.write_timestep(filename, index, outputPath=outputPath,
+        meshVars=state.variables, petsc_reload=True, create_xdmf=False)`` wrote,
+        onto this state's mesh (the mesh read back from
+        ``<filename>.mesh.<index>.h5``, on any number of ranks). A file written
+        with another number of points per cell (another quadrature degree) is
+        refused: its values would land on the wrong points. Collective."""
+        import os
+        import underworld3 as uw
+        for var in self._variables.values():
+            path = os.path.join(outputPath, f"{filename}.mesh.{var.clean_name}.{index:05d}.h5")
+            expected = var.num_points_per_cell * var.num_components
+            stored = uw.mpi.comm.bcast(
+                _dofs_per_cell(path, var.clean_name) if uw.mpi.rank == 0 else None, root=0)
+            if stored != expected:
+                raise ValueError(
+                    f"IntegrationPointState.read_checkpoint: {path} holds {stored} values "
+                    f"per cell for {var.clean_name!r}; this mesh's rule gives {expected} "
+                    f"({var.num_points_per_cell} points x {var.num_components} "
+                    "components). Read it with the quadrature degree it was written with.")
+            var.read_checkpoint(path, data_name=var.clean_name)
+
     def update(self, values):
         r"""Set each named state to an expression evaluated at the integration
         points (:func:`evaluate_at_integration_points`). All are evaluated
@@ -233,6 +312,7 @@ class IntegrationPointState:
             import underworld3 as uw
             if var.vtype == uw.VarType.SYM_TENSOR:
                 expression = (expression + expression.T) / 2
+            _refuse_another_dimension(name, var, expression)
             new[name] = evaluate_at_integration_points(expression, self.mesh)
         for name, value in new.items():
             var = self._variables[name]
