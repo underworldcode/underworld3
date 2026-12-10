@@ -339,8 +339,11 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # --deselect, not --ignore: the glob names the file on the command line, and pytest
   # collects a named file even under --ignore. The node id is relative to tests/, the
   # rootdir that tests/pytest.ini sets.
-  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py
-  batch 6 tests/test_0022_rotated_adjoint.py
+  batch 4 tests/test_00[0-4]*py --deselect=test_0022_rotated_adjoint.py \
+    --deselect=test_0022_rotated_adjoint_shell.py
+  # The shell's adjoint against finite differences (about 5 min serial) runs with the
+  # annulus one on shard 6, off shard 4's slow tail.
+  batch 6 tests/test_0022_rotated_adjoint.py tests/test_0022_rotated_adjoint_shell.py
   batch 4 tests/test_0050*py
   # test_006[2-9] and test_007x matched NO batch glob and so never ran in CI:
   # the whole integration-point suite (0064-0067), swarm repopulation,
@@ -362,6 +365,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
 
   # Units system tests (0800-0899: unit-aware functions, arrays, and conversions)
   batch 3 tests/test_08*py
+  # the 09xx decade (#940 opened it): on shard 6, not shard 3, the longest (#1245)
+  batch 6 tests/test_09*py
 
   # 0900-0999 (the spherical generators' refinement, #949). The band had no
   # line, so a test placed in it matched no glob.
@@ -396,6 +401,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1106_fac_cover_partition_parallel.py
   # So is the static mark of a moved base finest (#919).
   batch 3 tests/parallel/test_1132_addon_partition_static_mark_parallel.py
+  # So is a fault cut into an adapt child: every add-on level split, straight or curved, through the add-on partition.
+  batch 3 tests/parallel/test_0913_addon_replay_splits_the_levels_parallel.py
   # So is the FAC patch summary, the same on every rank (test_1133).
   batch 3 tests/parallel/test_1133_fac_patch_summary_parallel.py
   # So is the serial reference child's environment (#922).
@@ -435,18 +442,32 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 3 tests/parallel/test_1169_solver_reset_scopes_parallel.py
   # So is a constrained Stokes solve with a P3 velocity, the essential-wall solution.
   batch 3 tests/parallel/test_1200_constrained_stokes_p3_velocity_parallel.py
+  # So is the refusal of a Stokes solve whose pressure preconditioner cannot be factored (#1059).
+  batch 3 tests/parallel/test_1059_stokes_unfactorable_pressure_pc_refused_parallel.py
   # So is #1123's sheared mesh: every inside point owned at any rank count, exact serially.
   batch 3 tests/parallel/test_1123_exact_locator_parallel.py
   # So are the contained points the walk misses on that mesh, found by the exact fallback (#1183).
   batch 3 tests/parallel/test_1183_contained_points_owned_parallel.py
   # So is the line cut on a mesh wound clockwise throughout (#874).
   batch 3 tests/parallel/test_0874_mirrored_mesh_cut_parallel.py
+  # So is a ribbon beside a wall: placed gathered, refused seam-conforming, alike on every rank.
+  batch 3 tests/parallel/test_0904_place_ribbon_beside_the_wall_parallel.py
+  # So is the outcrop sliver warning: the same angle on every rank, printed once.
+  batch 3 tests/parallel/test_0907_outcrop_sliver_warning_parallel.py
   # So are the multigrid levels an adapt keeps, the same at any rank count (#865).
   batch 3 tests/parallel/test_1177_mg_levels_same_at_any_rank_count_parallel.py
+  # So is a P3 velocity's route off native FMG, which PETSc cannot inject (#821).
+  batch 3 tests/parallel/test_0821_stokes_p3_velocity_fmg_parallel.py
+  # So are custom_mg's builder statistics, per call, counting only nodes a rebuild can place (#885).
+  batch 3 tests/parallel/test_0885_custom_mg_builder_stats_parallel.py
   # So is the monotone clamp by the containing cell, the same bound at any rank count for a point inside a cell (#682).
   batch 3 tests/parallel/test_0682_clamp_by_containing_cell_parallel.py
   # So is adapt's node_budget, one cut for the whole mesh at any rank count (#1122).
   batch 3 tests/parallel/test_1122_adapt_node_budget_global_parallel.py
+  # So is a boundary value refused on one rank, refused on every rank (#1350).
+  batch 3 tests/parallel/test_0794_boundary_value_differs_by_rank_parallel.py
+  # So is a basal traction refused on one rank, refused on every rank (#1372).
+  batch 3 tests/parallel/test_0749_basal_traction_differs_by_rank_parallel.py
   # test_106*/test_107* were held back pending "a triage/deselect decision". That
   # decision is made: the band is not the unit of exclusion. Of the 243 tests in
   # the deferred bands only 26 are level_3 or tier_c; 55 are level_1 AND tier_a —
@@ -459,6 +480,10 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # placement and split-level multigrid tests that follow. Their own shard, 5:
   # 25:47 of shard 3's 56:28 on run 42412307017 (see the header).
   batch 5 tests/test_108*py tests/test_109*py
+  # The docs examples gate (#944 part C): 17 scripts to their first solve,
+  # each in a subprocess, and 5 beginner tutorials run whole as notebooks;
+  # about 45 s with 6 workers on a laptop.
+  batch 5 tests/test_1293_docs_examples_reach_their_first_solve.py
   #
   # test_1072 used to be pulled forward out of test_107* by name, because that
   # band was not batched and it is the ONLY guard on the 3-D free-surface sign
@@ -477,8 +502,13 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # the PRs that bring them.
   batch 4 tests/test_111*py
   batch 4 tests/test_112*py
-  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py
-  batch 3 tests/test_1131*py  # 3-4 min
+  batch 4 tests/test_113*py --deselect=test_1131_rotated_nullspace_from_mesh.py \
+    --deselect=test_1131_rotated_shell_warm_start_matches_fresh.py \
+    --deselect=test_1131_rotated_gauge_correction_conditioning.py
+  # The shell warm-start test's cell 0.2 case (level 3, about 17 min serial) stays off
+  # this path; its cells 0.4 and 0.3 (about 2.5 min) run here.
+  batch 3 tests/test_1131*py \
+    "--deselect=test_1131_rotated_shell_warm_start_matches_fresh.py::test_a_warm_re_solve_matches_a_fresh_solve[0.2]"  # 6-7 min
   batch 4 tests/test_114*py --deselect=test_1141_rotated_traction_constrained_node.py \
     --deselect=test_1142_rotated_exact_mode_projected_pc.py
   batch 3 tests/test_1141*py
@@ -497,7 +527,8 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_126*py
   batch 4 tests/test_127*py
   batch 4 tests/test_128*py
-  batch 4 tests/test_129*py
+  batch 4 tests/test_129*py --deselect=test_1293_docs_examples_reach_their_first_solve.py
+  batch 4 tests/test_13*py
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
@@ -686,6 +717,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1084_rotated_datum_collectives.py || status=1
 
+    # The shell's warm re-solve against a fresh one at two ranks, cell 0.4 only (about
+    # 35 s): a measure that gathers ranks' values is where np > 1 has gone wrong before.
+    $SUPERVISE mpirun -n 2 python -m pytest --with-mpi \
+      tests/test_1131_rotated_shell_warm_start_matches_fresh.py -k "0.4" || status=1
+
     # An internal boundary's facet on a partition seam once took a normal at
     # three ranks and more, never at two (seeds 1 to 12 measured): this file
     # runs at np 3 always (#1135).
@@ -696,6 +732,11 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # to solve for), so the solve on it with a rank without cells runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_0786_stokes_rank_without_cells_parallel.py || status=1
+
+    # At three ranks the outcrop's surgery runs on a rank that is not rank 0, so the
+    # sliver warning's reduction over the ranks is exercised; at two it is not.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_0907_outcrop_sliver_warning_parallel.py || status=1
 
     # The parallel plotting helpers: the non-plotting ranks join the plotting
     # rank's global_evaluate with no points; at three ranks two of them do.
@@ -730,6 +771,10 @@ if [ $PARALLEL_RANKS -gt 0 ] && shard_owns 6 && command -v mpirun &> /dev/null; 
     # populated ranks beside an empty one runs at np 3 always.
     OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
       tests/parallel/test_1222_integration_point_variable_on_an_empty_rank_parallel.py || status=1
+    # The advective-rate estimate on a rank without cells: the fixture keeps a
+    # rank empty beside populated ones from np 3 only.
+    OMPI_MCA_rmaps_base_oversubscribe=1 $SUPERVISE mpirun -n 3 python -m pytest --with-mpi \
+      tests/parallel/test_1362_a_collective_evaluate_is_made_on_every_rank_parallel.py || status=1
 
     # Four ranks give a rank that shares an interface vertex and holds none of the
     # interface's facets, which the pressure split must still be told about: with

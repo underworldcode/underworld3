@@ -1,5 +1,5 @@
 """Timestep estimates read model units, and the timestep setters keep or refuse what
-they are given (bundle B of the issue sweep).
+they are given.
 
 - **#891.** In a model with reference scales ``mesh.X.coords`` is dimensional.
   The semi-Lagrangian solver's direction-aware crossing time and the Eulerian

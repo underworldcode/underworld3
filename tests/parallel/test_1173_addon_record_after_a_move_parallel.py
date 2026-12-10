@@ -70,7 +70,7 @@ def _smooth(mesh):
 # bound half of each for the two movers, whose grid at another rank count has
 # not been measured; and 19, 19 and 15 pressure iterations at 3 velocity
 # iterations an application. After mesh.deform the count is 19 in serial and
-# at np 2 and 20 at np 3, 4 and 5 (hyperion), and the slip the same at every
+# at np 2 and 20 at np 3, 4 and 5 (a Linux workstation), and the slip the same at every
 # rank count.
 MOVERS = [pytest.param(_deform, True, 0.03, 19, 0.159472, id="deform"),
           pytest.param(_redistribute, True, 0.023, 19, 0.159522,
@@ -117,6 +117,11 @@ def test_a_moved_base_is_partitioned_on_the_parents_it_was_refined_from(
     held = out._addon_reference
     assert held is not None and held[0] is below
     reference = held[1]
+    # the copy keeps the moved base's own record of where it was made: it is
+    # the same mesh redistributed (stage 2 of the coarse levels, case 2a)
+    assert out._moved_since_built
+    assert _largest(np.asarray(out._as_built_vertices) - reference) == 0.0
+    assert _largest(np.asarray(out._transfer_vertices) - reference) == 0.0
     vxy, cv = _cell_vertex_table(out)
     if mover is _deform:
         # the geometry the base was made in rode the move vertex by vertex:

@@ -83,7 +83,7 @@ _MESH_ANNULUS = [600, 2.356187202481425]       # Annulus(0.5, 1.0, cellSize=0.1)
 _MESH_ANNULUS_FMG = [2304, 2.356078287527854]  # cellSize=0.2, refined twice
 _MESH_SHELL = [1417, 3.4521585981151097]       # SphericalShell(0.55, 1.0, cs=0.25)
 _MESH_SHELL_INT = [2016, 3.4521585981151106]   # SphericalShellInternalBoundary
-# The same meshes as Linux's gmsh builds them, recorded on hyperion at np 2 with the
+# The same meshes as Linux's gmsh builds them, recorded on a Linux workstation at np 2 with the
 # conda-forge stack CI uses (2026-11-06). The two shells are as development builds
 # them; flipping their walls to the convex hull (#946, PR #952) changes them, and a
 # skip then prints the fingerprint and values to add here.

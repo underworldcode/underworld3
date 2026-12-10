@@ -93,7 +93,7 @@ def _stokes(mesh, zone, split, tag):
         s.add_fault_bc(0, boundary="Fault")
     s.petsc_use_pressure_nullspace = True
     # well inside the comparison's bounds: at 1e-6, kept and fresh differ by the
-    # convergence noise itself, 1.5e-6 in velocity at np 2 (hyperion, round 3)
+    # convergence noise itself, 1.5e-6 in velocity at np 2 (a Linux workstation, round 3)
     s.tolerance = TOLERANCE
     return s, v, p
 
@@ -280,7 +280,7 @@ def test_a_kept_zone_patch_matches_a_fresh_registration(split, capsys):
                for which, solver in others.items()}
         told["velocity_its"] = {"kept": its_k, "fresh": its_f, **its}
         # one line per move, past pytest's capture: on a loaded host a move takes over a
-        # minute at np 2 (hyperion at load 60: 157 s and 254 s for the two cases, 3-4
+        # minute at np 2 (a 96-thread Linux workstation at load 60: 157 s and 254 s for the two cases, 3-4
         # times CI), and the MPI supervisor kills a job silent for 300 s. It carries the
         # counts, so a green run records them for its host too.
         with capsys.disabled():
@@ -334,7 +334,7 @@ def test_a_kept_zone_patch_matches_a_fresh_registration(split, capsys):
             # no zone and a moved mesh: nothing is installed on the finest level
             none_rows = others["none"]._custom_mg["hierarchy"].level_patch_rows[-1]
             assert none_rows is None, (k, none_rows)
-        # to the solver tolerance: at 1e-8 kept and fresh agree to ~4e-9 (hyperion,
+        # to the solver tolerance: at 1e-8 kept and fresh agree to ~4e-9 (a Linux workstation,
         # np 1, 2 and 4); a patch only preconditions, and the outer solve converges
         # on the true residual, so a stale one costs iterations and not accuracy
         assert errors["velocity"] < 100 * TOLERANCE, (k, errors, told)

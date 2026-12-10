@@ -758,7 +758,8 @@ band along strike (its vertices are all victims and the two fills have
 no common boundary to keep); a crossing so oblique that the skin
 changes hands at fewer than two vertices; and 3-D, where the thin volume
 still gathers. A refused fill saves its inputs to
-`place_fill_failure_rank<r>.npz` beside the script.
+`place_fill_failure_rank<r>.npz` in the directory named by `UW_PLACE_FILL_DUMP`, when
+that is set.
 
 ### The fill graded harder (4 September)
 
