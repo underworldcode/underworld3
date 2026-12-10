@@ -106,21 +106,17 @@ def test_proxy_empty_needs_the_cells_proxy(mesh):
         uw.swarm.SwarmVariable("d", swarm, 1, proxy_location="nodes", proxy_empty=0.0)
 
 
-def _fresh_mesh():
-    uw.reset_default_model()
-    return uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
-                                             cellSize=1.0 / 16, regular=False)
-
-
 def test_the_default_leaves_the_cells_proxy_unchanged(mesh):
     """proxy_empty=None is the fit without it, bit for bit, including the empty cells.
-    Each swarm gets its own mesh: two cells proxies on one mesh are not compared here."""
+    Both swarms are kept alive while their proxies are read."""
     points, _ = band_points(mesh, diagonal_band)
-    _, plain = sparse_swarm(mesh, points)
-    _, explicit = sparse_swarm(_fresh_mesh(), points, proxy_empty=None)
-    _, a = proxy_by_cell(plain)
+    swarm_plain, plain = sparse_swarm(mesh, points)
+    swarm_explicit, explicit = sparse_swarm(mesh, points, proxy_empty=None)
+    centroids, a = proxy_by_cell(plain)
     _, b = proxy_by_cell(explicit)
     assert np.array_equal(a, b)
+    # the band's cells fit the field, so the comparison is between real fits
+    band = diagonal_band(centroids)
+    assert np.allclose(a[band], field(centroids[band]), atol=1e-8)
     # and without proxy_empty an empty cell is NOT set to a stated value: it carries a patch fit
-    centroids, values = proxy_by_cell(plain)
-    assert not np.all(values[~diagonal_band(centroids)] == EMPTY)
+    assert not np.any(a[~band] == EMPTY)
