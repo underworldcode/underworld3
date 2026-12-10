@@ -17,8 +17,11 @@ p = -K\operatorname{tr}\boldsymbol\varepsilon .
 $$
 
 This is the **displacement form**: the pressure is eliminated, and the problem is
-a vector Poisson problem with no Schur complement. A purely elastic problem is one
-direct solve, with no time step.
+a vector Poisson problem with no Schur complement. A purely elastic problem is
+linear: one Newton step, with no time step, its linear solve iterative (GMRES with
+algebraic multigrid by default). The solver's tolerance defaults to 1e-6 (at the
+solvers' shared 1e-4 the solver error on Lamé's cylinder exceeded the P2
+discretisation error).
 
 ```python
 solver = uw.systems.Elasticity(mesh, degree=2)
@@ -29,6 +32,11 @@ solver.bodyforce = [0.0, -rho * g]
 solver.add_essential_bc([0.0, 0.0], "Bottom")
 solver.solve()
 ```
+
+These plain numbers are SI only in a model **without** reference quantities. In
+a model with them a plain number is a model-unit value, so `30.0e9` pasted into a
+scaled model is 3e10 times the reference modulus, with no error; give moduli as
+quantities there (see Units).
 
 ## The laws are a family of their own
 
@@ -65,8 +73,14 @@ residual, which is minus the traction**, $-\boldsymbol\sigma\cdot\hat{\mathbf n}
 $\hat{\mathbf n}$ the outward normal. So a pressure $p$ acting on a boundary is
 `p * n`. In the bore of Lamé's cylinder, where the outward normal is
 $-\hat{\mathbf r}$, the pressure is `-p * r_hat`. This is the convention of every
-underworld3 vector solver; the tests pin it with an affine patch test, where a
-traction of the wrong sign moves the solution by its own size.
+underworld3 vector solver whose flux is the stress; the tests pin it with an
+affine patch test, where a traction of the wrong sign moves the solution by its
+own size.
+
+Some displacement condition is required. With none (tractions alone) the
+rigid-body motions are undetermined, and the solve is refused; a condition that
+fixes some rigid motions and not others (rollers on one wall only) is not
+detected. `add_fault_bc` is refused: its law is viscous, written for a velocity.
 
 ## Initial stress
 
@@ -75,9 +89,12 @@ expressions. It is part of the stress, so a body whose initial stress is not
 balanced by its boundary tractions and body force deforms until it is. A rupture
 problem is posed this way: a prestress, and a perturbation. A prestress in
 equilibrium with its loads (lithostatic under gravity, or balanced by its face
-tractions) leaves the body at rest, and the solve converges: where the loads
-cancel, the convergence target is floored at their round-off rather than at their
-vanishing sum. A perturbation on such a prestress, a rupture problem's load, is
+tractions, or confined by its constraints) leaves the body at rest, and the
+solve converges: where the loads cancel, the convergence target is floored at
+the residual's round-off rather than at their vanishing sum, on the classic route
+and on the rotated free-slip route alike. The round-off is read from the loads at
+rest with the constrained rows included, since a confining stress on rollers acts
+only there. A perturbation on such a prestress, a rupture problem's load, is
 solved to the solver's tolerance relative to itself.
 
 ## Units
@@ -103,7 +120,10 @@ A displacement field you pass needs units, as above, to read in metres. The solv
 own field, when you pass none, is in metres in a model with reference quantities.
 Give loads and moduli units too. With reference quantities and a displacement in metres, a
 plain nonzero number for a body force or an initial stress is refused as
-ambiguous, and so is a modulus given as a quantity without units. A value of
+ambiguous, and so is a modulus given as a quantity without units. A modulus
+given as a **plain number** is accepted and read in model units, as every
+underworld3 parameter is: `shear_modulus = 30.0e9` is then 3e10 reference
+moduli, not 30 GPa. A value of
 the wrong dimension (a modulus in Pa s, an initial stress in Pa s, a body force
 in Pa) is refused in either mode. A displacement solved this way equals the SI
 one to the solver's tolerance (`tests/test_1402_elasticity_units.py`).
@@ -139,8 +159,8 @@ Poisson ratio tends to one half. Its laws, loads, initial stress and boundary
 conditions are the displacement form's; it takes P2–P1 (Taylor–Hood) by default.
 A linear problem takes one Newton step when the inner solves are exact; with the
 inexact inner solves a nearly incompressible problem may take two or three, and the
-displacement is within the tolerance (a confined column at $K/\mu = 5000$ at the
-default tolerance: 1.2e-6). The penalty is checked against the moduli at every
+displacement is within the tolerance (a confined column at $K/\mu = 5000$ at a
+tolerance of 1e-4: 1.2e-6). The penalty is checked against the moduli at every
 solve: negative, or above $K/\mu$, it is refused where both are numbers.
 
 ```python
@@ -152,8 +172,9 @@ solver.constitutive_model.Parameters.bulk_modulus = 1.0e4
 
 The constraint row is the law's, so `constraints` is read-only. The pressure has no
 null space (the constraint's $P$ term removes it), so `petsc_use_pressure_nullspace` is
-refused; a rigid-body displacement basis, if a problem needs one, is
-`petsc_velocity_nullspace_basis`; a pressure gauge is refused too. The penalty
+refused; a rigid-body displacement basis, if a problem needs one (tractions
+alone), is `petsc_velocity_nullspace_basis`, and a solve with no displacement
+condition is then accepted; a pressure gauge is refused too. The penalty
 moves the discrete solution between the two forms: at $\lambda = K/\mu$ the
 multiplier vanishes and the solution is `Elasticity`'s on the same mesh. A penalty
 above $K/\mu$ would change the sign of the row's $\operatorname{tr}\boldsymbol\varepsilon$

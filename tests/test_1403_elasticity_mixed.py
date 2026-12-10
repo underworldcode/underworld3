@@ -301,6 +301,83 @@ def test_the_default_pressure_preconditioner_holds_a_bulk_modulus_jump():
     assert pressure[0].getIterationNumber() <= 20
 
 
+@pytest.mark.tier_b
+@pytest.mark.parametrize("case", ["confined", "rotated SI lithostatic"])
+def test_a_prestress_at_rest_converges_on_either_route(case):
+    """As in the displacement form: a confining stress on rollers on every wall,
+    which acts only on the constrained rows, and an SI lithostatic block with
+    rotated free slip on its sides, both at rest, converge at the default
+    tolerance."""
+    if case == "confined":
+        L, rho_g, mu, bulk = 1.0, 0.0, MU, 5.0 / 3.0
+    else:
+        L, rho_g, mu, bulk = 1.0e4, 2.7e4, 3.0e10, 5.0e10
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(L, L),
+                                             cellSize=L / 4)
+    y = mesh.X[1]
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = mu
+    solver.constitutive_model.Parameters.bulk_modulus = bulk
+    if case == "confined":
+        solver.initial_stress = -1.0e6 * sympy.eye(2)
+        scale = 1.0e6 / mu
+        solver.add_essential_bc([0.0, None], "Left")
+        solver.add_essential_bc([0.0, None], "Right")
+        solver.add_essential_bc([None, 0.0], "Bottom")
+        solver.add_essential_bc([None, 0.0], "Top")
+    else:
+        solver.initial_stress = -rho_g * (L - y) * sympy.eye(2)
+        solver.bodyforce = [0.0, -rho_g]
+        scale = rho_g * L**2 / mu
+        solver.add_essential_bc([0.0, 0.0], "Bottom")
+        solver.add_rotated_freeslip_bc(0.0, "Left")
+        solver.add_rotated_freeslip_bc(0.0, "Right")
+    solver.solve()
+    assert solver.snes.getConvergedReason() > 0
+    assert np.abs(np.asarray(solver.u.array)).max() < 1.0e-10 * scale
+
+
+@pytest.mark.tier_b
+def test_the_mixed_form_shares_the_displacement_forms_refusals_and_tolerance():
+    """No displacement condition, a fault condition: refused. The default
+    tolerance is 1e-6."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    assert solver.tolerance == 1.0e-6
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.add_natural_bc([0.0, 1.0], "Top")
+    solver.add_natural_bc([0.0, -1.0], "Bottom")
+    with pytest.raises(ValueError, match="rigid-body"):
+        solver.solve()
+    with pytest.raises(NotImplementedError, match="fault"):
+        solver.add_fault_bc(0.0, "Fault")
+
+
+@pytest.mark.tier_b
+def test_a_declared_rigid_body_basis_answers_the_refusal():
+    """Tractions alone, a pressure q on the top and bottom, with the three
+    rigid-body modes declared: the solve is accepted, and the stress is the
+    uniaxial compression, exactly (the displacement is affine)."""
+    q = 1.0e-2
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    x, y = mesh.X
+    solver = _mixed(mesh, 5.0 / 3.0)
+    solver.add_natural_bc([0.0, q], "Top")           # a pressure q: q n, n = +y
+    solver.add_natural_bc([0.0, -q], "Bottom")       # n = -y
+    solver.petsc_velocity_nullspace_basis = [sympy.Matrix([[1, 0]]), sympy.Matrix([[0, 1]]),
+                                             sympy.Matrix([[-y, x]])]
+    solver.solve()
+    assert solver.snes.getConvergedReason() > 0
+    points = np.array([[0.3, 0.4], [0.7, 0.2], [0.5, 0.8]])
+    sigma = np.asarray(uw.function.evaluate(solver.stress, points)).reshape(-1, 2, 2)
+    assert np.abs(sigma[:, 1, 1] + q).max() < 1.0e-6 * q
+    assert np.abs(sigma[:, 0, 0]).max() < 1.0e-6 * q
+    assert np.abs(sigma[:, 0, 1]).max() < 1.0e-6 * q
+
+
 def _column(K, q, tolerance=None, prestress=False):
     """A confined column: base fixed, sides on rollers, a pressure q on the top.
     The strain is uniaxial, u_y = -q y / (K + 4 mu / 3): purely volumetric as
