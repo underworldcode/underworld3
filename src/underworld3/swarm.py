@@ -384,6 +384,13 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         field is non-zero (damage made along a fault, say), states the value
         that absence means: ``proxy_empty=0.0``. A cell with particles but too
         few for its own fit still takes the patch fit to its nearest particles.
+    proxy_order : {0, 1}, default=1
+        ``proxy_location="nodes"``: the reconstruction's order. ``1`` (the
+        default) reproduces linear fields exactly, and its affine tail can
+        extrapolate past the neighbouring values where the field steps
+        sharply. ``0``, bounded Shepard weights, keeps every node within its
+        neighbours' range: what a history field (damage, accumulated strain)
+        wants, as ``Swarm.repopulate`` uses for new particles.
     proxy_empty_radius : float, optional
         ``proxy_location="nodes"`` with ``proxy_empty``: the distance (model
         units) beyond which a node counts as having no particles. About one
@@ -439,6 +446,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         proxy_sampling="reconstruct",
         proxy_empty=None,
         proxy_empty_radius=None,
+        proxy_order=1,
         _register=True,
         _proxy=True,
         varsymbol=None,
@@ -655,6 +663,9 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             raise ValueError("proxy_empty_radius goes with proxy_empty and proxy_location='nodes'")
         self._proxy_empty = proxy_empty
         self._proxy_empty_radius = proxy_empty_radius
+        if proxy_order not in (0, 1):
+            raise ValueError(f"proxy_order must be 0 or 1, not {proxy_order!r}")
+        self._proxy_order = proxy_order
         self._create_proxy_variable()
 
         # Inert: kept for backward compatibility with the removed
@@ -1585,7 +1596,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             if getattr(self, "_proxy_location", "nodes") == "cells":
                 self._cells_to_meshVar(self._meshVar)
             else:
-                self._rbf_to_meshVar(self._meshVar)
+                self._rbf_to_meshVar(self._meshVar, order=getattr(self, "_proxy_order", 1))
             self._proxy_stale = False  # Mark as fresh
         finally:
             self._updating_proxy = False
