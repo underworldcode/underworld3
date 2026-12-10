@@ -373,13 +373,21 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         only; ``"share"`` needs the cell-major integration-point layout. An
         unavailable combination raises rather than being quietly ignored.
     proxy_empty : float, optional
-        ``proxy_location="cells"`` only. The value of a cell that holds no
-        particles (and of every cell on a rank that holds none). By default an
+        ``proxy_location="cells"`` or ``"nodes"``. For cells: the value of a
+        cell that holds no particles (and of every cell on a rank that holds
+        none). For nodes (with ``proxy_empty_radius``): the value of a node
+        with no particle within that distance (and of every node on a rank
+        that holds none); the others reconstruct from their nearest particles
+        as usual. By default an
         empty cell keeps its previous fit, which is right for a swarm that fills
         the mesh and is momentarily thin. A SPARSE swarm, seeded only where a
         field is non-zero (damage made along a fault, say), states the value
         that absence means: ``proxy_empty=0.0``. A cell with particles but too
         few for its own fit still takes the patch fit to its nearest particles.
+    proxy_empty_radius : float, optional
+        ``proxy_location="nodes"`` with ``proxy_empty``: the distance (model
+        units) beyond which a node counts as having no particles. About one
+        cell keeps the field's edge where the particles end.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
@@ -427,6 +435,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         proxy_location="nodes",
         proxy_sampling="reconstruct",
         proxy_empty=None,
+        proxy_empty_radius=None,
         _register=True,
         _proxy=True,
         varsymbol=None,
@@ -629,12 +638,20 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._cell_projector = None
         self._proxy_location = proxy_location
         self._proxy_sampling = _validate_proxy_sampling(proxy_location, proxy_sampling)
-        if proxy_empty is not None and proxy_location != "cells":
+        if proxy_empty is not None and proxy_location == "integration_points":
             raise ValueError(
-                "proxy_empty is only available for proxy_location='cells' "
-                f"(not {proxy_location!r}): it is the value of a cell that holds no particles"
+                "proxy_empty is available for proxy_location='cells' and 'nodes' "
+                f"(not {proxy_location!r})"
             )
+        if proxy_empty is not None and proxy_location == "nodes" and proxy_empty_radius is None:
+            raise ValueError(
+                "proxy_empty with proxy_location='nodes' needs proxy_empty_radius: a node "
+                "with no particle within it takes proxy_empty"
+            )
+        if proxy_empty_radius is not None and (proxy_empty is None or proxy_location != "nodes"):
+            raise ValueError("proxy_empty_radius goes with proxy_empty and proxy_location='nodes'")
         self._proxy_empty = proxy_empty
+        self._proxy_empty_radius = proxy_empty_radius
         self._create_proxy_variable()
 
         # Inert: kept for backward compatibility with the removed
@@ -1723,8 +1740,20 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         # synchronisation, so EVERY rank must execute the same read-then-write
         # sequence; only the values differ on starved ranks.
         current_values = np.array(meshVar.data[...], copy=True)
+        empty = getattr(self, "_proxy_empty", None)
+        radius = getattr(self, "_proxy_empty_radius", None)
 
-        if self.swarm.local_size <= 1:
+        if empty is not None and self.swarm.local_size <= 0:
+            # a sparse swarm: no particles on this rank means the stated value
+            Values = np.full_like(current_values, float(empty))
+        elif empty is not None and self.swarm.local_size == 1:
+            # one particle: its value within the radius, the stated value beyond
+            raw_data = self.unpack_raw_data_from_petsc(squeeze=False)
+            X = np.asarray(self.swarm._particle_coordinates.data).reshape(1, -1)
+            near = np.linalg.norm(np.asarray(new_coords) - X, axis=1) <= radius
+            Values = np.full_like(current_values, float(empty))
+            Values[near] = raw_data[0]
+        elif self.swarm.local_size <= 1:
             # Warn only once the swarm has ever held particles: proxied
             # variables are created (and their .sym touched) before
             # populate(), and that expected pre-population state should not
@@ -1759,6 +1788,14 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 meshVar, resolved_nnn, 2, resolved_order
             )
             Values = operator @ raw_data
+
+        if empty is not None and self.swarm.local_size > 1:
+            # a node with no particle within the radius takes the stated value
+            dist, _ = self.swarm._get_kdtree().query(
+                np.asarray(new_coords), k=1, sqr_dists=False
+            )
+            Values = np.array(Values, copy=True)
+            Values[np.asarray(dist).reshape(-1) > radius] = float(empty)
 
         meshVar.data[...] = Values[...]
 
