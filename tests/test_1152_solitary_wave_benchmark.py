@@ -516,6 +516,7 @@ def test_wave_speed_in_the_lab_frame():
     assert abs(measured / speed - 1.0) < 5.0e-3
 
 
+@pytest.mark.slow
 @pytest.mark.tier_b
 def test_time_step_is_second_order():
     """Halving ``dt`` quarters the error, as the paper reports.
@@ -855,6 +856,7 @@ def test_stationary_wave_keeps_the_reference_amplitude():
     assert final == pytest.approx(expected, abs=tolerance)
 
 
+@pytest.mark.slow
 @pytest.mark.tier_b
 def test_wave_speed_is_emergent_in_the_lab_frame():
     """With no advection imposed, the peak moves at the S&S speed.
@@ -973,6 +975,7 @@ def test_one_minus_porosity_source_does_not_reproduce_the_benchmark():
     assert prefactored_peak > 2.4  # the source sign flip drives the peak up
 
 
+@pytest.mark.slow
 @pytest.mark.tier_c
 def test_solid_advection_is_outside_the_reduced_model():
     """Advecting porosity with ``u_s`` instead of the frame shears the wave off.
