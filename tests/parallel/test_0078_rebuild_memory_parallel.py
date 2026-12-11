@@ -44,8 +44,7 @@ def _rebuild_and_drop(base, k, centre):
     tip_a, tip_b = np.array([centre, 0.5]) - half, np.array([centre, 0.5]) + half
     samples = np.column_stack([np.linspace(tip_a[0], tip_b[0], 9),
                                np.linspace(tip_a[1], tip_b[1], 9), np.zeros(9)])
-    guide = uw.meshing.Surface(f"guide{k}", base, samples)
-    guide.discretize()
+    guide = uw.meshing.Surface(f"guide{k}", base, samples)   # geometry only
     metric = guide.refinement_metric_function(
         h_near=0.0125, h_far=0.05, width=0.08, profile="linear")
     child = base.adapt(metric, max_levels=2)
@@ -70,6 +69,10 @@ def test_rebuilding_a_faulted_mesh_does_not_grow_memory():
     centres = 0.35 + 0.3 * np.arange(WARMUP + MEASURED + 1) / (WARMUP + MEASURED)
     for k in range(WARMUP):
         _rebuild_and_drop(base, k, centres[k])
+    # a mesh first, as before the last reading: its construction frees what the
+    # last warm-up rebuild dropped, so both readings see the same state
+    uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                      cellSize=0.5)
     start = _resident_mb()
     for k in range(WARMUP, WARMUP + MEASURED):
         _rebuild_and_drop(base, k, centres[k])

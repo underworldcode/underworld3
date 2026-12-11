@@ -93,6 +93,21 @@ def _get_default_backend():
     return _get_pint_helper()
 
 
+def _owning_meshvar(symbol):
+    """The mesh variable whose function ``symbol`` is, or None.
+
+    Every mesh-variable function class, and each of its derivative classes, holds
+    a weakref to its variable in ``func.meshvar``.
+    """
+    ref = getattr(getattr(symbol, "func", None), "meshvar", None)
+    if ref is None:
+        return None
+    return ref() if callable(ref) else ref
+
+
+from underworld3.function.unit_conversion import MismatchedSumError  # noqa: E402
+
+
 def _extract_units_info(obj):
     """
     Extract units information from various object types.
@@ -129,12 +144,9 @@ def _extract_units_info(obj):
                     # Get units from the underlying MeshVariable via meshvar weakref
                     # UW3 derivative functions (UnderworldAppliedFunctionDeriv) store a
                     # weakref to the parent MeshVariable in func.meshvar
-                    if hasattr(sympy_expr, 'func') and hasattr(sympy_expr.func, 'meshvar'):
-                        meshvar_ref = sympy_expr.func.meshvar
-                        # Dereference weakref if needed
-                        meshvar = meshvar_ref() if callable(meshvar_ref) else meshvar_ref
-                        if meshvar is not None and hasattr(meshvar, 'units'):
-                            var_units = meshvar.units
+                    meshvar = _owning_meshvar(sympy_expr)
+                    if meshvar is not None and hasattr(meshvar, 'units'):
+                        var_units = meshvar.units
 
                     # Fallback: try _extract_units_info on the func (for non-UW3 derivatives)
                     if var_units is None and hasattr(sympy_expr, 'func'):
@@ -187,6 +199,8 @@ def _extract_units_info(obj):
                 sym_units_info = _extract_units_info(obj.sym)
                 if sym_units_info[0]:  # If .sym has units, return them
                     return sym_units_info
+        except MismatchedSumError:
+            raise                   # a mismatched sum inside is refused, not unread
         except Exception:
             pass
         return False, None, None
@@ -257,12 +271,9 @@ def _extract_units_info(obj):
                     # Get units from the underlying MeshVariable via meshvar weakref
                     # UW3 derivative functions (UnderworldAppliedFunctionDeriv) store a
                     # weakref to the parent MeshVariable in func.meshvar
-                    if hasattr(obj, 'func') and hasattr(obj.func, 'meshvar'):
-                        meshvar_ref = obj.func.meshvar
-                        # Dereference weakref if needed
-                        meshvar = meshvar_ref() if callable(meshvar_ref) else meshvar_ref
-                        if meshvar is not None and hasattr(meshvar, 'units'):
-                            var_units = meshvar.units
+                    meshvar = _owning_meshvar(obj)
+                    if meshvar is not None and hasattr(meshvar, 'units'):
+                        var_units = meshvar.units
 
                     # Fallback: try _extract_units_info on the func (for non-UW3 derivatives)
                     if var_units is None and hasattr(obj, 'func'):
@@ -315,6 +326,12 @@ def _extract_units_info(obj):
                 backend = _get_pint_helper()
                 # compute_expression_units returns pint.Unit objects - keep as Pint object
                 return True, units_result, backend
+            if isinstance(obj, (sympy.Add, sympy.Piecewise)) or type(obj).__name__ in ("Min", "Max"):
+                # A sum (or Min, Max, Piecewise) has the units its terms give
+                # it, worked out above; when they give none it has none. It does
+                # not take the units of the first field in it (T/T0 + k, or
+                # Max(T, x*U) with U a field without units, read as kelvin).
+                return False, None, None
 
             # Third try: extract unit-aware variables from the expression
             units_from_variables = _extract_units_from_sympy_expression(obj)
@@ -371,22 +388,21 @@ def _extract_units_from_sympy_expression(expr):
             if hasattr(symbol, "name") and symbol.name in ["N.x", "N.y", "N.z"]:
                 continue
 
-            # Find which variable this symbol belongs to
-            for var_name, variable in list(model._variables.items()):
-                if hasattr(variable, "sym") and hasattr(variable, "has_units"):
-                    # Check if this symbol matches any component of the variable
-                    if hasattr(variable, "num_components"):
-                        var_symbols = [variable.sym[i] for i in range(variable.num_components)]
-                        # Also check if symbol's function class matches variable function class
-                        # This handles component access like v[0] which creates a derived symbol
-                        symbol_matches = symbol in var_symbols
-                        if not symbol_matches and hasattr(symbol, 'func') and hasattr(variable.sym[0], 'func'):
-                            # Check if the function classes match (e.g., both are instances of same UW function)
-                            symbol_matches = type(symbol.func) == type(variable.sym[0].func)
-
-                        if symbol_matches and variable.has_units:
-                            unit_info_list.append((variable.units, _get_pint_helper()))
-                            break  # Found the variable, no need to continue
+            # The variable this symbol belongs to: its own (a component or a
+            # derivative of one carries a weakref to it), else a registered
+            # variable with this exact symbol. Never a variable that merely has
+            # the same kind of function: every mesh-variable function shares one
+            # Python type, so that matched the first variable with units on the
+            # model, whatever it was (#843).
+            owner = _owning_meshvar(symbol)
+            if owner is None:
+                for variable in list(model._variables.values()):
+                    if hasattr(variable, "sym") and hasattr(variable, "num_components"):
+                        if symbol in [variable.sym[i] for i in range(variable.num_components)]:
+                            owner = variable
+                            break
+            if owner is not None and getattr(owner, "has_units", False):
+                unit_info_list.append((owner.units, _get_pint_helper()))
 
         if not unit_info_list:
             return None
@@ -600,9 +616,67 @@ def get_dimensionality(expression) -> Optional[Any]:
     return backend.get_dimensionality(quantity)
 
 
+def _uw_default_model():
+    import underworld3 as uw
+    return uw.get_default_model()
+
+
+def _reduces_to_si(expression):
+    """Whether ``expression``'s units are the SI units of the value unwrap and
+    evaluate give it: a SymPy expression (a named expression, or one built from
+    them) in a model without reference quantities. There, unwrap reduces every
+    named quantity to its SI value, and nothing else in an expression carries
+    units of its own (a field with units needs reference quantities, and a
+    coordinate reports none), so the units composed from its atoms are those of
+    the value once each is in SI: a named 1 km times a coordinate x is x km,
+    1000*x m. Objects that hold their own numbers in their declared units (a
+    quantity, a unit-aware array) are not SymPy expressions and keep them."""
+    import sympy
+    if not isinstance(expression, sympy.Basic):
+        return False
+    return not _has_reference_scales(_uw_default_model())
+
+
+def _si_units_of(units):
+    """The SI base units of a quantity in ``units`` (kelvin for a temperature,
+    on an offset scale or a difference; dimensionless for percent, whose value
+    reduces by its factor); the units unchanged if they are not pint units."""
+    try:
+        q = 1 * units
+    except TypeError:
+        return units
+    try:
+        return q.to_base_units().units
+    except Exception:
+        return units
+
+
+def _evaluated_units(expression):
+    """The units of what ``evaluate`` gives for ``expression``: ``get_units``,
+    except a bare quantity in a model without reference quantities, whose value
+    evaluates to its SI number, so it is labelled with its SI units (1 km
+    evaluates to 1000 m). ``get_units`` of the quantity keeps its declared
+    units, the units of its own numbers."""
+    units = get_units(expression)
+    from underworld3.function.quantities import UWQuantity
+    if (isinstance(expression, UWQuantity) and units is not None
+            and not _has_reference_scales(_uw_default_model())):
+        return _si_units_of(units)
+    return units
+
+
 def get_units(expression, simplify: bool = False) -> Optional[Any]:
     """
     Get the units of an expression or quantity.
+
+    Two pairs go together, and only these: ``(q.value, q.units)`` of a quantity
+    or named expression (its declared magnitude and unit), and
+    ``(uw.unwrap(e), uw.get_units(e))`` or ``uw.function.evaluate(e)`` with its
+    units, for an expression. Without reference quantities ``unwrap`` gives an
+    expression's SI value, so ``get_units`` gives its SI units: a named 1 km
+    unwraps to 1000 and is in metres. Do not join a value from one pair with a
+    unit from the other (1000 with km is 1000 km). A bare quantity, and a
+    unit-aware array, keep their declared units, the units of their own numbers.
 
     This is the unified, public API for extracting units from any object type
     (variables, quantities, SymPy expressions, etc.). It replaces the previous
@@ -640,6 +714,15 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
     if not has_units or units is None:
         return None
 
+    # Without reference quantities an expression of quantities reduces to its SI
+    # value (unwrap, evaluate; #1325), so its units are the SI units of
+    # that value: a named 1 km is 1000 m, 9 delta_degF is 5 K, 1 km times x is
+    # 1000*x m. The declared unit with the SI number (1000 km) was a wrong pair
+    # for anyone joining them (a plot, a later .to). Objects that hold their own
+    # numbers in their declared units (a quantity, a unit-aware array) keep them.
+    if _reduces_to_si(expression):
+        units = _si_units_of(units)
+
     # Optionally simplify mixed units to base SI units
     if simplify:
         try:
@@ -656,6 +739,31 @@ def get_units(expression, simplify: bool = False) -> Optional[Any]:
 
 # Backward compatibility alias - deprecated, use get_units() instead
 units_of = get_units
+
+
+def _has_reference_scales(model) -> bool:
+    """Whether ``model`` has reference quantities, so quantities have model scales."""
+    return hasattr(model, "_fundamental_scales")
+
+
+def _si_base_magnitude(value):
+    """A quantity's value in SI base units, as a plain number or array: what a
+    quantity stands for in a model with no reference quantities, whose numbers
+    are SI (#1325). An offset temperature (degC) is stored in kelvin as
+    its absolute temperature, and a ``delta_`` unit reduces to kelvin as a
+    difference, so both follow pint's offset-temperature rules.
+    Accepts a UWQuantity, a raw pint quantity, or a unit-aware array."""
+    import numpy as np
+    pint_qty = getattr(value, "_pint_qty", None)
+    if pint_qty is not None:
+        return pint_qty.to_base_units().magnitude
+    if hasattr(value, "to_base_units"):                   # a raw pint quantity
+        return value.to_base_units().magnitude
+    units = getattr(value, "_units", None)                # a unit-aware array
+    if units is not None:
+        from .scaling import units as ureg
+        return ureg.Quantity(np.asarray(value), units).to_base_units().magnitude
+    return getattr(value, "value", value)
 
 
 def non_dimensionalise(expression, model=None) -> Any:
@@ -722,9 +830,11 @@ def non_dimensionalise(expression, model=None) -> Any:
             return expression.value
 
         # Get appropriate scale from model
-        if not hasattr(model, "_fundamental_scales"):
-            # No reference quantities - return plain value
-            return expression.value
+        if not _has_reference_scales(model):
+            # No reference quantities: the model's numbers are SI, so a quantity
+            # is its SI base value, not its magnitude in its own units (#1325)
+            return float(_si_base_magnitude(expression)) if np.ndim(expression.value) == 0 \
+                else _si_base_magnitude(expression)
 
         try:
             scale = model.get_scale_for_dimensionality(dimensionality)
@@ -798,9 +908,9 @@ def non_dimensionalise(expression, model=None) -> Any:
                 return expression
 
         # Get scale for this dimensionality
-        if not hasattr(model, "_fundamental_scales"):
-            # No reference quantities - return plain array
-            return np.asarray(expression)
+        if not _has_reference_scales(model):
+            # No reference quantities: SI base values (#1325)
+            return np.asarray(_si_base_magnitude(expression))
 
         try:
             # Get dimensionality directly from Pint Unit object
@@ -871,8 +981,8 @@ def non_dimensionalise(expression, model=None) -> Any:
                 return expression.magnitude
 
             # Get scale from model
-            if not hasattr(model, "_fundamental_scales"):
-                return expression.magnitude
+            if not _has_reference_scales(model):
+                return expression.to_base_units().magnitude     # SI (#1325)
 
             try:
                 scale = model.get_scale_for_dimensionality(dimensionality)
@@ -890,6 +1000,18 @@ def non_dimensionalise(expression, model=None) -> Any:
                 raise ValueError(f"Cannot non-dimensionalise Pint quantity: {e}")
     except ImportError:
         pass
+
+    # An expression built from fields, coordinates and quantities, or a Matrix
+    # of them (temperature / velocity[0]): its model-unit form, every constant
+    # as its model value and every field as the model-unit value it stores.
+    # A named expression holding a quantity or a number goes to
+    # its .data below.
+    import sympy
+    from underworld3.function.expressions import UWexpression, unwrap
+    holds_a_value = isinstance(expression, UWexpression) and not isinstance(
+        getattr(expression, "_sym", None), sympy.Basic)
+    if isinstance(expression, (sympy.Basic, sympy.MatrixBase)) and not holds_a_value:
+        return unwrap(expression, keep_constants=False)
 
     # Protocol 6: Check for .non_dimensional_value() method (backward compatibility for Variables)
     # This comes last because UWQuantity also has this method but it doesn't work correctly for plain quantities

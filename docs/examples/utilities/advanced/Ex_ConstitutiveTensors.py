@@ -155,7 +155,7 @@ stokes2
 #
 # In this form, known as the Mandel notation, $\tau^*_I\varepsilon^*_I \equiv \tau_{ij} \varepsilon_{ij}$, and the fourth order identity matrix:
 #
-# $$I_{ijkl} = \frac{1}{2} \left( \delta_{ij}\delta_{kj} + \delta_{kl}\delta_{il} \right)$$ 
+# $$I_{ijkl} = \frac{1}{2} \left( \delta_{ik}\delta_{jl} + \delta_{il}\delta_{jk} \right)$$ 
 #
 # transforms to 
 #
@@ -514,8 +514,6 @@ eta = sympy.symbols("\eta")
 C = sympy.Matrix.diag([eta]*6)
 
 # %%
-Pm = 
-
 Cv
 
 # %%
@@ -554,7 +552,7 @@ poisson.add_dirichlet_bc( 0., "Top" )
 
 # %%
 poisson._setup_terms()
-poisson.snes.setTolerances(rtol=1.0e-6)
+poisson.tolerance = 1.0e-6
 poisson.snes.ksp.monitorCancel()
 
 # %%

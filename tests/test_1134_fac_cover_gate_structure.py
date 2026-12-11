@@ -12,7 +12,7 @@ level, an LU over nearly all of it. Each verdict is recorded on
 
 The fixture is test_1017's NVB band hierarchy (Poisson) with the band widened to
 half-width 0.3. The band level has 417 rows, and its patch and halo hold 355 of
-them on macOS arm64 and 356 on kaiju's Linux x86_64 (85 %), over the gate, so it
+them on macOS arm64 and 356 on an HPC cluster's Linux x86_64 (85 %), over the gate, so it
 declines. The uniform level below it has 225 rows (the interior P2 nodes of the
 8 x 8 grid), all in its subdomain. A new host records its subdomain count here.
 """
@@ -29,7 +29,7 @@ BAND = 0.3
 BAND_ROWS = 417
 # the band level's patch+halo rows, per host
 BAND_SUBDOMAIN = {"macOS arm64, custom PETSc 3.25.0": 355,
-                  "Linux x86_64 (kaiju), PETSc 3.25.0": 356}
+                  "Linux x86_64 (an HPC cluster), PETSc 3.25.0": 356}
 UNIFORM_ROWS = 225
 
 

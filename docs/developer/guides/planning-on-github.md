@@ -2,8 +2,8 @@
 
 Underworld3's planning lives in GitHub's own machinery, so that any machine and any
 collaborator with GitHub access, and any Claude session running there, sees the same
-plan and can annotate it. This page is the protocol. The repository `CLAUDE.md` carries
-the two-paragraph summary a session reads at start.
+plan and can annotate it. This page is the protocol. The repository `AGENTS.md` carries
+the short summary a session reads at start.
 
 ## What goes where
 
@@ -111,8 +111,21 @@ its state until the fix is released:
   [the release process](release-process.md)). Closing an issue moves its Project item to
   Done.
 
+A finding the branch fixes is a commit, not an issue. Only a finding the branch decides
+*not* to fix is filed, and the PR body then says which issues it leaves open. Filing one
+issue per finding *and* posting it on the PR is what built a 133-issue backlog: the
+comment was addressed on merge and the issue stayed.
+
 An open issue without either label is live. One with a label has a fix, and the label
 says where it is, so it is not investigated again.
+
+**An enhancement request that was filed as an issue is moved to the roadmap**
+(Louis, 2026-11-13). Create a draft item with Status Inbox and its Kind, Area and
+Added fields set. Its body says what is done, what is left and what would settle
+it, and links the issue. Label the issue `roadmap` (and `enhancement` if it is
+one), comment on it naming the roadmap item, and close it as "not planned". The
+comment says that the work is not rejected: GitHub has no state for "moved to the
+roadmap".
 
 ## Writing wiki pages
 

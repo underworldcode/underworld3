@@ -1,5 +1,25 @@
 # Fault-patch multigrid: the measured skeleton (2026-08, #629)
 
+**Status:** implemented on `development` (#629: `set_custom_fmg(..., fac_zone=...)`,
+`FaultNetwork.build(width=...)`, `place_thin_volume(mesher="ladder")`). The user-facing
+rulings are in [`guides/fault-multigrid.md`](../guides/fault-multigrid.md); the
+split-level hierarchy that extends this design merged to `development` on 2026-10-31
+(#889, #890) and is recorded in the journal.
+
+## Design intent: a distributed patch (2026-11-17)
+
+Since #934 (merge 60dbf0e4) the finest level's patch blocks are built from every
+rank's rows. With no zone keyed, the structural rows of every fault form one block,
+so the structural patch is one LU solve on one rank at any rank count. That is an
+efficiency choice for 2-D, where the solve on one process is the cheaper one. It is
+not the design: the general case is a patch distributed across the ranks (#895).
+
+> "We have flip-flopped on this endlessly and I still think that the distributed fault is
+> what we want in the general case. I don't really understand why this cannot be solved
+> but it is mostly (right now) that it is just much more efficient in 2D to do the solve
+> on one process. I feel that this is so marginal in 2D that we don't really need to
+> mention it." (Louis Moresi, 2026-11-17)
+
 The solver architecture for fault-system Stokes problems, settled by
 measurement on a 2-D analysis rig and ready to carry into 3-D. One
 sentence: **ordinary balanced multigrid solves the smooth problem —
@@ -275,7 +295,7 @@ to permit it.)
    > band beside a split fault), its blocks took the velocity solve from 4
    > iterations serially to 118 at np 2 and past 200 at np 4. The structural
    > patch alone, cut the same way, took 67 iterations serially and 445 at
-   > np 16 (row 5, n_rungs 320). Both are now built from every rank's rows
+   > np 16 (the same TI-band case, n_rungs 320). Both are now built from every rank's rows
    > (#925, `test_1139`).
 2. **PCASM is rank-local.** Blocks become per-rank lists with local
    indices; faultless ranks carry `nsd = 0`, and every IS-building path

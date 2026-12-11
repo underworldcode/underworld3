@@ -108,6 +108,47 @@ surface rather than the mesh — a coarse spherical shell where faceting, not th
 gauge, is the dominant error — and be aware that the pressure gauge is then only
 as good as the numbers above.
 
+**A curved given normal on a closed domain adds a constraint (#1168).** When the
+normal velocity is fixed on the whole boundary (every exterior wall is a rotated
+free-slip wall, or has an essential condition on every velocity component), the
+continuity row tested with a constant pressure is a sum, over the boundary, of the
+facet-weighted normal flux. With the default normal that sum is exactly the
+constraint already imposed, and nothing is added. With a given normal that varies
+along a faceted wall, each wall node's given normal differs slightly from its
+facet-weighted one, so the same row holds a weighted sum of the wall *slip* fixed,
+with the mean pressure as its multiplier. The continuous problem has no such
+constraint. The weights shrink like $h^2$, but their pattern along the wall
+does not, so any slip that lines up with that pattern is removed at every
+resolution. At a wall node of a circle the weight is
+$(|f_1|^2 - |f_2|^2)/12R$, for the lengths of the two facets that meet there, so
+it vanishes where the facets are equal: `Annulus` and `SphericalShell` walls as
+built are unaffected, which is why the shell and annulus cases above are. Once
+the wall nodes slide along the wall (a mesh mover with slip, adaptation, a free
+surface) the facets are unequal and the circle is affected too (below). On a
+wall that is not a circle it can be ruinous. A manufactured Stokes solution on an elliptical
+annulus (outer semi-axes 1.5 and 1, inner circle 0.5; free slip exact on both
+walls, slip odd in x and y), relative L2 velocity error:
+
+| condition | cell 0.1 | cell 0.05 | cell 0.025 |
+|---|---:|---:|---:|
+| exact velocity imposed (control) | 3.1e-3 | 4.3e-4 | 5.6e-5 (rate 2.9) |
+| rotated, default normal | 5.7e-3 | 1.25e-3 | 3.0e-4 (rate 2.1) |
+| rotated, `normal=` the exact ellipse normal | 63 % | 66 % | 67 % |
+
+With the given normal the mean pressure grows like $1/h^2$ (−2.6e4, −1.1e5,
+−4.5e5). The same on an annulus, radii 0.5 and 1, with free slip exact on both
+walls and a slip like $\sin 2\theta$:
+
+| mesh | condition | cell 0.1 | cell 0.05 | cell 0.025 |
+|---|---|---:|---:|---:|
+| as built | default normal, or `normal=` $\mathbf{x}/|\mathbf{x}|$ (identical) | 1.45e-2 | 2.48e-3 | 3.82e-4 |
+| wall nodes slid along the circles | default normal | 1.44e-2 | 2.61e-3 | 5.31e-4 |
+| wall nodes slid along the circles | `normal=` $\mathbf{x}/|\mathbf{x}|$ | 32 % | 34 % | 34 % |
+ The solve reports this case with a warning naming the extra constraint;
+it does not change it. Until the given normal is separated from the constraint
+direction, use `normal=None` on a closed domain unless the given normal is needed
+for an exact rigid-rotation null mode (the shell gauge above).
+
 In parallel both normals constrain the same wall nodes. Each boundary facet is
 labelled on one rank, so a rank can own a wall node whose facets all sit on
 neighbours. The geometric path finds it by summing the facet normals over the
@@ -287,6 +328,59 @@ the rotated path into `SolverInstrumentation.sub_reports()` is the proper fix an
 has not been done. On the opt-in `solver._rotated_use_lu` path there are no
 sub-KSPs at all and both fields record `None`.
 
+**An exact rotation is kept out of the multigrid's directions (#963).** Take an
+analytic normal on a circle or sphere: the constraint then leaves a rotation an
+exact null vector of the rotated velocity block, its Jacobi-scaled residual
+max |(D⁻¹ A m)ᵢ| / max |mᵢ| about 1e-15. A multigrid cycle returns a rounding-level component along
+it in each direction it makes. The KSP's null space removes the mode from the
+right-hand side and the solution only, so the inner FGMRES floored near 1e-7
+against its 3.3e-11 and ran to its cap of 200. Whether the outer solve converged
+after that depended on rounding, so on the OpenBLAS kernel: on CI it did not, and
+the job hung.
+
+On the custom-FMG route the velocity sub-PC is therefore a projection around the
+multigrid, `z = P M (P r)`. `P` removes every admitted rotation whose Jacobi-scaled
+residual is at or below `max(1e-10, min(1e-6, 100 tol))`, orthonormalised; the
+inner solve then takes about 4 cycles. Each row is scaled by its own diagonal, so
+the measure is local: a viscosity contrast does not move it, and it tracks the
+mode's constraint violation (2 to 3 times it). The scale it replaced,
+|A m| / (|A|_F |m|), took its size from the stiffest cells, and a contrast of 1e5
+or more then classed a faceted rotation as exact and projected it, at 2 to 4 times
+the cost (#964, round 3).
+
+The threshold follows the tolerance because what projecting a near-null mode costs
+does (#964, round 4, a Linux workstation). On walls slid along their circles, at tol 1e-9 and
+np 2:
+- projecting paid at 62 tol: 19464 GMRES orthogonalisations against 140115 left
+  unprojected;
+- it cost at 180 tol: 49014 against 10528;
+- at 620 tol it cost 2 times at np 2 and 4.5 times at np 4.
+
+At tol 1e-11, a mode at 6.2e-8 projected ran the velocity solve into its cap. At
+tol 1e-6 the cases from 6e-7 to 6e-6 cost the same either way, hence the cap at
+1e-6. The floor keeps a mode exact to rounding projected at any tolerance. Left
+unprojected, such a mode makes the count depend on the BLAS kernel (#963). A tolerance
+change drops the workspace's KSP context, whose KSP tolerances and projection were set
+for the old one, and keeps its rotation, operator and prolongation. A warm re-solve
+already inside the new tolerance builds no context and records `None` for the
+projection; the next solve that needs one builds it. At np 4, tol 1e-11, slide 1e-5,
+projecting would have been 2.7 times cheaper (74392 against 203893): which side is
+cheaper still depends on the rank count, and the threshold does not follow it. The record carries the threshold as
+`null_mode_threshold`.
+
+A rotation above the threshold is near-null and is left to the multigrid: a declared
+rotation on a faceted sphere (6e-3 to 2e-2 on test_1131's shell), or on a circle
+whose wall vertices are unevenly spaced, as a mover leaves them (6e-4 for walls slid
+0.1 rad along their circles). The annulus as gmsh builds it has equal edges, so its
+facet-averaged normal is radial at the vertices and its rotation is exact (4e-11):
+it is projected under either normal.
+
+The record carries `projected_null_modes`, the number projected, and
+`null_mode_ratios`, that residual for each admitted rotation, on the custom-FMG
+route. The GAMG velocity route projects nothing and records 0 and `[]`; the rotated
+vector route and the direct LU record `None`. `velocity_pc_type` still names the
+multigrid. The projection owns the multigrid it wraps and destroys it with itself.
+
 The manual loop exists because the rotated operator `Q A Qᵀ` carries no DM
 field information, so PETSc's DM-coupled fieldsplit cannot precondition it;
 the increment is solved by an IS-built fieldsplit instead, driven from the
@@ -328,6 +422,15 @@ continues; a genuine stall ends the loop with an explicit warning). An
 unconverged exit warns and leaves the last iterate in the fields, except for the
 one case that raises, below.
 
+A cold start whose only forcing is the prescribed datum has a zero residual at
+`u = 0`, before the lift. Its reference is then taken from the lifted iterate:
+`rnorm0`, and so `ref`, is the residual measured after the first increment, and
+a zero residual at iteration 0 is not accepted as convergence until the lift
+has been applied. For a linear model such a solve takes two increments where
+the lift alone would do (#883). The result dictionary reports the pieces: `rnorm0`, `ref`,
+`fnorm_rest` (the rest-state residual, measured only for a warm start of a
+stationary equation) and `rnorm_history` (one entry per pass of the loop).
+
 A **cold start whose first linear solve fails** raises on every rank (#907). The
 outer KSP of an increment (fieldsplit-Schur, vector or direct LU) can fail hard:
 a preconditioner that failed (reason −11), a breakdown, a NaN, or a residual that
@@ -367,12 +470,96 @@ reported. The standard SNES path only warns on divergence.
 
 ### Null-space handling
 
-Rigid-rotation candidates (one mode on a closed circle, three on a spherical
-shell) are admitted to the increment null space and the post-solve gauge
-removal only if they pass **two** tests: tangential to every rotated
-constraint row (`Q·m ≈ 0` there), **and** a null vector of the assembled
-operator (`‖J·m‖ ≈ 0` against the velocity diagonal scale). The second test is
-what catches pinning the first cannot see — an essential condition on another
+The rigid-rotation candidates are the modes the mesh **declares** in
+`mesh.nullspace_rotations` (#906): one on an annulus, three on a spherical shell
+or a sheet on a sphere. A box declares nothing; detection then finds no mode. The mesh factories declare them, and the
+standard Stokes path reads the same list for `petsc_use_nullspace`. A mesh built
+without them (a gmsh import, a wrapped DM) declares its modes by assignment,
+`mesh.nullspace_rotations = [sympy.Matrix([-y, x])]`. Assigning `[]` declares
+that it has none. The setter refuses a field that is not a rigid rotation
+(affine, with a nonzero antisymmetric gradient, zero on its axis: a screw is
+refused). A mesh adapted, cut, split or placed into from a declaring mesh
+inherits its modes, rewritten in its own coordinates, at any rank count; so does
+the mesh the add-on partition moves a level into. `remesh` works in place and
+keeps them. A mesh reloaded from a file declares nothing, like a gmsh import.
+
+A declared mode is exempt from the test against the constraint rows when the
+faceting is the only reason it could fail it (`_declared_mode_flags`):
+
+- the exemption covers the walls that take the facet-averaged normal
+  (`normal=None`). A wall with a given normal is tested on its own constrained
+  rows, which an exact normal passes to round-off and a wrong one fails
+  (`_declared_mode_test_rows`; the rows come from `build_rotation`, grouped by
+  wall). When every wall takes a given normal nothing is exempt, and the modes
+  take the whole test. Until #968 a mix of given and facet-averaged walls refused
+  the exemption for every wall, so on a faceted wall the rotation stayed in the
+  answer (rate 0.084 in a v_rms of 0.105 on a shell at cell size 0.35);
+- the declared modes rotate about one point, their centre (all of `A c = -m0` at
+  once; a single declared rotation in 3-D leaves a line, and is not exempt);
+- each facet-averaged wall's vertices, the closure of its labelled facets, are
+  equidistant from that centre to 1e-9 relative: the wall is a sphere (a circle in
+  2-D) about it. Faceting keeps the vertices on the sphere and only the edge
+  midpoints off it. Any other surface of revolution is tested.
+
+A deformed wall fails the last check, a free surface after its first step for
+example, or a cut that puts chord vertices on a wall. The modes then take the
+constraint test like undeclared ones, and the solve warns once, naming the wall
+and the spread of its vertices. The warning also says that the answer may carry a
+rigid rotation. A mesh moved rigidly (translated by `mesh.deform`) still declares
+its rotation about the old centre. The rotation it then carries is not a round-off
+effect: an annulus shifted by 1e-3 carried 0.60 of its v_rms as a rigid rotation
+about the new centre under the custom FMG, and 0.030 under GAMG, with the solve
+reporting converged (serial, #969). The warning tells the user to declare it about
+the new one through `mesh.nullspace_rotations`. The library does not fit a centre
+to the moved walls (#969, ruled 2026-11-12). The verdict, the same for every mode, is in the
+solve's `declared_modes_exempt` entry; which modes were admitted is in
+`rotation_gauge`. Past the 1e-9 threshold the answer changes sharply: a rotation
+that is only near-null is not removed, and the answer carries a poorly
+determined rotation (measured on a shell, Linux: unmoved, rate 3.7e-15 in a v_rms
+of 1.79; a wall moved by 5e-10, enough to cross the threshold, rate 5.6 in 4.59,
+and the same up to a 1e-6 move).
+
+That is the intended behaviour (ruling, 2026-11-08). A deformed wall's rotation is
+kept as a near-null mode and is not removed as a gauge, because "the deformation
+may not eliminate the null space". Projecting out a mode that is not exactly null
+would also remove the part of it that the operator does determine. A model that
+wants the rotation gone removes it after the solve: a least-squares projection of
+the velocity against the rotation field, as `_project_out_rotation` in the
+free-surface convection driver does (`free-surface-convection.md` §3). In parallel
+its two sums are global reductions.
+
+An exempt mode has its constrained rows zeroed, in the null space and in the
+gauge removal alike, which makes it exactly compatible with `v·n = 0`. A test
+against the rows would reject the modes on a faceted sphere: there the
+facet-averaged normal leaves each declared rotation a violation of the order of
+the discretisation error (0.0075-0.0164 on a 0.5 shell built on macOS; 0.0037-0.0054
+on a 0.3 shell built on Linux), against a 1e-8 tolerance. Under the analytic
+normal the modes are exact.
+
+The outer Newton test is measured in the quotient space of the admitted modes.
+A guard warns when the projected-out component dominates the converged
+residual, which means the forcing has a net torque that free-slip walls cannot
+balance. A declared mode with violation $s$ also carries a component of a
+torque-free forcing, about $s^2/3$ of the forcing scale, so the guard warns only
+above $10 s^2$ of the convergence reference. On #906's shell that component was
+8.8e-5 of the forcing at $s = 0.016$ and 6.0e-6 at $s = 0.0042$ (the shells at
+cell sizes 0.5 and 0.25). A torque of 1 %
+of the forcing gave 1.7e-2 under either normal. For an exact mode $s = 0$, and
+the guard is unchanged.
+
+The size of the projected-out component is kept on the solver after every
+rotated solve as `solver._rotated_rotation_gauge_residual` (zero when no mode
+was admitted). It is the number the guard compares with the converged
+residual. Its counterpart for the pressure gauge,
+`_rotated_pressure_gauge_residual`, exists only when the solve ran with
+`petsc_use_pressure_nullspace`.
+
+A mesh that declares nothing is offered the Cartesian rotations. Each is
+admitted to the increment null space and the post-solve gauge removal only if
+it passes **two** tests: tangential to every rotated constraint row
+(`Q·m ≈ 0` there), **and** a null vector of the assembled operator (`‖J·m‖ ≈ 0`
+against the velocity diagonal scale). A declared mode takes the second test
+too. The second test is what catches pinning the first cannot see — an essential condition on another
 boundary leaves the mode tangential to the rotated wall while the eliminated
 operator is *not* null on it, and admitting it projects an irreducible
 component out of every increment (the residual then floors far above
@@ -389,10 +576,22 @@ first Jacobian assembly.
 - All row surgery on vectors uses ownership-relative indices
   (`_zero_rows_local` / `_set_rows_local`); indexing a local slice with global
   rows is the np>1 crash class.
-- Direct LU per increment (`solver._rotated_use_lu = True`) is a **serial**
-  preconditioner-free diagnostic (the pressure-gauge pin is a naive per-rank
-  scan, marked `TODO(BUG)`); use it to separate "the operator/constraint is
-  wrong" from "the preconditioner is struggling".
+- Direct LU per increment (`solver._rotated_use_lu = True`) is a
+  preconditioner-free diagnostic; use it to separate "the operator/constraint is
+  wrong" from "the preconditioner is struggling". It fixes the pressure gauge by
+  pinning one pressure DOF, the lowest global pressure row, chosen over all ranks
+  (`_global_pressure_pin`). Each rank used to pin the first pressure DOF of its
+  own chart, so at np > 1 the gauge was over-constrained and the answer depended
+  on the partition (#348). The pin is a valid gauge only where constant pressure
+  is an exact null mode of the constrained operator. A pressure Dirichlet
+  condition already fixes the gauge, so nothing is pinned. On an open boundary
+  or a given normal that is not the wall's, the pin replaces a real equation:
+  the direct solve then reports convergence to a different problem, and its
+  answer is not a reference for the iterative one.
+  A split fault inside closed walls keeps the null mode. The residual zeroes the
+  pinned row after the pressure-mean projection, not before; before, the mean
+  of the pinned row's residual was spread over the other pressure rows, and a
+  pin beside a Dirichlet wall stalled the direct solve on a fault (#899).
 
 ## Result and reaction
 
@@ -416,8 +615,17 @@ P2). `boundary_normal_traction` and
 (`_wall_normal_loads`), which counts each node once, on the rank owning its
 first free component. Before #936 both read those components from an unzeroed
 pooled vector, and the integral dropped a node whose first component was
-constrained. At such a corner the rotated constraint itself still ignores a
-nonzero pinned value (#939).
+constrained.
+
+At such a corner the rotated constraint is reduced onto the free components
+with the pinned ones at their values: `n_F·v_F = −n_P·g_P` (#939). With the
+lid normal (3/5, 4/5) meeting `u_z = 1/20` on a side wall, the corner takes
+`u_x = −1/15`. Before the fix the reduction held the pinned components at zero,
+so `n·v = 0.04` there. A solver whose corner pin is anything but a plain zero
+rebuilds its rotation at every solve, so a pin that follows the model clock is
+read again each time. The solve still warns where the wall's condition cannot
+hold: every component pinned, a wall normal lying wholly in the pinned
+components, or a pin that cannot be evaluated at the node (a field).
 
 ### Which de-smearing mass (3-D)
 
@@ -481,7 +689,9 @@ because each one is a place the wiring could be wrong and still look plausible:
   operators carry in the same block. `_rotated_nullspace` therefore serves the
   adjoint as it does the forward — measured, not argued: on a free-slip annulus
   with a power-law TI tangent the admitted modes give `‖Â v‖` = 4.8e-17 / 2.3e-10
-  and `‖Âᵀ v‖` = 4.8e-17 / 2.4e-10.
+  and `‖Âᵀ v‖` = 4.8e-17 / 2.4e-10. Those are exact modes; a declared mode on a
+  faceted sphere, or on a circle with unequal edges, is near-null, and leaves
+  `‖Â v‖` of the order of its slack.
 
 **Where there is a null space, the multiplier is returned modulo it.** Pinning
 one boundary with an essential condition removes it — `_rotated_nullspace` then

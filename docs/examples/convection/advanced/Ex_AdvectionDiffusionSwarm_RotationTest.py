@@ -126,8 +126,8 @@ v_x = -r * theta_dot * sympy.sin(th)
 v_y = r * theta_dot * sympy.cos(th)
 
 with meshball.access(v_soln):
-    v_soln.data[:, 0] = uw.function.evaluate(v_x, v_soln.coords)
-    v_soln.data[:, 1] = uw.function.evaluate(v_y, v_soln.coords)
+    v_soln.array[:, 0, 0] = uw.function.evaluate(v_x, v_soln.coords)[:, 0, 0]
+    v_soln.array[:, 0, 1] = uw.function.evaluate(v_y, v_soln.coords)[:, 0, 0]
 
 # +
 # Define T boundary conditions via a sympy function
@@ -229,7 +229,7 @@ for step in range(0, 10):
     print("psi*", adv_diff.DuDt.psi_star[0]._meshVar.stats())
 
     uw.pprint("Timestep {}, dt {}".format(step, delta_t))
-        print(tstats)
+    uw.pprint(tstats)
 
     plot_T_mesh(filename="{}_step_{}".format(expt_name, step))
 

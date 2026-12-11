@@ -198,7 +198,6 @@ stokes.petsc_options["ksp_type"] = "fgmres"
 
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_type", "kaskade")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_cycle_type", "w")
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
 stokes.petsc_options["fieldsplit_velocity_ksp_type"] = "fcg"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_type"] = "chebyshev"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_max_it"] = 7
@@ -266,7 +265,7 @@ Compare with free-slip using natural (Neumann) BCs.
 """
 
 # %%
-stokes._reset()
+stokes.reset.all()
 stokes.tolerance = 1.0e-6
 
 # Free-slip via penalty on normal velocity
@@ -288,7 +287,7 @@ v1.data[...] = v.data[...]
 """
 
 # %%
-stokes._reset()
+stokes.reset.all()
 stokes.tolerance = 1.0e-6
 
 Gamma = mesh.Gamma

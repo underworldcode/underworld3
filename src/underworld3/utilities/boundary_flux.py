@@ -112,10 +112,10 @@ def _boundary_stratum_is(dm, mesh, boundary):
     if not match:
         raise ValueError(
             f"Unknown boundary {boundary!r}; known: {[b.name for b in mesh.boundaries]}")
-    label = dm.getLabel("UW_Boundaries")
-    if label is None:
+    # getLabel does not return None for a label the DM does not hold (#1163).
+    if not dm.hasLabel("UW_Boundaries"):
         return None
-    return label.getStratumIS(match[0])
+    return dm.getLabel("UW_Boundaries").getStratumIS(match[0])
 
 
 def _point_coord(dm, dim, cvec, csec, v0, v1, q):
@@ -238,8 +238,25 @@ def _boundary_field_nodes(solver, boundary, field_id=0):
                     f"Field {field_id} carries {fdof} DOFs at point {q} with "
                     f"{ncomp} components — not a nodal (Lagrange) layout.")
             points.append((q, fdof // ncomp))
-    nnodes_max = dm.comm.tompi4py().allreduce(
-        max((m for _q, m in points), default=1), op=MPI.MAX)
+    # Only mesh edges get per-node coordinates (the map below is keyed by edge
+    # point), so a multi-node point that is not an edge (the interior nodes of
+    # a Q3 or P4 face in 3D) is refused. Whether a rank holds one is agreed on
+    # the reduction that already runs here, and every rank raises together: a
+    # rank holding none of the wall's facets otherwise went on into the
+    # recovery's gather and waited there (#1360).
+    e_start, e_end = dm.getDepthStratum(1)
+    local = np.array([max((m for _q, m in points), default=1),
+                      int(any(m >= 2 and not e_start <= q < e_end for q, m in points))],
+                     dtype=np.int64)
+    agreed = np.zeros_like(local)
+    dm.comm.tompi4py().Allreduce(local, agreed, op=MPI.MAX)
+    nnodes_max = int(agreed[0])
+    if agreed[1]:
+        raise NotImplementedError(
+            f"Boundary {boundary!r} carries points with more than one "
+            "interpolation node that are not mesh edges (the interior nodes of "
+            "a face); only edge-interior nodes have per-node coordinates "
+            "(issue #459).")
     interior = _trace_interior_coords(solver, nnodes_max + 1) if nnodes_max >= 2 else {}
     out = []
     for q, m in points:
@@ -354,79 +371,93 @@ def _desmear(solver, boundary, xs, R, mass, remove_mean, partial_reaction=True,
         def coord(q):
             return _point_coord(dm, dim, cvec, csec, v0, v1, q)
 
-        nodeR = _node_reactions(xs, R, dim, boundary)
         sis = _boundary_stratum_is(dm, solver.mesh, boundary)
         facets = [] if not (sis and sis.getSize() > 0) else [
             int(q) for q in sis.getIndices() if f0 <= int(q) < f1
         ]
         local_elements = []
-
-        for facet in facets:
-            closure = [int(q) for q in dm.getTransitiveClosure(facet)[0]]
-            vertices = [q for q in closure if v0 <= q < v1]
-            edges = [q for q in closure if e0 <= q < e1]
-            if len(vertices) != 3:
-                raise NotImplementedError(
-                    "3D boundary-flux recovery currently requires triangular facets."
-                )
-            if lsec.getFieldDof(facet, 0) > 0:
-                raise NotImplementedError(
-                    "3D boundary-flux recovery supports P1 or P2 triangular traces."
-                )
-
-            vertex_coords = [np.asarray(coord(q), dtype=float) for q in vertices]
-            vertex_keys = [_key(value, dim) for value in vertex_coords]
-            edge_midpoints = {}
-            for edge in edges:
-                edge_dof = lsec.getFieldDof(edge, 0)
-                if edge_dof <= 0:
-                    continue
-                if edge_dof != ncomp:
+        # A facet this recovery cannot take (or any other error in reading
+        # this rank's part of the wall) is refused on every rank: the
+        # refusal goes to rank 0 with the gather below and comes back to all
+        # of them with its bcast. Raised here, it stopped only the ranks that
+        # hold the wall's facets, and a rank holding none waited in the
+        # gather (#1360).
+        local_refusal = None
+        nodeR = {}
+        try:
+            nodeR = _node_reactions(xs, R, dim, boundary)
+            for facet in facets:
+                closure = [int(q) for q in dm.getTransitiveClosure(facet)[0]]
+                vertices = [q for q in closure if v0 <= q < v1]
+                edges = [q for q in closure if e0 <= q < e1]
+                if len(vertices) != 3:
+                    raise NotImplementedError(
+                        "3D boundary-flux recovery currently requires triangular facets."
+                    )
+                if lsec.getFieldDof(facet, 0) > 0:
                     raise NotImplementedError(
                         "3D boundary-flux recovery supports P1 or P2 triangular traces."
                     )
-                edge_vertices = [
-                    int(q)
-                    for q in dm.getTransitiveClosure(edge)[0]
-                    if v0 <= int(q) < v1
-                ]
-                if len(edge_vertices) == 2:
-                    edge_key = frozenset(_key(coord(q), dim) for q in edge_vertices)
-                    edge_midpoints[edge_key] = _key(coord(edge), dim)
 
-            a, b, c = vertex_coords
-            area = 0.5 * float(np.linalg.norm(np.cross(b - a, c - a)))
-            if not edge_midpoints:
-                local_elements.append((1, tuple(vertex_keys), area))
-                continue
-            if len(edge_midpoints) != 3:
-                raise NotImplementedError(
-                    "3D boundary-flux recovery supports P1 or complete P2 triangular traces."
-                )
+                vertex_coords = [np.asarray(coord(q), dtype=float) for q in vertices]
+                vertex_keys = [_key(value, dim) for value in vertex_coords]
+                edge_midpoints = {}
+                for edge in edges:
+                    edge_dof = lsec.getFieldDof(edge, 0)
+                    if edge_dof <= 0:
+                        continue
+                    if edge_dof != ncomp:
+                        raise NotImplementedError(
+                            "3D boundary-flux recovery supports P1 or P2 triangular traces."
+                        )
+                    edge_vertices = [
+                        int(q)
+                        for q in dm.getTransitiveClosure(edge)[0]
+                        if v0 <= int(q) < v1
+                    ]
+                    if len(edge_vertices) == 2:
+                        edge_key = frozenset(_key(coord(q), dim) for q in edge_vertices)
+                        edge_midpoints[edge_key] = _key(coord(edge), dim)
 
-            m01 = edge_midpoints[frozenset((vertex_keys[0], vertex_keys[1]))]
-            m12 = edge_midpoints[frozenset((vertex_keys[1], vertex_keys[2]))]
-            m20 = edge_midpoints[frozenset((vertex_keys[2], vertex_keys[0]))]
-            local_elements.append(
-                (
-                    2,
-                    tuple(vertex_keys) + (m01, m12, m20),
-                    area,
+                a, b, c = vertex_coords
+                area = 0.5 * float(np.linalg.norm(np.cross(b - a, c - a)))
+                if not edge_midpoints:
+                    local_elements.append((1, tuple(vertex_keys), area))
+                    continue
+                if len(edge_midpoints) != 3:
+                    raise NotImplementedError(
+                        "3D boundary-flux recovery supports P1 or complete P2 triangular traces."
+                    )
+
+                m01 = edge_midpoints[frozenset((vertex_keys[0], vertex_keys[1]))]
+                m12 = edge_midpoints[frozenset((vertex_keys[1], vertex_keys[2]))]
+                m20 = edge_midpoints[frozenset((vertex_keys[2], vertex_keys[0]))]
+                local_elements.append(
+                    (
+                        2,
+                        tuple(vertex_keys) + (m01, m12, m20),
+                        area,
+                    )
                 )
-            )
+        except Exception as error:      # any error, so that no rank stops alone
+            local_refusal = (type(error).__name__, str(error))
+            local_elements = []
 
         local_keys = [_key(x, dim) for x in xs]
-        gathered = comm.gather((nodeR, local_elements, local_keys), root=0)
+        gathered = comm.gather((nodeR, local_elements, local_keys, local_refusal), root=0)
         flux_by_rank = None
         root_error = None
 
         if comm.rank == 0:
+            # the lowest rank's refusal, if any rank refused
+            root_error = next((entry[3] for entry in gathered if entry[3] is not None), None)
+        if comm.rank == 0 and root_error is None:
             try:
-                requested_keys = [rank_keys for _rank_r, _rank_e, rank_keys in gathered]
+                requested_keys = [rank_keys for _rank_r, _rank_e, rank_keys, _refusal in gathered]
 
                 R_by = {}
                 elements = {}
-                for rank_values, rank_elements, _rank_keys in gathered:
+                for rank_values, rank_elements, _rank_keys, _refusal in gathered:
                     for key, value in rank_values.items():
                         R_by[key] = R_by.get(key, 0.0) + value if partial_reaction else value
                     for order, nodes, area in rank_elements:
@@ -846,7 +877,9 @@ def write_boundary_scalar_field(solver, field, value_by_key, dim):
     rank (a rank may own none of the boundary), so per-node writes would desync the
     callback's collective and deadlock. Shared by the boundary-flux and rotated-free-slip
     (dynamic topography) field hand-offs."""
-    fc = np.asarray(field.coords)
+    # Model units, the frame the recovery's keys are in: field.coords is in metres
+    # in a units model, so no key matched and the topography came back zero (#998).
+    fc = np.asarray(field.coords_nd)
     newdata = np.asarray(field.data).copy()
     for i in range(fc.shape[0]):
         v = value_by_key.get(_key(fc[i], dim))

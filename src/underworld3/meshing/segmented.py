@@ -17,6 +17,7 @@ import math
 
 import underworld3 as uw
 from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
+from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
 from underworld3 import VarType
 from underworld3.coordinates import CoordinateSystemType
@@ -25,6 +26,18 @@ import underworld3.timing as timing
 import underworld3.cython.petsc_discretisation
 
 import sympy
+
+
+def _refuse_native_coordinates(generator, alternative):
+    """Raise for a generator's native-coordinate mode (#1283). The native
+    coordinate systems (``SPHERE_SURFACE_NATIVE``, ``SPHERICAL_NATIVE``) were
+    removed from ``CoordinateSystemType`` in ee29df2a (2025-10-10), with the
+    vector calculus they needed; these paths have failed since. Raised before any
+    work, on every rank alike."""
+    raise NotImplementedError(
+        f"{generator}: native (longitude, latitude) coordinates are not supported. "
+        f"The native coordinate systems were removed from CoordinateSystemType in "
+        f"ee29df2a (2025-10-10), with the vector calculus they needed. {alternative}")
 
 
 @timing.routine_timer_decorator
@@ -54,7 +67,9 @@ def SegmentedSphericalSurface2D(
     numSegments : int, default=6
         Number of longitudinal segments (orange-peel divisions).
     degree : int, default=1
-        Polynomial degree of finite elements.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -93,6 +108,13 @@ def SegmentedSphericalSurface2D(
     latitude representation. Periodicity is set up to handle the :math:`\pm\pi`
     longitude wrap-around.
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    _refuse_native_coordinates(
+        "SegmentedSphericalSurface2D",
+        "For a mesh of the sphere's surface use uw.meshing.SphericalManifold, which "
+        "keeps Cartesian coordinates on the sphere.")
+
     num_segments = numSegments
     meshRes = cellSize
 
@@ -208,11 +230,16 @@ def SegmentedSphericalSurface2D(
 
         # Does this get saved by the viewer ?
         uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-            plex_0[1], [np.pi, 0.0], [-np.pi, 0.0], [np.pi * 2, 0.0]
+            plex_0[1], [np.pi, 0.0], [-np.pi, 0.0], [np.pi * 2, -1.0]
         )
 
         viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
         viewer(plex_0[1])
+        viewer.destroy()
+
+    # Every rank reads this file next, collectively. Wait until rank 0 has
+    # written and closed it.
+    uw.mpi.barrier()
 
     # Now do this collectively
 
@@ -267,7 +294,9 @@ def SegmentedSphericalShell(
     numSegments : int, default=6
         Number of longitudinal segments.
     degree : int, default=1
-        Polynomial degree of finite elements.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -321,6 +350,9 @@ def SegmentedSphericalShell(
     - ``unit_e_1``: colatitude direction :math:`(\theta)`
     - ``unit_e_2``: longitude direction :math:`(\phi)`
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
     class boundaries(Enum):
         Lower = 20
         LowerPlus = 21
@@ -332,10 +364,11 @@ def SegmentedSphericalShell(
     meshRes = cellSize
     num_segments = numSegments
 
-    if coordinatesNative == True:
-        coordinate_system = CoordinateSystemType.SPHERICAL_NATIVE
-    else:
-        coordinate_system = CoordinateSystemType.SPHERICAL
+    if coordinatesNative:
+        _refuse_native_coordinates(
+            "SegmentedSphericalShell",
+            "Use coordinatesNative=False (Cartesian coordinates).")
+    coordinate_system = CoordinateSystemType.SPHERICAL
 
     if filename is None:
         if uw.mpi.rank == 0:
@@ -535,12 +568,14 @@ def SegmentedSphericalShell(
         gmsh.model.addPhysicalGroup(2, wedge_slices, boundaries.Slices.value)
         gmsh.model.setPhysicalName(2, boundaries.Slices.value, boundaries.Slices.name)
 
-        gmsh.model.addPhysicalGroup(3, wedges, 30)
-        gmsh.model.setPhysicalName(3, 30, "Elements")
+        # 99999 as the other generators: a volume tagged with a boundary's value
+        # (Upper, 30) puts interior points in that boundary's label (#946)
+        gmsh.model.addPhysicalGroup(3, wedges, 99999)
+        gmsh.model.setPhysicalName(3, 99999, "Elements")
 
         gmsh.model.remove_entities([(0, centre)])
 
-        gmsh.model.mesh.generate(3)
+        _generate_volume_on_convex_spheres()
 
         write_gmsh(uw_filename)
         gmsh.finalize()
@@ -569,7 +604,7 @@ def SegmentedSphericalShell(
             plex_0[1].setCoordinates(rthph_vec)
 
             uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-                plex_0[1], [0.0, 0.0, np.pi], [0.0, 0.0, -np.pi], [0.0, 0.0, np.pi * 2]
+                plex_0[1], [0.0, 0.0, np.pi], [0.0, 0.0, -np.pi], [-1.0, -1.0, np.pi * 2]
             )
 
         # Composite label - upper + wedge slices
@@ -605,6 +640,11 @@ def SegmentedSphericalShell(
         viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
 
         viewer(plex_0[1])
+        viewer.destroy()
+
+    # Every rank reads this file next, collectively. Wait until rank 0 has
+    # written and closed it.
+    uw.mpi.barrier()
 
     ## Are these needed for native coordinates ?
     def sphere_return_coords_to_bounds(coords):
@@ -720,7 +760,9 @@ def SegmentedSphericalBall(
     numSegments : int, default=6
         Number of longitudinal segments.
     degree : int, default=1
-        Polynomial degree of finite elements.
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
     filename : str, optional
@@ -774,6 +816,9 @@ def SegmentedSphericalBall(
     - ``unit_e_1``: colatitude direction :math:`(\theta)`
     - ``unit_e_2``: longitude direction :math:`(\phi)`
     """
+
+    uw.discretisation.Mesh._require_straight_sided_cells(degree)
+
     class boundaries(Enum):
         Upper = 30
         UpperPlus = 31
@@ -783,10 +828,11 @@ def SegmentedSphericalBall(
     meshRes = cellSize
     num_segments = numSegments
 
-    if coordinatesNative == True:
-        coordinate_system = CoordinateSystemType.SPHERICAL_NATIVE
-    else:
-        coordinate_system = CoordinateSystemType.SPHERICAL
+    if coordinatesNative:
+        _refuse_native_coordinates(
+            "SegmentedSphericalBall",
+            "Use coordinatesNative=False (Cartesian coordinates).")
+    coordinate_system = CoordinateSystemType.SPHERICAL
 
     if filename is None:
         if uw.mpi.rank == 0:
@@ -940,11 +986,16 @@ def SegmentedSphericalBall(
             wedge_slices.append(new_faces[2])
             wedge_slices.append(new_faces[3])
 
-        gmsh.model.addPhysicalGroup(0, [poleNo], 1)
-        gmsh.model.setPhysicalName(0, 1, "PolePtNo")
+        # the centre is a vertex of every wedge; its tag is the enum's, so the
+        # pole points take tags clear of it (they are labelled by name)
+        gmsh.model.addPhysicalGroup(0, [centre], boundaries.Centre.value)
+        gmsh.model.setPhysicalName(0, boundaries.Centre.value, boundaries.Centre.name)
 
-        gmsh.model.addPhysicalGroup(0, [poleSo], 3)
-        gmsh.model.setPhysicalName(0, 3, "PolePtSo")
+        gmsh.model.addPhysicalGroup(0, [poleNo], 101)
+        gmsh.model.setPhysicalName(0, 101, "PolePtNo")
+
+        gmsh.model.addPhysicalGroup(0, [poleSo], 103)
+        gmsh.model.setPhysicalName(0, 103, "PolePtSo")
 
         gmsh.model.addPhysicalGroup(1, [radialN], 10)
         gmsh.model.setPhysicalName(1, 10, "PoleAxisN")
@@ -958,12 +1009,14 @@ def SegmentedSphericalBall(
         gmsh.model.addPhysicalGroup(2, wedge_slices, boundaries.Slices.value)
         gmsh.model.setPhysicalName(2, boundaries.Slices.value, boundaries.Slices.name)
 
-        gmsh.model.addPhysicalGroup(3, wedges, 30)
-        gmsh.model.setPhysicalName(3, 30, "Elements")
+        # 99999 as the other generators: a volume tagged with a boundary's value
+        # (Upper, 30) puts interior points in that boundary's label (#946)
+        gmsh.model.addPhysicalGroup(3, wedges, 99999)
+        gmsh.model.setPhysicalName(3, 99999, "Elements")
 
         # gmsh.model.remove_entities([(0, centre)])
 
-        gmsh.model.mesh.generate(3)
+        _generate_volume_on_convex_spheres()
 
         write_gmsh(uw_filename)
         gmsh.finalize()
@@ -992,7 +1045,7 @@ def SegmentedSphericalBall(
             plex_0[1].setCoordinates(rthph_vec)
 
             uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-                plex_0[1], [0.0, 0.0, np.pi], [0.0, 0.0, -np.pi], [0.0, 0.0, np.pi * 2]
+                plex_0[1], [0.0, 0.0, np.pi], [0.0, 0.0, -np.pi], [-1.0, -1.0, np.pi * 2]
             )
 
         # Composite label - upper + wedge slices
@@ -1028,6 +1081,11 @@ def SegmentedSphericalBall(
         viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
 
         viewer(plex_0[1])
+        viewer.destroy()
+
+    # Every rank reads this file next, collectively. Wait until rank 0 has
+    # written and closed it.
+    uw.mpi.barrier()
 
     ## Are these needed for native coordinates ?
     def sphere_return_coords_to_bounds(coords):

@@ -24,6 +24,26 @@ stokes.solve()                                      # geometric multigrid, no se
 mesh = child.add_fault([("Flt", trace)], split_levels=False)   # the welded tail
 ```
 
+A second `add_fault` call on a mesh that already carries split faults keeps them
+(#1099). The earlier faults' pairing is recorded by mesh point, and a cut renumbers
+the points, so the call marks every recorded point with a label before it cuts, reads
+the label back afterwards, and hands the renumbered pairing to the new mesh and to
+each add-on level that carried it. If a recorded point was refined or removed, or a
+recorded node moved, the new fault has changed an earlier one and the call is refused:
+the check is collective. Only the faults the call adds are replayed onto the tail.
+`add_conforming_surface` and `add_conforming_sheet` carry the record through their cut
+the same way. In 3-D the sheet clip leaves the two sides of an earlier fault out of the
+domain boundary it clips against; they stay walls to the cavity, which is what keeps a
+new sheet clear of them. The outcrop frame skips their vertices: they are on no wall
+region, so an outcrop neither deletes them nor counts them as near. Both apply only to
+a mesh that carries a split fault (`place_sheet(split_faults_are_interior=True)`); on
+any other mesh a wall vertex missing from the boundary complex is still an error.
+
+The add-on partition restamps the pairing through its move. It does not carry the
+seam normals of a fault split through the partition seams (`across_seams`), and
+refuses to move a mesh that holds any: a second call on such a mesh is refused, not
+handed normals that name other points.
+
 In 3-D a fault is a triangulated sheet (`("Flt", points, triangles)` or a
 `FaultSurface`), placed with the sheet placement and split; the levels are replayed
 the same way. The extruded thick twin of a faulted sheet (`mesh.extrude`) extrudes the
@@ -122,8 +142,8 @@ zero). Two further rules came out of the same case:
 A level with a FAC patch (the rows its transfer cannot represent, plus a one-cell
 halo, or a keyed `fac_zone`) is smoothed by a multiplicative composite: the level's
 SOR, then a basic ASM over the patch's blocks with one operator-sparsity overlap
-layer, each block solved by LU with a nonzero factor shift
-(`custom_mg._configure_pcmg`). This is the one configuration; the measurement knobs
+layer, each block solved by LU with a nonzero factor shift and quotient minimum
+degree ordering (`custom_mg._configure_pcmg`). This is the one configuration; the measurement knobs
 that varied it are gone, and `test_1090` checks the live objects on every install
 path.
 
@@ -133,7 +153,7 @@ path.
   80-375 outer iterations on a banded Poisson tail.
 - **LU with a shift.** PCASM's default, unshifted ILU(0), takes a zero pivot on the
   rotated Galerkin block or gives no band solve (344 velocity iterations against
-  67, #892). Inexact block solves were measured on the add-on matrix's box (kaiju,
+  67, #892). Inexact block solves were measured on the add-on matrix's box (an HPC cluster,
   np 4, 2026-11). They gave the same Newton counts and slip as LU, and took longer:
 
   | box | LU | ILU(2), 5 steps | GAMG, 5 / 10 steps | hypre, 5 / 10 steps |
@@ -141,6 +161,25 @@ path.
   | S 0.004, one block | 603 s | 1299 s | 1750 / 2102 s | 2360 / 2179 s |
   | S 0.004, blocks of 2000 rows | 433 s | 1404 s | 2089 / 2058 s | 2248 / 2981 s |
   | S 0.015625, one block | 516 s | 766 s | 931 / 869 s | 923 / 1207 s |
+
+- **Quotient minimum degree.** A fault band's block is long and narrow, and under
+  PETSc's default ordering (nested dissection) its fill followed the subdomain's row
+  numbering: the same block took 8.1e9 flops to factor at np 4 and 2.35e10 at np 8
+  and 16. Measured on the networks of the add-on matrix's TI-band case, a TI band keyed beside a split fault (an HPC cluster, np 4 to 16, 2026-11),
+  with the same iterations and slip in every case (reverse Cuthill-McKee was worse
+  than nested dissection):
+
+  | case, np | ordering | LU flops | MatSolve, max | solve, first / again |
+  |---|---|---|---|---|
+  | pair, 8 | nd | 2.35e10 | 77.2 s | 59.7 / 46.6 s |
+  | pair, 8 | qmd | 4.08e8 | 12.5 s | 15.1 / 12.6 s |
+  | pair, 16 | nd | 2.35e10 | 75.8 s | 60.3 / 43.6 s |
+  | pair, 16 | qmd | 4.10e8 | 15.4 s | 18.5 / 16.0 s |
+  | junction, 4 | nd | 7.24e9 | 39.5 s | 32.5 / 27.0 s |
+  | junction, 4 | qmd | 2.94e8 | 11.1 s | 13.8 / 12.4 s |
+
+  The block's triangular solves, which every smoother application pays, are most of
+  its cost: the factorisation is a few per cent of it.
 
 The size of the LU blocks is bounded by `fac_block_rows` for keyed zones. The
 structural block is not bounded: it is one LU, held by one rank in parallel (#895).
@@ -181,12 +220,149 @@ fetches each fine cell's parent through one star forest (its record carries
 `fetched_remote`). Nothing on that pair is located across partitions; a fine node in
 no recorded cell is a collective refusal.
 
+The record is read in the geometry the mesh was made in. A move of the mesh
+(`mesh.deform`, the MMPDE mover, the Laplacian smoother) changes the finest level
+and none of the levels below, so the parents are located from the vertices the
+mesh was built with (`mesh._as_built_vertices`, taken when the mesh is constructed
+and read once it has moved), and the transfer takes each node back to those
+vertices before it weights it: the transfer of a moved pair is the one it had
+unmoved. A cut, placed or split mesh made on a moved one reaches the level below
+through its host's map (`mesh._addon_reference`, set by `inherit_provenance` with
+the level it is valid against). A periodic mesh keeps no such record (#1091).
+
 A coincident pairing rides a redistribution as a pair of DM labels
 (`fault_split.stamp_point_pairs` / `collect_point_pairs`), and a per-cell field as
 a cell-wise section through `distributeField` on the migration star forest
-(`redistribute_by_assignment(fields=...)`). `extrude_sheet` builds the layer on
+(`redistribute_by_assignment(fields=...)`); a per-vertex field rides the same way
+(`vertex_fields=...`), which is how a moved level keeps its as-built coordinates. `extrude_sheet` builds the layer on
 one rank and distributes it with the labels on; its fault stars are then made
 rank-interior by the older per-fault move, which remains for that path.
+
+## A moved level keeps its transfers
+
+A move of the mesh that keeps its topology (`mesh.deform`, the MMPDE mover, the
+Laplacian smoother) changes where the nodes of the finest level sit. It changes no
+cell, and no node's parent cell on the level below. The transfer between two levels
+states that relation, so it is the same before and after the move.
+
+The hierarchy is built again at the first solve after a move, and
+`CustomMGHierarchy.build` reads a moved level on the geometry the level was made
+in. `fault_mg.as_built_nodes` reads the nodes on the vertices the mesh was made
+with (`Mesh._transfer_vertices`), through the interpolation that gives the mesh
+its nodes where it stands. The interpolation holds the place of every node in its
+cell and no coordinate, so it is the same operator on the same vertices as before
+the move and the positions are the built ones bit for bit, at any degree and for a
+discontinuous space as well. The node-cloud builders need that. They are not
+continuous in the nodes they are given: a node on a face of the triangulation is
+read in either neighbour, and with the positions recovered only to round-off one
+weight of a pair of tetrahedral levels changed by $1.4\times10^{-4}$ on 2 and 4
+ranks and by $1.1\times10^{-4}$ on 8. Those positions are the fine side of the
+pair on three routes: the node-cloud builders, the cell-located transfer between
+split levels, and the embedding of a native refine pair. The native pair
+identifies a fine vertex with a coarse vertex or an edge midpoint by exact
+equality of coordinates, so it reads those vertices themselves; on the moved
+coordinates it found no match and the pair fell to the node-cloud builder. In 3-D
+the embedding carries the wrong entries of #449, and a moved pair now carries
+them as the pair at rest does. The parallel builders are handed the same
+positions. The recorded route between add-on levels on several ranks
+(`provenance_transfer_parallel`) is not: it locates nothing and takes each node
+back through its own cell (#1091). Only simplex levels are kept: a quadrilateral
+or hexahedral level is read on its moved coordinates, and its transfers are
+rebuilt from them.
+
+Built from the moved coordinates, a moved node was located among the unmoved
+coarse nodes and its weights followed the displacement. On the fixtures of
+`tests/test_1176_custom_mg_transfer_after_a_move.py` (serial, displacements of
+0.02 on a unit box) a weight changed by 0.65 to 1.1, and the faulted Stokes solve
+went from 5 velocity iterations to 13 after each of three moves, with 62 to 137
+coarse unknowns of the level under the fault merged by the dependent-column
+repair of #1101. With the level read where it
+was built the transfers after a move equal those before it entry for entry, and
+the same solve takes 6 iterations after each of three moves, as a solver built on
+the moved mesh does. On 2 to 5 ranks it took 6 at rest and 7 after each move.
+`tests/parallel/test_1176_custom_mg_transfer_after_a_move_parallel.py` holds those
+counts. On 7 and 8 ranks the adapt keeps one add-on level on that fixture instead
+of two (#865), so the level under the fault is welded: the finest level carries a
+FAC patch at rest, a move drops it, and the solve takes 3 iterations at rest and
+15 after each move with the transfers unchanged to round-off.
+
+The kept transfers do not lower the count on every move. Under a mover that
+shifts interior nodes by one to four cell widths while the coarse levels still
+fill the domain, the count changes by one in either direction. With
+`node_redistribution` on a twice-refined box (P2 Poisson, three moves, serial) it
+went from 3 to 2 at one contrast of the metric and was unchanged at two others; on
+a box refined three times it went from 2 to 3 at the strongest contrast and was
+unchanged at the others; the Stokes velocity count was 3 either way. Where the
+boundary moves the transfers kept do better: with the top wall of a box
+raised by 5 % in each of three steps the velocity count stays at 3, against 5, 6
+and 7, and `preconditioner="fmg"` on a deformed box stays at 2 against 3.
+
+A strong redistribution is the limit. On the box refined three times the mover
+carries nodes up to 3.8 cell widths at the strongest contrast, and 3.1 at the one
+below it. A native pair takes the node-cloud builder on more than one rank, and a
+serial run takes it with `UW_CUSTOM_MG_DISABLE_NESTED_NATIVE=1`. Measured that
+way, the serial Stokes velocity count at the strongest contrast was 4 after each
+move with the transfers kept and 3 with them rebuilt; at the contrast below it was
+3 either way. On 2 to 8 ranks the strongest contrast took 5 to 6 iterations with
+the transfers kept and 3 to 4 with them rebuilt. These are measurements and no
+test holds them. A run that redistributes this hard pays one or two iterations a
+solve for the kept transfers.
+
+A move still drops the structural patch (#1017). The split-level fixture
+carries no patch on one rank. The placed fixture does, and its solve goes from 3
+iterations to 5 at the first move with the transfers kept. On 8 ranks the
+split-level fixture carried a patch at rest and solved in 3 iterations; the first
+move dropped it and the solve took 15, with the transfers unchanged, and the same
+with them rebuilt. The patch comes back when the hierarchy is made again from the
+moved fault: re-refine the base from it and register the new levels
+(`set_custom_fmg`). Registering the old coarse levels again does not bring it
+back. On a level with a `fac_zone` registered the rows of the zone stay in the
+patch across the move and are cut into blocks again from the moved coordinates;
+a split level then loses only the structural rows of its fault. The rows are
+those of the cells the mask named at registration. Where a mover holds the zone
+field in space the band moves off those cells, and registering again with the
+zone recomputed puts the patch back on it (counts in the
+[fault-multigrid guide](../guides/fault-multigrid.md)).
+
+This is a mode for movers. A change of topology (an adapt, a remesh, a fault
+placed or moved) makes a new mesh, whose as-built geometry is its own, and its
+hierarchy is built from that mesh as before. Only a level's own moves are undone.
+A fault cut into a mesh that had already moved lies on its trace in the moved
+geometry, on the new mesh and on the split level under it alike, so the new mesh
+is read where it is: 6 velocity iterations on the fixture of the test, whose host
+moved by 0.002 before the cut, and 5 with the host at rest. The split level under
+the new mesh is cut where the host's coarse level stands, which did not move. On
+that fixture a host that moved by 0.005 or more (0.4 of its finest cell size)
+leaves that split level with dependent coarse unknowns, which the repair of
+#1101 merges (2 at 0.005, 6 at 0.01, 62 at 0.02), with the transfers kept or
+built from the moved coordinates; the solve takes 6 or 7 iterations. The finest level of a refined base that moved before an adapt or a cut is
+likewise carried into the child's hierarchy as a new mesh on the moved
+coordinates, and the pair under it is rebuilt from them: with the top wall of a
+box raised by 5 % three times before the adapt, the solve on the child takes 4
+iterations against 2 with the box at rest, and 2 when the base itself is given as
+that level (`set_custom_fmg`).
+
+Whether a level has moved is read off its coordinates, which are compared with
+the ones the mesh was made with. Coordinates that were written and put back
+(`ephemeral_coords`, a snapshot restore, a deform back to rest) are not a move.
+Nor is a `relax()` of a mesh that stands where it was made, whether
+`adapt(relax=True)` calls it or the user does, once or several times. It repairs
+the shapes the refinement left and is part of making the mesh: the transfers that
+are built from coordinates are built on the relaxed ones (2 iterations on the P2
+Poisson fixture of the test, 3 when read on the coordinates from before the
+relax), and a later move is taken back to the relaxed coordinates. The parent of
+a cell on the level below is still read where the mesh was refined. A `relax()`
+of a mesh that has moved is one more move. So is the stamp of a reload: the
+levels are rebuilt by refinement and the finest is then given the saved
+coordinates, so a mesh saved after a move comes back as a moved level, and so
+does a mesh whose refinement put new boundary nodes on a curved wall. Either is
+read on its rebuilt refinement. A refined annulus takes 3 iterations as built and
+2 reloaded.
+
+A mover redistributes the nodes a mesh already has, which limits the refinement
+it can reach; it does not replace refinement that adds nodes. A periodic mesh
+keeps no as-built record (#1091), and its transfers are still built from the
+moved coordinates.
 
 ## Measured (box in simple shear, straight fault, 2026-10-13)
 
@@ -233,6 +409,10 @@ refinement against the welded tail, viscous fault, a moving fault, the transfer'
 awareness and quadratic exactness) and
 `tests/parallel/test_1089_fault_split_multigrid_parallel.py` (np = 2 and 4: split and
 welded tails converge with the serial slip; the thick twin extruded with its pairing).
+`tests/test_1176_custom_mg_transfer_after_a_move.py` (the transfers after
+`mesh.deform` and after a mover are those before it, on a placed level, a native
+refine pair and a split level; the iterations of the faulted solve after a move,
+and of a fault cut into a mesh that had moved).
 
 ## When a level takes the FAC patch
 
@@ -290,7 +470,7 @@ whatever the masks cover, under the split level's 98 % gate. On a zone-keyed lev
 the gate's verdict in `fac_gate` is the structural block's alone: the zone's blocks are
 installed either way. On a placed split fault the structural rows are the band, the
 split duplicates and the fill around them, which the coarse level cannot represent
-and whole-level SOR converges slowly. On the add-on matrix's row 5 (a TI band keyed
+and whole-level SOR converges slowly. On the add-on matrix's TI-band case (a TI band keyed
 beside a split fault at h_b/S = 24), the velocity solve took 820 iterations serially, summed
 over 17 applications, with the TI blocks alone and 94 with the structural block added
 (#921). Keying the fault's band mask as well is not enough (344): the mask
@@ -308,12 +488,12 @@ rank that owns most of its rows, so the structural block is one LU on one rank, 
 serial. That rank carries the factorisation the others do not
 (`patch_summary`'s `block_rows_per_rank`); balancing it is #895's question. Built
 rank by rank, a rank's blocks held seam rows that its neighbour's blocks also held,
-and rank boundaries cut the band and the structural block. On row 5 at n_rungs 80
+and rank boundaries cut the band and the structural block. On that case at n_rungs 80
 the velocity solve then took 4 iterations serially, 118 at np 2 and more than 200 at
 np 4 (#925). Gathered, it takes 4 at np 1, 2 and 4 (`test_1139`). The structural
 patch alone, one block per rank, converged but took 3 iterations serially, 4 at np 2
 and 6 at np 4; gathered it is one block at any rank count (`test_1139`, `test_1133`).
-On row 5 with no zone at n_rungs 320 (30 048 rows in the block; kaiju, 2026-11), both
+On that case with no zone at n_rungs 320 (30 048 rows in the block; an HPC cluster, 2026-11), both
 take 67 iterations serially, where the code is the same. Cut per rank, the velocity
 solve took 128, 131, 316 and 445 iterations at np 2, 4, 8 and 16; as one block, 76 to
 86. The owning rank's peak memory was 512-541 MB at np 2-16; the others'

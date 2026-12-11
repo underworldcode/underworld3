@@ -41,6 +41,7 @@ import underworld3 as uw
 from underworld3.cython.generic_solvers import SNES_Scalar as _SNES_Scalar
 from underworld3.cython.generic_solvers import SNES_Vector as _SNES_Vector
 from underworld3.utilities._api_tools import Template
+from underworld3.function.expressions import unwrap_expression
 
 
 class _ScalarLoad(_SNES_Scalar):
@@ -112,12 +113,16 @@ class _Scratch:
             # Every solver family's setup reads constitutive_model._solver_is_setup
             # unguarded, so the assembler carries an inert model: its F0/F1
             # templates override the model's flux entirely.
-            if n == 1:
-                asm.constitutive_model = uw.constitutive_models.DiffusionModel
-                asm.constitutive_model.Parameters.diffusivity = 1.0
-            else:
-                asm.constitutive_model = uw.constitutive_models.ViscousFlowModel
-                asm.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+            # Inert values, overridden by the templates: not a user's parameter,
+            # so the bare-number refusal of a units model does not apply.
+            from underworld3.function.functions_unit_system import _internal_resampling
+            with _internal_resampling():
+                if n == 1:
+                    asm.constitutive_model = uw.constitutive_models.DiffusionModel
+                    asm.constitutive_model.Parameters.diffusivity = 1.0
+                else:
+                    asm.constitutive_model = uw.constitutive_models.ViscousFlowModel
+                    asm.constitutive_model.Parameters.shear_viscosity_0 = 1.0
             asm.consistent_jacobian = False      # a residual evaluation only
             asm.petsc_options.delValue("ksp_monitor")
             self.assemblers[key] = asm
@@ -287,10 +292,28 @@ def misfit_duals(misfit, variables, scratch=None, boundary=None):
 
 
 def integral(mesh, expression, boundary=None):
-    """``float(∫ expression)`` over the mesh, or over ``boundary`` if named."""
+    """``∫ expression`` over the mesh, or over ``boundary`` if named, in the
+    frame PETSc integrated it in.
+
+    The adjoint state, the residual templates and the duals all live in that
+    frame. ``Integral.evaluate`` re-dimensionalises its result and labels it in
+    the mesh's coordinate units, so a ``float`` of it is wrong by the reference
+    scales, and so is a ``non_dimensionalise`` of it (#763).
+    """
     if boundary is None:
-        return float(uw.maths.Integral(mesh, expression).evaluate())
-    return float(uw.maths.BdIntegral(mesh, expression, boundary).evaluate())
+        return float(uw.maths.Integral(mesh, expression)._integrate())
+    return float(uw.maths.BdIntegral(mesh, expression, boundary)._integrate())
+
+
+def _value_at(expression, coords):
+    """``expression`` at ``coords`` (model coordinates), in the frame the JIT
+    compiles it in: constants as the kernels see them, and no units on the
+    result. ``uw.function.evaluate`` is the dimensional gateway, so it would
+    return a datum's derivative re-dimensionalised (#1048)."""
+    from underworld3.function._function import evaluate_nd
+    from underworld3.function.expressions import _unwrap_for_compilation
+    compiled = _unwrap_for_compilation(expression, keep_constants=False, return_self=False)
+    return np.asarray(evaluate_nd(compiled, coords), dtype=float)
 
 
 def _reads_of(solver, unknown, tokens):
@@ -322,6 +345,166 @@ def _reads_of(solver, unknown, tokens):
 
 def _tokens_of(variables):
     return {_token_of(var): var for var in variables if hasattr(var, "sym")}
+
+
+def _boundary_reads_of(solver, variables):
+    """``[(variable, kind)]`` for the variables among ``variables`` that a
+    boundary condition of ``solver`` reads, ``kind`` being ``"essential"``
+    (a datum, ``u|_G = f``) or ``"natural"`` (a flux or traction).
+
+    The field route (:func:`field_duals`) differentiates the volume residual
+    only. A datum is not in it, since the global vector holds only the
+    unconstrained degrees of freedom, and a natural condition is a facet
+    integral it does not assemble. So a field read only there comes back
+    with a dual of exactly zero (#787), which reads as "no influence". The
+    callers refuse instead.
+
+    Matching is on whole function atoms of each element of the condition,
+    unwrapped one element at a time (a nested expression ``b = 2 a`` with
+    ``a`` wrapping ``f`` hides ``f`` from a whole-matrix peel). The atoms are the
+    variable's own (its value) and its derivative atoms (``{f}_{,0}``), so a
+    name that merely contains another (``\\bar{T}`` against ``T``) does not
+    match."""
+    conditions = []
+    for bc in (getattr(solver, "essential_bcs", None) or []):
+        conditions.append(("essential", bc.fn))
+    for bc in (getattr(solver, "natural_bcs", None) or []):
+        for fn in (getattr(bc, "fn_f", None), getattr(bc, "fn_F", None),
+                   getattr(bc, "fn_p", None)):
+            if fn is not None:
+                conditions.append(("natural", fn))
+    if not conditions:
+        return []
+    atoms = []
+    for kind, fn in conditions:
+        found = set()
+        for element in sympy.Matrix(fn):
+            # unwrap_expression, not _peel: a bare named expression as the
+            # element (b = 2 a, a wrapping f) is not expanded by _peel, which
+            # substitutes only the expressions found inside it
+            found |= set(sympy.sympify(unwrap_expression(sympy.sympify(element))).atoms(sympy.Function))
+        atoms.append((kind, found))
+    out = []
+    for var in variables:
+        if var is getattr(solver, "u", None) or not hasattr(var, "sym"):
+            continue
+        own = set(sympy.Matrix(var.sym).atoms(sympy.Function))
+        derivative = re.compile(re.escape(_token_of(var)) + r"_\{ ?(\d*),(\d+)\}\(")
+        # Every kind of condition that reads the variable: a field in a datum
+        # AND a natural condition was reported as the first only, so the
+        # natural part was dropped (#787 review).
+        kinds = []
+        for kind, found in atoms:
+            if (own & found or any(derivative.match(str(a)) for a in found)) and kind not in kinds:
+                kinds.append(kind)
+        out += [(var, kind) for kind in kinds]
+    return out
+
+
+def _owned_to_ghosts(variable, values):
+    """``values`` (a local array set on the owned nodes) with each ghost copy
+    given its owner's value, through the field's own local-global scatter.
+    Collective on the mesh."""
+    _is, subdm = variable.mesh.dm.createSubDM(variable.field_id)
+    local = subdm.getLocalVec()
+    glob = subdm.getGlobalVec()
+    try:
+        local.array[:] = np.asarray(values, dtype=float).ravel()
+        subdm.localToGlobal(local, glob)
+        subdm.globalToLocal(glob, local)
+        out = np.array(local.array, copy=True).reshape(np.asarray(values).shape)
+    finally:
+        subdm.restoreLocalVec(local)
+        subdm.restoreGlobalVec(glob)
+    return out
+
+
+def _datum_reads_gradient(solver, var):
+    """Whether an essential datum of ``solver`` reads a derivative of ``var``
+    (``{f}_{,0}``). Decided from the conditions alone, the same on every rank."""
+    derivative = re.compile(re.escape(_token_of(var)) + r"_\{ ?(\d*),(\d+)\}\(")
+    for bc in (getattr(solver, "essential_bcs", None) or []):
+        for element in sympy.Matrix(bc.fn):
+            found = sympy.sympify(unwrap_expression(sympy.sympify(element))).atoms(sympy.Function)
+            if any(derivative.match(str(a)) for a in found):
+                return True
+    return False
+
+
+def _refuse_boundary_fields(solver, reads, where, why):
+    where_read = {"essential": "in an essential condition",
+                  "natural": "in a natural condition",
+                  "essential-gradient": "in an essential condition, through its gradient"}
+    names = ", ".join(f"'{v.name}' ({where_read.get(kind, kind)})" for v, kind in reads)
+    raise NotImplementedError(
+        f"{where}: {type(solver).__name__}({solver.u.name}) reads {names}, {why}. "
+        f"The field route does not assemble the derivative through a boundary "
+        f"condition yet, so the gradient would be missing that part (exactly "
+        f"zero for a field read nowhere else), and a missing part reads as "
+        f"less influence than there is (#787).")
+
+
+def _forms_of(solver):
+    """Every symbolic form a solve applies: its residual templates and the
+    data and fluxes of its boundary conditions."""
+    forms = [solver.F0.sym, solver.F1.sym]
+    if getattr(solver, "PF0", None) is not None:
+        forms.append(solver.PF0.sym)
+    forms += [bc.fn for bc in (getattr(solver, "essential_bcs", None) or [])]
+    for bc in (getattr(solver, "natural_bcs", None) or []):
+        forms += [fn for fn in (getattr(bc, "fn_f", None), getattr(bc, "fn_F", None),
+                                getattr(bc, "fn_p", None))
+                  if fn is not None]
+    return forms
+
+
+def _reads_parameter(solver, parameters):
+    """Whether any form of ``solver`` depends on one of ``parameters``, each
+    element peeled on its own (a bare named expression as the element)."""
+    for form in _forms_of(solver):
+        for element in sympy.Matrix(form):
+            for p in parameters:
+                if sympy.diff(_peel_except(sympy.sympify(element), p), p) != 0:
+                    return True
+    return False
+
+
+def _control_reach(solvers, parameters, fields, tokens):
+    """``{id(solver): bool}``: whether a control can reach each solve's output
+    in the recorded run. Directly, when it reads a parameter or a requested
+    field in its residual or in a boundary condition (its own unknown
+    included, as an initial condition); or through the output of another solve
+    that a control reaches, read in either place. A fixed coefficient field
+    that no solve produces carries no control.
+
+    The walk uses it for a solve whose output a downstream boundary condition
+    reads: that part of the dual is not assembled (#787), so it refuses
+    exactly when a control could have flowed that way."""
+    producers = {}
+    for solver in solvers:
+        for v in (getattr(solver, "u", None), getattr(solver, "p", None)):
+            if v is not None:
+                producers[v.name] = solver
+    outputs = [v for s in solvers for v in (getattr(s, "u", None), getattr(s, "p", None))
+               if v is not None]
+    reach, inputs = {}, {}
+    for solver in solvers:
+        own = [solver.u, getattr(solver, "p", None)]
+        others = [v for v in outputs if all(v is not o for o in own)]
+        read = [var for var, _, _ in _reads_of(solver, solver.u, tokens)]
+        read += [var for var, _ in _boundary_reads_of(solver, list(fields) + others)]
+        reach[id(solver)] = (
+            any(f is solver.u for f in fields)
+            or any(any(v is f for f in fields) for v in read)
+            or _reads_parameter(solver, parameters))
+        inputs[id(solver)] = {id(producers[v.name]) for v in read if v.name in producers}
+    changed = True
+    while changed:
+        changed = False
+        for key, upstream in inputs.items():
+            if not reach[key] and any(reach.get(u, False) for u in upstream):
+                reach[key] = changed = True
+    return reach
 
 
 def field_duals(solver, mu, variables, scratch=None):
@@ -410,6 +593,21 @@ def gradient(solver, misfit, parameters=(), fields=(), scratch=None, boundary=No
                 route[history.psi_star[0]] = field
     read_vars = [f for f in fields if f is not u] + list(route)
     if u in duals:
+        reads = _boundary_reads_of(solver, [f for f in fields if f is not u])
+        # A field read only in an essential datum has its dual through the
+        # reaction (solver._essential_datum_field_dual, #787); one read in a
+        # natural condition has no assembled facet term on this route yet.
+        natural = [(v, k) for v, k in reads if k != "essential"]
+        if natural:
+            _refuse_boundary_fields(solver, natural, "gradient", "which was asked for")
+        in_datum = [v for v, k in reads if k == "essential"]
+        # The reaction maps onto the field's nodal VALUES. A datum through the
+        # field's gradient reads its neighbours' values too, and that map is not
+        # built: refused (measured: dual 0 against -0.896 for df/dx).
+        through_gradient = [(v, "essential-gradient") for v in in_datum
+                            if _datum_reads_gradient(solver, v)]
+        if through_gradient:
+            _refuse_boundary_fields(solver, through_gradient, "gradient", "which was asked for")
         rhs = duals.pop(u)
         # dJ/du on every node, the constrained ones included: the rows the
         # solve leaves out are the misfit reading the prescribed data, and
@@ -431,6 +629,13 @@ def gradient(solver, misfit, parameters=(), fields=(), scratch=None, boundary=No
         # parameter in a velocity datum reads it through the divergence block
         for p in parameters:
             grad[p] += solver.sensitivity(mu, p, lam=lam, misfit_dual=misfit_dual)
+        for field in in_datum:
+            through_datum = solver._essential_datum_field_dual(
+                mu, field, lam=lam, misfit_dual=misfit_dual)
+            if through_datum is not None:
+                through_datum = _owned_to_ghosts(field, through_datum)
+                out_fields[field] = out_fields[field] + through_datum.reshape(
+                    np.asarray(out_fields[field]).shape)
         if lam is not None:
             scratch.give(lam)
         for var, dual in field_duals(solver, mu, read_vars, scratch).items():
@@ -557,7 +762,7 @@ class TranscriptAdjoint:
         # J and its dual on every field it touches, at the final level — and
         # the explicit dJ/dm, for a misfit that names a parameter directly.
         model.load_state(self.final_state)
-        J = float(uw.maths.Integral(self._mesh(), misfit).evaluate())
+        J = integral(self._mesh(), misfit)
         acc: Dict[str, object] = {}
         for var, dual in misfit_duals(misfit, self._tokens().values(), scratch).items():
             self._accumulate(acc, var, dual)
@@ -566,8 +771,25 @@ class TranscriptAdjoint:
         for p in parameters:
             explicit = sympy.diff(_peel_except(misfit, p), p)
             if explicit != 0:
-                grad[p] += float(uw.maths.Integral(self._mesh(), explicit).evaluate())
+                grad[p] += integral(self._mesh(), explicit)
 
+        # every solve's outputs: the unknown, and the pressure of a saddle point
+        others = []
+        for step in self.steps:
+            for e in step.events:
+                if e["kind"] == "solve":
+                    obj = model.part_object(e["part"])
+                    for v in (getattr(obj, "u", None), getattr(obj, "p", None)):
+                        if v is not None and all(v is not o for o in others):
+                            others.append(v)
+        pending = {}
+        walked = []
+        for step in self.steps:
+            for e in step.events:
+                obj = model.part_object(e["part"]) if e["kind"] == "solve" else None
+                if obj is not None and all(obj is not w for w in walked):
+                    walked.append(obj)
+        reach = _control_reach(walked, parameters, fields, self._tokens())
         for k in range(len(self.steps) - 1, -1, -1):
             step = self.steps[k]
             solves = [e for e in step.events if e["kind"] == "solve"]
@@ -579,12 +801,36 @@ class TranscriptAdjoint:
                         f"{solves[j]['part']!r} — the backward pass needs the "
                         f"solvers of the run in this process")
                 u = solver.u
+                # A boundary condition downstream read this unknown, and its
+                # part of the dual was not assembled (#787). That matters only
+                # if this solve passes a control's influence on.
+                outputs = [v for v in (u, getattr(solver, "p", None)) if v is not None]
+                read = [v for v in outputs if v.name in pending]
+                if read and reach[id(solver)]:
+                    reader, kind = pending[read[0].name]
+                    _refuse_boundary_fields(
+                        reader, [(read[0], kind)], "TranscriptAdjoint.gradient",
+                        f"the output of {type(solver).__name__}({u.name}), which a "
+                        f"control reaches")
                 rhs = acc.get(u.name)
                 # Decided on every rank together: the gate guards a collective
                 # solve, and a misfit supported on one rank's cells deadlocked
                 # here when each rank looked only at its own values.
                 if not self._nonzero(rhs):
                     continue
+                # This solve matters to J. A requested field in one of its
+                # conditions has no dual on the field route: refuse. Another
+                # solve's output read there is noted, and refused only if that
+                # solve turns out to depend on a control.
+                own_p = getattr(solver, "p", None)
+                reads = _boundary_reads_of(
+                    solver, list(fields) + [v for v in others if v is not own_p])
+                asked = [(v, k) for v, k in reads if any(v is f for f in fields)]
+                if asked:
+                    _refuse_boundary_fields(solver, asked, "TranscriptAdjoint.gradient",
+                                            "which was asked for")
+                for v, kind in reads:
+                    pending.setdefault(v.name, (solver, kind))
                 inputs = self._linearise_at(step, solves, j)
                 mu, lam = self._adjoint(solver, rhs)
                 # the dual on every node of this level's output, the
@@ -655,11 +901,15 @@ class TranscriptAdjoint:
             tracked = self._tracked_field(h)
             if tracked is None:
                 continue
-            captured.append((h, tracked, np.array(tracked.array, copy=True)))
+            # A raw copy between a field and its own history, inside the
+            # solver's frame: both hold non-dimensional values in one layout.
+            # Through .array it was refused in a units model, the field and its
+            # history not always carrying the same units.
+            captured.append((h, tracked, np.array(tracked.data, copy=True)))
         self._replay(solver, step)
         inputs = {}
         for h, tracked, before in captured:
-            h.psi_star[0].array[...] = before
+            h.psi_star[0].data[...] = before
             inputs[h.psi_star[0].name] = tracked
         return inputs
 
@@ -724,24 +974,50 @@ def _as_expression(components):
     return components[0] if len(components) == 1 else sympy.Matrix([components])
 
 
-def _peel_except(expression, wrt, depth=8):
-    """Expand every named expression except ``wrt`` (see the solver's
-    ``_peel_except``): ``_peel`` would substitute the parameter's value and
-    the derivative of a number is zero."""
-    for _ in range(depth):
-        named = [e for e in uw.function.fn_extract_expressions(expression)
-                 if e is not wrt and e != wrt
-                 and not getattr(getattr(e, "sym", None), "is_Number", False)]
-        if not named:
-            break
-        expression = expression.subs({e: e.sym for e in named})
-    return expression
+def _is_leaf(e):
+    """A named expression the peels leave in place: its value is a bare number or
+    a dimensional quantity.
+
+    The JIT passes both as run-time constants, so the kernel compiled for an
+    integrand survives a change of their value; substituting a number would
+    recompile every sensitivity at every evaluation of an inversion. A
+    dimensional quantity cannot be substituted at all: it is not a SymPy object
+    (#765).
+    """
+    value = getattr(e, "sym", None)
+    return getattr(value, "is_Number", False) or not isinstance(value, sympy.Basic)
 
 
-def _peel(expression, depth=8):
-    for _ in range(depth):
-        named = uw.function.fn_extract_expressions(expression)
+def _peel_except(expression, wrt, depth=64):
+    """Expand every named expression in ``expression`` except ``wrt``.
+
+    A parameter reaches the residual through the constitutive model's own
+    named symbol: ``Parameters.diffusivity = kappa`` puts ``\\upkappa`` in
+    ``F1`` with ``kappa`` as its value, so differentiating the residual as
+    written with respect to ``kappa`` gives zero. ``fn_unwrap`` will not do
+    either: it substitutes every constant's value, and the derivative of a
+    number is zero too. This substitutes each named expression by its
+    definition, one level at a time, and stops at ``wrt`` so the chain rule
+    has something to hold on to. Leaves (:func:`_is_leaf`) stay as they are.
+    """
+    for _ in range(depth + 1):
+        # The named expressions at this level, read from the tree itself:
+        # fn_extract_expressions misses a bare named expression and any product
+        # made only of named ones, which left a misfit written as one with a
+        # zero gradient.
+        named = [e for e in expression.atoms(sympy.Symbol)
+                 if isinstance(e, uw.function.expression)
+                 and e is not wrt and e != wrt and not _is_leaf(e)]
         if not named:
-            break
+            return expression
         expression = expression.subs({e: e.sym for e in named})
-    return expression
+    # Stopping here left the deeper names in place, so a field behind them got a
+    # zero derivative and the gradient came back silently 0.
+    raise RecursionError(
+        f"the adjoint could not expand the named expressions in this residual or "
+        f"misfit within {depth} levels; is one defined in terms of itself?")
+
+
+def _peel(expression, depth=64):
+    """Expand every named expression except leaves (:func:`_is_leaf`)."""
+    return _peel_except(expression, None, depth)

@@ -14,8 +14,9 @@ hierarchy — registered by ``set_custom_fmg`` or owned by an ``adapt()`` child 
 which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
 in ``underworld3.utilities.multigrid_options``, so the rotated velocity block is
 configured identically to the native and standard custom-P routes.
-The Schur complement is preconditioned by the native 1/mu pressure mass
-(the Pmat p-p block, exactly the standard path's ``schur_precondition=a11``), with a
+The Schur complement is preconditioned by the native 1/mu pressure mass (plus the
+constraint's own pressure term, when it has one: the Pmat p-p block, exactly the
+standard path's ``schur_precondition=a11``), with a
 constant-pressure nullspace on the inner Schur solve for enclosed domains; direct
 MUMPS LU is opt-in via ``solver._rotated_use_lu``.
 σ_nn / dynamic topography reuse the shared Consistent-Boundary-Flux de-smear in
@@ -100,6 +101,18 @@ _VELOCITY_FIELD = 0
 SHEET_TANGENCY = "__sheet_tangency__"
 _PRESSURE_FIELD = 1
 
+# A rigid rotation counts as an EXACT null mode of the constrained problem when
+# its relative violation of the rotated v_n = 0 rows, and of the operator, is
+# below this.
+_ROTATION_MODE_TOL = 1e-8
+# Largest condition number of (I - Mᵀ Z), taken against the identity's scale as
+# max(1, σ_max) / σ_min, that the rotation-gauge correction accepts (#1338). The
+# correction's error is at most this factor times the loop's own target (the
+# correction solves are held to it), so 1e2 costs at most two digits of the solve's
+# tolerance. Above it the gauge is removed along the modes instead, with a warning.
+# Measured on the shell at cell 0.3: 1.03.
+_GAUGE_CORRECTION_MAX_CONDITION = 1.0e2
+
 
 def _boundary_spec(spec):
     """Normalize one entry of a rotated-free-slip boundary list to ``(name, normal)``:
@@ -119,6 +132,59 @@ def _point_coord(dm, dim, cvec, csec, v0, v1, q):
     return np.mean([cvec[csec.getOffset(v) // dim] for v in verts], axis=0)
 
 
+# The datum's net flux through a boundary declared enclosed, relative to its
+# scale: F = ∫ g ds and S = ∫ |g| ds over the walls that carry a datum, by facet
+# quadrature at the mesh's qdegree (#1296). Measured (annuli and a box,
+# h 0.2 and 0.1): a flux-free datum on walls whose nodes slid along the circle
+# gives F/S = 5e-4 at h 0.2, falling as h^2 (discretisation); walls whose shape
+# moved give a real flux, 7e-3 to 5e-2; a datum with a net flux into a closed
+# box gives 1. Above _NET_FLUX_REFUSE the datum is refused, 40x above the
+# coarse discretisation level and 50x below the box; from _NET_FLUX_WARN up it
+# is warned about, since real and discretisation fluxes can mix at coarse h.
+_NET_FLUX_REFUSE = 2.0e-2
+_NET_FLUX_WARN = 1.0e-3
+
+
+def _datum_net_flux(solver, datum_specs):
+    """``(F, S)`` for the datums in ``datum_specs`` ({boundary: g}); collective."""
+    import underworld3 as uw
+
+    F = S = 0.0
+    from underworld3.function.expressions import unwrap_expression
+
+    for boundary, g in (datum_specs or {}).items():
+        # F and S on one footing: the datum unwrapped once to its non-dimensional
+        # form, then integrated as it is and as its modulus. A dimensional datum
+        # integrated as given and under Abs came back at two scales (a review).
+        g = sympy.sympify(unwrap_expression(g, mode="nondimensional"))
+        F += float(uw.maths.BdIntegral(solver.mesh, g, boundary).evaluate())
+        S += float(uw.maths.BdIntegral(solver.mesh, sympy.Abs(g), boundary).evaluate())
+    return F, S
+
+
+def _refuse_a_field_normal(normal, boundary):
+    """Refuse a ``normal=`` that holds a field. It takes an expression of the
+    mesh coordinates, evaluated at each wall node; a mesh variable's ``.sym`` is a
+    function of the coordinates, passes the check for stray symbols, and failed
+    inside ``lambdify`` with a SyntaxError (#1263). The expression is the
+    same on every rank, so every rank refuses alike."""
+    if not isinstance(normal, sympy.MatrixBase):
+        return
+    from sympy.core.function import AppliedUndef
+    from underworld3.function.expressions import unwrap
+    fields = set()
+    for c in normal:
+        expr = sympy.sympify(unwrap(c, keep_constants=False, return_self=False))
+        fields |= {str(f.func) for f in expr.atoms(AppliedUndef)}
+    if fields:
+        raise ValueError(
+            f"add_rotated_freeslip_bc: normal= for boundary '{boundary}' holds the "
+            f"field(s) {sorted(fields)}. normal= takes an expression of the mesh "
+            f"coordinates (mesh.X), such as X / |X| on a spherical wall, or a "
+            f"constant; it is evaluated at each wall node, and a field is not. "
+            f"Leave normal=None for the geometric normal of the mesh's own wall.")
+
+
 def _normal_source(solver, normal, boundary):
     """``(sym_fn, const_normal)`` for an analytic / constant normal spec: a
     lambdified numpy callable of ``mesh.X`` for a sympy normal (unwrapped first,
@@ -128,10 +194,22 @@ def _normal_source(solver, normal, boundary):
     if normal is None:
         return None, None
     if isinstance(normal, sympy.Matrix):
+        _refuse_a_field_normal(normal, boundary)
         from underworld3.function.expressions import unwrap
         comps = [sympy.sympify(unwrap(normal[0, k], keep_constants=False,
                                       return_self=False))
                  for k in range(cdim)]
+        # unwrap returns raw coordinate BaseScalars, and SymPy's global cache can
+        # hand back a structurally equal expression built on an EARLIER mesh's
+        # scalars (same name, same hash, not equal to this mesh's UWCoordinates).
+        # Re-tag by name onto this solver's mesh before the stray check, as
+        # fault_contact does (#501). A second FreeSurface in a units model after
+        # reset_default_model was refused here.
+        by_name = {str(xk): xk for xk in solver.mesh.X}
+        retag = {sym: by_name[str(sym)] for c in comps for sym in c.free_symbols
+                 if str(sym) in by_name and sym is not by_name[str(sym)]}
+        if retag:
+            comps = [c.subs(retag) for c in comps]
         stray = set().union(*[c.free_symbols for c in comps]) \
             - set(solver.mesh.X)
         if stray:
@@ -343,87 +421,51 @@ def _sum_node_vectors_across_ranks(solver, contribs):
 
     Each boundary facet is labelled on exactly one rank, and on the rank that owns it
     (measured: no facet is labelled twice and none is labelled away from its owner), so
-    a plain ADD is exact and needs no de-duplication. The velocity field already has
-    ``dim`` DOFs at exactly these points, so the sum rides the DM's own local↔global
-    scatter: ADD into the global vector accumulates the ghost copies onto the owner,
-    and scattering back gives every rank the identical total.
+    a plain ADD is exact and needs no de-duplication.
+
+    The sum rides the DM's point star forest, ``dim`` doubles per point: each rank's
+    contributions are reduced onto the point's owner and the total is broadcast back
+    to every copy. It used to ride the velocity field's local-to-global scatter, which
+    carries no DOF an essential condition constrains: at a node where a rotated wall
+    meets a wall pinning one component, that component kept each rank's own
+    contribution, zero on a rank holding none of the node's facets. The normal there
+    then depended on the partition (#941), and so did the traction read at the node
+    and, since #939, the value the corner's reduced constraint takes from the pinned
+    part of the normal. Every component is summed now.
 
     COLLECTIVE — a rank owning no facet of this boundary still takes part.
     """
+    from mpi4py import MPI
+
     dm = solver.dm
     dim = solver.mesh.cdim
     if dm.comm.getSize() == 1:
         return contribs
 
-    lsec = dm.getLocalSection()
-    lvec = dm.getLocalVec()
-    gvec = dm.getGlobalVec()
+    pStart, pEnd = dm.getChart()
+    local = np.zeros((pEnd - pStart, dim))
+    for q, v in contribs.items():
+        local[q - pStart] = v
+    total = local.copy()
+    sf = dm.getPointSF()
+    unit = MPI.DOUBLE.Create_contiguous(dim)
+    unit.Commit()
     try:
-        lvec.set(0.0)
-        larr = lvec.getArray()
-        for q, v in contribs.items():
-            lo = lsec.getFieldOffset(q, _VELOCITY_FIELD)
-            larr[lo:lo + dim] = v
-        gvec.set(0.0)
-        dm.localToGlobal(lvec, gvec, addv=PETSc.InsertMode.ADD_VALUES)
-        dm.globalToLocal(gvec, lvec)
-        summed = lvec.getArray()
-        out = {}
-        for q in _local_boundary_candidates(dm, lsec) | set(contribs):
-            lo = lsec.getFieldOffset(q, _VELOCITY_FIELD)
-            w = np.array(summed[lo:lo + dim], dtype=float)
-            # LOAD-BEARING: the candidate set over-collects (see
-            # _local_boundary_candidates); a point off this boundary contributes
-            # nothing anywhere, so its summed normal is exactly zero and it is
-            # dropped here. This is what makes the over-collection safe.
-            if w.any():
-                out[q] = w
-            elif q in contribs:
-                # Velocity DOFs constrained out of the global vector (an essential
-                # BC meeting this boundary) are not written back: they keep this
-                # rank's own contribution, which the first branch already takes, so
-                # this one is reached only by a node whose sum is zero in every
-                # component. build_rotation builds a reduced frame on a node's free
-                # components and skips a fully constrained node; the traction
-                # readers read zero at a constrained component, so an essential
-                # wall's components contribute nothing to σ_nn (#936). The nodes are
-                # the corners where a rotated wall meets an essential one (measured:
-                # 2 of 75 on the test_1070 configuration). A marker (the analytic
-                # path) loses only the constrained components, so where one component
-                # is free such a node is kept on every rank that holds it.
-                out[q] = contribs[q]
-        return out
+        # leaves (copies this rank does not own) add onto their owner's row; the
+        # owner's own contribution is already in its row of `total`
+        sf.reduceBegin(unit, local, total, MPI.SUM)
+        sf.reduceEnd(unit, local, total, MPI.SUM)
+        # and every copy takes the owner's total (separate buffers: the owner's
+        # rows are the roots, the copies' rows the leaves)
+        summed = total.copy()
+        sf.bcastBegin(unit, total, summed, MPI.REPLACE)
+        sf.bcastEnd(unit, total, summed, MPI.REPLACE)
     finally:
-        dm.restoreLocalVec(lvec)
-        dm.restoreGlobalVec(gvec)
-
-
-def _local_boundary_candidates(dm, lsec):
-    """Velocity points on a support-1 facet of this rank's LOCAL mesh — a SUPERSET of
-    its boundary nodes, deliberately.
-
-    The labelled facet list is not enough to enumerate a rank's boundary nodes: a rank
-    can OWN a node every one of whose labelled facets lives on a neighbour (the label
-    goes to one rank per facet, so a seam node's facets are split between them), and
-    such a node would otherwise never get a constraint row.
-
-    Support 1 does NOT mean "on the domain boundary": the facets on the outer fringe of
-    the overlap layer also have support 1 locally while being interior globally, and
-    measured they are 13-27% of what this returns. The caller is what makes the result
-    correct — those points receive no contribution from any labelled facet, so their
-    summed normal is exactly zero and the ``w.any()`` test in
-    :func:`_sum_node_vectors_across_ranks` drops them. That test is load-bearing, not
-    an aside; do not remove it while over-collecting here.
-    """
-    fS, fE = dm.getHeightStratum(1)
-    out = set()
-    for f in range(fS, fE):
-        if dm.getSupportSize(f) != 1:
-            continue
-        for q in (int(c) for c in dm.getTransitiveClosure(f)[0]):
-            if lsec.getFieldDof(q, _VELOCITY_FIELD) > 0:
-                out.add(q)
-    return out
+        unit.Free()
+    # LOAD-BEARING: a point off this boundary contributes nothing anywhere, so its
+    # total is exactly zero and it is dropped here
+    rows = np.flatnonzero(np.any(summed != 0.0, axis=1))
+    return {int(r) + pStart: summed[r].copy() for r in rows}
 
 
 def _eval_datum(dspec, coords, solver):
@@ -434,6 +476,24 @@ def _eval_datum(dspec, coords, solver):
         return np.full(len(coords), float(dspec))
     import underworld3 as uw
     return np.asarray(uw.function.evaluate(dspec, np.ascontiguousarray(coords))).flatten()
+
+
+def _datum_batches(boundaries, datum_specs, datum_nodes, coordinates, dim):
+    """Schedule datum evaluation by registered boundary, including empty ranks.
+
+    FE datum evaluation updates a mesh local vector collectively. Scheduling
+    by locally owned nodes (or local expression identities) can give ranks
+    different call counts/orders and deadlock before the first Stokes solve.
+    Registration order is common to all ranks; coordinate arrays may be empty.
+    """
+    for spec in boundaries:
+        name, _ = _boundary_spec(spec)
+        dspec = datum_specs.get(name)
+        if dspec is None:
+            continue
+        items = [(row, q, sign) for row, q, boundary, sign in datum_nodes if boundary == name]
+        coords = np.asarray([coordinates[q] for _, q, _ in items], dtype=float).reshape(-1, dim)
+        yield dspec, coords, items
 
 
 def build_rotation(solver, boundaries, datum_specs=None):
@@ -457,6 +517,9 @@ def build_rotation(solver, boundaries, datum_specs=None):
     node_normals = {}
     node_dspec = {}
     node_specs = {}
+    # a given-normal wall's own normal at each of its nodes, which a declared mode's
+    # test reads instead of the node's merged frame (#968)
+    node_given = {}
     for spec in boundaries:
         name, normal = _boundary_spec(spec)
         dspec = None if datum_specs is None else datum_specs.get(name)
@@ -465,8 +528,10 @@ def build_rotation(solver, boundaries, datum_specs=None):
         for q, nrm in nodes:
             node_normals.setdefault(q, []).append(nrm)
             node_specs.setdefault(q, set()).add(name)
+            if normal is not None:
+                node_given.setdefault(q, []).append((name, nrm))
             if dspec is not None:
-                node_dspec.setdefault(q, dspec)
+                node_dspec.setdefault(q, name)
 
     # Split-fault contact pairs (fault_contact.add_frictionless_fault_bc):
     # their 2·dim mean/jump blocks widen the widest row of Q.
@@ -522,12 +587,30 @@ def build_rotation(solver, boundaries, datum_specs=None):
         Q.setValue(i, i, 1.0)                    # identity default (owned rows)
 
     normal_rows = []
-    datum_nodes = []                             # (grows[0], q, dspec) for simple nodes
+    # each given-normal wall's owned velocity rows (-1 for a component an essential
+    # condition removed) and its own normal there: a declared mode is tested against
+    # these, not against the merged frame of a node where walls meet (#968)
+    given_dofs = {}
+    datum_nodes = []                             # (global row, point, boundary name, normal sign)
+    pinned_value_conflicts = []
+    # rotated rows that carry a pinned value at a partly constrained node (#939)
+    pin_datum = {}
+    pins_live = False
     for q, nrms in node_normals.items():
         lo = lsec.getFieldOffset(q, _VELOCITY_FIELD)
         grows = [int(l2g.apply([lo + c])[0]) for c in range(dim)]
         free = [c for c in range(dim) if grows[c] >= 0]
+        # components an essential condition holds (read from the section, so a
+        # ghost copy of the node gives the same answer as its owner)
+        pinned = [int(c) for c in lsec.getFieldConstraintIndices(q, _VELOCITY_FIELD)]
+        pin = None
+        if pinned and q not in node_dspec:
+            pin = _pinned_values_at(solver, dm, q, pinned, nrms)
+            pins_live = pins_live or pin[3]
         if not free:                             # every component pinned already
+            conflict = _pinned_value_along_normal(pin, nrms)
+            if conflict is not None:
+                pinned_value_conflicts.append(conflict)
             continue
         if len(free) < dim:
             # PARTIALLY CONSTRAINED NODE — a rotated wall meeting an essential one.
@@ -542,19 +625,41 @@ def build_rotation(solver, boundaries, datum_specs=None):
             # sides (issue #616; the corner reaction of #608 is the same node).
             #
             # The constraint is still imposable on what is left: with the pinned
-            # components held at zero, n̂·v = 0 reduces to n̂_F·v_F = 0 on the free
-            # subspace F. Build the frame there and constrain its normal rows.
+            # components at their values g_P, n̂·v = 0 reduces to
+            # n̂_F·v_F = -n̂_P·g_P on the free subspace F (#939). Build the frame
+            # there, constrain its normal rows, and give them that value.
             if q in node_dspec:
                 # A prescribed v_n datum at such a node needs the pinned components'
                 # values to reduce the affine constraint, which are not read here.
                 # Preserve the previous behaviour rather than impose the wrong datum.
                 _warn_once_partial_datum()
                 continue
-            Mf = np.array(nrms, dtype=float)[:, free]
-            scale = float(np.linalg.norm(np.array(nrms, dtype=float)))
+            M = np.array(nrms, dtype=float)
+            Mf = M[:, free]
+            scale = float(np.linalg.norm(M))
             if float(np.linalg.norm(Mf)) <= 1e-12 * max(scale, 1.0):
-                # the normal lies entirely in the pinned subspace: already implied
+                # the normal lies entirely in the pinned subspace: the pinned value
+                # decides v.n there, and nothing free is left to correct it
+                conflict = _pinned_value_along_normal(pin, nrms)
+                if conflict is not None:
+                    pinned_value_conflicts.append(conflict)
                 continue
+            # the free components' share of each wall's condition: the least-squares
+            # v_F with M_F v_F = -M_P g_P. With one normal (a wall meeting a pin) it
+            # is exact; a residual means the node's walls ask for more than the free
+            # components can give, which is reported as before.
+            v_free = np.zeros(len(free))
+            if pin is not None:
+                values, walls, known, _live = pin
+                if values:
+                    cols = sorted(values)
+                    b = -M[:, cols] @ np.array([values[c] for c in cols])
+                    v_free = np.linalg.lstsq(Mf, b, rcond=None)[0]
+                    left_over = float(np.linalg.norm(Mf @ v_free - b))
+                    if left_over > 1.0e-12 * max(float(np.linalg.norm(b)), 1.0e-300):
+                        pinned_value_conflicts.append((walls, left_over, known))
+                if not known:
+                    pinned_value_conflicts.append((walls, 0.0, False))
             rows = [grows[c] for c in free]
             if not (rstart <= rows[0] < rend):   # not owned by this rank → skip
                 continue
@@ -564,6 +669,12 @@ def build_rotation(solver, boundaries, datum_specs=None):
                 for j in range(len(free)):
                     Q.setValue(rows[i], rows[j], float(Vtf[i, j]))
             normal_rows.extend(rows[:rf])
+            for i in range(rf):
+                held = float(Vtf[i] @ v_free)
+                if held != 0.0:
+                    pin_datum[rows[i]] = held
+            for name, nrm in node_given.get(q, ()):
+                given_dofs.setdefault(name, []).append((grows, nrm))
             continue
         if not (rstart <= grows[0] < rend):      # not owned by this rank → skip
             continue
@@ -579,6 +690,8 @@ def build_rotation(solver, boundaries, datum_specs=None):
             for j in range(dim):
                 Q.setValue(grows[i], grows[j], float(Vt[i, j]))
         normal_rows.extend(grows[:r])            # constrain the r normal-space rows
+        for name, nrm in node_given.get(q, ()):
+            given_dofs.setdefault(name, []).append((grows, nrm))
         # A prescribed v_n datum is only well-defined at a SIMPLE node (one normal,
         # r=1): the rotated row grows[0] carries E[0]·v with E[0]=Vt[0]=±n̂ (SVD sign
         # ambiguity), so the constrained component is sgn·v_n. Store sgn = sign(Vt[0]·n̂)
@@ -588,6 +701,8 @@ def build_rotation(solver, boundaries, datum_specs=None):
             nn = M.sum(axis=0); nn = nn / (np.linalg.norm(nn) + 1e-30)
             sgn = 1.0 if float(np.dot(Vt[0], nn)) >= 0.0 else -1.0
             datum_nodes.append((grows[0], q, node_dspec[q], sgn))
+
+    _report_pinned_values_along_normals(solver, pinned_value_conflicts)
 
     # Split-fault contact: one orthogonal 2·dim block per coincident DOF pair,
     # transforming (v⁺, v⁻) to mean/jump components in the fault (n̂,t̂) frame —
@@ -682,7 +797,7 @@ def build_rotation(solver, boundaries, datum_specs=None):
                             ne = _unit_normal(sheet_normal_fn, sheet_normal_const, xq)
                             sgn_e = 1.0 if float(np.dot(np.asarray(frame[2], dtype=float).ravel(), ne)) >= 0 else -1.0
                             # row gp[2] = s2 (v+ + v-) . e = s2 * 2 w * sgn_e
-                            datum_nodes.append((gp[2], q_plus, sheet_dspec, 2.0 * s2 * sgn_e))
+                            datum_nodes.append((gp[2], q_plus, SHEET_TANGENCY, 2.0 * s2 * sgn_e))
         except (RuntimeError, ValueError) as err:
             problem = str(err)
         fault_contact._collective_raise(problem)
@@ -690,26 +805,182 @@ def build_rotation(solver, boundaries, datum_specs=None):
     Q.assemble()
     Qt = Q.transpose(PETSc.Mat())
 
-    # Evaluate the prescribed normal datum at each simple constrained node, batched per
-    # distinct datum spec (usually one — the surface). Rotated row grows[0] == v_n.
+    # Every rank evaluates every registered datum, even with no owned nodes.
+    # FE expressions contain collectives; local-only batching can deadlock.
     datum_map = {}
-    if datum_nodes:
+    if datum_specs is not None:
         csec = dm.getCoordinateSection()
         cvec = np.asarray(dm.getCoordinatesLocal().array).reshape(-1, dim)
         v0, v1 = dm.getDepthStratum(0)
-        by_spec = {}
-        for grow0, q, dspec, sgn in datum_nodes:
-            by_spec.setdefault(id(dspec), (dspec, []))[1].append((grow0, q, sgn))
-        for dspec, items in by_spec.values():
-            coords = np.array([_point_coord(dm, dim, cvec, csec, v0, v1, q)
-                               for _, q, _ in items])
+        coordinates = {q: _point_coord(dm, dim, cvec, csec, v0, v1, q)
+                       for _, q, _, _ in datum_nodes}
+        for dspec, coords, items in _datum_batches(
+                boundaries, datum_specs, datum_nodes, coordinates, dim):
             vals = _eval_datum(dspec, coords, solver)
             for (grow0, _, sgn), val in zip(items, vals):
                 # A zero datum IS free-slip; leave those rows out so an all-zero datum
                 # takes the untouched free-slip RHS path and is bit-identical to it.
                 if val != 0.0:
                     datum_map[grow0] = float(sgn * val)
+    # a pinned value at a partly constrained node is a datum on its reduced row
+    # (#939); a zero one is left out, as a zero datum is
+    datum_map.update(pin_datum)
+    # a fixed pin's datum is kept with a cached rotation and reused with it
+    solver._rotated_pin_datum = dict(pin_datum)
+    # whether any pin at such a node can change between solves (the clock, a
+    # named expression, a field): the rotation is then rebuilt at every solve,
+    # so the value is read again (a cached rotation would keep its first value).
+    # The same on every rank.
+    from mpi4py import MPI
+    solver._rotated_pins_live = bool(mpi.comm.allreduce(bool(pins_live), op=MPI.LOR))
+    solver._rotated_given_wall_dofs = {
+        name: (np.array([g for g, _n in entries], dtype=np.int64).reshape(-1, dim),
+               np.array([n for _g, n in entries], dtype=float).reshape(-1, dim))
+        for name, entries in given_dofs.items()}
     return Q, Qt, sorted(set(normal_rows)), datum_map
+
+
+def _essential_value(bc, component, dim):
+    """What an essential condition prescribes on velocity ``component``: its
+    expression, or ``None`` where it leaves that component free."""
+    components = list(range(dim)) if bc.components is None else [int(c) for c in bc.components]
+    if component not in components:
+        return None
+    # one entry per field component, or (the older components= form) one per
+    # listed component
+    value = bc.fn[component] if len(bc.fn) == dim else bc.fn[components.index(component)]
+    return None if value in (sympy.oo, -sympy.oo) else value
+
+
+def _value_at_point(solver, value, x):
+    """``value`` at the coordinates ``x`` as a float, or ``None`` where it cannot be
+    known without evaluating a field (constants, coordinates and the model clock
+    are known here; a mesh variable is not)."""
+    from underworld3.function.expressions import unwrap
+    expr = sympy.sympify(unwrap(sympy.sympify(value), keep_constants=False, return_self=False))
+    # A stored condition carries each coordinate as the mesh.X symbol or as the
+    # base scalar of mesh.N, which compare equal; replace whichever object the
+    # expression itself holds.
+    axes = list(zip(solver.mesh.X, solver.mesh.N.base_scalars()))
+    at_x = {symbol: float(x[i]) for symbol in expr.free_symbols
+            for i, names in enumerate(axes) if symbol in names}
+    # xreplace on a lone symbol hands back the plain float
+    expr = sympy.sympify(expr.xreplace(at_x))
+    return float(expr) if expr.is_number else None
+
+
+def _pinned_values_at(solver, dm, point, pinned, normals):
+    """The essential values at ``point`` on the ``pinned`` velocity components that
+    the rotated walls' ``normals`` see (#939).
+
+    Returns ``(values, walls, known, live)``: ``{component: value}`` for the values
+    that could be evaluated here and are nonzero, the essential walls whose values
+    contribute, whether every value could be evaluated, and whether any value is
+    not identically zero as written (one that follows the model clock is live at
+    t = 0). Rank-local; a value that cannot be read is reported as unknown, never
+    raised, so every rank reaches the collective steps after it.
+    """
+    dim = len(normals[0])
+    values = {}
+    walls = []
+    known = True
+    live = False
+    x = None
+    for bc in solver.essential_bcs:
+        if bc.f_id != _VELOCITY_FIELD or not dm.hasLabel(bc.boundary):
+            continue
+        if dm.getLabel(bc.boundary).getValue(point) < 0:
+            continue
+        for c in pinned:
+            if not any(float(n[c]) != 0.0 for n in normals):
+                continue
+            if x is None:
+                csec = dm.getCoordinateSection()
+                cvec = np.asarray(dm.getCoordinatesLocal().array).reshape(-1, dim)
+                v0, v1 = dm.getDepthStratum(0)
+                x = _point_coord(dm, dim, cvec, csec, v0, v1, point)
+            try:
+                value = _essential_value(bc, c, dim)
+                number = None if value is None else _value_at_point(solver, value, x)
+            except Exception:
+                # Sanctioned: this is a diagnostic on the ranks that hold a shared
+                # node, ahead of a collective report. Whatever a user's expression
+                # does when read here, the rank must reach that report, so a value
+                # that cannot be read is reported as one, not raised.
+                value, number = bc, None
+            if value is None:
+                continue
+            try:
+                # Read as written, before any unwrapping: the model clock (mesh.t)
+                # and any named expression unwrap to their values now, zero at a
+                # first solve, which says nothing about the next one. A value that
+                # can change between solves is live: a named expression or the
+                # clock (a symbol other than a coordinate) or a field (an applied
+                # function). A number or an expression of the coordinates alone is
+                # fixed on a fixed mesh, and a moved mesh tears the cache down.
+                written = sympy.sympify(value)
+                from sympy.core.function import AppliedUndef
+                from sympy.vector.scalar import BaseScalar
+                live = live or bool(
+                    {a for a in written.free_symbols if not isinstance(a, BaseScalar)}
+                    or written.atoms(AppliedUndef))
+            except Exception:
+                # Sanctioned: as above, a value that cannot be read is taken as live
+                live = True
+            if number is None:
+                known = False
+            elif number == 0.0:
+                continue
+            else:
+                values[c] = number
+            if bc.boundary not in walls:
+                walls.append(bc.boundary)
+    return values, walls, known, live
+
+
+def _pinned_value_along_normal(pin, normals):
+    """How far the pinned values ``pin`` (from :func:`_pinned_values_at`) break the
+    rotated wall's condition at a node where it cannot be met: every velocity
+    component pinned, or a wall normal that lies wholly in the pinned components.
+    Returns ``(walls, size, known)``, the largest |n_P . g_P| over the node's
+    normals, or ``None`` when nothing contributes."""
+    if pin is None:
+        return None
+    values, walls, known, _live = pin
+    if not walls:
+        return None
+    size = max(abs(sum(float(n[c]) * g for c, g in values.items())) for n in normals)
+    # a normal that is axis-aligned up to round-off against a pinned value: nothing
+    # to report (the product is round-off of the value, not a broken condition)
+    if known and size <= 1.0e-12 * max((abs(g) for g in values.values()), default=0.0):
+        return None
+    return walls, size, known
+
+
+def _report_pinned_values_along_normals(solver, conflicts):
+    """Say, once per solver and essential wall, that a rotated wall's condition is
+    not met at a node it shares with that wall. COLLECTIVE: every rank calls it,
+    with its own (possibly empty) list."""
+    largest = {}
+    for rank_conflicts in mpi.comm.allgather(conflicts):
+        for walls, size, known in rank_conflicts:
+            for wall in walls:
+                seen_size, seen_known = largest.get(wall, (0.0, True))
+                largest[wall] = (max(seen_size, size), seen_known and known)
+    reported = solver.__dict__.setdefault("_rotated_pinned_value_walls_reported", set())
+    for wall in sorted(set(largest) - reported):
+        reported.add(wall)
+        size, known = largest[wall]
+        found = (f"has a component of {size:.3g} along the wall normal that the free "
+                 f"velocity components there cannot cancel (every component is pinned, "
+                 f"or the walls meeting there ask for more than is left free), so v.n "
+                 f"there is not the prescribed one" if known else
+                 "could not be evaluated at the node and may have a component along "
+                 "the wall normal; the wall's condition there is reduced as if it were "
+                 "zero, so v.n may not be the prescribed one")
+        mpi.pprint(f"[rotated_bc] WARNING: a rotated wall shares a node with the essential "
+                   f"BC on {wall!r}, whose prescribed value there {found}. Other nodes "
+                   f"are unaffected (#939).")
 
 
 _PARTIAL_DATUM_WARNED = [False]
@@ -874,23 +1145,27 @@ def _operator_constants_signature(solver):
 def _rotated_geometry_signature(solver, boundaries):
     """Signature of everything the GEOMETRY tier of the workspace was built
     from: the boundary specs (name + normal), the fault-contact registration
-    (names + analytic-normal overrides) and the DM identity. All entries are
-    registration state, identical across ranks."""
+    (names + analytic-normal overrides), the mesh's declared rotation modes (#906)
+    and the DM identity. All entries are registration state, identical across
+    ranks."""
     dm = solver.dm
+    sig_declared = repr(getattr(solver.mesh, "_nullspace_rotations", None))
     sig_boundaries = tuple((name, repr(normal))
                            for name, normal in map(_boundary_spec, boundaries))
     sig_faults = tuple(getattr(solver, "_fault_contact_faults", []) or [])
     sig_fault_normals = repr(sorted(
         (k, repr(v))
         for k, v in getattr(solver, "_fault_normal_overrides", {}).items()))
-    return (sig_boundaries, sig_faults, sig_fault_normals,
+    return (sig_boundaries, sig_faults, sig_fault_normals, sig_declared,
             dm.handle if dm is not None else 0)
 
 
 def _destroy_rotated_linear_cache(cache):
     """Release the persistent rotated-free-slip workspace. The custom-FMG
     prolongation list is only DEREFERENCED (its coarse Mats are shared with
-    the solver's registered multigrid hierarchy)."""
+    the solver's registered multigrid hierarchy); in parallel what it alone held
+    is freed by the collective garbage cleanup that ends a solve which built a new
+    workspace (#1007)."""
     if not cache:
         return
     _destroy_rotated_ksp_ctx(cache.get("ctx"))
@@ -915,30 +1190,125 @@ _SNES_DIVERGED_MAX_IT = -5
 _SNES_DIVERGED_LINE_SEARCH = -6
 
 
-def _naive_pressure_pin(dm):
-    """One owned pressure DOF (datum) for the direct-LU gauge pin — row only, so
-    the B^T coupling is kept. Only the direct solve needs it; the iterative path
-    fixes the pressure gauge with the constant-pressure null space instead.
+def _global_pressure_pin(dm):
+    """The one pressure DOF the direct-LU gauge pin fixes, as ``(row, pinned)``.
+    Row only, so the B^T coupling is kept; only the direct solve needs it, the
+    iterative path fixes the pressure gauge with the constant-pressure null space.
 
-    TODO(BUG): a naive per-rank scan of the rank's OWN global-section chart, so at
-    np>1 each rank pins a different pressure DOF (or none → the caller must skip).
-    Parallel-unsafe; tolerated only because LU is opt-in via
-    ``solver._rotated_use_lu`` (a serial PC-free diagnostic)."""
-    gsec = dm.getGlobalSection()
+    The DOF is the lowest global pressure row: each rank offers its lowest owned
+    one and the minimum is taken over the ranks, so exactly one row is pinned at
+    any rank count. ``row`` is that global row on the rank that owns it and None
+    elsewhere; ``pinned`` is the same on every rank and says whether a pin exists,
+    so the collective ``zeroRows`` is called by all ranks or by none. Each rank
+    used to pin the first pressure DOF of its own chart, so at np > 1 every rank
+    fixed one, the gauge was over-constrained and the answer depended on the
+    partition (#348).
+
+    A pressure Dirichlet condition already fixes the gauge, so then nothing is
+    pinned (``(None, False)`` on every rank); a pin there would replace a real
+    pressure equation.
+
+    The pin is a correct gauge only where constant pressure is an exact null mode
+    of the constrained operator. Where it is not (an open boundary, a given
+    normal that is not the wall's) the pinned row replaces a real equation and
+    the direct solve converges to a different problem (#348). COLLECTIVE."""
+    from mpi4py import MPI
+
+    lsec, gsec = dm.getLocalSection(), dm.getGlobalSection()
     pS, pE = gsec.getChart()
+    lowest = None
+    constrained = 0
     for q in range(pS, pE):
-        if gsec.getFieldDof(q, _PRESSURE_FIELD) > 0 \
-                and gsec.getFieldOffset(q, _PRESSURE_FIELD) >= 0:
-            return gsec.getFieldOffset(q, _PRESSURE_FIELD)
-    return None
+        # the local section carries the constraint counts
+        cdof = lsec.getFieldConstraintDof(q, _PRESSURE_FIELD)
+        constrained += cdof
+        if lsec.getFieldDof(q, _PRESSURE_FIELD) - cdof > 0:
+            offset = gsec.getFieldOffset(q, _PRESSURE_FIELD)
+            if offset >= 0 and (lowest is None or offset < lowest):
+                lowest = offset
+    if mpi.comm.allreduce(int(constrained), op=MPI.MAX) > 0:
+        return None, False
+    none = np.iinfo(np.int64).max
+    row = mpi.comm.allreduce(none if lowest is None else int(lowest), op=MPI.MIN)
+    if row == none:
+        return None, False
+    return (row if row == lowest else None), True
 
 
-def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge):
+def _admitted_gauge_modes(solver, Q, normal_rows, gauge, forward=True):
+    """The rigid-rotation modes the constrained problem admits as its gauge, as an
+    orthonormal list (physical frame, owned vectors) with, for each, whether it is
+    inexact: a declared mode the faceted walls satisfy only to a violation, whose
+    constrained rows are zeroed to make it compatible but which is then not a null
+    vector of Â. The exact modes come first, so each inexact one is orthogonalised
+    against them. Records the per-mode decision in ``gauge``. ``forward=False`` (the
+    adjoint) leaves the solver's records and the direct route's warning alone.
+    COLLECTIVE: every rank walks the same mode list, same order."""
+    dm = solver.dm
+    live = []
+    flags, _note = _declared_mode_flags(solver)
+    gauge["declared"] = _rotations_declared(solver.mesh)
+    gauge["exempt"] = flags
+    # the direct-LU route builds no null space, so its verdict on the declared
+    # modes is this one
+    if (forward and gauge["declared"]
+            and getattr(solver, "_rotated_declared_modes_exempt", None) is None):
+        solver._rotated_declared_modes_exempt = list(flags)
+        solver._rotated_declared_tested_walls = _given_normal_walls(solver)
+    declared_dofs = _declared_mode_given_dofs(solver)
+    given_rejected = []
+    for tg, declared in zip(_rigid_rotation_modes(solver), flags):
+        gauge["offered"] += 1
+        if _mode_satisfies_constraints(solver, Q, normal_rows, tg,
+                                       report=gauge["modes"], declared=declared,
+                                       declared_dofs=declared_dofs):
+            inexact = declared and gauge["modes"][-1]["viol"] >= _ROTATION_MODE_TOL
+            if declared:
+                # the constraint-compatible mode: v_n = 0 stays exact when
+                # it is projected out of U (#906)
+                tr = _rotated_compatible(Q, tg, normal_rows)
+                m = tg.duplicate()
+                Q.multTranspose(tr, m)
+                tr.destroy()
+                live.append((m, inexact))
+            else:
+                live.append((tg.copy(), False))  # owned copy — pool vec goes back below
+        elif gauge["modes"][-1]["rejected_by"] == "given_wall":
+            given_rejected.append(gauge["modes"][-1]["given_viol"])
+        dm.restoreGlobalVec(tg)
+    # the iterative route warned when it built its null space; the direct-LU
+    # route builds none, so this verdict is the only one it gets
+    if forward and getattr(solver, "_rotated_use_lu", False):
+        _warn_given_wall_rejections(solver, given_rejected, len(flags))
+    live.sort(key=lambda entry: entry[1])
+    ortho, inexact_flags = [], []
+    for w, inexact in live:
+        for q in ortho:
+            w.axpy(-w.dot(q), q)
+        nrm = w.norm()
+        if nrm > 1e-14:
+            w.scale(1.0 / nrm)
+            ortho.append(w)
+            inexact_flags.append(inexact)
+        else:
+            w.destroy()
+    return ortho, inexact_flags
+
+
+def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
+                               solve_constrained=None):
     """Remove the rigid-rotation gauge (if it is a genuine null space of the
     constrained problem), scatter the composite global vector ``U`` into the
     velocity/pressure fields, and refresh the enhanced-variable caches. Shared by
     every exit of the rotated solve. Returns whether the gauge was
-    removed."""
+    removed.
+
+    ``solve_constrained``, from :func:`_constrained_mode_solver`, solves the
+    constrained operator for the gauge correction. With it, when a declared mode
+    that the faceted walls satisfy only to a violation is admitted, the gauge is
+    removed along the directions the solve's remaining equations leave free, the
+    span of ``Â⁻¹ M`` (:func:`_remove_gauge_along_constrained_modes`); without it,
+    or with exact modes only, along the modes themselves."""
     dm = solver.dm
     # Remove the rigid-rotation gauge — every mode that is a genuine null space of
     # the constrained problem (closed circular free-slip: one; full spherical
@@ -955,30 +1325,50 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge)
     # gauge mode, and until this was recorded there was no way to see which of
     # them admitted what.
     gauge = {"offered": 0, "modes": [], "orthonormal": 0, "removed": False,
-             "requested": bool(remove_rotation_gauge)}
+             "requested": bool(remove_rotation_gauge), "declared": None}
     if remove_rotation_gauge:
-        live = []
-        for tg in _rigid_rotation_modes(solver):
-            gauge["offered"] += 1
-            if _mode_satisfies_constraints(solver, Q, normal_rows, tg,
-                                           report=gauge["modes"]):
-                live.append(tg.copy())          # owned copy — pool vec goes back below
-            dm.restoreGlobalVec(tg)
-        ortho = []
-        for w in live:
-            for q in ortho:
-                w.axpy(-w.dot(q), q)
-            nrm = w.norm()
-            if nrm > 1e-14:
-                w.scale(1.0 / nrm)
-                ortho.append(w)
-            else:
-                w.destroy()
+        ortho, inexact_flags = _admitted_gauge_modes(solver, Q, normal_rows, gauge)
         gauge["orthonormal"] = len(ortho)
-        for q in ortho:
-            U.axpy(-U.dot(q), q)
-            q.destroy()
+        gauge["along_constrained_modes"] = False
+        if any(inexact_flags) and solve_constrained is not None:
+            # The residual drops the equations along each admitted mode, so the
+            # remaining equations leave the state free along Â⁻¹m, not along m:
+            # on a faceted shell the declared rotations are not null vectors of Â
+            # (‖Â m‖ a few parts in a thousand of the velocity diagonal). Removing
+            # the gauge along m left a warm and a fresh solve of the same shell
+            # 1e-2 apart; along Â⁻¹m every solve lands on the one state orthogonal
+            # to the modes (#1338).
+            gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
+                U, ortho, inexact_flags, Q, normal_rows, solve_constrained)
+            gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
+            gauge["correction_condition"] = getattr(solve_constrained, "condition", None)
+        if gauge["along_constrained_modes"]:
             removed = True
+            for q in ortho:
+                q.destroy()
+        else:
+            if any(inexact_flags):
+                # no constrained solve to hand (an exit before any operator was
+                # built, or a direct solve that cannot take exact modes as well),
+                # or (I - Mᵀ Z) too ill-conditioned to trust: the gauge is removed
+                # along the modes, as before #1338
+                gauge["along_constrained_modes_skipped"] = True
+                condition = getattr(solve_constrained, "condition", None)
+                gauge["correction_condition"] = condition
+                if condition is not None and not condition < _GAUGE_CORRECTION_MAX_CONDITION:
+                    mpi.pprint(
+                        f"[rotated_bc] WARNING: the rotation-gauge correction's system "
+                        f"(I - Mᵀ Z) has condition number {condition:.3e}, above "
+                        f"{_GAUGE_CORRECTION_MAX_CONDITION:.0e} (the correction could cost more "
+                        f"than two digits of the solve's tolerance): the directions the "
+                        f"solve leaves free are not resolved from the declared modes, "
+                        f"so the gauge is removed along the modes instead (#1338). "
+                        f"The answer can then depend on the initial guess along "
+                        f"those directions.")
+            for q in ortho:
+                U.axpy(-U.dot(q), q)
+                q.destroy()
+                removed = True
     gauge["removed"] = removed
     solver._rotated_gauge_report = gauge
 
@@ -996,6 +1386,159 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge)
     # the native copy-back path. See issue #410.
     solver._scatter_global_to_fields(U)
     return removed
+
+
+def _remove_gauge_along_constrained_modes(U, ortho, inexact_flags, Q, normal_rows,
+                                          solve_constrained):
+    """Remove from ``U`` (physical frame) the component the solve's remaining
+    equations leave free, onto the one state orthogonal to the admitted modes
+    ``ortho`` (orthonormal, ``M``). Returns False, changing nothing, if no
+    constrained solve is available. COLLECTIVE: every rank walks the same modes.
+
+    The remaining equations are ``(I - P)(Â u + b̂) = 0``, ``P`` the projection onto
+    the modes (the residual drops the equations along them). Their solutions are a
+    state plus the span of ``Â⁻¹ M``, not of ``M``: on a faceted shell ``Â M`` is not
+    zero. With ``c = Mᵀ U`` the answer is ``U - M c + z``, where ``z`` is orthogonal
+    to the modes and ``(I - P) Â z = (I - P) Â M c``: it keeps the remaining equations
+    as ``U`` had them and has no component along the modes. ``solve_constrained``
+    gives ``z`` (:func:`_constrained_mode_solver`)."""
+    if not any(inexact_flags):
+        return False
+    k = len(ortho)
+    MtU = np.array([q.dot(U) for q in ortho])
+    ortho_rot = []
+    for q in ortho:
+        q_rot = q.duplicate()
+        Q.mult(q, q_rot)
+        ortho_rot.append(q_rot)
+    # One solve per inexact mode: z_j with (I - P) Â z_j = (I - P) Â m_j. The
+    # answer is U - (M - Z) a with (I - Mᵀ Z) a = Mᵀ U. The solve's z is not
+    # orthogonal to the modes (Mᵀ Z is not zero), so a comes from this k x k
+    # system, not from Mᵀ U alone. An exact mode has Â m = 0 and needs no solve.
+    # Each solve is held to the share of the loop's residual target that its mode
+    # carries into the answer, 1 / (k |c_j|) of it with c = Mᵀ U.
+    Z = []
+    try:
+        for j, (q_rot, inexact) in enumerate(zip(ortho_rot, inexact_flags)):
+            if not inexact:
+                z = q_rot.duplicate()
+                z.set(0.0)
+                Z.append(z)
+                continue
+            z = solve_constrained(q_rot, ortho_rot, weight=k * abs(MtU[j]))
+            if z is None:
+                return False
+            Z.append(z)
+        G = np.eye(k) - np.array([[ortho_rot[i].dot(Z[j]) for j in range(k)]
+                                  for i in range(k)])
+        # The same matrix on every rank (global dots), so the same verdict. Its
+        # natural scale is the identity, so the condition is taken against it:
+        # max(1, σ_max) / σ_min, which also reads a G near zero as ill-conditioned
+        # (the plain σ_max / σ_min does not see its size).
+        sigma = np.linalg.svd(G, compute_uv=False)
+        condition = (float(max(1.0, sigma[0]) / sigma[-1]) if sigma[-1] > 0.0
+                     else float("inf"))
+        solve_constrained.condition = condition
+        if not condition < _GAUGE_CORRECTION_MAX_CONDITION:
+            # (I - Mᵀ Z) near singular: the free directions are not resolved from
+            # the modes, and a would amplify the solves' error by this factor.
+            return False
+        a = np.linalg.solve(G, MtU)
+        correction_rot = ortho_rot[0].duplicate()
+        correction_rot.set(0.0)
+        for aj, q_rot, z in zip(a, ortho_rot, Z):
+            correction_rot.axpy(float(aj), q_rot)
+            correction_rot.axpy(-float(aj), z)
+        _zero_rows_local(correction_rot, normal_rows)
+        correction = U.duplicate()
+        Q.multTranspose(correction_rot, correction)
+        U.axpy(-1.0, correction)
+        correction.destroy()
+        correction_rot.destroy()
+        return True
+    finally:
+        for v in Z + ortho_rot:
+            v.destroy()
+
+
+def _constrained_mode_solver(solver, ctx, Aop, normal_rows, use_lu, pressure_vec,
+                             abs_target):
+    """A ``solve_constrained(m, modes, weight)`` for
+    :func:`_remove_gauge_along_constrained_modes`: for an admitted mode ``m``
+    (rotated frame), a ``z`` with ``(I - P) Â z = (I - P) Â m``, ``P`` the projection
+    onto the admitted ``modes``. Then ``m - z`` lies in the kernel of the solve's
+    remaining equations.
+
+    Iterative route: one solve of ``Â z = Â m`` with the KSP the solve built, its null
+    space (the admitted modes and, for an enclosed domain, the constant pressure) as
+    it is. That KSP satisfies the projected equations, so the solve is of the
+    problem's own kind and well conditioned. It is held to ``abs_target / weight``:
+    ``abs_target`` is the Newton loop's own increment target in residual units, and
+    ``weight`` how much of this mode the answer carries, so the correction changes
+    the remaining equations by no more than the loop itself accepted. (Solving
+    ``Â w = m`` without the modes in the null space reaches the same directions
+    against the near-singular rotations: on a shell at cell 0.3 that took 86 to
+    131 s per mode, with the pressure sub-solve at its cap, against about 15 s for
+    the whole solve.)
+
+    Direct-LU route: no null space, and ``Â`` (pinned) is factored exactly, so
+    ``z = m - Â⁻¹ m`` by back-substitution. Where ``Â`` is singular as well (exact
+    modes admitted too) the factorisation fails and it returns None.
+
+    Each solve's iterations, reason, wall time and sub-solve caps are kept on
+    ``solve.stats``. COLLECTIVE."""
+    import time
+
+    ksp = ctx["ksp"]
+
+    def solve(m_rot, modes, weight=1.0):
+        start = time.perf_counter()
+        capped_before = dict(ctx.get("sub_capped", {}))
+        z = Aop.createVecRight()
+        z.set(0.0)
+        if use_lu:
+            # Â (pinned) is factored exactly and has no null space here, so
+            # z = m - Â⁻¹ m: then (I - P) Â z = (I - P)(Â m - m) = (I - P) Â m.
+            w = Aop.createVecRight()
+            w.set(0.0)
+            b = m_rot.copy()
+            ksp.solve(b, w)
+            b.destroy()
+            if ksp.getConvergedReason() <= 0:
+                w.destroy()
+                z.destroy()
+                return None
+            m_rot.copy(z)
+            z.axpy(-1.0, w)
+            w.destroy()
+        else:
+            b = Aop.createVecLeft()
+            Aop.mult(m_rot, b)
+            nsp = ctx.get("nsp")
+            if nsp is not None:
+                nsp.remove(b)
+            target = (None if abs_target is None
+                      else abs_target / max(weight, 1.0e-300))
+            _set_absolute_target(ksp, target, b, ctx)
+            ksp.solve(b, z)
+            b.destroy()
+            _warn_if_ksp_diverged(ksp, kind="rotated gauge correction")
+            if pressure_vec is not None:
+                # the constant pressure is the solve's own gauge, fixed elsewhere
+                z.axpy(-z.dot(pressure_vec), pressure_vec)
+        _zero_rows_local(z, normal_rows)
+        capped = ctx.get("sub_capped", {})
+        solve.stats.append({
+            "its": int(ksp.getIterationNumber()),
+            "reason": int(ksp.getConvergedReason()),
+            "seconds": round(time.perf_counter() - start, 3),
+            "sub_capped": {kk: capped.get(kk, 0) - capped_before.get(kk, 0)
+                           for kk in capped}})
+        return z
+
+    solve.stats = []
+    solve.condition = None
+    return solve
 
 
 def _gather_fields_to_global(solver):
@@ -1152,8 +1695,27 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         * ``"ksp_its"`` — list of linear iteration counts, one per Newton iteration;
         * ``"nonlinear_iterations"``, ``"converged"`` — outer-loop count (the number
           of Newton increments solved, ``== len(ksp_its)``) and status;
-        * ``"rnorm"``, ``"rnorm0"`` — final and initial rotated residual norms ‖F̂‖
-          (feed the solve report);
+        * ``"rnorm"``, ``"rnorm0"`` — the final rotated residual norm ‖F̂‖ and the
+          first one measured, at the initial guess (zero on a cold start whose only
+          forcing is a prescribed datum; the solve report then gives no reduction);
+        * ``"ref"`` — the scale the relative tolerance is measured against: the
+          largest of ``rnorm0``, ``fnorm_rest`` where the rest-state residual was
+          measured, and, on a cold start that lifts a datum, the norm of the
+          lifted right-hand side on the free rows (the forcing the datum exerts
+          on the interior, #883);
+        * ``"fnorm_rest"`` — the rest-state residual ‖F̂(0)‖, measured only for a
+          warm start of a stationary equation; ``None`` otherwise;
+        * ``"rnorm_history"`` — the residual norm at each pass of the loop, the
+          final measuring pass included;
+        * ``"line_search_alpha"`` — the step length taken for each increment: 1 for
+          a full step, the backtracked fraction, or 0 where the increment was
+          not applied (a step-norm exit, or a line search that stalled);
+        * ``"vel_its_last"``, ``"pres_its_last"`` — per increment, the iteration
+          counts of the velocity and pressure sub-solves at their last
+          application in that increment; ``None`` entries on the direct and
+          vector routes, which have no such sub-solves. Both lists are empty
+          when no increment was solved: a warm start that converges at
+          iteration 0, or a cold start with zero residual and no datum;
         * ``"continuation_switched"`` — whether the Picard→Newton tangent switch fired;
         * ``"continuation_switch_iteration"`` — the iteration it fired at (``None``
           if it did not);
@@ -1177,6 +1739,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     Staged Picard steps count against the cap, unlike the standard path's
     warm-up.
     """
+    # this solve's verdict on the declared modes: from the null space it builds, or from
+    # the cached one it reuses; None until either is known
+    solver._rotated_declared_modes_exempt = None
     if getattr(solver, "snes", None) is None:
         solver._setup_pointwise_functions()
         solver._setup_discretisation()
@@ -1197,6 +1762,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # announced this solver to the step transcript. This push is for THIS
     # function's own assembly; recording it again reports one operator as two.
     solver._update_constants(record=False)
+    _report_given_normal_extra_constraint(solver, boundaries)
     if rtol is None:
         rtol = float(solver.tolerance)
     # A negative cap carries PETSc's meaning. PETSC_UNLIMITED lifts the cap;
@@ -1227,12 +1793,12 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         # compiled in to warm up with, so fail loudly.
         if solver._residual_is_nonlinear():
             raise NotImplementedError(
-                f"rotated free-slip: a Picard->Newton warmup (picard={picard}) with the "
-                "consistent Newton tangent (consistent_jacobian=True) requires "
-                "consistent_jacobian='continuation' — with pure Newton the frozen (Picard) "
-                "tangent needed for the warmup is not compiled in. Use "
-                "consistent_jacobian='continuation' (staged Picard then Newton), or drop "
-                "picard to run pure Newton.")
+                f"rotated loop (rotated free slip or a fault contact): a Picard->Newton "
+                f"warm-up (picard={picard}) under consistent_jacobian=True needs the "
+                "blended Jacobian, which solve() compiles when it plans the warm-up; this "
+                "solver reached the loop without it. Call it through solver.solve(picard=N), "
+                "or use consistent_jacobian='continuation', or drop picard to run pure "
+                "Newton.")
         picard = 0
     switch_rtol = max(float(getattr(solver, "newton_switch_rtol", 1.0e-2)), rtol)
     if continuation:
@@ -1248,7 +1814,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # pure free-slip.
     datum_specs = getattr(solver, "_rotated_freeslip_datum", None)
     # Direct LU per increment: no FMG prolongation / null space to build — the
-    # gauge is fixed by the naive pressure pin instead (see _naive_pressure_pin).
+    # gauge is fixed by one pressure pin instead (see _global_pressure_pin).
     use_lu = bool(getattr(solver, "_rotated_use_lu", False))
     # The pin is decided ONCE, here, because the residual has to agree with the
     # operator about it. The direct path replaces the pinned pressure row with
@@ -1258,7 +1824,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # defined as unreachable. Measured before this was hoisted: the velocity
     # residual reached 6e-12 at the first increment and the remaining |F̂| was
     # the pinned DOF alone, bit-identical for eight further no-op iterations.
-    lu_pin = _naive_pressure_pin(dm) if (use_lu and "pressure" in solver._subdict) else None
+    lu_pin, lu_pinned = (_global_pressure_pin(dm) if (use_lu and "pressure" in solver._subdict)
+                         else (None, False))
     interface_laws = bool(getattr(solver, "_fault_interface_laws", {}))
 
     # ---- cross-solve workspace cache (issue #417; see the block comment
@@ -1280,8 +1847,17 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     coefficient_states = None
     operator_sig = None
     if cache_allowed:
+        # The constants signature carries the JIT key: the kernels the cached
+        # enumeration was read from. The enumeration is reused only for the same
+        # kernels; a rewire that adds a coefficient variable re-enumerates, so
+        # the new variable is watched whether or not the rewire also tore the
+        # workspace down (#546, m3).
+        current_sig = _operator_constants_signature(solver)
+        cached_sig = cache.get("operator_sig") if cache is not None else None
+        same_kernels = (current_sig is not None and cached_sig is not None
+                        and cached_sig[0] == current_sig[0])
         if cache is not None and cache.get("geometry_sig") == geometry_sig \
-                and cache.get("coefficient_variables") is not None:
+                and same_kernels and cache.get("coefficient_variables") is not None:
             coefficient_variables = cache["coefficient_variables"]
         else:
             coefficient_variables = _operator_coefficient_variables(solver)
@@ -1290,11 +1866,16 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             # The state counters alone are BLIND to rampable UWexpression
             # constants (#416: value changes bump nothing) — the constants
             # signature is the other half of the key.
-            operator_sig = _operator_constants_signature(solver)
+            operator_sig = current_sig
 
     op_ok = False
     if cache is not None:
         geom_ok = cache.get("geometry_sig") == geometry_sig
+        # the KSP context was built for one tolerance: its KSP tolerances and which
+        # rotations it projects (_projection_threshold) follow it. A new tolerance
+        # drops the context alone; the rotation, the operator and the prolongation
+        # are the geometry's, and rebuilding the prolongation costs memory (#964 r5)
+        tol_ok = cache.get("tolerance") == float(solver.tolerance)
         op_ok = (geom_ok
                  and not force_operator_refresh
                  and coefficient_states is not None
@@ -1305,16 +1886,20 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         # writes, so a rank-divergent match here would desync the collective
         # assembly/PCSetUp calls the verdict gates (the np>1 deadlock class).
         if mpi.size > 1:
-            verdicts = mpi.comm.allgather((bool(geom_ok), bool(op_ok)))
+            verdicts = mpi.comm.allgather((bool(geom_ok), bool(op_ok), bool(tol_ok)))
             geom_ok = all(v[0] for v in verdicts)
             op_ok = all(v[1] for v in verdicts)
+            tol_ok = all(v[2] for v in verdicts)
         if not geom_ok:
             # Null before destroying — same double-destroy discipline as
             # _reset_rotated_solver_cache (#543 review, m4).
             solver._rotated_linear_cache = None
             stale, cache = cache, None
             _destroy_rotated_linear_cache(stale)
-        elif not op_ok:
+        elif not tol_ok:
+            _destroy_rotated_ksp_ctx(cache.get("ctx"))
+            cache["ctx"] = None
+        if cache is not None and not op_ok:
             # The operator values are about to be refreshed in place; poison
             # the stored key NOW so an exception mid-refresh cannot leave a
             # stale signature that later matches half-updated values.
@@ -1323,13 +1908,17 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     if cache is not None:
         Q, Qt = cache["Q"], cache["Qt"]
         normal_rows = cache["normal_rows"]
-        datum_map = {}                       # cache_allowed excludes datum solves
+        # cache_allowed excludes datum solves; a fixed pin's datum rides the cache
+        datum_map = dict(cache.get("pin_datum", {}))
         custom_Pl = cache.get("custom_Pl")
         rotation_reused = True
     else:
         Q, Qt, normal_rows, datum_map = build_rotation(solver, boundaries, datum_specs)
         custom_Pl = None if use_lu else _build_rotated_custom_Pl(solver, Q, normal_rows)
         rotation_reused = False
+        if getattr(solver, "_rotated_pins_live", False):
+            # a pinned value on a reduced row is read at every solve (#939)
+            cache_allowed = False
 
     # The iteration-0 fast path: skip Jacobian assembly / ptap / PCSetUp when
     # the operator key proves nothing operator-relevant changed AND the
@@ -1414,6 +2003,13 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     Atot = None
     ctx = cache["ctx"] if cache is not None else None
     Mp = ctx["Mp"] if ctx is not None else None
+    if ctx is not None and "sub_capped" in ctx:
+        # the counts are this solve's, not the cached context's lifetime
+        ctx["sub_capped"].update(velocity=0, pressure=0)
+    if ctx is not None:
+        # the cached null space is this solve's, even when it exits at its first
+        # residual check, and so is the verdict on the declared modes it was built with
+        solver._rotated_declared_modes_exempt = ctx.get("declared_exempt")
     diag_scale = cache["diag_scale"] if cache is not None else None
     lin_its = []
     # per-iteration records for campaign diagnostics: |F̂| at each iteration start,
@@ -1437,6 +2033,18 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # residual for singular systems. The Cartesian reaction stash is UNPROJECTED
     # (σ_nn reads velocity rows only).
     use_pnull = has_pressure and bool(getattr(solver, "_petsc_use_pressure_nullspace", False))
+    # the datum's net flux, when the domain is declared enclosed (#1296)
+    datum_flux = _datum_net_flux(solver, datum_specs) if (use_pnull and datum_specs) else None
+    datum_flux_ratio = (abs(datum_flux[0]) / datum_flux[1]
+                        if datum_flux and datum_flux[1] > 0.0 else 0.0)
+    solver._rotated_datum_flux = datum_flux
+    if _NET_FLUX_WARN < datum_flux_ratio <= _NET_FLUX_REFUSE:
+        mpi.pprint(f"[rotated_bc] WARNING: the wall-normal datum has a net flux of "
+                   f"{datum_flux[0]:.3e} ({datum_flux_ratio:.2e} of its scale ∫|g| ds = "
+                   f"{datum_flux[1]:.3e}) through a boundary declared enclosed "
+                   f"(petsc_use_pressure_nullspace). This is a real flux of the datum on "
+                   f"the walls as they are (a moved wall changes the datum's flux): the "
+                   f"solution violates mass conservation by that amount.")
     # L2 norm of the LAST projected-out gauge component (|mean|·√N over the
     # pressure rows) — kept observable so an INCOMPATIBLE datum cannot hide
     # behind the projection (see the guard after the Newton loop).
@@ -1498,10 +2106,6 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             # in the rotated frame)
             interface.residual_add(solver, uvec, Fh)
         _zero_rows_local(Fh, normal_rows)
-        if lu_pin is not None:
-            # Same reason as normal_rows: the pinned row is not an equation the
-            # solve is trying to satisfy, so it is not evidence about convergence.
-            _zero_rows_local(Fh, [lu_pin])
         if use_pnull:
             sp = Fh.getSubVector(pres_is)
             n_p = sp.getSize()
@@ -1509,6 +2113,15 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             sp.shift(-mean)                  # project out the pressure-gauge mode
             Fh.restoreSubVector(pres_is, sp)
             pnull_gauge[0] = abs(mean) * (max(n_p, 1) ** 0.5)
+        if lu_pin is not None:
+            # Same reason as normal_rows: the pinned row is not an equation the
+            # solve is trying to satisfy, so it is not evidence about convergence.
+            # AFTER the gauge projection: zeroed first, the pinned row's residual
+            # became a pressure mean that the projection spread over every other
+            # pressure row, which then solved a shifted problem. A pin beside a
+            # Dirichlet wall, where the lifted velocity has divergence, stalled
+            # the direct solve at 2e-5 and 4-6 % off in slip (#899).
+            _zero_rows_local(Fh, [lu_pin])
         if rot_modes:
             removed = 0.0
             for m in rot_modes:              # project out the rotation-gauge modes
@@ -1518,15 +2131,18 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             rnull_gauge[0] = removed ** 0.5
         return Fh
 
-    # Convergence reference: max(initial residual, REST-STATE residual ‖F̂(0)‖).
-    # A warm start's own initial residual is small, and rtol relative to it
-    # demands ever-more absolute accuracy the better the guess (the warm-start
-    # rtol trap: the FS time loop stalled at rel~2e-3 of its warm start while
-    # being far below tolerance on the physical scale). The rest-state residual
-    # is the problem's intrinsic forcing scale; a cold start's r0 IS that scale,
-    # so nothing changes there.
+    # Convergence reference, by the equation's rule (_resolved_reference_rule,
+    # docs/developer/design/CONVERGENCE_REFERENCE_POLICY_2026-11.md). A stationary
+    # equation measures max(initial residual, REST-STATE residual ‖F̂(0)‖): a warm
+    # start's own initial residual is small, and rtol relative to it demands
+    # ever-more absolute accuracy the better the guess (the warm-start rtol trap: the
+    # FS time loop stalled at rel~2e-3 of its warm start while being far below
+    # tolerance on the physical scale). The rest-state residual is the problem's
+    # intrinsic forcing scale; a cold start's r0 IS that scale, so nothing changes
+    # there. An equation with memory (a viscoelastic step) measures its own initial
+    # residual, the step's change: ‖F̂(0)‖ there is the whole field.
     fnorm_rest = None
-    if not zero_init_guess:
+    if not zero_init_guess and solver._resolved_reference_rule() == "stationary":
         z = dm.getGlobalVec()
         z.set(0.0)
         Fz = rotated_residual(z)
@@ -1561,10 +2177,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         Fhat = rotated_residual(u, keep_cartesian=True)
         rnorm = Fhat.norm()
         rnorm_history.append(float(rnorm))
-        if r0 is None or (lift_datum and iters == 1 and r0 == 0.0):
-            # A cold start whose only forcing is the prescribed datum (a sheet
-            # breathing with the tide, say) has a zero residual at u = 0, before
-            # the lift; the reference scale is then the lifted iterate's.
+        if r0 is None:
             r0 = rnorm
             ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
         if verbose:
@@ -1588,7 +2201,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         # Measured against the convergence reference, not r0: a warm start is already
         # in the basin, and against its own residual it had to shrink that a
         # hundredfold under Picard first (12 of 13 iterations on the power-law box).
-        if continuation and phase == "picard" and rnorm <= switch_rtol * ref and iters >= picard:
+        if (continuation and phase == "picard" and rnorm <= switch_rtol * ref
+                and iters >= picard and not (lift_datum and iters == 0)):
             solver._set_newton_alpha(1.0)
             phase = "newton"
             switch_iteration = iters
@@ -1626,9 +2240,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         # the finest smoother's operator unless it is the PC's own.
         # The tangent's pattern is fixed by the fault facets, and Ahat's by
         # the ptap, so both stay inside the pattern of the first copy.
-        # The direct-LU path still takes a fresh sum each iterate: its pressure
-        # pin (zeroRows) drops the pinned row's entries from the pattern, and
-        # it has no multigrid to go stale.
+        # The direct-LU path still takes a fresh sum each iterate: it has no
+        # multigrid to go stale.
         if interface is not None:
             Khat = interface.tangent(solver, u)
             if Atot is None or use_lu:
@@ -1650,8 +2263,32 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                 Mp = _pressure_mass_schur_pmat(solver) if has_pressure else None
                 nsp = _rotated_nullspace(solver, Q, normal_rows)   # J assembled above
                 _collect_rotation_modes(nsp)
-            elif assemble and Mp is not None:
-                Jp.createSubMatrix(pres_is, pres_is, submat=Mp)   # viscosity may be u-dependent
+                if rot_modes and iters == 0:
+                    # The modes exist only from here on an uncached solve (#884):
+                    # iteration 0's residual, r0 and the rest-state residual were
+                    # measured with the component the solve cannot reduce, which
+                    # every later residual, and a cached re-solve's, leave out. They
+                    # are measured in the same quotient space now, before the line
+                    # search starts from rnorm. Every rank holds the same modes.
+                    for m in rot_modes:
+                        Fhat.axpy(-Fhat.dot(m), m)
+                    rnorm = Fhat.norm()
+                    rnorm_history[-1] = float(rnorm)
+                    r0 = rnorm
+                    if fnorm_rest is not None:
+                        z = dm.getGlobalVec()
+                        z.set(0.0)
+                        Fz = rotated_residual(z)
+                        fnorm_rest = Fz.norm()
+                        Fz.destroy()
+                        dm.restoreGlobalVec(z)
+                    ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
+            else:
+                # a cached workspace keeps its null space, and the verdict on the
+                # declared modes it was built with
+                solver._rotated_declared_modes_exempt = ctx.get("declared_exempt")
+                if assemble and Mp is not None:
+                    Jp.createSubMatrix(pres_is, pres_is, submat=Mp)   # viscosity may be u-dependent
         if diag_scale is None:
             diag_scale = _velocity_diag_scale(Aop, solver)
         bhat = Fhat.copy()
@@ -1664,6 +2301,37 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             Aop.zeroRowsColumns(normal_rows, diag=diag_scale, x=xhat, b=bhat)
             xhat.destroy()
             xhat = None
+            # The datum's own scale joins the reference (#883): the lifted
+            # right-hand side on the free rows, the forcing the datum exerts on the
+            # interior. At u = 0 the residual ignores the datum, so a cold start
+            # forced by the datum alone has r0 = 0, and one with a weak body force
+            # beside it has r0 at the body force's scale; either way the
+            # increment that carries the datum is measured against a reference
+            # that does not see it. The norm is collective, on every rank.
+            lifted = bhat.copy()
+            _zero_rows_local(lifted, normal_rows)
+            ref = max(ref, lifted.norm())
+            lifted.destroy()
+            # A declared pressure null space says the domain is enclosed, so the
+            # datum's net normal flux must vanish: one with a real net flux has no
+            # solution, and was only warned about after the solve (#1296).
+            # F/S is the datum's own surface integral against its scale, the same
+            # on every rank (collective quadrature), so every rank refuses alike.
+            if datum_flux_ratio > _NET_FLUX_REFUSE:
+                linear_failure = (
+                    f"[rotated_bc] the wall-normal datum has a net flux of "
+                    f"{datum_flux[0]:.4e} through the walls that carry it "
+                    f"({datum_flux_ratio:.2e} of its scale ∫|g| ds = "
+                    f"{datum_flux[1]:.4e}), into a domain declared enclosed "
+                    f"(petsc_use_pressure_nullspace). An incompressible flow in an "
+                    f"enclosed domain has no net boundary flux, so this has no "
+                    f"solution. Make the datum's surface integral zero on the walls "
+                    f"as they are, or leave a wall open (a natural or traction "
+                    f"condition) and unset the pressure null space.")
+                exit_reason = _SNES_DIVERGED_LINEAR_SOLVE
+                bhat.destroy()
+                Fhat.destroy()
+                break
         elif assemble:
             Aop.zeroRowsColumns(normal_rows, diag=diag_scale)
         # else: the cached Aop already carries the eliminated constraint
@@ -1677,11 +2345,18 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                 pc_lu.setType("lu")
                 pc_lu.setFactorSolverType("mumps")
                 # The SAME pin the residual excludes — one decision, not two.
-                ctx = {"ksp": ksp_lu, "Mp": None, "pin": lu_pin}
+                ctx = {"ksp": ksp_lu, "Mp": None, "pin": lu_pin, "pinned": lu_pinned}
             pin = ctx["pin"]
-            if pin is not None:
-                Aop.zeroRows([pin], diag=1.0)
-                _zero_rows_local(bhat, [pin])
+            if ctx["pinned"]:
+                # Without KEEP_NONZERO_PATTERN zeroRows compresses the pinned row
+                # out of Ahat's pattern, and the next increment's in-place
+                # ptap(result=Ahat) then writes into it: a malloc error on the
+                # owning rank at np > 1 while the others wait in a collective.
+                Aop.setOption(PETSc.Mat.Option.KEEP_NONZERO_PATTERN, True)
+                # collective: every rank calls it, the owner with the one row
+                Aop.zeroRows([] if pin is None else [pin], diag=1.0)
+                if pin is not None:
+                    _zero_rows_local(bhat, [pin])
             ctx["ksp"].setOperators(Aop)      # values changed in place → refactor
             dhat = Aop.createVecRight()
             dhat.set(0.0)
@@ -1697,12 +2372,14 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             dhat, last_reason, ctx = _solve_rotated_iterative(
                 solver, Aop, bhat, Q, Qt, normal_rows,
                 custom_Pl=custom_Pl, nsp=nsp, Mp=Mp, verbose=False, ctx=ctx,
-                refresh_operator=assemble)
+                refresh_operator=assemble,
+                abs_target=_increment_target(rtol * ref + atol))
             hard, kind = ctx["hard_failure"], "rotated fieldsplit-Schur"
         else:
             dhat, last_reason, ctx = _solve_rotated_vector(
                 solver, Aop, bhat, normal_rows,
-                custom_Pl=custom_Pl, nsp=nsp, ctx=ctx, refresh_operator=assemble)
+                custom_Pl=custom_Pl, nsp=nsp, ctx=ctx, refresh_operator=assemble,
+                abs_target=_increment_target(rtol * ref + atol))
             hard, kind = ctx["hard_failure"], "rotated vector"
         lin_its.append(ctx["ksp"].getIterationNumber())
         vel_its_last.append(ctx.get("vel_its_last"))
@@ -1812,8 +2489,14 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # incompressible domain) parks an O(forcing) constant there — and the loop
     # above would report convergence while mass conservation is violated.
     # Surface the component: readable state always, loud when it dominates.
+    # A declared mode the faceted constraints satisfy only to a violation s (the
+    # slack) carries a component of a torque-free forcing too, about s²/3 of the
+    # forcing scale; a torque of 1% of the forcing carries 1.7e-2 (#906's shell,
+    # s = 0.016 and 0.0042). An exact mode has s = 0.
+    slack = getattr(solver, "_rotated_null_mode_slack", 0.0)
     solver._rotated_rotation_gauge_residual = rnull_gauge[0] if rot_modes else 0.0
-    if rot_modes and converged and rnull_gauge[0] > 10.0 * max(rnorm, atol):
+    if rot_modes and converged and rnull_gauge[0] > 10.0 * max(
+            rnorm, atol, slack ** 2 * (ref or 0.0)):
         mpi.pprint(f"[rotated_bc] WARNING: converged in the rotation-gauge QUOTIENT "
                    f"space, but the projected-out rigid-rotation component "
                    f"({rnull_gauge[0]:.2e}) dominates the residual ({rnorm:.2e}): the "
@@ -1824,19 +2507,64 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     if use_pnull:
         solver._rotated_pressure_gauge_residual = pnull_gauge[0]
         if converged and pnull_gauge[0] > 10.0 * max(rnorm, atol):
-            mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
-                       f"QUOTIENT space, but the projected-out gauge component "
-                       f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
-                       f"converged residual ({rnorm:.2e}). The wall-normal datum "
-                       f"carries a net boundary flux this enclosed incompressible "
-                       f"domain cannot absorb — the velocity field violates mass "
-                       f"conservation at that level. Check the datum's surface "
-                       f"integral (solver._rotated_pressure_gauge_residual holds "
-                       f"this number).")
+            if datum_flux is not None and datum_flux_ratio <= _NET_FLUX_WARN:
+                mpi.pprint(f"[rotated_bc] note: the projected-out pressure-gauge "
+                           f"component (|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) exceeds the "
+                           f"converged residual ({rnorm:.2e}), but the datum's own net "
+                           f"flux is {datum_flux_ratio:.2e} of its scale: the component "
+                           f"comes from the wall discretisation (nodes moved along the "
+                           f"wall), not from a mass-conservation violation, and falls "
+                           f"with the mesh size.")
+            else:
+                mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
+                           f"QUOTIENT space, but the projected-out gauge component "
+                           f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
+                           f"converged residual ({rnorm:.2e}). The wall-normal datum "
+                           f"carries a net boundary flux this enclosed incompressible "
+                           f"domain cannot absorb — the velocity field violates mass "
+                           f"conservation at that level. Check the datum's surface "
+                           f"integral (solver._rotated_pressure_gauge_residual holds "
+                           f"this number).")
 
     Fc.destroy()                     # residual output buffer (reaction persists in the result dict)
-    if (cache_allowed and ctx is not None and Ahat is not None and not use_lu
-            and not failed_hard):
+    # The gauge is removed while the operator and its KSP are still at hand: an
+    # inexact declared mode is removed along Â⁻¹m, which takes a solve on them.
+    # On a raised failure the fields keep what they held (the caller raises).
+    solve_constrained = None
+    if (not linear_failure and remove_rotation_gauge and ctx is not None
+            and ctx.get("ksp") is not None):
+        pressure_vec = None
+        if use_pnull and ctx.get("nsp") is not None:
+            for vec in ctx["nsp"].getVecs():
+                sp = vec.getSubVector(pres_is)
+                is_pressure = sp.norm() > 0.0
+                vec.restoreSubVector(pres_is, sp)
+                if is_pressure:
+                    pressure_vec = vec
+        solve_constrained = _constrained_mode_solver(
+            solver, ctx, ctx["ksp"].getOperators()[0], normal_rows, use_lu, pressure_vec,
+            abs_target=_increment_target(rtol * ref + atol) if ref is not None else None)
+    # the loop's own sub-solve caps, before the gauge correction adds its solve
+    loop_sub_capped = (None if use_lu or "sub_capped" not in (ctx or {})
+                       else dict(ctx["sub_capped"]))
+    removed = (False if linear_failure
+               else _finalize_rotated_solution(solver, u, Q, normal_rows, remove_rotation_gauge,
+                                               solve_constrained=solve_constrained))
+    if not rotation_reused:
+        # A new workspace was built: the old one, its prolongation list and the
+        # builders' intermediates were dropped, here or by the solver's own reset when
+        # a reassigned expression rebuilt its DM, which happens before this function
+        # runs. In parallel petsc4py defers each destroy to a collective
+        # PETSc.garbage_cleanup, which only a new mesh ran, so every rebuild kept
+        # about 7 MB per rank (#1007). It runs at the end of the solve, once the new
+        # workspace has replaced what the old one shared. Whether the rotation was
+        # reused is the same on every rank (the reset is collective and the cache
+        # verdict allgathered), so this is collective.
+        mpi._free_petsc_garbage(solver.dm.comm)
+    # a workspace persists with no KSP context when this solve built none (a warm
+    # start already converged after a tolerance change): the next solve builds it
+    if (cache_allowed and Ahat is not None and not use_lu and not failed_hard
+            and (ctx is not None or cache is not None)):
         # Persist the workspace for the next solve. The stored key describes
         # the operator values Ahat now holds; linear_hint records whether
         # this solve behaved linearly (<= 1 increment), which is what
@@ -1845,7 +2573,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         # GC compose.
         solver._rotated_linear_cache = {
             "geometry_sig": geometry_sig,
+            "tolerance": float(solver.tolerance),
             "Q": Q, "Qt": Qt, "normal_rows": normal_rows,
+            "pin_datum": dict(getattr(solver, "_rotated_pin_datum", {})),
             "custom_Pl": custom_Pl,
             "Ahat": Ahat, "diag_scale": diag_scale, "ctx": ctx,
             "coefficient_variables": coefficient_variables,
@@ -1871,9 +2601,6 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         Atot.destroy()                       # rotated operator + interface term
     if xhat is not None:
         xhat.destroy()                       # unused lift vector (loop exited before it)
-    # on a raised failure the fields keep what they held (the caller raises)
-    removed = (False if linear_failure
-               else _finalize_rotated_solution(solver, u, Q, normal_rows, remove_rotation_gauge))
 
     return {"Q": Q, "Qt": Qt, "reaction": reaction, "U": u,
             # the message the solver raises, after recording this result (#907)
@@ -1892,18 +2619,30 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             "fnorm_rest": fnorm_rest, "ref": ref,
             "rnorm_history": rnorm_history, "line_search_alpha": line_search_alpha,
             "vel_its_last": vel_its_last, "pres_its_last": pres_its_last,
+            # applications of each sub-solve that stopped at its cap, over the
+            # whole solve (#625); None without sub-KSPs (direct LU, the sheet)
+            "sub_capped": loop_sub_capped,
             # keyed on use_lu, NOT on `ctx is None`: the iterative path also exits
             # with ctx unset when a warm start is already converged at increment 0.
             "velocity_pc": "direct-LU" if use_lu else (ctx or {}).get("velocity_pc"),
             "schur_pre": "none" if use_lu else (ctx or {}).get("schur_pre"),
             "velocity_pc_type": None if use_lu else (ctx or {}).get("velocity_pc_type"),
+            "projected_null_modes": None if use_lu else (ctx or {}).get("projected_null_modes"),
+            "null_mode_ratios": None if use_lu else (ctx or {}).get("null_mode_ratios"),
+            "null_mode_threshold": None if use_lu else (ctx or {}).get("null_mode_threshold"),
             # the coarse-level solve of the custom FMG: "redundant" (LU with the
             # zero-pivot shift) or the asked-for "gamg" (None without one)
             "coarse_solve": None if use_lu else (ctx or {}).get("coarse_solve"),
             "continuation_switched": continuation and phase == "newton",
             "continuation_switch_iteration": switch_iteration,
             "rotation_reused": rotation_reused,
-            "workspace_reused": workspace_reused}
+            "workspace_reused": workspace_reused,
+            # per declared mode, whether it kept every facet-averaged wall in place and
+            # so its exemption from the constraint test there (None: the mesh declares
+            # none); the walls with a given normal, on which it was still tested
+            # against that normal (#968), are declared_modes_tested_walls
+            "declared_modes_exempt": getattr(solver, "_rotated_declared_modes_exempt", None),
+            "declared_modes_tested_walls": getattr(solver, "_rotated_declared_tested_walls", None)}
 
 
 
@@ -1933,7 +2672,7 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
 
     **Where there IS a null space, it is projected out of the right-hand side**
     (iterative path; the direct-LU path fixes the pressure gauge with the same
-    naive pin the forward solve uses and builds none). A boundary with an
+    pressure pin the forward solve uses and builds none). A boundary with an
     essential condition removes it altogether — `_rotated_nullspace` then returns
     None and the gradient is unambiguous, which is the configuration to prefer
     when a sensitivity is what you are after. A free-slip
@@ -2012,9 +2751,10 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
     Ahat = J.ptap(Qt)
     diag_scale = _velocity_diag_scale(Ahat, solver)
     Ahat.zeroRowsColumns(normal_rows, diag=diag_scale)
-    pin = _naive_pressure_pin(dm) if use_lu else None
-    if pin is not None:
-        Ahat.zeroRows([pin], diag=1.0)
+    pin, pinned = _global_pressure_pin(dm) if use_lu else (None, False)
+    if pinned:
+        # the forward solve's pin, and collective like it
+        Ahat.zeroRows([] if pin is None else [pin], diag=1.0)
     AhatT = Ahat.transpose(PETSc.Mat())
     Ahat.destroy()
 
@@ -2038,6 +2778,8 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         reason = int(ksp.getConvergedReason())
         _warn_if_ksp_diverged(ksp, kind="rotated adjoint direct-LU")
         _zero_rows_local(muhat, normal_rows)
+        _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, _constrained_mode_solver(
+            solver, {"ksp": ksp}, AhatT, normal_rows, True, None, None))
         ksp.destroy()
     else:
         # The saddle structure survives transposition. UW3 assembles the velocity
@@ -2059,13 +2801,16 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         # _rotated_nullspace records its mode count on the SOLVER, where the
         # forward solve reports it. An adjoint must not change what the next
         # forward solve reports, so put it back below.
-        null_modes_before = getattr(solver, "_rotated_velocity_null_modes", None)
+        # the forward's null-mode record, which _rotated_nullspace rewrites and a
+        # cached forward solve reads again
+        record = ("_rotated_velocity_null_modes", "_rotated_null_mode_slack",
+                  "_rotated_declared_modes_exempt")
+        before = {name: getattr(solver, name) for name in record if hasattr(solver, name)}
         nsp = _rotated_nullspace(solver, Q, normal_rows)
         # The prolongation depends only on Q and the mesh hierarchy, so the
-        # forward's is reusable — and MUST be reused where it exists:
-        # `_build_rotated_custom_Pl` leaks the velocity submatrix and the rotated
-        # fine prolongation on every call (nothing owns them; the cache only
-        # DEREFERENCES the list), which an inversion loop would pay per adjoint.
+        # forward's is reusable, and is reused where it exists: a build per adjoint
+        # costs the prolongation each time, and in parallel the dropped list waits
+        # for the next garbage cleanup (#1007).
         cache = getattr(solver, "_rotated_linear_cache", None)
         if cache is not None and cache.get("Q") is Q and cache.get("custom_Pl"):
             custom_Pl = cache["custom_Pl"]
@@ -2077,12 +2822,25 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         reason = int(reason)
         if ctx["hard_failure"]:      # the adjoint reports it; it does not raise
             _warn_if_ksp_diverged(ctx["ksp"], kind="rotated adjoint fieldsplit-Schur")
-        _destroy_rotated_ksp_ctx(ctx)
-        if null_modes_before is None:
-            if hasattr(solver, "_rotated_velocity_null_modes"):
-                del solver._rotated_velocity_null_modes
         else:
-            solver._rotated_velocity_null_modes = null_modes_before
+            pressure_vec = None
+            if getattr(solver, "_petsc_use_pressure_nullspace", False) and nsp is not None:
+                pres_is = solver._subdict["pressure"][0]
+                for vec in nsp.getVecs():
+                    sp = vec.getSubVector(pres_is)
+                    is_pressure = sp.norm() > 0.0
+                    vec.restoreSubVector(pres_is, sp)
+                    if is_pressure:
+                        pressure_vec = vec
+            _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, _constrained_mode_solver(
+                solver, ctx, AhatT, normal_rows, False, pressure_vec,
+                float(solver.tolerance) * bhat.norm()))
+        _destroy_rotated_ksp_ctx(ctx)
+        for name in record:
+            if name in before:
+                setattr(solver, name, before[name])
+            elif hasattr(solver, name):
+                delattr(solver, name)
 
     mu = dm.createGlobalVec()
     Qt.mult(muhat, mu)
@@ -2091,6 +2849,40 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
     bhat.destroy()
     AhatT.destroy()
     return mu, reason
+
+
+def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained):
+    """Give the rotated adjoint the gauge the forward solve took (#1338).
+
+    Where an admitted declared mode is inexact (a faceted shell), the forward answer
+    is the state orthogonal to the modes ``M`` that satisfies the equations the solve
+    keeps: the bordered problem ``Â u + M λ = -b̂``, ``Mᵀ u = 0``. Its adjoint is the
+    bordered transpose, ``Mᵀ μ = 0`` with ``(I - P)(Âᵀ μ - g) = 0``. A solve with ``M``
+    as the null space of ``Âᵀ`` satisfies the second and leaves ``μ`` free along
+    ``Â⁻ᵀ M``; the correction the forward solve uses, on ``Âᵀ``, removes that
+    component (:func:`_remove_gauge_along_constrained_modes`). Measured on a shell at
+    cell 0.3, against a central finite difference at step 1e-4: the gradient was 3.2e-5
+    off without it and 2.5e-8 off with it (the finite difference's own step error, 1e-3
+    against 1e-4, is 2.4e-6). With exact modes only nothing changes. ``muhat`` (rotated frame) is corrected in place; the record is kept on
+    ``solver._rotated_adjoint_gauge_report``. COLLECTIVE."""
+    gauge = {"offered": 0, "modes": [], "declared": None}
+    ortho, inexact_flags = _admitted_gauge_modes(solver, Q, normal_rows, gauge,
+                                                 forward=False)
+    gauge["along_constrained_modes"] = False
+    if any(inexact_flags):
+        mu = muhat.duplicate()
+        Qt.mult(muhat, mu)
+        gauge["along_constrained_modes"] = _remove_gauge_along_constrained_modes(
+            mu, ortho, inexact_flags, Q, normal_rows, solve_constrained)
+        gauge["constrained_solves"] = list(getattr(solve_constrained, "stats", []))
+        gauge["correction_condition"] = getattr(solve_constrained, "condition", None)
+        if gauge["along_constrained_modes"]:
+            Q.mult(mu, muhat)
+            _zero_rows_local(muhat, normal_rows)
+        mu.destroy()
+    for q in ortho:
+        q.destroy()
+    solver._rotated_adjoint_gauge_report = gauge
 
 
 def _build_rotated_custom_Pl(solver, Q, normal_rows):
@@ -2119,11 +2911,39 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         # anyone chooses — it crawls against the sub-solve cap on 3-D fault
         # meshes. Ruling 2026-10-17: flag the fallback every time it happens.
         if not getattr(solver, "_rotated_gamg_fallback_warned", False):
-            mpi.pprint("[rotated_bc] WARNING: no multigrid hierarchy on this mesh "
-                       "(no adapt tail, no set_custom_fmg registration); the "
-                       "velocity block falls back to GAMG. Build the mesh through "
-                       "adapt() so the tail rides through, or register a coarse "
-                       "tail with set_custom_fmg.")
+            # the advice fits the mesh (#887): a mesh built with refinement=N
+            # carries its coarse levels without this solver having registered
+            # them, and adapt() on a manifold does not keep its vertices on the
+            # surface, so it is no advice for a sheet
+            mesh = solver.mesh
+            # a saddle-point solver's hierarchy is its velocity block's: without
+            # field_id=0 the registration builds for the full DOF set and fails
+            field = (", field_id=0" if "pressure" in (getattr(solver, "_subdict", None) or {})
+                     else "")
+            if len(getattr(mesh, "dm_hierarchy", None) or ()) > 1:
+                advice = ("This mesh was refined and carries its coarse levels: "
+                          "register them with custom_mg.set_custom_fmg(solver, "
+                          f"mesh.multigrid_levels[:-1]{field}).")
+            elif mesh.dim < mesh.cdim:
+                advice = ("Build the manifold with refinement levels and register "
+                          "them with custom_mg.set_custom_fmg.")
+            else:
+                advice = ("Build the mesh with refinement levels or through "
+                          "adapt() so a coarse tail rides through, and register it "
+                          f"with custom_mg.set_custom_fmg(solver, levels{field}).")
+            # A tight datum solve on the fallback asks for less than it can give
+            # (#1301): measured, not a law, so it is said only then.
+            floor = ""
+            if (float(solver.tolerance) < 1.0e-9
+                    and getattr(solver, "_rotated_freeslip_datum", None)):
+                floor = (f" With a wall-normal datum this fallback was measured to "
+                         f"stall near 1e-10 relative (an annulus, 4e-10 at cell size "
+                         f"0.2 and 1.2e-10 at 0.1), above the requested tolerance "
+                         f"{float(solver.tolerance):.1e}; a registered hierarchy "
+                         f"(custom FMG) reached about 2e-12 on the same case.")
+            mpi.pprint("[rotated_bc] WARNING: no multigrid hierarchy is registered "
+                       "for this solver (no set_custom_fmg registration, no adapt "
+                       "tail); the velocity block falls back to GAMG. " + advice + floor)
             solver._rotated_gamg_fallback_warned = True
         return None
     walls = bool(getattr(solver, "_rotated_freeslip_bcs", None))
@@ -2148,6 +2968,7 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
     g2blk = {int(g): k for k, g in enumerate(vis)}
     Qv = Q.createSubMatrix(vel_is, vel_is)
     Pfine = Qv.matMult(Ps[-1])
+    Qv.destroy()                    # only the product is kept
     # The constrained rows (rotated normals, fault-pair contact rows) take
     # no coarse correction. ``g2blk`` enumerates THIS rank's entries of the
     # velocity IS, so its values are local block rows; zeroRows takes
@@ -2171,8 +2992,10 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         # through tangential rows weighted by a vanishing sine), and kept it
         # is a zero Galerkin diagonal. The finest's layout (and its FAC
         # patch rows) is untouched.
-        from underworld3.utilities.fault_mg import restrict_unreached
-        Pl = restrict_unreached(Pl, solver.dm.comm)
+        from underworld3.utilities.fault_mg import record_repairs, restrict_unreached
+        repairs = []
+        Pl = restrict_unreached(Pl, solver.dm.comm, repairs)
+        record_repairs(solver, repairs, h)
         rows = getattr(h, "level_patch_rows", None)
         if rows is not None:
             h.level_patch_rows = [None] * (len(rows) - 1) + [rows[-1]]
@@ -2187,7 +3010,9 @@ def _pressure_mass_schur_pmat(solver):
     """The native 1/mu pressure-mass Schur preconditioner block, extracted from the
     solver's assembled Pmat — the SAME p-p block the standard path uses via
     ``pc_fieldsplit_schur_precondition=a11`` (the DS JacobianPreconditioner term
-    ``_pp_G0``). Q is identity on pressure, so the block needs no rotation.
+    ``_pp_P_G0``: ``_pp_G0``, plus :math:`|\partial h_0/\partial p|` when the
+    constraint depends on the pressure). Q is identity on pressure, so the block
+    needs no rotation.
     Returns None (→ selfp fallback) when the Pmat is not distinct from the operator
     or the block was not assembled. The CALLER must have assembled the Pmat
     (``snes.computeJacobian(x, J, Jp)``) and owns the returned Mat."""
@@ -2202,16 +3027,48 @@ def _pressure_mass_schur_pmat(solver):
     return Mp
 
 
+def _sum_abs_deterministic(values):
+    """sum |values|, the same bits wherever ``values`` sits in memory (#1341).
+
+    ``math.fsum`` rounds once, from the exact sum, so neither the summation order
+    nor the array's alignment can move it. BLAS dasum (PETSc's ``NORM_1``) can:
+    on AVX-512 OpenBLAS the same data at different offsets from a 64-byte boundary
+    gives one of two results an ulp apart.
+
+    It must read ``values`` where they sit and never copy them into a fresh
+    buffer: test_1089 checks it at 8 offsets, and a sum that copied first (a
+    NORM_1 on a new Vec, say) would put every offset at the same alignment and
+    pass while still depending on it."""
+    import math
+
+    return math.fsum(np.abs(np.asarray(values)).tolist())
+
+
 def _velocity_diag_scale(Ahat, solver):
     """Mean |diag| of the (rotated) velocity block — the representative diagonal
-    for constraint rows (see the zeroRowsColumns call sites). Collective."""
+    for constraint rows (see the zeroRowsColumns call sites). Collective on
+    ``Ahat``'s communicator.
+
+    Deterministic from run to run at a given rank count (#1341): each rank's
+    sum is :func:`_sum_abs_deterministic`, and the ranks' sums are gathered on the
+    operator's communicator and summed the same way. (fsum of per-rank fsums,
+    divided by n, rounds more than once, so it is reproducible, not the correctly
+    rounded mean.) It was ``NORM_1``, which is BLAS dasum; on AVX-512 OpenBLAS
+    dasum depends on the array's alignment, and getSubVector's array lands
+    somewhere new each call. The ulp went into the eliminated rows' diagonal and
+    moved Krylov round-off: a warm re-solve's pressure sub-solve took 12, 13 or
+    its 200 cap from run to run."""
+    import math
+
     d = Ahat.getDiagonal()
     vis = solver._subdict["velocity"][0]
     sub = d.getSubVector(vis)
     n = sub.getSize()
-    s = sub.norm(PETSc.NormType.NORM_1) / max(n, 1)
+    local = _sum_abs_deterministic(sub.getArray(readonly=True))
     d.restoreSubVector(vis, sub)
     d.destroy()
+    comm = Ahat.getComm().tompi4py()
+    s = math.fsum(comm.allgather(local)) / max(n, 1)
     return float(s) if s > 0.0 else 1.0
 
 
@@ -2219,9 +3076,19 @@ def _destroy_rotated_ksp_ctx(ctx):
     """Release a reusable rotated-KSP context and its owned PETSc objects."""
     if ctx is None:
         return
+    if ctx.get("schur_roundoff") is not None:
+        # it holds the velocity sub-KSP, and with it the multigrid, so it goes first
+        ctx["schur_roundoff"].destroy()
+        ctx["schur_roundoff"] = None
     if ctx.get("ksp") is not None:
         ctx["ksp"].destroy()
         ctx["ksp"] = None
+    if ctx.get("pc") is not None:
+        # this reference alone keeps the fieldsplit PC, its sub-KSPs and the null-mode
+        # projection around the multigrid alive (#963); in parallel petsc4py defers the
+        # destruction of a dropped reference, so release it here
+        ctx["pc"].destroy()
+        ctx["pc"] = None
     if ctx.get("Mp") is not None:
         ctx["Mp"].destroy()
         ctx["Mp"] = None
@@ -2233,9 +3100,294 @@ def _destroy_rotated_ksp_ctx(ctx):
         ctx["cns"] = None
 
 
+# A Schur right-hand side within this many machine epsilons of the round-off of its own
+# terms carries nothing to solve for (#910). Measured as r0 / (eps ||A10| |x_u||) at
+# pressure iteration 0 (833 decisions over two machines):
+#   - cold solves: 5.7e9 (test_1018's late Newton increments) to 2e15, about 6.7e14
+#     on the annulus; never fired (forcing 1e3 to 1e10, mu 1e-8 to 1e2);
+#   - genuine warm corrections: 1.8e8 at mu 1, down to 1.45e6 (test_1157 at mu 1e-4)
+#     and 2.27e6, where the warm pressure comes from a 1e-6 solve and its correction
+#     is itself near the outer tolerance;
+#   - every PC_FAILED (-11) on development: 2.4 to 301;
+#   - solves development ran to the 200 cap: 363 to 3e4, and 3.9e5 to 6.5e5
+#     (test_1018's workspace reuse, test_1158's second solve, a power-law warm
+#     re-solve at tolerance 1e-9). There the floor is the velocity sub-solve's
+#     error carried through A10 x_u, not eps, and stopping saves ~100x that solve.
+# The margins are narrow at both ends, and a wrong decision costs iterations, not
+# accuracy: the outer FGMRES converges to its tolerance either way (every misfire
+# measured matched the direct solve as closely). A genuine correction skipped costs an
+# outer iteration, whose Krylov vector can then run its own Schur solve to the cap
+# (mu 1e-6 at threshold 1e7; the power-law re-solve at 1e6: outer 3 to 4, velocity
+# iterations 1458 to 2246). A grind not stopped costs the cap or a -11. The ratio of
+# one solve moves with the partition near 1e6 (test_1158: 6.5e5 at np 1, 1.4e6 at
+# np 2), so its count there is not np-invariant; the decision is rank-uniform.
+_SCHUR_ROUNDOFF = 1.0e6 * np.finfo(float).eps
+
+
+class _SchurRoundoffTest:
+    """A convergence test, prepended on the pressure (Schur) sub-KSP, that stops it at
+    iteration 0 when its right-hand side is round-off (#910).
+
+    Under the full factorisation the Schur solve takes ``b_p - A10 x_u``, with
+    ``x_u = A00^-1 b_u`` solved first. A warm start whose pressure equations already
+    hold has ``b_p`` at round-off, and ``A10 x_u`` is the divergence of a
+    divergence-free increment: zero by the physics, so the right-hand side is the
+    rounding of a sum whose terms are ``|A10| |x_u|``. A relative tolerance on that
+    asked for a cut below what the arithmetic carries. The solve ran to its cap, a
+    velocity solve per iteration, or the noise grew past the divergence tolerance at
+    FGMRES's restart and the outer solve failed at iteration 0 (PC_FAILED).
+
+    The scale is the sub-solve's own: the outer FGMRES hands the fieldsplit unit
+    Krylov vectors, so nothing in the outer residual's units sets it. It is taken
+    when the Schur solve starts, from the velocity sub-KSP's solution (the
+    factorisation's ``x_u``; the Schur complement's inner solves have not run yet at
+    iteration 0). A right-hand side above the threshold is not touched (the measured
+    populations and margins are with ``_SCHUR_ROUNDOFF``), and after iteration 0 the
+    default test decides. Skipping a correction that is round-off
+    next to ``x_u`` cannot stall the outer solve: its next Krylov vector carries
+    whatever pressure residual is left, at unit scale. COLLECTIVE (two norms on every
+    rank, one decision from the global residual)."""
+
+    def __init__(self, Ahat, vel_is, pres_is, vel_ksp):
+        self.vel_is, self.pres_is = vel_is, pres_is
+        self.vel_ksp = vel_ksp
+        self.A10 = None
+        self.abs_A10 = None
+        self.abs_x = None
+        self.work = None
+        self.fired = 0
+        self.refresh(Ahat)
+
+    def refresh(self, Ahat):
+        """Read ``|A10|`` from the operator's current values."""
+        self.A10 = Ahat.createSubMatrix(self.pres_is, self.vel_is, submat=self.A10)
+        ip, jj, vv = self.A10.getValuesCSR()
+        if self.abs_A10 is None:
+            self.abs_A10 = self.A10.copy()
+        self.abs_A10.setValuesCSR(ip, jj, np.abs(vv))
+        self.abs_A10.assemble()
+
+    def __call__(self, ksp, its, rnorm):
+        if its != 0:
+            return PETSc.KSP.ConvergedReason.ITERATING
+        x = self.vel_ksp.getSolution()
+        if self.abs_x is None:
+            self.abs_x = x.duplicate()
+            self.work = self.abs_A10.createVecLeft()
+        x.copy(self.abs_x)
+        self.abs_x.abs()
+        self.abs_A10.mult(self.abs_x, self.work)
+        if rnorm <= _SCHUR_ROUNDOFF * self.work.norm():
+            self.fired += 1
+            return PETSc.KSP.ConvergedReason.CONVERGED_ATOL
+        return PETSc.KSP.ConvergedReason.ITERATING
+
+    def destroy(self):
+        for name in ("A10", "abs_A10", "abs_x", "work"):
+            obj = getattr(self, name)
+            if obj is not None:
+                obj.destroy()
+                setattr(self, name, None)
+        # a dropped reference is released late in parallel and would keep the
+        # velocity KSP and its multigrid alive past the context (test_1142)
+        if self.vel_ksp is not None:
+            self.vel_ksp.destroy()
+        self.vel_ksp = None
+
+
+# An admitted rotation is projected out of the velocity preconditioner (#963) when its
+# Jacobi-scaled residual, max |(D^-1 A m)_i| / max |m_i|, is at or below
+# _projection_threshold(tol). Each row is scaled by its own diagonal, so the measure is
+# local and a viscosity contrast does not move it (6.2e-4 at a contrast of 1, 5.6e-4 at
+# 1e8, same mesh); it tracks the mode's constraint violation, 2 to 3 times it. An exact
+# mode gives 1e-15 (analytic normal) to 4e-11 (gmsh's rounding of the circle). The
+# Frobenius scale it replaced, |A m| / (|A|_F |m|), took its size from the stiffest
+# cells: a contrast of 1e5 classed a faceted rotation as exact and projected it (#964,
+# round 3).
+#
+# What projecting a near-null mode costs scales with the solve tolerance and grows with
+# the rank count (#964, round 4, a Linux workstation, walls slid along their circles). At tol 1e-9,
+# np 2, projecting paid at 62 tol (19464 GMRES orthogonalisations against 140115 left)
+# and cost at 180 tol (49014 against 10528); at 620 tol it cost 2x at np 2 and 4.5x at
+# np 4; at tol 1e-11 a mode at 6.2e-8 projected ran the velocity solve into its cap.
+# Hence _NEAR_NULL_PER_TOL times the tolerance, capped at 1e-6 (where the loose solves
+# cost the same either way) and floored at 1e-10, so that a mode exact to rounding is
+# always projected: left unprojected it makes the count depend on the BLAS kernel.
+_EXACT_NULL_MODE_TOL = 1.0e-6
+_NEAR_NULL_PER_TOL = 100.0
+_EXACT_NULL_MODE_FLOOR = 1.0e-10
+
+
+def _projection_threshold(tol):
+    """The Jacobi-scaled residual at or below which an admitted rotation is projected
+    out of the velocity preconditioner, for a solve at tolerance ``tol``."""
+    return max(_EXACT_NULL_MODE_FLOOR, min(_EXACT_NULL_MODE_TOL, _NEAR_NULL_PER_TOL * tol))
+
+
+def _exact_velocity_null_modes(A_vv, modes, threshold=_EXACT_NULL_MODE_TOL):
+    """The vectors of ``modes`` (velocity-block copies of the admitted rotations) whose
+    Jacobi-scaled residual ``max |(D^-1 A_vv m)_i| / max |m_i|`` is at or below
+    ``threshold``, orthonormalised, and that ratio for every mode. The others
+    are destroyed. A near-null mode (a declared rotation on a faceted wall, where
+    ``A_vv m`` is the faceting error) is left to the multigrid. COLLECTIVE."""
+    if not modes:
+        return [], []
+    inv_diag = A_vv.getDiagonal()
+    d = np.abs(inv_diag.getArray())
+    d[d == 0.0] = 1.0
+    inv_diag.setArray(1.0 / d)
+    work = modes[0].duplicate()
+    exact, ratios = [], []
+    for m in modes:
+        A_vv.mult(m, work)
+        work.pointwiseMult(work, inv_diag)
+        ratio = (work.norm(PETSc.NormType.NORM_INFINITY)
+                 / m.norm(PETSc.NormType.NORM_INFINITY))
+        ratios.append(float(ratio))
+        if ratio <= threshold:
+            exact.append(m)
+        else:
+            m.destroy()
+    work.destroy()
+    inv_diag.destroy()
+    for i, m in enumerate(exact):
+        for q in exact[:i]:
+            m.axpy(-m.dot(q), q)
+        m.normalize()
+    return exact, ratios
+
+
+class _NullModeProjectedPC:
+    """The velocity block's preconditioner with its exact null modes projected out of
+    what it is given and what it returns, ``z = P M (P r)``, ``P = I - sum m m^T`` (#963).
+
+    When the rotated constraint leaves a rotation exact (an analytic normal on a circle
+    or sphere), the velocity block is singular along it. A multigrid cycle returns a
+    rounding-level component along the mode in each direction it makes. The KSP's null
+    space does not remove that, because it acts on the right-hand side and the solution
+    only, so the inner FGMRES floors near 1e-7 against its 3.3e-11. Whether rounding
+    puts the floor above the tolerance depended on the OpenBLAS kernel: the test_1064
+    annulus stalled under Zen, Haswell and Core2 and finished under SkylakeX. The mode
+    is in the null space attached to the outer solve, so the solution loses nothing by
+    keeping it out of the preconditioned directions."""
+
+    def __init__(self, inner, modes):
+        self.inner = inner
+        self.modes = modes
+        self.work = modes[0].duplicate()
+
+    def _project(self, v):
+        for m in self.modes:
+            v.axpy(-v.dot(m), m)
+
+    def setUp(self, pc):
+        self.inner.setUp()
+
+    def apply(self, pc, x, y):
+        x.copy(self.work)
+        self._project(self.work)
+        self.inner.apply(self.work, y)
+        self._project(y)
+
+    def destroy(self, pc):
+        # the KSP gave up its reference to the wrapped multigrid when the shell took its
+        # place, so the shell owns it; in parallel petsc4py defers destruction, and the
+        # whole hierarchy outlived every solve (19 MB an adjoint solve at np 2)
+        if self.inner is not None:
+            self.inner.destroy()
+            self.inner = None
+        for m in self.modes:
+            m.destroy()
+        self.modes = []
+        if self.work is not None:
+            self.work.destroy()
+            self.work = None
+
+
+def _project_exact_null_modes(vel_ksp, nsp, vel_is, comm, tol):
+    """Wrap ``vel_ksp``'s preconditioner in :class:`_NullModeProjectedPC` when the
+    admitted rotations in ``nsp`` include modes its operator annihilates to
+    :func:`_projection_threshold` of the solve tolerance ``tol``. Returns the number of
+    modes projected, and the Jacobi-scaled residual of each admitted mode. COLLECTIVE."""
+    inner = vel_ksp.getPC()
+    A_vv, P_vv = inner.getOperators()
+    modes, ratios = _exact_velocity_null_modes(A_vv, _velocity_null_modes(nsp, vel_is),
+                                               threshold=_projection_threshold(tol))
+    if not modes:
+        return 0, ratios
+    shell = PETSc.PC().createPython(_NullModeProjectedPC(inner, modes), comm=comm)
+    shell.setOperators(A_vv, P_vv)
+    vel_ksp.setPC(shell)
+    shell.setUp()
+    return len(modes), ratios
+
+
+# An increment's linear solves stop once their residual is this fraction of the
+# Newton target (inexact Newton): the next residual is then inside the target. The
+# native routes use the same fraction (_LINEAR_TARGET_FRACTION in the solvers). None
+# turns the floor off, so a test can count what the cycle alone does.
+_INCREMENT_TARGET_FRACTION = 0.1
+
+
+def _increment_target(newton_target):
+    """The absolute residual an increment's linear solves need reach: a fraction of
+    the Newton loop's target (#911). :func:`_set_absolute_target` caps it at the same
+    fraction of each solve's own right-hand side. An estimate of the round-off floor,
+    10 eps |A|_F |u|, stood here first: it overstated round-off at least 300 times on
+    test_1136's power-law box, whose loop it stalled at 3.4e-9 against a target of
+    1.1e-11, where development converges."""
+    if _INCREMENT_TARGET_FRACTION is None:
+        return None
+    return _INCREMENT_TARGET_FRACTION * float(newton_target)
+
+
+def _set_absolute_target(ksp, abs_target, bhat, ctx):
+    """Hold an increment's linear solve to the Newton loop's floor ``abs_target``.
+
+    The outer KSP takes it as its absolute tolerance, capped at
+    ``_INCREMENT_TARGET_FRACTION * |bhat|``, so every increment cuts its own residual
+    at least tenfold and a target at or above the residual never gives a zero step;
+    the native routes cap their floor the same way. Every rotated KSP is FGMRES, which
+    measures the true residual, so the outer tolerance is in the residual's own units.
+
+    The fieldsplit sub-KSPs keep their configured relative tolerances, the margins
+    below the outer tolerance they were given, scaled by how far the floor has relaxed
+    the outer target: by ``(abs_target / |bhat|) / rtol``, never below 1 and capped at
+    the fraction. An absolute tolerance on them, in the outer residual's units, was
+    the first form: the pressure solve then stopped at 6 iterations in place of 15
+    on test_1087's single increment, and the fault slip moved 2.2e-4 at tolerance
+    1e-6 (a review). Scaled this way an increment whose residual is far
+    above the target, a first increment above all, is solved as before, and only the
+    last increments of a tight solve relax (#911).
+
+    The configured values are kept on ``ctx`` and put back when ``abs_target`` is
+    None (the floor switched off) or not finite (a NaN residual, which the solve
+    must fail on with its own reason; PETSc refuses the tolerance, error 63).
+    COLLECTIVE (one norm)."""
+    pc = ksp.getPC()
+    subs = list(pc.getFieldSplitSubKSP()) if pc.getType() == "fieldsplit" else []
+    base = ctx.get("floor_base")
+    if base is None:
+        rtol, atol = ksp.getTolerances()[:2]
+        base = ctx["floor_base"] = {"rtol": rtol, "atol": atol,
+                                    "sub_rtol": [sub.getTolerances()[0] for sub in subs]}
+    bnorm = bhat.norm() if abs_target is not None else 0.0
+    if abs_target is None or not np.isfinite(abs_target) or not np.isfinite(bnorm) \
+            or bnorm <= 0.0:
+        ksp.setTolerances(atol=base["atol"])
+        for sub, rtol0 in zip(subs, base["sub_rtol"]):
+            sub.setTolerances(rtol=rtol0)
+        return
+    target = min(abs_target, _INCREMENT_TARGET_FRACTION * bnorm)
+    ksp.setTolerances(atol=max(base["atol"], target))
+    relaxed = max(1.0, (target / bnorm) / max(base["rtol"], 1.0e-300))
+    for sub, rtol0 in zip(subs, base["sub_rtol"]):
+        sub.setTolerances(rtol=max(rtol0, min(rtol0 * relaxed, _INCREMENT_TARGET_FRACTION)))
+
+
 def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=False,
                              custom_Pl=None, nsp=None, Mp=None, ctx=None,
-                             refresh_operator=True):
+                             refresh_operator=True, abs_target=None):
     """Solve the rotated saddle with a SELF-CONTAINED fieldsplit-Schur KSP on the
     rotated operator. The velocity block is geometric FMG on the CUSTOM prolongation
     (PR#290, rotated) whenever the solver has a hierarchy — ``set_custom_fmg`` or a
@@ -2455,7 +3607,13 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
                 # set them up while the keys are there (#892).
                 custom_mg._set_up_fac_smoothers(vel_pc, _fac_keys)
                 if _hier is not None:
-                    _hier._record_patch_summary(_rows, solver.dm.comm)
+                    _hier._record_installed_patch(solver, _rows)
+            # an exact rotation (an analytic normal on a circle or sphere) is kept
+            # out of the velocity preconditioner's directions (#963)
+            n_projected, mode_ratios = 0, []
+            if custom_Pl is not None:
+                n_projected, mode_ratios = _project_exact_null_modes(
+                    pc.getFieldSplitSubKSP()[0], nsp, vel_is, dm.comm, tol)
             # Constant-pressure nullspace on the Schur COMPLEMENT (enclosed
             # domains): the IS-built fieldsplit does not propagate the coupled
             # nullspace to the inner Schur solve, which is otherwise singular
@@ -2465,6 +3623,10 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
                 S = pc.getFieldSplitSubKSP()[1].getOperators()[0]
                 cns = PETSc.NullSpace().create(constant=True, comm=dm.comm)
                 S.setNullSpace(cns)
+            # a Schur right-hand side at round-off stops at iteration 0 (#910)
+            _vel_sub, _pres_sub = pc.getFieldSplitSubKSP()
+            schur_roundoff = _SchurRoundoffTest(Ahat, vel_is, pres_is, _vel_sub)
+            _pres_sub.addConvergenceTest(schur_roundoff, prepend=True)
         finally:
             # all options consumed by setFromOptions/setUp — the KSP's own, and
             # the multigrid bundle and FAC keys under the velocity sub-PC's
@@ -2472,13 +3634,36 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
             # database stays clean (and bounded under time-stepping), on the
             # error path too.
             _drop_options_under(pfx)
+        # Every application of a sub-solve that stopped at its cap, counted over
+        # the solve (#625). The velocity KSP is applied once per Schur MatMult and
+        # the pressure KSP once per outer application, so the last-application
+        # counts below miss a cap hit on any earlier one. PETSc does not treat
+        # DIVERGED_MAX_IT on a sub-KSP as a failure. The reason is global to the
+        # KSP, so every rank counts alike.
+        sub_capped = {"velocity": 0, "pressure": 0}
+
+        def _counting(block):
+            def post_solve(sub_ksp, _rhs, _x):
+                if sub_ksp.getConvergedReason() == PETSc.KSP.ConvergedReason.DIVERGED_MAX_IT:
+                    sub_capped[block] += 1
+            return post_solve
+
+        for _sub, _block in zip(pc.getFieldSplitSubKSP(), ("velocity", "pressure")):
+            _sub.setPostSolve(_counting(_block))
         ctx = {"ksp": ksp, "pc": pc, "Mp": Mp, "nsp": nsp, "cns": cns,
+               "sub_capped": sub_capped,
+               "schur_roundoff": schur_roundoff,
+               "declared_exempt": getattr(solver, "_rotated_declared_modes_exempt", None),
                "custom_Pl": custom_Pl, "pfx": pfx,
                # which preconditioner this solve actually got — reported so a model
                # (or a test) can assert on it instead of inferring it from timings
                "velocity_pc": "custom-FMG" if custom_Pl is not None else "GAMG",
                "coarse_solve": _coarse,
-               "schur_pre": "1/mu-mass" if Mp is not None else "selfp"}
+               "schur_pre": "1/mu-mass" if Mp is not None else "selfp",
+               "projected_null_modes": n_projected,
+               "null_mode_ratios": mode_ratios,
+               "null_mode_threshold": (_projection_threshold(tol) if custom_Pl is not None
+                                       else None)}
         # Mirror the degraded arms into the solver-wide fallback record (#484):
         # the ctx keys above stay authoritative for this path's own tests, but
         # "was anything substituted?" must be answerable in ONE place for any
@@ -2509,10 +3694,19 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
         # unchanged matrix: leave the KSP/PC/GAMG setup untouched entirely.
         if refresh_operator:
             ksp.setOperators(Ahat)
+            if ctx.get("schur_roundoff") is not None:
+                ctx["schur_roundoff"].refresh(Ahat)
 
     if nsp is not None:
         nsp.remove(bhat)                              # project EVERY rhs
 
+    # An increment of the Newton loop need only bring its residual well inside the
+    # loop's own target; its relative tolerance alone asks for that fraction of THIS
+    # increment's residual, which for the last increment is far below round-off
+    # (1e-11 of a 1e-9 residual, #911). The floor stops the outer solve there, and
+    # relaxes the sub-solves by as much; early increments, whose residual is large,
+    # are untouched.
+    _set_absolute_target(ksp, abs_target, bhat, ctx)
     Uhat = Ahat.createVecRight()
     Uhat.set(0.0)
     ksp.solve(bhat, Uhat)
@@ -2539,7 +3733,10 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
     vel_ksp, pres_ksp = ctx["pc"].getFieldSplitSubKSP()
     ctx["vel_its_last"] = vel_ksp.getIterationNumber()
     ctx["pres_its_last"] = pres_ksp.getIterationNumber()
-    ctx["velocity_pc_type"] = vel_ksp.getPC().getType()
+    vel_pc_now = vel_ksp.getPC()
+    if vel_pc_now.getType() == "python":          # the projection around the real PC (#963)
+        vel_pc_now = vel_pc_now.getPythonContext().inner
+    ctx["velocity_pc_type"] = vel_pc_now.getType()
     # A velocity FGMRES that exhausts its cap returns KSP_DIVERGED_ITS, which
     # KSPCheckSolve deliberately does NOT escalate — so without this it degrades
     # silently. (`preonly` could never fail, which is why the check is new.)
@@ -2555,7 +3752,7 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
 
 
 def _solve_rotated_vector(solver, Ahat, bhat, normal_rows, custom_Pl=None, nsp=None,
-                          ctx=None, refresh_operator=True):
+                          ctx=None, refresh_operator=True, abs_target=None):
     """Solve the rotated operator of a single-field (vector) solver — the thin
     sheet — with one KSP on the whole matrix: geometric FMG on the custom
     prolongation when the solver has a hierarchy, else the shared GAMG bundle
@@ -2607,12 +3804,13 @@ def _solve_rotated_vector(solver, Ahat, bhat, normal_rows, custom_Pl=None, nsp=N
                 pc.setUp()
                 custom_mg._set_up_fac_smoothers(pc, _fac_keys)
                 if _hier is not None:
-                    _hier._record_patch_summary(_rows, solver.dm.comm)
+                    _hier._record_installed_patch(solver, _rows)
             else:
                 pc.setUp()
         finally:
             _drop_options_under(pfx)
         ctx = {"ksp": ksp, "pc": pc, "Mp": None, "nsp": nsp, "cns": None,
+               "declared_exempt": getattr(solver, "_rotated_declared_modes_exempt", None),
                "custom_Pl": custom_Pl, "pfx": pfx,
                "velocity_pc": "custom-FMG" if custom_Pl is not None else "GAMG",
                "coarse_solve": _coarse,
@@ -2632,6 +3830,7 @@ def _solve_rotated_vector(solver, Ahat, bhat, normal_rows, custom_Pl=None, nsp=N
             ksp.setOperators(Ahat)
     if nsp is not None:
         nsp.remove(bhat)
+    _set_absolute_target(ksp, abs_target, bhat, ctx)    # the increment floor, as the saddle route
     Uhat = Ahat.createVecRight()
     Uhat.set(0.0)
     ksp.solve(bhat, Uhat)
@@ -2655,15 +3854,22 @@ def _drop_options_under(prefix):
             opts.delValue(name)
 
 
+def _rotated_compatible(Q, g, normal_rows):
+    """``Q·g``, a new vector, with the constrained normal rows zeroed: a mode made
+    exactly compatible with the strong v_n = 0 constraint. Collective."""
+    t = g.duplicate()
+    Q.mult(g, t)
+    _zero_rows_local(t, normal_rows)
+    return t
+
+
 def _rotated_rigid_body_modes(solver, Q, normal_rows, vel_is):
     """Copies of the velocity parts of the rigid-body modes in the rotated
     frame, the constrained normal rows zeroed: the near-null space of a GAMG
     coarse solve on the rotated saddle route. Collective."""
     out = []
     for g in _rigid_body_modes(solver):
-        t = g.duplicate()
-        Q.mult(g, t)
-        _zero_rows_local(t, normal_rows)
+        t = _rotated_compatible(Q, g, normal_rows)
         sub = t.getSubVector(vel_is)
         out.append(sub.copy())
         t.restoreSubVector(vel_is, sub)
@@ -2725,17 +3931,41 @@ def _rotated_nullspace(solver, Q, normal_rows):
     # rigid rotations (rotated), each only if it satisfies the constraints.
     # COLLECTIVE: all ranks walk the same mode list, same order.
     n_rot = 0
-    for tg in _rigid_rotation_modes(solver):
-        if _mode_satisfies_constraints(solver, Q, normal_rows, tg):
+    slack = 0.0
+    flags, note = _declared_mode_flags(solver)
+    declared_dofs = _declared_mode_given_dofs(solver)
+    given_rejected = []
+    for tg, declared in zip(_rigid_rotation_modes(solver), flags):
+        report = []
+        if _mode_satisfies_constraints(solver, Q, normal_rows, tg, report=report,
+                                       declared=declared, declared_dofs=declared_dofs):
             tr = tg.duplicate()                    # tr persists in the NullSpace
             Q.mult(tg, tr)
             vecs.append(tr)
             n_rot += 1
+            viol = report[-1]["viol"]
+            if viol >= _ROTATION_MODE_TOL:
+                slack = max(slack, viol)
+        elif report and report[-1]["rejected_by"] == "given_wall":
+            given_rejected.append(report[-1]["given_viol"])
         dm.restoreGlobalVec(tg)                    # tg transient → return to pool
     # The VELOCITY-block null-mode count (the constant-pressure mode lives in
     # the pressure block): the rotations removed from the answer, reported by
     # the solve; an asked-for GAMG coarse solve takes them as its null space.
     solver._rotated_velocity_null_modes = n_rot
+    # the largest constraint violation of an admitted mode: 0 when every mode
+    # is exact; read by the net-torque guard after the Newton loop
+    solver._rotated_null_mode_slack = slack
+    # which declared modes were exempt from the constraint test on the facet-averaged
+    # walls: a deformed wall (a free-surface step) takes the exemption away, and the
+    # solve says why; a wall with a given normal is tested against it all the same
+    declared_any = _rotations_declared(solver.mesh)
+    solver._rotated_declared_modes_exempt = flags if declared_any else None
+    solver._rotated_declared_tested_walls = (
+        _given_normal_walls(solver) if declared_any else None)
+    if note is not None:
+        _warn_declared_modes_refused(note)
+    _warn_given_wall_rejections(solver, given_rejected, len(flags))
     if not vecs:
         return None
     # Make every null-space vector EXACTLY compatible with the strong v_n=0
@@ -2754,12 +3984,12 @@ def _rotated_nullspace(solver, Q, normal_rows):
     return PETSc.NullSpace().create(constant=False, vectors=ortho, comm=dm.comm)
 
 
-def _mode_satisfies_constraints(solver, Q, normal_rows, tg, tol=1e-8,
-                                report=None):
+def _mode_satisfies_constraints(solver, Q, normal_rows, tg, tol=_ROTATION_MODE_TOL,
+                                report=None, declared=False, declared_dofs=None):
     """True iff the rigid-body mode ``tg`` is a genuine null mode of the
     constrained problem: it satisfies all rotated v_n=0 constraints (Q·tg ~0 on
-    every constrained normal row) AND it is a null vector of the assembled
-    operator (‖J·tg‖ ~0 against the velocity diagonal scale). The operator test
+    every constrained normal row; a declared mode that keeps every wall is exempt,
+    see ``declared``) AND it is a null vector of the assembled operator (‖J·tg‖ ~0 against the velocity diagonal scale). The operator test
     is what catches pinning the rotated rows cannot see — an ESSENTIAL no-slip
     on another boundary leaves the mode tangential to the rotated wall (first
     test passes) while the eliminated operator is NOT null on it; admitting it
@@ -2784,27 +4014,40 @@ def _mode_satisfies_constraints(solver, Q, normal_rows, tg, tol=1e-8,
     test already rejected the mode) and the verdict. Whether a mode is admitted
     decides whether a gauge component is projected out of the answer, so when
     two solves of the same system disagree this is the first thing to look at
-    — but nothing in the returned dict was observable before."""
+    — but nothing in the returned dict was observable before.
+
+    ``declared``: the mode is one the mesh declares (#906). Its constraint
+    violation is recorded but does not reject it: the callers zero its
+    constrained rows, which makes it exactly compatible with v_n = 0, and on a
+    faceted sphere the facet-averaged normal leaves a declared rotation a
+    discretisation-sized violation (0.008-0.016 on #906's shell). The operator
+    test still applies, so a no-slip wall that pins it rejects it.
+
+    ``declared_dofs``: with ``declared``, the ``(rows, normals)`` of the walls that
+    take a given normal when the others take the facet-averaged one
+    (:func:`_declared_mode_given_dofs`, #968). The mode is tested there against
+    each wall's own normal, ``n . mode``, not against the constrained rows: where a
+    given wall meets a facet-averaged one the node's frame carries the facet
+    average too. An exact normal passes to round-off; a wrong one rejects the mode
+    (``rejected_by: "given_wall"``). COLLECTIVE: every rank passes its own nodes,
+    none on a rank that owns none.
+    """
     tr = tg.duplicate()
     Q.mult(tg, tr)
     full = tr.norm()                              # parallel norm
-    # norm of tr restricted to the constrained rows: zero everything else, then .norm()
-    rs, re = tr.getOwnershipRange()
-    loc = np.asarray([g - rs for g in normal_rows if rs <= g < re], dtype=np.int64)
-    trc = tr.duplicate()
-    trc.set(0.0)
-    tra = trc.getArray()
-    tga = tr.getArray()
-    tra[loc] = tga[loc]
-    trc.setArray(tra)
-    viol = trc.norm() / (full + 1e-30)            # parallel (collective on all ranks)
-    # transient duplicates
-    tr.destroy()
-    trc.destroy()
-    if viol >= tol:
+    viol = _row_violation(tr, normal_rows, full)
+    tr.destroy()                                  # transient duplicate
+    given_viol = (None if declared_dofs is None or not declared
+                  else _given_normal_violation(tg, *declared_dofs, full))
+    if viol >= tol and not declared:
         if report is not None:
-            report.append({"viol": float(viol), "op_viol": None,
+            report.append({"viol": float(viol), "op_viol": None, "given_viol": None,
                            "accepted": False, "rejected_by": "constraint"})
+        return False
+    if given_viol is not None and given_viol >= tol:
+        if report is not None:
+            report.append({"viol": float(viol), "op_viol": None, "given_viol": given_viol,
+                           "accepted": False, "rejected_by": "given_wall"})
         return False
     # operator-nullity: rigid rotation has exactly zero strain in the discrete
     # space (P2 contains linear fields, affine cells integrate the form exactly),
@@ -2823,9 +4066,38 @@ def _mode_satisfies_constraints(solver, Q, normal_rows, tg, tol=1e-8,
     op_viol = jn / (_velocity_diag_scale(J, solver) * (tg.norm() + 1e-30))
     if report is not None:
         report.append({"viol": float(viol), "op_viol": float(op_viol),
-                       "accepted": bool(op_viol < tol),
+                       "given_viol": given_viol, "accepted": bool(op_viol < tol),
                        "rejected_by": None if op_viol < tol else "operator"})
     return op_viol < tol
+
+
+def _given_normal_violation(tg, rows, normals, full):
+    """``sqrt(sum (n . tg)^2)`` over the nodes ``rows`` (owned, ``(k, dim)``, -1 for
+    a removed component) with their normals ``normals``, over ``full``. A removed
+    component is held at zero, so it adds nothing. COLLECTIVE."""
+    rs, _re = tg.getOwnershipRange()
+    arr = tg.getArray()
+    local = 0.0
+    if rows.size:
+        present = rows >= 0
+        values = np.where(present, arr[np.where(present, rows - rs, 0)], 0.0)
+        local = float(np.sum(np.sum(normals * values, axis=1) ** 2))
+    return float(np.sqrt(mpi.comm.allreduce(local))) / (full + 1e-30)
+
+
+def _row_violation(tr, rows, full):
+    """``||tr||`` on the global ``rows`` (each rank passes the rows it owns) over
+    ``full``. COLLECTIVE."""
+    rs, re = tr.getOwnershipRange()
+    loc = np.asarray([g - rs for g in rows if rs <= g < re], dtype=np.int64)
+    trc = tr.duplicate()
+    trc.set(0.0)
+    tra = trc.getArray()
+    tra[loc] = tr.getArray()[loc]
+    trc.setArray(tra)
+    viol = trc.norm() / (full + 1e-30)
+    trc.destroy()
+    return float(viol)
 
 
 def _wall_normal_loads(solver, boundary, solve_result):
@@ -2957,14 +4229,23 @@ def boundary_normal_traction_integral(solver, boundary, solve_result, fn,
     import underworld3 as uw
 
     fn = sympy.sympify(fn)
+    # refused from fn itself, the same on every rank: a refusal from the
+    # evaluated values was raised only by the ranks holding wall nodes, and
+    # the others waited in the reduction below
+    if isinstance(fn, sympy.MatrixBase) and fn.shape != (1, 1):
+        raise ValueError(
+            f"fn must be a scalar, one value per boundary node; got a matrix of "
+            f"shape {fn.shape}.")
     comm = solver.dm.comm.tompi4py()
     # each node counted once, on its owner; the loads are boundary_normal_traction's
     xs, loads, owned = _wall_normal_loads(solver, boundary, solve_result)
     owned_reactions = loads[owned]
 
+    # evaluate is collective when fn reads a mesh variable: every rank makes
+    # the call, a rank owning no node on the wall with no points
+    coords = np.ascontiguousarray(xs[owned], dtype=float).reshape(-1, solver.mesh.cdim)
+    weights = np.asarray(uw.function.evaluate(fn, coords), dtype=float).reshape(-1)
     if owned_reactions.size:
-        coords = np.ascontiguousarray(xs[owned], dtype=float)
-        weights = np.asarray(uw.function.evaluate(fn, coords), dtype=float).reshape(-1)
         if weights.size == 1 and len(owned_reactions) != 1:
             weights = np.full(len(owned_reactions), float(weights[0]))
         if weights.size != len(owned_reactions):
@@ -3026,17 +4307,350 @@ def _rigid_rotation_fields(c, cdim):
             np.column_stack([-y, x, zero])]      # e_z × r
 
 
+def _rotations_declared(mesh):
+    """True when the mesh declares its rotation null modes (#906): a factory for
+    a closed surface did, or a user assigned ``mesh.nullspace_rotations``. An
+    empty declaration counts: the mesh has none."""
+    return getattr(mesh, "_nullspace_rotations", None) is not None
+
+
+# A declared rotation leaves a rotated wall in place when every vertex of the wall lies
+# at one distance from the rotation's centre, to this relative tolerance (#906).
+_WALL_INVARIANCE_TOL = 1.0e-9
+
+
+def _affine_rotation(mode, X):
+    """``(A, m0)`` with ``mode(x) = A x + m0`` and A antisymmetric and nonzero, from the
+    sympy field ``mode`` of the coordinates ``X``, or None when it is not that."""
+    cdim = len(X)
+    f = sympy.lambdify(X, list(sympy.Matrix(mode)), "numpy")
+    m0 = np.asarray(f(*np.zeros(cdim)), dtype=float)
+    A = np.column_stack([np.asarray(f(*e), dtype=float) - m0 for e in np.eye(cdim)])
+    scale = np.linalg.norm(A)
+    probe = np.linspace(0.3, 1.7, cdim)
+    affine = np.allclose(np.asarray(f(*probe), dtype=float), m0 + A @ probe,
+                         rtol=1.0e-12, atol=1.0e-12 * max(scale, 1.0))
+    if scale == 0.0 or not affine or np.linalg.norm(A + A.T) > 1.0e-12 * scale:
+        return None
+    return A, m0
+
+
+def _declared_centre(mesh):
+    """The one point about which every mode the mesh declares rotates, or None when
+    there is none: a mode that is not a rigid rotation (a screw has a part along its
+    axis), modes about different points, or axes that meet in a line (a single
+    declared rotation in 3-D). Each mode ``A x + m0`` vanishes on its axis, so the
+    centre solves every ``A c = -m0`` at once."""
+    X = list(mesh.X)
+    blocks = [_affine_rotation(mode, X) for mode in mesh._nullspace_rotations]
+    if not blocks or any(b is None for b in blocks):
+        return None
+    A = np.vstack([b[0] for b in blocks])
+    rhs = -np.concatenate([b[1] for b in blocks])
+    centre, _res, rank, _sv = np.linalg.lstsq(A, rhs, rcond=None)
+    if rank < mesh.cdim:
+        return None
+    misfit = np.linalg.norm(A @ centre - rhs)
+    if misfit > 1.0e-10 * np.linalg.norm(A) * max(1.0, np.linalg.norm(centre)):
+        return None
+    return centre
+
+
+def _wall_vertex_rows(dm, name):
+    """Rows of the local coordinate array for the vertices in the closure of the
+    facets labelled ``name`` on this rank: the wall rotated free slip constrains. A
+    label can also hold points off the wall (SegmentedSphericalShell's ``Upper``
+    labels interior vertices directly), so its own vertex stratum is not read."""
+    rows = set()
+    # dm.getLabel never returns None: a missing name gives a label with a null
+    # handle, and a query on it is a segmentation fault (#1163).
+    if not dm.hasLabel(name):
+        return np.empty(0, dtype=np.int64)
+    label = dm.getLabel(name)
+    fs, fe = dm.getHeightStratum(1)
+    vs, ve = dm.getDepthStratum(0)
+    csec = dm.getCoordinateSection()
+    cdim = dm.getCoordinateDim()
+    values = label.getValueIS()
+    for value in (values.getIndices() if values else ()):
+        points = label.getStratumIS(int(value))
+        if not points:
+            continue
+        for facet in points.getIndices():
+            if fs <= facet < fe:
+                for q in dm.getTransitiveClosure(int(facet))[0]:
+                    if vs <= q < ve:
+                        rows.add(csec.getOffset(int(q)) // cdim)
+    return np.fromiter(rows, dtype=np.int64, count=len(rows))
+
+
+def _declared_mode_flags(solver):
+    """For each mode :func:`_rigid_rotation_modes` returns, whether it is exempt from
+    the constraint-row test (#906), and the reason to warn when an exemption the mesh
+    asked for was refused (None otherwise). COLLECTIVE.
+
+    The test compares a mode with the normals of the constrained rows. On a faceted
+    sphere the facet-averaged normal is not radial at the nodes, so a true rotation
+    fails it by the faceting error. A declared mode is exempt when that is the only
+    reason it could fail:
+
+    - when every rotated wall takes a given normal, nothing is exempt: the test is
+      what an exact normal passes. When some do and others take the facet-averaged
+      normal (``normal=None``), the exemption covers only the facet-averaged walls;
+      the given-normal walls are tested on their own constrained rows
+      (:func:`_declared_mode_given_walls`, #968);
+    - the declared modes are rigid rotations about one point, their centre;
+    - every facet-averaged wall's vertices, the closure of its labelled facets, are
+      equidistant from that centre to ``_WALL_INVARIANCE_TOL``: the wall is a sphere
+      (a circle in 2-D) about it. Faceting keeps vertices on the sphere and only edge
+      midpoints off it. A deformed wall fails, a free surface after its first step
+      for example, and so does any other surface of revolution.
+
+    A mode that is not exempt takes the test like an undeclared one. Every mode gets
+    the same verdict. The coordinates are the DM's, which are non-dimensional.
+    """
+    from mpi4py import MPI
+
+    mesh = solver.mesh
+    cdim = mesh.cdim
+    if not _rotations_declared(mesh):
+        return [False] * (1 if cdim == 2 else 3), None
+    n_modes = len(mesh._nullspace_rotations)
+    if n_modes == 0:
+        # the mesh declares that it has no rotation: nothing to exempt or warn about
+        return [], None
+    specs = [_boundary_spec(spec) for spec in getattr(solver, "_rotated_freeslip_bcs", [])]
+    given = [name for name, normal in specs if normal is not None]
+    if given and len(given) == len(specs):
+        return [False] * n_modes, None
+    # the walls the exemption covers: a given-normal wall is tested instead
+    specs = [(name, normal) for name, normal in specs if normal is None]
+
+    centre = _declared_centre(mesh)
+    if centre is None:
+        return [False] * n_modes, (
+            "the rotation modes the mesh declares are not rigid rotations about one "
+            "point, so they are not exempt from the constraint test")
+
+    dm = mesh.dm
+    coords = dm.getCoordinatesLocal().array.reshape(-1, cdim)
+    # every wall's nearest and furthest vertex, reduced over all ranks before any
+    # verdict, so every rank reaches every reduction
+    spread = []
+    for name, _normal in specs:
+        rows = (np.arange(coords.shape[0]) if name == SHEET_TANGENCY
+                else _wall_vertex_rows(dm, name))
+        d = np.linalg.norm(coords[rows] - centre, axis=1)
+        lo = mpi.comm.allreduce(float(d.min()) if d.size else np.inf, op=MPI.MIN)
+        hi = mpi.comm.allreduce(float(d.max()) if d.size else -np.inf, op=MPI.MAX)
+        spread.append((name, (hi - lo) / hi if hi > 0.0 else 0.0))
+    for name, rel in spread:
+        if rel > _WALL_INVARIANCE_TOL:
+            return [False] * n_modes, (
+                f"rotated wall {name!r} is not a sphere about the rotation centre "
+                f"{np.round(centre, 12).tolist()}: its vertices' distances from it "
+                f"spread over {rel:.2g} of the radius, against "
+                f"{_WALL_INVARIANCE_TOL:g}. The declared rotation modes therefore take "
+                f"the constraint test, and where they fail it the answer may carry a "
+                f"rigid rotation that the solve does not remove and still reports "
+                f"converged. If the walls were moved rigidly (a translation by "
+                f"mesh.deform, for example), declare the rotation about their new "
+                f"centre: set mesh.nullspace_rotations (#969)")
+    return [True] * n_modes, None
+
+
+def _normal_varies(solver, normal):
+    """Whether a given normal ``normal`` varies over the mesh: a sympy normal
+    with a mesh coordinate among its free symbols (after unwrapping). A
+    constant array, or a sympy normal of numbers, does not."""
+    if not isinstance(normal, sympy.MatrixBase):
+        return False
+    from underworld3.function.expressions import unwrap
+    names = {str(xk) for xk in solver.mesh.X}
+    for component in normal:
+        expr = sympy.sympify(unwrap(sympy.sympify(component), keep_constants=False,
+                                    return_self=False))
+        if any(str(symbol) in names for symbol in expr.free_symbols):
+            return True
+    return False
+
+
+def _boundary_flux_is_fixed(solver, rotated_walls):
+    """Whether every exterior boundary facet of the mesh has its normal velocity
+    fixed: it lies on a rotated free-slip wall in ``rotated_walls``, or on an
+    essential condition that fixes every velocity component. Exterior facets are
+    the ``All_Boundaries`` label's (marked before distribution, so a partition
+    face is never among them). Collective: every rank reaches the one reduction,
+    including a rank whose DM holds no ``All_Boundaries`` label (it contributes
+    no facets), and every rank gets the same answer. False when no rank carries
+    the label, or the pressure has an essential condition (the constant-pressure
+    row is then not the sum of the continuity rows)."""
+    dm = solver.mesh.dm
+    if any(bc.f_id == _PRESSURE_FIELD for bc in solver.essential_bcs):
+        return False
+    dim = solver.mesh.dim
+    fixing = set(rotated_walls)
+    for bc in solver.essential_bcs:
+        if bc.f_id == _VELOCITY_FIELD and all(
+                _essential_value(bc, c, dim) is not None for c in range(dim)):
+            fixing.add(bc.boundary)
+    f0, f1 = dm.getDepthStratum(dim - 1)
+
+    def facets(name):
+        label = dm.getLabel(name)
+        points = [label.getStratumIS(int(value)).getIndices()
+                  for value in label.getValueIS().getIndices()]
+        points = np.concatenate(points) if points else np.empty(0, dtype=np.int64)
+        return points[(points >= f0) & (points < f1)]
+
+    labelled_here = dm.hasLabel("All_Boundaries")
+    exterior = facets("All_Boundaries") if labelled_here else np.empty(0, dtype=np.int64)
+    covered = [facets(name) for name in sorted(fixing) if dm.hasLabel(name)]
+    covered = np.concatenate(covered) if covered else np.empty(0, dtype=np.int64)
+    free_here = int(np.count_nonzero(~np.isin(exterior, covered)))
+    totals = np.zeros(2, dtype=np.int64)
+    mpi.comm.Allreduce(np.array([free_here, int(labelled_here)], dtype=np.int64), totals)
+    free, labelled = totals
+    return bool(labelled) and free == 0
+
+
+def _report_given_normal_extra_constraint(solver, boundaries):
+    """Warn, once per solver, when a rotated wall takes a given normal that varies
+    along it and the whole boundary's normal flux is fixed (#1168).
+
+    The continuity row tested with a constant pressure is then a sum over the
+    boundary of the facet-weighted normal flux. The given normal differs from
+    the facet-weighted normal at each node of a faceted curved wall, so that row
+    holds a weighted sum of the wall slip fixed, with the mean pressure as its
+    multiplier: one constraint the continuous problem does not have. Nothing
+    is changed; the verdict is recorded on the solver as
+    ``_given_normal_extra_constraint``, the same on every rank."""
+    specs = [_boundary_spec(spec) for spec in boundaries]
+    varying = sorted(name for name, normal in specs
+                     if name != SHEET_TANGENCY and normal is not None
+                     and _normal_varies(solver, normal))
+    if not varying:
+        solver._given_normal_extra_constraint = False
+        return
+    walls = [name for name, _normal in specs if name != SHEET_TANGENCY]
+    flagged = _boundary_flux_is_fixed(solver, walls)
+    solver._given_normal_extra_constraint = flagged
+    if flagged and not getattr(solver, "_given_normal_extra_constraint_reported", False):
+        solver._given_normal_extra_constraint_reported = True
+        mpi.pprint(
+            f"[rotated_bc] WARNING: rotated free slip on {varying} takes a given normal "
+            f"that varies along the wall, and the normal velocity is fixed on the whole "
+            f"boundary. The constant-pressure continuity row then holds a weighted sum of "
+            f"the wall slip fixed (the weights are where the given normal differs from "
+            f"the facet-weighted normal; the mean pressure is its multiplier), a "
+            f"constraint the continuous problem does not have. Where the wall facets "
+            f"are unequal it can stop the velocity converging, on manufactured free-slip "
+            f"solutions (#1168): 63 to 67 % error on an elliptical annulus, and 32 to 34 "
+            f"% on an annulus whose wall nodes have slid along the circles, neither "
+            f"falling with refinement. Annulus and SphericalShell walls as built have "
+            f"equal facets and are not affected; the error appears once wall nodes "
+            f"slide along the wall (a mesh mover with slip, adaptation, a free "
+            f"surface). Use normal=None (the default, facet-weighted normal) unless the "
+            f"given normal is needed for an exact rigid-rotation null mode.")
+
+
+def _given_normal_walls(solver):
+    """Every rotated wall that takes a given normal: the walls a declared mode is
+    tested on against that normal (all of them with the constraint rows when no wall
+    takes the facet-averaged normal). Reported as ``declared_modes_tested_walls``."""
+    specs = [_boundary_spec(spec) for spec in getattr(solver, "_rotated_freeslip_bcs", [])]
+    return [name for name, normal in specs if normal is not None]
+
+
+def _declared_mode_given_walls(solver):
+    """The rotated walls that take a given normal, when others take the
+    facet-averaged one: a declared mode is still tested on them against their own
+    normal (#968). Empty when every wall takes the facet-averaged normal and the
+    exemption is whole. The same on every rank."""
+    specs = [_boundary_spec(spec) for spec in getattr(solver, "_rotated_freeslip_bcs", [])]
+    if all(normal is not None for _name, normal in specs):
+        return []                  # all given: no exemption, the whole test applies
+    return [name for name, normal in specs if normal is not None]
+
+
+def _declared_mode_given_dofs(solver):
+    """``(rows, normals)`` for :func:`_declared_mode_given_walls` on this rank: each
+    owned node's velocity rows (``(k, dim)``, -1 for a component an essential
+    condition removed) and that wall's own normal there, from
+    :func:`build_rotation`; None when no wall is tested."""
+    walls = _declared_mode_given_walls(solver)
+    if not walls:
+        return None
+    dim = solver.mesh.cdim
+    by_wall = getattr(solver, "_rotated_given_wall_dofs", {})
+    parts = [by_wall[name] for name in walls if name in by_wall]
+    rows = np.concatenate([p[0] for p in parts]) if parts else np.empty((0, dim), np.int64)
+    normals = np.concatenate([p[1] for p in parts]) if parts else np.empty((0, dim))
+    return rows, normals
+
+
+def _warn_given_wall_rejections(solver, violations, offered):
+    """Say, once, that the given-wall test rejected ``len(violations)`` of the
+    ``offered`` declared modes (#968). ``violations`` is reduced over the ranks, so
+    every rank calls this alike."""
+    if not violations:
+        return
+    what = ("The declared rotation mode is not removed" if offered == 1 else
+            f"{len(violations)} of the {offered} declared rotation modes are not removed")
+    kept = "that rotation" if len(violations) == 1 else "those rotations"
+    _warn_declared_modes_refused(
+        f"{what}: "
+        f"the rotated walls {_declared_mode_given_walls(solver)} take a given normal "
+        f"that a rotation about the mesh's centre is not tangent to (violation up to "
+        f"{max(violations):.2g} against {_ROTATION_MODE_TOL:g}), so the answer keeps "
+        f"{kept}. Give those walls the normal of a surface of revolution "
+        f"about that centre, or the facet-averaged normal")
+
+
+def _warn_declared_modes_refused(note):
+    """Say, once, why the declared rotation modes are not exempt (#906)."""
+    import warnings
+
+    with mpi.selective_ranks(0) as selected:
+        if selected:
+            warnings.warn(f"{note} (#906).", UserWarning)
+
+
+def _declared_rotation_fields(mesh, c):
+    """The mesh's declared rotation modes evaluated at the points ``c``, one
+    ``(N, cdim)`` array per mode, or None when the mesh declares nothing (the
+    Cartesian rotations are then offered and detected, as before)."""
+    if not _rotations_declared(mesh):
+        return None
+    X = list(mesh.X)
+    fields = []
+    for mode in mesh._nullspace_rotations:
+        cols = []
+        for comp in sympy.Matrix(mode):
+            f = sympy.lambdify(X, comp, "numpy")
+            cols.append(np.broadcast_to(np.asarray(f(*c.T), dtype=float), (c.shape[0],)))
+        fields.append(np.column_stack(cols))
+    return fields
+
+
 def _rigid_rotation_modes(solver):
-    """The Cartesian rigid-body rotation mode(s) as composite GLOBAL vectors
-    (velocity DOFs only, zero pressure): ``[(-y,x)]`` in 2D, ``[e_k×r]`` for
+    """The rigid-body rotation modes as composite GLOBAL vectors (velocity DOFs
+    only, zero pressure): the modes the mesh declares
+    (``mesh.nullspace_rotations``, #906), or, for a mesh that declares none, the
+    Cartesian rotations ``[(-y,x)]`` in 2D, ``[e_k×r]`` for
     k=x,y,z in 3D — a spherical shell with free-slip on both boundaries has all
     THREE, and so does a sheet on the surface of a sphere (embedding dimension
     three), whose tangency constraint every Killing field satisfies. Parallel-safe: built via localToGlobal on the velocity sub-DM, so
     shared nodes are handled by PETSc, not double-counted. The vectors are
     borrowed from the DM pool — every one must go back via
     ``dm.restoreGlobalVec``. COLLECTIVE: all ranks build the same mode list."""
-    v = solver.Unknowns.u
-    return _velocity_field_modes(solver, _rigid_rotation_fields(v.coords, solver.mesh.cdim))
+    # the model's own (non-dimensional) coordinates: the declared modes are written
+    # in them, and a unit-aware array would not combine with a plain offset (#877)
+    c = solver.Unknowns.u.coords_nd
+    fields = _declared_rotation_fields(solver.mesh, c)
+    if fields is None:
+        fields = _rigid_rotation_fields(c, solver.mesh.cdim)
+    return _velocity_field_modes(solver, fields)
 
 
 def _rigid_body_modes(solver):
@@ -3044,8 +4658,7 @@ def _rigid_body_modes(solver):
     GLOBAL vectors (velocity DOFs only). They are a near-null space for GAMG,
     not a null space: no constraint is checked. Borrowed from the DM pool like
     :func:`_rigid_rotation_modes`. COLLECTIVE."""
-    v = solver.Unknowns.u
-    c = v.coords
+    c = solver.Unknowns.u.coords_nd
     cdim = solver.mesh.cdim
     translations = []
     for k in range(cdim):
@@ -3056,21 +4669,23 @@ def _rigid_body_modes(solver):
 
 
 def _velocity_field_modes(solver, fields):
-    """Each nodal velocity field in ``fields`` as a composite global vector,
-    through localToGlobal on the velocity sub-DM. The velocity variable is set
-    to each field in turn and restored after."""
+    """Each nodal velocity field in ``fields`` (non-dimensional, one row per local
+    velocity node, in the local vector's order) as a composite global vector, through
+    localToGlobal on the velocity sub-DM."""
     dm = solver.dm
-    v = solver.Unknowns.u
-    vis = solver._subdict["velocity"][0]
-    saved = np.array(v.array, copy=True)
+    vis, sub = solver._subdict["velocity"][0], solver._subdict["velocity"][1]
+    local = sub.createLocalVec()
     modes = []
     for f in fields:
-        v.array[...] = f.reshape(saved.shape)
+        # the fields are non-dimensional (from coords_nd), as the vectors are; going
+        # through the velocity variable's .array would scale them, or refuse a plain
+        # array when the variable carries units (#877)
+        local.array[...] = np.asarray(f, dtype=float).ravel()
         tg = dm.getGlobalVec()
         tg.set(0.0)
         sg = tg.getSubVector(vis)
-        solver._subdict["velocity"][1].localToGlobal(v.vec, sg)
+        sub.localToGlobal(local, sg)
         tg.restoreSubVector(vis, sg)
         modes.append(tg)
-    v.array[...] = saved
+    local.destroy()
     return modes

@@ -17,7 +17,8 @@ Surfaces can represent:
 Key features:
 - pyvista PolyData as the storage backend (geometry + variable data)
 - SurfaceVariable for per-vertex data with .sym access for expressions
-- Lazy evaluation via stale flags (distance field, proxy MeshVariables)
+- Distance fields filled at discretize() and at every change of geometry or mesh;
+  variable proxies refilled where their numbers are read
 - VTK I/O with automatic inclusion of all variable data
 - Global/redundant storage (all ranks have full copy, ~10 MB for 100k vertices)
 
@@ -42,6 +43,7 @@ Example:
 from __future__ import annotations
 
 import os
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
@@ -376,14 +378,37 @@ def _compute_trace_perpendicular(
     return perp
 
 
+class _FieldOwner:
+    """Owns a surface's distance fields under one symbol (a symbol change
+    replaces it, since a field cannot be re-declared with another symbol)."""
+
+
+def _surface_field(mesh, name: str, owner, **declaration):
+    """A mesh variable for a surface field, named and marked as ``owner``'s.
+
+    The mesh hands back an existing variable of the same name, so a field
+    takes its plain name only when no other owner holds it (two surfaces may
+    share a name): see ``_owned_name``. Its owner gets the same field back
+    when it returns to a mesh, and expressions built from it stay live.
+    """
+    from underworld3.discretisation.discretisation_mesh_variables import (
+        _mark_made_by, _owned_name)
+
+    variable = uw.discretisation.MeshVariable(
+        _owned_name(mesh, name, lambda k: f"{name}_{k}", owner), mesh, **declaration)
+    _mark_made_by(variable, owner)
+    return variable
+
+
 class SurfaceVariable:
     """Variable defined on surface vertices, stored in pyvista point_data.
 
     Provides direct access to per-vertex data via .data property, and
     symbolic access for expressions via .sym property.
 
-    The .sym property uses a proxy MeshVariable that is lazily interpolated
-    from surface vertices to mesh nodes when accessed.
+    The .sym property is the symbol of a proxy MeshVariable, created with the
+    variable and filled from the surface vertices where its numbers are read
+    (a solve, ``evaluate``), on every rank together.
 
     Unit awareness is provided via UnitAwareArray wrapper on .data access.
     Distance-based masking is available via .mask property when mask_width is set.
@@ -395,6 +420,7 @@ class SurfaceVariable:
         units: Optional units for this variable (e.g., "Pa", "m/s")
 
     Example:
+        >>> surface.discretize()  # every rank: fills the distance the mask reads
         >>> friction = surface.add_variable("friction", size=1, mask_width=0.1)
         >>> friction.data[:] = 0.6  # Set values on surface vertices
         >>> friction.data[weak_mask] = 0.3  # Set weak zone values
@@ -442,9 +468,12 @@ class SurfaceVariable:
             else:
                 surface._pv_mesh.point_data[name] = np.zeros((n_verts, size))
 
-        # Proxy MeshVariable for .sym access (created lazily)
+        # The proxy MeshVariable for .sym exists from creation whenever the
+        # surface has a mesh: creating it is collective, and every rank adds
+        # the variable (and attaches a mesh) together, while .sym is often
+        # read on one rank only.
         self._proxy: Optional[uw.discretisation.MeshVariable] = None
-        self._proxy_stale = True
+        self._attach_proxy()
 
     @property
     def units(self) -> Optional[str]:
@@ -465,9 +494,9 @@ class SurfaceVariable:
             Shape is (n_vertices,) for size=1, or (n_vertices, size) otherwise.
 
         Note:
-            When units are set, modifications via array operations automatically
-            sync to pyvista storage and mark proxy as stale. For raw numpy arrays,
-            call mark_stale() after modifications.
+            Surface data is held whole on every rank, so write it on every
+            rank with the same values. The proxy finds any write, in place or
+            not, where its numbers are next read.
         """
         raw = self.surface._pv_mesh.point_data[self.name]
 
@@ -504,8 +533,47 @@ class SurfaceVariable:
         self._proxy_stale = True
 
     def mark_stale(self) -> None:
-        """Mark the proxy as stale so it will be recomputed on next .sym access."""
+        """Mark the proxy as stale so it is refilled where its numbers are next read.
+
+        Writes to the data are found without it (the proxy compares a
+        checksum of the data at every read). A change of the surface's
+        geometry or of the mesh does not change the data, and needs it.
+        """
         self._proxy_stale = True
+
+    def _signature(self) -> int:
+        """A checksum of this rank's copy of the vertex data."""
+        point_data = self.surface._pv_mesh.point_data
+        if self.name not in point_data:
+            # the same on every rank: the surface is held whole on each
+            raise RuntimeError(
+                f"SurfaceVariable {self.name!r} has no data: surface "
+                f"{self.surface.name!r} was discretised again (after set_control_points "
+                f"or discretize()), which discards its variables' values. Set "
+                f"{self.name}.data again on its new vertices."
+            )
+        return zlib.crc32(np.ascontiguousarray(point_data[self.name]).tobytes())
+
+    def _attach_proxy(self) -> None:
+        """Create the proxy on the surface's mesh, or drop it if there is none.
+
+        Collective: called where every rank is (adding the variable,
+        attaching or changing the surface's mesh).
+        """
+        if self._proxy is not None:
+            self._proxy.mesh._surface_variables.remove(self)
+        mesh = self.surface.mesh
+        self._proxy = None
+        if mesh is not None:
+            self._proxy = _surface_field(
+                mesh, f"surf_{self.surface.name}_{self.name}", self,
+                num_components=self.size, degree=self._proxy_degree)
+            # held strongly, in creation order (the same on every rank): the
+            # agreed refresh walks this list, so it must not depend on when
+            # each rank's garbage collector frees a dropped surface
+            mesh._surface_variables.append(self)
+        self._proxy_stale = True
+        self._refreshed_signature = None
 
     @property
     def mask(self) -> sympy.Expr:
@@ -520,7 +588,10 @@ class SurfaceVariable:
         Raises:
             ValueError: If mask_width was not set in add_variable()
 
+        Reads :attr:`abs_distance`, so the surface must be discretised first.
+
         Example:
+            >>> surface.discretize()  # every rank
             >>> friction = surface.add_variable("friction", mask_width=0.1)
             >>> friction.data[:] = 0.6
             >>> eta = friction.sym[0] * friction.mask  # Masked value
@@ -546,40 +617,31 @@ class SurfaceVariable:
             sympy.Matrix that can be used in Underworld expressions.
 
         Note:
-            On first access (or after mark_stale()), this triggers interpolation
-            from surface vertices to mesh nodes. The interpolation uses inverse
-            distance weighting from nearby surface vertices.
+            This returns the symbol of the proxy mesh variable and does no
+            work: it is safe on one rank alone. The proxy exists from the
+            moment the variable has a mesh, and is filled from the vertex
+            values where its numbers are read (a solve, ``evaluate``), on
+            every rank together. Each proxy node takes the value of its
+            nearest surface vertex.
         """
         if self._proxy is None:
-            self._create_proxy()
-
-        if self._proxy_stale:
-            self._interpolate_to_proxy()
-            self._proxy_stale = False
-
+            raise RuntimeError(
+                f"SurfaceVariable {self.name!r} has no mesh: give surface "
+                f"{self.surface.name!r} a mesh (in its constructor or with "
+                "surface.mesh = mesh) before using .sym."
+            )
         return self._proxy.sym
 
-    def _create_proxy(self) -> None:
-        """Create the proxy MeshVariable for .sym access."""
-        self._proxy = uw.discretisation.MeshVariable(
-            f"surf_{self.surface.name}_{self.name}",
-            self.surface.mesh,
-            self.size,
-            degree=self._proxy_degree,
-        )
-
     def _interpolate_to_proxy(self) -> None:
-        """Interpolate surface vertex data to mesh nodes.
+        """Fill the proxy's local nodes from the surface vertex data.
 
-        Each rank populates its LOCAL mesh nodes only using inverse distance
-        weighting from surface vertices.
+        Each node takes the value of its nearest surface vertex. Collective:
+        reached only through :func:`_refresh_surface_proxies`.
         """
-        if self._proxy is None:
-            self._create_proxy()
-
-        # Get local mesh node coordinates in model (internal) space
-        # to match surface vertex coordinates
-        mesh_coords = np.asarray(self.surface.mesh._coords)
+        # the proxy's own node coordinates, in model (internal) space to match
+        # the surface vertices: at degree > 1 there are more nodes than
+        # mesh vertices
+        mesh_coords = np.asarray(self._proxy.coords_nd)
 
         # Get surface vertex data in model (internal) space — bypass the
         # dimensionalising output gateway so coordinates match mesh._coords.
@@ -598,11 +660,9 @@ class SurfaceVariable:
         _, nearest_idx = kdtree.query(mesh_coords)
 
         # Transfer values
+        values = np.asarray(surface_values)[nearest_idx.flatten()]
         with uw.synchronised_array_update():
-            if self.size == 1:
-                self._proxy.data[:, 0] = surface_values[nearest_idx.flatten()]
-            else:
-                self._proxy.data[:] = surface_values[nearest_idx.flatten()]
+            self._proxy.array[:, 0, :] = values.reshape(-1, self.size)
 
     def __repr__(self) -> str:
         parts = [
@@ -628,15 +688,17 @@ class Surface:
     Supports per-vertex variables with symbolic access for use in Underworld expressions.
 
     The surface uses lazy evaluation with stale flags:
-    - Discretization is computed when first accessed
-    - Distance field is computed when first accessed
-    - Proxy MeshVariables are updated when .sym is accessed
+    - The geometry is discretised when first needed (rank-local)
+    - The distance fields are filled at discretize() and refilled at every
+      later change of the geometry or the mesh, on every rank together
+    - Variable proxies are refilled where their numbers are read
 
     Attributes:
         name: Identifier for this surface
         mesh: Associated computational mesh (for proxy MeshVariables)
         vertices: (N, 3) array of vertex positions (via pyvista)
-        normals: (N, 3) array of vertex normals (via pyvista)
+        normals: (N, 3) array of unit vertex normals (pyvista's in 3-D, the
+            polyline's own in 2-D; see flip_normals)
         n_vertices: Number of vertices
         n_triangles: Number of triangles (3D only)
 
@@ -682,11 +744,18 @@ class Surface:
             If None, defaults to first letter of name capitalized.
         """
         self.name = name
+        # the distance fields are filled from the first discretize() on, and
+        # refilled at every later change of geometry or mesh (see distance)
+        self._distance_enabled = False
+        self._discretize_args = {}
+        # +1 for the normals the geometry gives (2-D: the polyline's direction
+        # turned a quarter turn anticlockwise; 3-D: pyvista's, from the
+        # triangles' winding), -1 after flip_normals(); it holds through
+        # deformations and discretisations
+        self._normal_orientation = 1.0
+        self._field_owner = _FieldOwner()
+        # registers with the mesh for adaptation notifications and refreshes
         self.mesh = mesh
-
-        # Register with mesh for adaptation notifications
-        if mesh is not None and hasattr(mesh, 'register_surface'):
-            mesh.register_surface(self)
 
         # Math symbol for clean LaTeX display
         # Default: first letter capitalized (e.g., "main_fault" -> "M")
@@ -710,9 +779,8 @@ class Surface:
         # SurfaceVariable wrappers
         self._variables: Dict[str, SurfaceVariable] = {}
 
-        # Stale flags for lazy evaluation
+        # the geometry is discretised lazily (a rank-local computation)
         self._discretization_stale = True
-        self._distance_stale = True
 
         # Level 3: Cached proxy MeshVariable for distance
         self._distance_var: Optional[uw.discretisation.MeshVariable] = None
@@ -769,14 +837,16 @@ class Surface:
 
     @symbol.setter
     def symbol(self, value: str) -> None:
-        """Set the math symbol. Marks distance field as stale if changed."""
+        """Set the math symbol. Collective: the distance fields carry it and are made again."""
         if value != self._symbol:
             self._symbol = value
-            # If distance var exists, it needs to be recreated with new symbol
+            # the distance fields carry the symbol: made again under a new
+            # owner (and so new names), on every rank
+            self._field_owner = _FieldOwner()
             if self._distance_var is not None:
                 self._distance_var = None
                 self._abs_distance_var = None
-                self._distance_stale = True
+                self._distance_changed()
 
     def _dimensionalise_coords(self, coords: np.ndarray) -> np.ndarray:
         """Apply dimensional scaling to internal model coordinates.
@@ -817,7 +887,11 @@ class Surface:
         return self._dimensionalise_coords(np.array(self._control_points))
 
     def set_control_points(self, points: np.ndarray) -> None:
-        """Set control points and mark discretization as stale.
+        """Set control points.
+
+        Once :meth:`discretize` has been called, this discretises again with
+        the same arguments and refills the distance fields: collective, call
+        it on every rank.
 
         Coordinates are stored internally in model (non-dimensional) space,
         matching the mesh's internal coordinate representation (``mesh._coords``).
@@ -861,8 +935,8 @@ class Surface:
 
         self._control_points = points
         self._discretization_stale = True
-        self._distance_stale = True
         self._mark_all_proxies_stale()
+        self._distance_changed()
 
     def _mark_all_proxies_stale(self) -> None:
         """Mark all SurfaceVariable proxies as stale."""
@@ -897,10 +971,14 @@ class Surface:
 
     @property
     def normals(self) -> Optional[np.ndarray]:
-        """(N, 3) array of vertex normals (point normals from pyvista)."""
+        """(N, 3) array of unit vertex normals: pyvista's point normals in 3-D,
+        and in 2-D the polyline's own (see :meth:`_line_normals`), computed
+        from its points as they stand."""
         self._ensure_discretized()
         if self._pv_mesh is None:
             return None
+        if self.is_2d:
+            return self._line_normals()[1]
         return np.array(self._pv_mesh.point_normals)
 
     @property
@@ -915,18 +993,126 @@ class Surface:
 
     @property
     def face_centers(self) -> Optional[np.ndarray]:
-        """(M, 3) array of triangle centroids."""
+        """(M, 3) array of face centroids: triangles in 3-D, and in 2-D the
+        segments of the polyline (one per segment, matching
+        :attr:`face_normals`)."""
         self._ensure_discretized()
         if self._pv_mesh is None:
             return None
+        if self.is_2d:
+            a, b = self._polyline_segments()
+            return 0.5 * (a + b)
         return np.array(self._pv_mesh.cell_centers().points)
+
+    def _polyline_segment_ids(self):
+        """The 2-D trace's segments as point-index pairs ``(a, b)``: every line
+        cell of the polydata split into its consecutive point pairs."""
+        lines = np.asarray(self._pv_mesh.lines, dtype=np.int64)
+        a, b, k = [], [], 0
+        while k < len(lines):
+            n = int(lines[k])
+            ids = lines[k + 1:k + 1 + n]
+            a.extend(ids[:-1])
+            b.extend(ids[1:])
+            k += n + 1
+        return np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64)
+
+    def _polyline_segments(self):
+        """The 2-D trace's segments as ``(a, b)``, each ``(M, 3)``."""
+        P = np.asarray(self._pv_mesh.points, dtype=float)
+        a, b = self._polyline_segment_ids()
+        return P[a], P[b]
+
+    def _line_normals(self):
+        """2-D: unit normals of the polyline's segments ``(M, 3)`` and vertices
+        ``(N, 3)``, from its points as they stand.
+
+        pyvista defines no normals for line cells. A segment's normal is its
+        tangent turned a quarter turn anticlockwise (z = 0), times the
+        orientation :meth:`flip_normals` sets; a vertex's is the normalised
+        sum of its segments' (the rule of ``linesegment_normals_2d``).
+        """
+        P = np.asarray(self._pv_mesh.points, dtype=float)
+        a, b = self._polyline_segment_ids()
+        if len(a) and np.array_equal(a, np.arange(len(P) - 1)) and \
+                np.array_equal(b, np.arange(1, len(P))):
+            # one ordered line (what discretize() builds): the rule itself, so
+            # the normals are the same bits as at discretisation
+            from underworld3.utilities.geometry_tools import linesegment_normals_2d
+
+            segment_2d, vertex_2d = linesegment_normals_2d(P[:, :2])
+            zeros = np.zeros((len(P), 1))
+            return (self._normal_orientation * np.hstack([segment_2d, zeros[1:]]),
+                    self._normal_orientation * np.hstack([vertex_2d, zeros]))
+        t = P[b] - P[a]
+        segment = np.column_stack([-t[:, 1], t[:, 0], np.zeros(len(t))])
+        length = np.linalg.norm(segment, axis=1, keepdims=True)
+        segment = self._normal_orientation * segment / np.where(length > 0, length, 1.0)
+        vertex = np.zeros_like(P)
+        np.add.at(vertex, a, segment)
+        np.add.at(vertex, b, segment)
+        # a vertex whose segments cancel (a hairpin) takes the first segment
+        # that ends there, else the first that starts there, as
+        # linesegment_normals_2d does
+        cancelled = np.linalg.norm(vertex, axis=1) == 0
+        if cancelled.any():
+            none = len(a)
+            ends = np.full(len(P), none)
+            starts = np.full(len(P), none)
+            np.minimum.at(ends, b, np.arange(len(b)))
+            np.minimum.at(starts, a, np.arange(len(a)))
+            which = np.where(ends < none, ends, starts)
+            fix = cancelled & (which < none)
+            vertex[fix] = segment[which[fix]]
+        size = np.linalg.norm(vertex, axis=1, keepdims=True)
+        return segment, vertex / np.where(size > 0, size, 1.0)
+
+    def _store_line_normals(self) -> None:
+        """2-D: keep the stored point normals (written by :meth:`save`) equal
+        to the polyline's own."""
+        self._pv_mesh.point_data["Normals"] = self._line_normals()[1]
+
+    def _store_triangle_normals(self, consistent_normals: bool = True) -> None:
+        """3-D: recompute the stored point and cell normals from the triangles
+        as they stand, with the orientation :meth:`flip_normals` sets.
+
+        pyvista's ``compute_normals`` leaves an existing ``Normals`` array as
+        it is, so the old arrays are removed first.
+        """
+        if len(self._pv_mesh.faces) == 0:
+            raise RuntimeError(
+                f"Surface {self.name!r} has no triangles, so it has no 3-D normals. "
+                "A polyline is a 2-D surface: read it with a 2-D mesh."
+            )
+        for data in (self._pv_mesh.point_data, self._pv_mesh.cell_data):
+            if "Normals" in data:
+                data.remove("Normals")
+        self._pv_mesh.compute_normals(inplace=True, consistent_normals=consistent_normals)
+        if self._normal_orientation < 0:
+            for data in (self._pv_mesh.point_data, self._pv_mesh.cell_data):
+                data["Normals"] = -np.asarray(data["Normals"])
+
+    @staticmethod
+    def _orientation_against(stored, computed) -> float:
+        """-1 if the stored normals point, taken together, against the
+        computed ones (a surface saved after a flip), else +1."""
+        stored = np.asarray(stored, dtype=float)
+        computed = np.asarray(computed, dtype=float)
+        if stored.shape != computed.shape or not len(stored):
+            return 1.0
+        return -1.0 if np.einsum("ij,ij->", stored, computed) < 0 else 1.0
 
     @property
     def face_normals(self) -> Optional[np.ndarray]:
-        """(M, 3) array of face normals (cell normals from pyvista)."""
+        """(M, 3) array of unit face normals: pyvista's cell normals in 3-D, and
+        in 2-D each polyline segment's normal (its tangent turned a quarter
+        turn anticlockwise, z = 0), which pyvista does not define for lines
+        (#540). Both follow :meth:`flip_normals`."""
         self._ensure_discretized()
         if self._pv_mesh is None:
             return None
+        if self.is_2d:
+            return self._line_normals()[0]
         return np.array(self._pv_mesh.cell_normals)
 
     @property
@@ -955,11 +1141,46 @@ class Surface:
     # --- Discretization ---
 
     def _ensure_discretized(self) -> None:
-        """Ensure discretization is computed (lazy evaluation)."""
+        """Ensure the geometry is discretised (lazy, rank-local: no fields)."""
         if self._discretization_stale and self._control_points is not None:
-            self.discretize()
+            self._discretize_geometry(**self._discretize_args)
+
+    def _distance_changed(self) -> None:
+        """The geometry or the mesh changed: refill the distance fields if in use.
+
+        Collective when the distance is in use (after a ``discretize()``)
+        and the surface has a mesh: every caller is an action every rank
+        makes (discretising, moving the geometry, setting the mesh or the
+        symbol). Before the first ``discretize()`` it does nothing.
+        """
+        if self._distance_enabled and self.mesh is not None:
+            self._ensure_discretized()
+            self._compute_distance_field()
 
     def discretize(self, offset: float = 0.01, n_segments: int = None) -> None:
+        """Discretise the control points and fill the distance fields.
+
+        Call it on every rank: on a surface with a mesh it makes and fills
+        :attr:`distance` and :attr:`abs_distance`, which is collective. The two
+        fields live as long as the mesh. From then on they are refilled at
+        every change of the geometry or the mesh, with the same ``offset`` and
+        ``n_segments``. A surface used for its geometry only
+        (``refinement_metric_function``, ``signed_distance``) needs no call:
+        its geometry is discretised when first needed, and no field is made.
+
+        For 3D surfaces: Uses pyvista delaunay_2d to create a triangulated mesh.
+        For 2D surfaces: Uses scipy to fit a spline and create a polyline.
+
+        Args:
+            offset: (3D only) Height offset for delaunay_2d (controls curvature tolerance).
+            n_segments: (2D only) Number of polyline segments (default: from the control points).
+        """
+        self._discretize_args = {"offset": offset, "n_segments": n_segments}
+        self._discretize_geometry(offset=offset, n_segments=n_segments)
+        self._distance_enabled = True
+        self._distance_changed()
+
+    def _discretize_geometry(self, offset: float = 0.01, n_segments: int = None) -> None:
         """Discretize control points into a surface mesh.
 
         For 3D surfaces: Uses pyvista delaunay_2d to create a triangulated mesh.
@@ -982,9 +1203,7 @@ class Surface:
         else:
             self._discretize_3d(offset=offset)
 
-        # Clear stale flags
         self._discretization_stale = False
-        self._distance_stale = True
 
     def _discretize_3d(self, offset: float = 0.01) -> None:
         """Discretize 3D control points into triangulated mesh using pyvista delaunay_2d."""
@@ -1015,8 +1234,8 @@ class Surface:
                 "Try adjusting the offset parameter or check point distribution."
             )
 
-        # Compute normals (both point and cell)
-        self._pv_mesh.compute_normals(inplace=True)
+        # point and cell normals, with any earlier flip_normals()
+        self._store_triangle_normals()
 
     def _discretize_2d(self, n_segments: int = None) -> None:
         """Create 2D surface as ordered line segments using scipy spline fitting.
@@ -1061,24 +1280,14 @@ class Surface:
                 # (e.g., for nearly collinear points)
                 vertices_2d = points_2d.copy()
 
-        # Compute normals using geometry_tools
-        from underworld3.utilities.geometry_tools import linesegment_normals_2d
-        _, vertex_normals_2d = linesegment_normals_2d(vertices_2d)
-
         # Pad to 3D for pyvista storage (z=0)
         vertices_3d = np.column_stack([vertices_2d, np.zeros(len(vertices_2d))])
-        vertex_normals_3d = np.column_stack([
-            vertex_normals_2d, np.zeros(len(vertex_normals_2d))
-        ])
 
-        # Create pyvista line mesh
+        # Create pyvista line mesh; its normals are the polyline's own, with
+        # the orientation any earlier flip_normals() set
         self._pv_mesh = pv.lines_from_points(vertices_3d)
+        self._store_line_normals()
 
-        # Store vertex normals in point_data (since compute_normals doesn't work for lines)
-        self._pv_mesh.point_data["Normals"] = vertex_normals_3d
-
-        # Store 2D vertices for distance computation (avoid z=0 overhead)
-        self._vertices_2d = vertices_2d
 
     def deform_vertices(self, displacement: np.ndarray) -> None:
         """Deform surface vertices in-place (no re-discretization).
@@ -1106,15 +1315,23 @@ class Surface:
             )
 
         self._pv_mesh.points += displacement
-        self._pv_mesh.compute_normals(inplace=True)
-        self._distance_stale = True
+        if self.is_2d:
+            self._store_line_normals()     # pyvista has none for lines
+        else:
+            self._store_triangle_normals()
         self._mark_all_proxies_stale()
+        self._distance_changed()
 
     # --- Distance field ---
 
     @property
     def distance(self) -> "uw.discretisation.MeshVariable":
-        """Signed distance from mesh nodes to surface (lazily computed).
+        """Signed distance from mesh nodes to surface.
+
+        Filled at :meth:`discretize` and refilled at every later change of the
+        geometry (``set_control_points``, ``deform_vertices``) or of the mesh,
+        on every rank together, so reading it does no work and is safe on one
+        rank alone. Before the first ``discretize()`` it is refused.
 
         The signed distance is positive on one side of the surface and
         negative on the other. Use sympy.Abs(surface.distance.sym[0]) for
@@ -1142,12 +1359,12 @@ class Surface:
                 "Set mesh in constructor or via surface.mesh = mesh"
             )
 
-        self._ensure_discretized()
-
-        if self._distance_stale:
-            self._compute_distance_field()
-            self._distance_stale = False
-
+        if not self._distance_enabled:
+            raise RuntimeError(
+                f"Surface {self.name!r} has no distance field yet: call "
+                f"{self.name}.discretize() on every rank first. The field is filled "
+                "there and refilled at every later change of the geometry or the mesh."
+            )
         return self._distance_var
 
     @property
@@ -1163,6 +1380,9 @@ class Surface:
         beyond the edge, is simply the radial distance to the endpoint, so its
         interpolant never crosses zero there. Used by :meth:`influence_function`.
 
+        Filled and refilled with :attr:`distance`; refused before the first
+        :meth:`discretize`.
+
         Returns:
             MeshVariable with unsigned distance values at each mesh node.
             Access ``.sym[0]`` for use in expressions.
@@ -1173,12 +1393,12 @@ class Surface:
                 "Set mesh in constructor or via surface.mesh = mesh"
             )
 
-        self._ensure_discretized()
-
-        if self._distance_stale:
-            self._compute_distance_field()
-            self._distance_stale = False
-
+        if not self._distance_enabled:
+            raise RuntimeError(
+                f"Surface {self.name!r} has no distance field yet: call "
+                f"{self.name}.discretize() on every rank first. The field is filled "
+                "there and refilled at every later change of the geometry or the mesh."
+            )
         return self._abs_distance_var
 
     def _signed_distance_at(self, coords: np.ndarray) -> np.ndarray:
@@ -1213,10 +1433,8 @@ class Surface:
             )
 
             coords_2d = coords[:, :2]
-            if hasattr(self, "_vertices_2d") and self._vertices_2d is not None:
-                vertices_2d = self._vertices_2d
-            else:
-                vertices_2d = self._pv_mesh.points[:, :2]
+            # the polyline as it stands (deform_vertices moves these points)
+            vertices_2d = np.asarray(self._pv_mesh.points)[:, :2]
             return signed_distance_pointcloud_polyline_2d(coords_2d, vertices_2d)
 
         # 3D: pyvista implicit distance to the surface polydata
@@ -1309,13 +1527,14 @@ class Surface:
         For 3D surfaces: Uses pyvista's compute_implicit_distance.
         For 2D surfaces: Uses geometry_tools signed_distance_pointcloud_polyline_2d.
         """
+        if self._distance_var is None and self not in self.mesh._distance_surfaces:
+            self.mesh._distance_surfaces.append(self)
         if self._distance_var is None:
             # Use varsymbol for clean LaTeX display: d_{F} instead of {surf_fault_distance}
             # Always wrap symbol in braces for proper LaTeX grouping (e.g., d_{F_1} not d_F_1)
-            self._distance_var = uw.discretisation.MeshVariable(
-                f"surf_{self.name}_distance",
-                self.mesh,
-                1,
+            self._distance_var = _surface_field(
+                self.mesh, f"surf_{self.name}_distance", self._field_owner,
+                num_components=1,
                 degree=self.mesh.degree,
                 varsymbol=f"d_{{{self._symbol}}}",
                 units=self.mesh.units,
@@ -1346,10 +1565,9 @@ class Surface:
         # so its interpolant never crosses zero there. influence_function()
         # therefore uses this field, not Abs(signed).
         if self._abs_distance_var is None:
-            self._abs_distance_var = uw.discretisation.MeshVariable(
-                f"surf_{self.name}_absdistance",
-                self.mesh,
-                1,
+            self._abs_distance_var = _surface_field(
+                self.mesh, f"surf_{self.name}_absdistance", self._field_owner,
+                num_components=1,
                 degree=self.mesh.degree,
                 varsymbol=f"|d_{{{self._symbol}}}|",
                 units=self.mesh.units,
@@ -1396,6 +1614,9 @@ class Surface:
         -------
         sympy.Expr
             Expression that can be used in Underworld equations.
+
+        Reads :attr:`abs_distance`, so call :meth:`discretize` (on every rank)
+        first.
 
         Examples
         --------
@@ -1475,7 +1696,8 @@ class Surface:
             SurfaceVariable that can be modified via .data and used via .sym
 
         Example:
-            >>> # Variable with units and mask
+            >>> # Variable with units and mask (the mask reads the distance)
+            >>> surface.discretize()  # every rank
             >>> friction = surface.add_variable("friction", size=1, mask_width=0.1)
             >>> friction.data[:] = 0.6
             >>>
@@ -1540,32 +1762,56 @@ class Surface:
     def _on_mesh_adapted(self, adapted_mesh: "Mesh") -> None:
         """Called by mesh.remesh() to update after mesh adaptation.
 
-        Marks the distance field as stale so it will be recomputed on next access.
-        The surface geometry (control points, pyvista mesh) is unchanged -
-        only the cached distance values need updating.
-
-        The distance MeshVariable itself is reinitialized by mesh.remesh() along
-        with all other MeshVariables - we just need to mark the data as stale.
+        The surface geometry (control points, pyvista mesh) is unchanged.
+        The distance MeshVariables are reinitialised by ``mesh.remesh()`` with
+        all the others, which then calls :meth:`_distance_changed` to refill
+        them on the new mesh.
 
         Args:
             adapted_mesh: The mesh (same object, updated internals)
         """
-        # Mark distance as stale - will be recomputed on next access
-        # The MeshVariable stays in mesh._vars and gets reinitialized by adapt()
-        # just like any other variable (same pattern as swarm proxy variables)
-        self._distance_stale = True
-
         # Mark all variable proxies as stale (they project to mesh nodes)
         self._mark_all_proxies_stale()
+
+    @property
+    def mesh(self):
+        """The mesh the surface's fields (distance, variable proxies) live on."""
+        return self._mesh
+
+    @mesh.setter
+    def mesh(self, new_mesh) -> None:
+        """Re-home the surface's fields on ``new_mesh``; see :meth:`remap_to`.
+
+        Collective: every rank sets the mesh.
+        """
+        old_mesh = getattr(self, "_mesh", None)   # absent while __init__ runs
+        if new_mesh is old_mesh and hasattr(self, "_mesh"):
+            return
+        if old_mesh is not None:
+            old_mesh.unregister_surface(self)
+            if self in old_mesh._distance_surfaces:
+                old_mesh._distance_surfaces.remove(self)
+        self._mesh = new_mesh
+        if new_mesh is not None:
+            new_mesh.register_surface(self)
+        # the fields follow the mesh (the geometry is mesh-independent): the
+        # variable proxies move, and the distance fields are made and filled
+        # on the new mesh once the surface is discretised
+        self._dim = None
+        self._distance_var = None
+        self._abs_distance_var = None
+        for var in getattr(self, "_variables", {}).values():   # absent in __init__
+            var._attach_proxy()
+        self._distance_changed()
 
     def remap_to(self, new_mesh: "Mesh") -> "Surface":
         """Re-home this surface onto a different mesh and return ``self``.
 
         The surface **geometry** (control points, polyline/polydata vertices) is
         unchanged — only the mesh its *fields* are computed against changes.
-        Cached distance fields (which were bound to the old mesh) are dropped so
-        they recompute, at **exact** distance, on the new mesh's nodes on next
-        access.
+        The distance fields move to the new mesh and, once :meth:`discretize`
+        has been called, are filled there at **exact** distance (collective:
+        call it on every rank).
 
         This is the companion to :meth:`Mesh.adapt` for the nested (child-
         returning) engines (``engine="sbr"``/``"nvb"``): ``adapt`` leaves the
@@ -1582,6 +1828,11 @@ class Surface:
             fault.remap_to(child)                 # distance now on the child
             eta = fault.influence_function(width, value_near=1e-3, value_far=1.0)
 
+        Each variable's proxy moves to the new mesh, so build expressions
+        from ``var.sym`` after re-homing: one built before keeps the old
+        mesh's proxy, which is no longer refilled. Assigning
+        ``surface.mesh = new_mesh`` does the same.
+
         Parameters
         ----------
         new_mesh : Mesh
@@ -1592,26 +1843,7 @@ class Surface:
         Surface
             ``self`` (for chaining).
         """
-        if new_mesh is self.mesh:
-            return self
-
-        old_mesh = self.mesh
-        if old_mesh is not None and hasattr(old_mesh, "unregister_surface"):
-            old_mesh.unregister_surface(self)
-
         self.mesh = new_mesh
-        self._dim = None  # re-detect from the new mesh
-        if new_mesh is not None and hasattr(new_mesh, "register_surface"):
-            new_mesh.register_surface(self)
-
-        # Drop cached fields bound to the OLD mesh; the geometry (pyvista mesh /
-        # 2D vertices) is mesh-independent and stays as-is. .distance / .abs_distance
-        # rebuild lazily on the new mesh's nodes (exact) on next access.
-        self._distance_var = None
-        self._abs_distance_var = None
-        self._distance_stale = True
-        self._mark_all_proxies_stale()
-
         return self
 
     def refinement_metric(
@@ -1625,7 +1857,7 @@ class Surface:
         r"""Create a metric field for mesh adaptation based on distance from this surface.
 
         Returns a MeshVariable containing refinement metric values that can
-        be passed directly to mesh.remesh(). Higher metric values produce finer
+        be passed directly to mesh.adapt(). Higher metric values produce finer
         mesh (smaller elements).
 
         Parameters
@@ -1659,7 +1891,7 @@ class Surface:
         -----
         **Metric Tensor Mathematics**
 
-        For isotropic mesh adaptation, MMG/PETSc uses a metric tensor:
+        For isotropic mesh adaptation, the metric routes take a metric tensor:
 
         .. math::
 
@@ -1698,7 +1930,7 @@ class Surface:
         >>>
         >>> # With plain floats (nondimensional coordinates)
         >>> metric = fault.refinement_metric(h_near=0.005, h_far=0.05)
-        >>> mesh.remesh(metric)
+        >>> child = mesh.adapt(metric, max_levels=2)
         >>>
         >>> # With quantities (automatic nondimensionalisation)
         >>> metric = fault.refinement_metric(
@@ -1706,7 +1938,7 @@ class Surface:
         ...     h_far=uw.quantity(30, "km"),
         ...     width=uw.quantity(10, "km"),
         ... )
-        >>> mesh.remesh(metric)
+        >>> child = mesh.adapt(metric, max_levels=2)
         """
         if self.mesh is None:
             raise RuntimeError(
@@ -1829,6 +2061,10 @@ class Surface:
         symbol: str = None,
     ) -> "Surface":
         """Create a surface by extruding a polyline trace to depth.
+
+        The surface is built whole, as :meth:`discretize` would build it, so
+        with a mesh its distance fields are filled here: collective, call it
+        on every rank.
 
         This is the recommended way to create fault surfaces from map-view
         trace data.  The trace polyline is optionally interpolated to a
@@ -2068,7 +2304,9 @@ class Surface:
         pv_mesh.compute_normals(inplace=True)
         surface._pv_mesh = pv_mesh
         surface._discretization_stale = False
-        surface._distance_stale = True
+        # built here, as discretize() would: the distance is in use
+        surface._distance_enabled = True
+        surface._distance_changed()
 
         return surface
 
@@ -2081,12 +2319,18 @@ class Surface:
     ) -> "Surface":
         """Load surface from VTK file.
 
+        The surface is read whole, as :meth:`discretize` would build it, so
+        with a mesh its distance fields are filled here: collective, call it
+        on every rank.
+
         All point_data arrays in the VTK file are automatically wrapped
         as SurfaceVariables.
 
         Args:
             filename: Path to VTK file (.vtk or .vtp)
-            mesh: Computational mesh (required for .sym access)
+            mesh: Computational mesh (required for .sym access). A file of
+                lines with no triangles read with no mesh is a 2-D surface:
+                its z coordinates are ignored.
             name: Name for the surface. If None, uses filename stem.
 
         Returns:
@@ -2107,11 +2351,37 @@ class Surface:
 
         surface = cls(name, mesh)
         surface._pv_mesh = pv.read(str(filepath))
+        if mesh is None and len(surface._pv_mesh.faces) == 0 \
+                and surface._pv_mesh.n_lines > 0:
+            surface._dim = 2      # a polyline with no mesh to say otherwise
         surface._discretization_stale = False
-        surface._distance_stale = True
+        # read whole, as discretize() would build it: the distance is in use
+        surface._distance_enabled = True
+        surface._distance_changed()
 
-        # Compute normals if not present
-        if "Normals" not in surface._pv_mesh.point_data:
+        # A stored set of normals that points, taken together, against the
+        # geometry's was saved after a flip_normals(): the orientation is read
+        # from it, so later recomputations keep the flip.
+        stored = surface._pv_mesh.point_data.get("Normals")
+        if surface.is_2d:
+            # the stored normals are replaced by the polyline's own
+            if stored is not None:
+                surface._normal_orientation = cls._orientation_against(
+                    stored, surface._line_normals()[1])
+            surface._store_line_normals()
+        elif len(surface._pv_mesh.faces) > 0:
+            # 3-D: point and cell normals are recomputed from the triangles,
+            # with the orientation the stored ones show
+            if stored is not None:
+                fresh = surface._pv_mesh.copy(deep=True)
+                for data in (fresh.point_data, fresh.cell_data):
+                    if "Normals" in data:
+                        data.remove("Normals")
+                fresh.compute_normals(inplace=True)
+                surface._normal_orientation = cls._orientation_against(
+                    stored, fresh.point_data["Normals"])
+            surface._store_triangle_normals()
+        elif stored is None:
             surface._pv_mesh.compute_normals(inplace=True)
 
         # Wrap existing point_data as SurfaceVariables
@@ -2136,37 +2406,36 @@ class Surface:
         self._ensure_discretized()
 
         if self._pv_mesh is not None:
-            self._pv_mesh.compute_normals(
-                inplace=True, consistent_normals=consistent_normals
-            )
+            if self.is_2d:
+                self._store_line_normals()   # pyvista has none for lines
+            else:
+                self._store_triangle_normals(consistent_normals)
             self._mark_all_proxies_stale()
 
     def flip_normals(self) -> None:
-        """Flip the direction of all normals.
+        """Flip the direction of all normals, vertex and face.
 
-        This directly negates the normal vectors. Note that pyvista's
-        compute_normals() uses consistent orientation so we can't rely
-        on flip_faces() to reverse normals - we must negate them explicitly.
+        The flip is an orientation the surface keeps: normals recomputed after
+        a deformation, a new discretisation or :meth:`compute_normals` point
+        the flipped way, and :meth:`save` / :meth:`from_vtk` carry it. In 2-D
+        the unflipped normal is the polyline's direction turned a quarter turn
+        anticlockwise, so it is relative to the order of the points; in 3-D it
+        is pyvista's, from the triangles' winding.
         """
         self._ensure_discretized()
 
-        if self._pv_mesh is not None:
-            # Ensure normals are computed
-            if "Normals" not in self._pv_mesh.point_data:
-                self._pv_mesh.compute_normals(inplace=True)
-
-            # Directly negate the point normals
-            if "Normals" in self._pv_mesh.point_data:
-                self._pv_mesh.point_data["Normals"] = (
-                    -self._pv_mesh.point_data["Normals"]
-                )
-
-            # Also negate cell normals if present
-            if "Normals" in self._pv_mesh.cell_data:
-                self._pv_mesh.cell_data["Normals"] = (
-                    -self._pv_mesh.cell_data["Normals"]
-                )
-
+        if self._pv_mesh is not None and self.is_2d:
+            # normals and face normals both follow the orientation, and it
+            # holds through later deformations and discretisations
+            self._normal_orientation = -self._normal_orientation
+            self._store_line_normals()
+            self._mark_all_proxies_stale()
+        elif self._pv_mesh is not None:
+            # point and cell normals together, recomputed with the new
+            # orientation (pyvista would otherwise compute missing cell
+            # normals unflipped)
+            self._normal_orientation = -self._normal_orientation
+            self._store_triangle_normals()
             self._mark_all_proxies_stale()
 
     # --- Representation ---
@@ -2183,6 +2452,61 @@ class Surface:
             f"n_variables={n_vars}, "
             f"status={status})"
         )
+
+
+def _refresh_surface_proxies(mesh, wanted_ids=None) -> None:
+    """Refill, agreed over the ranks, the stale proxies of surface variables on ``mesh``.
+
+    The readers of mesh-variable numbers call this on every rank together:
+    ``Mesh.update_lvec`` (every proxy on the mesh) and the evaluate and
+    gradient entries (the proxies whose ``id`` is in ``wanted_ids``). A
+    variable is stale on a rank when it was marked so or its data changed
+    since the last refill there; one reduction agrees which are stale on any
+    rank and whether their data are the same on every rank. Surface data is
+    held whole on every rank, so data that differ cannot give one proxy and
+    are refused on every rank. The variables are walked in the order they
+    were given proxies on this mesh, held in ``mesh._surface_variables``:
+    the same list on every rank. Nothing collective happens when it is
+    empty.
+    """
+    if mesh is None or getattr(mesh, "_surface_refresh_in_progress", False):
+        return
+    candidates = [var for var in mesh._surface_variables
+                  if wanted_ids is None
+                  or {id(var._proxy), id(getattr(var._proxy, "_base_var", var._proxy))} & wanted_ids]
+    if not candidates:
+        return
+
+    signatures = [var._signature() for var in candidates]
+    # per variable: stale here, the checksum, minus the checksum (MAX of the
+    # last is minus the MIN over the ranks)
+    local = np.array([[int(var._proxy_stale or signature != var._refreshed_signature),
+                       signature, -signature]
+                      for var, signature in zip(candidates, signatures)], dtype=np.int64)
+    agreed = local.copy()
+    if uw.mpi.size > 1:
+        uw.mpi.comm.Allreduce(local, agreed, op=uw.MPI.MAX)
+
+    differing = [var for var, row in zip(candidates, agreed) if row[0] and row[1] != -row[2]]
+    if differing:
+        names = "; ".join(f"SurfaceVariable {var.name!r} on surface {var.surface.name!r}"
+                          for var in differing)
+        raise ValueError(
+            f"{names} holds data that differ between ranks. A surface is held "
+            "whole on every rank, so write its variables with the same values "
+            "on every rank."
+        )
+    # a refill writes the proxy, and that write can come back here through
+    # Mesh.update_lvec; the variables are being refilled already
+    mesh._surface_refresh_in_progress = True
+    try:
+        for var, row, signature in zip(candidates, agreed, signatures):
+            if row[0]:
+                var._interpolate_to_proxy()
+                var._proxy_stale = False
+                var._refreshed_signature = signature
+    finally:
+        mesh._surface_refresh_in_progress = False
 
 
 class SurfaceCollection:
@@ -2209,8 +2533,15 @@ class SurfaceCollection:
         ... )
     """
 
+    # Collections are numbered in creation order, the same on every rank; the
+    # number names the mesh variables a collection makes by default, so two
+    # collections on one mesh do not share them.
+    _instances = 0
+
     def __init__(self):
         """Create an empty surface collection."""
+        self._number = SurfaceCollection._instances
+        SurfaceCollection._instances += 1
         self.surfaces: Dict[str, Surface] = {}
         self._distance_var: Optional[uw.discretisation.MeshVariable] = None
         self._distance_stale = True
@@ -2289,14 +2620,15 @@ class SurfaceCollection:
         self,
         mesh: "Mesh",
         distance_var: "MeshVariable" = None,
-        variable_name: str = "surface_distance",
+        variable_name: str = None,
     ) -> "MeshVariable":
         """Compute minimum distance from mesh points to any surface.
 
         Args:
             mesh: The mesh to compute distances on
             distance_var: Optional existing MeshVariable to store results
-            variable_name: Name for new variable if distance_var is None
+            variable_name: Name for new variable if distance_var is None;
+                by default ``surface_distance_<n>``, numbered for this collection
 
         Returns:
             MeshVariable with distance values (scalar)
@@ -2318,15 +2650,14 @@ class SurfaceCollection:
         if distance_var is None:
             if self._distance_var is None or self._distance_stale:
                 self._distance_var = uw.discretisation.MeshVariable(
-                    variable_name, mesh, 1, degree=mesh.degree
+                    variable_name or f"surface_distance_{self._number}", mesh, 1,
+                    degree=mesh.degree
                 )
             distance_var = self._distance_var
 
         # Get mesh coordinates in model (internal) space
         # to match surface point coordinates
         coords = np.asarray(mesh._coords)
-
-        pv_mesh = pv.PolyData(coords)
 
         # Initialize with large distance
         with uw.synchronised_array_update():
@@ -2335,9 +2666,11 @@ class SurfaceCollection:
             # Compute unsigned distance to each surface, take minimum.
             # Unlike single Surface (which stores signed distance), collections
             # store unsigned because signed distance is ambiguous with multiple surfaces.
+            # Each surface's own exact distance: the polyline routine in 2-D
+            # (pyvista wants 3-D points and has no implicit distance to lines,
+            # #540), pyvista's implicit distance in 3-D.
             for surface in self.surfaces.values():
-                dist_result = pv_mesh.compute_implicit_distance(surface._pv_mesh)
-                surface_dist = np.abs(dist_result.point_data["implicit_distance"])
+                surface_dist = np.abs(surface._signed_distance_at(coords))
                 distance_var.data[:, 0] = np.minimum(
                     distance_var.data[:, 0], surface_dist
                 )
@@ -2350,22 +2683,23 @@ class SurfaceCollection:
         mesh: "Mesh",
         coords: np.ndarray = None,
         normal_var: "MeshVariable" = None,
-        variable_name: str = "surface_normals",
+        variable_name: str = None,
     ) -> "MeshVariable":
         """Transfer surface normals to mesh points via nearest-neighbor.
 
-        For each mesh point, finds the closest surface face and copies
-        that face's normal vector.
+        For each mesh point, finds the nearest surface (by its exact distance)
+        and copies the normal of that surface's nearest face.
 
         Args:
             mesh: The mesh to transfer normals to
             coords: Optional coordinates to query. If None, uses the mesh's
                 own vertex coordinates (model space)
             normal_var: Optional existing MeshVariable
-            variable_name: Name for new variable
+            variable_name: Name for new variable; by default
+                ``surface_normals_<n>``, numbered for this collection
 
         Returns:
-            MeshVariable with normal vectors (3 components)
+            MeshVariable with normal vectors (``mesh.cdim`` components)
         """
         if len(self.surfaces) == 0:
             raise ValueError("Cannot transfer normals: no surfaces in collection")
@@ -2383,29 +2717,35 @@ class SurfaceCollection:
         elif hasattr(coords, '__array__'):
             coords = np.asarray(coords)
 
-        # Create or validate output variable
+        # Create or validate output variable: as many components as the mesh
+        # has dimensions (a 2-D mesh refuses a 3-component variable, #540)
+        cdim = mesh.cdim
         if normal_var is None:
             normal_var = uw.discretisation.MeshVariable(
-                variable_name, mesh, 3, degree=mesh.degree
+                variable_name or f"surface_normals_{self._number}", mesh, cdim, degree=mesh.degree
             )
 
-        # Build combined arrays of all face centers and normals
-        all_centers = []
-        all_normals = []
-        for surface in self.surfaces.values():
-            all_centers.append(surface.face_centers)
-            all_normals.append(surface.face_normals)
-
-        combined_centers = np.vstack(all_centers)
-        combined_normals = np.vstack(all_normals)
-
-        # Build KDTree and query
-        kdtree = uw.kdtree.KDTree(combined_centers)
-        _, closest_idx = kdtree.query(coords)
+        # The nearest SURFACE by its exact distance, then that surface's
+        # nearest face. Taking the nearest face centre over all surfaces at
+        # once gave a point near one trace's end the other trace's normal
+        # when the other's centre was closer (#540).
+        query = np.ascontiguousarray(np.asarray(coords, dtype=float)[:, :cdim])
+        surfaces = list(self.surfaces.values())
+        dist = np.vstack([np.abs(surface._signed_distance_at(query)) for surface in surfaces])
+        nearest = np.argmin(dist, axis=0)
+        normals_out = np.zeros((len(query), cdim))
+        for k, surface in enumerate(surfaces):
+            sel = np.flatnonzero(nearest == k)
+            if not sel.size:
+                continue
+            centers = np.ascontiguousarray(np.asarray(surface.face_centers)[:, :cdim])
+            normals = np.asarray(surface.face_normals)[:, :cdim]
+            _, idx = uw.kdtree.KDTree(centers).query(np.ascontiguousarray(query[sel]))
+            normals_out[sel] = normals[np.asarray(idx).ravel()]
 
         # Transfer normals
         with uw.synchronised_array_update():
-            normal_var.data[:] = combined_normals[closest_idx.flatten()]
+            normal_var.data[:] = normals_out
 
         return normal_var
 
@@ -2456,7 +2796,7 @@ class SurfaceCollection:
         h_far,
         width=None,
         profile: str = "linear",
-        variable_name: str = "fault_metric",
+        variable_name: str = None,
     ) -> "MeshVariable":
         r"""Create a combined refinement metric for mesh adaptation.
 
@@ -2479,13 +2819,14 @@ class SurfaceCollection:
         profile : str
             ``"linear"``, ``"smoothstep"``, ``"gaussian"``, or
             ``"hyperbolic"``.
-        variable_name : str
-            Name for the metric MeshVariable.
+        variable_name : str, optional
+            Name for the metric MeshVariable; by default ``fault_metric_<n>``,
+            numbered for this collection.
 
         Returns
         -------
         MeshVariable
-            Scalar metric field suitable for ``mesh.remesh()``.
+            Scalar metric field suitable for ``mesh.adapt()``.
         """
         h_near = _to_nd_length(h_near)
         h_far = _to_nd_length(h_far)
@@ -2494,7 +2835,8 @@ class SurfaceCollection:
         # Compute (or reuse) the collection-wide minimum unsigned distance
         distance_var = self.compute_distance_field(mesh)
 
-        metric = uw.discretisation.MeshVariable(variable_name, mesh, 1, degree=1)
+        metric = uw.discretisation.MeshVariable(
+            variable_name or f"fault_metric_{self._number}", mesh, 1, degree=1)
 
         dist_values = np.abs(distance_var.data[:, 0])
         h_values = _profile_to_edge_lengths(dist_values, h_near, h_far, width, profile)
@@ -2506,10 +2848,10 @@ class SurfaceCollection:
         self,
         mesh: "Mesh",
         fault_width=None,
-        normal_var_name: str = "fault_n",
-        id_var_name: str = "fault_id",
-        distance_var_name: str = "d_faults",
-        weight_var_name: str = "fault_w",
+        normal_var_name: str = None,
+        id_var_name: str = None,
+        distance_var_name: str = None,
+        weight_var_name: str = None,
     ) -> dict:
         """Compute per-node nearest-surface fields for rheology.
 
@@ -2531,8 +2873,10 @@ class SurfaceCollection:
         fault_width : float or quantity, optional
             Gaussian half-width for the weight field.  If ``None``, the
             weight field is omitted from the returned dict.
-        normal_var_name, id_var_name, distance_var_name, weight_var_name : str
-            Names for the output MeshVariables.
+        normal_var_name, id_var_name, distance_var_name, weight_var_name : str, optional
+            Names for the output MeshVariables. By default ``fault_n_<n>``,
+            ``fault_id_<n>``, ``d_faults_<n>`` and ``fault_w_<n>``, numbered for
+            this collection so that two collections on one mesh do not share them.
 
         Returns
         -------
@@ -2578,11 +2922,11 @@ class SurfaceCollection:
         # --- Create output MeshVariables ---
         dim = mesh.dim
         fault_normal = uw.discretisation.MeshVariable(
-            normal_var_name, mesh, dim, degree=1,
+            normal_var_name or f"fault_n_{self._number}", mesh, dim, degree=1,
             varsymbol=r"\hat{\mathbf{n}}_f",
         )
         fault_id_var = uw.discretisation.MeshVariable(
-            id_var_name, mesh, 1, degree=1,
+            id_var_name or f"fault_id_{self._number}", mesh, 1, degree=1,
             varsymbol=r"f_{id}",
         )
 
@@ -2592,7 +2936,7 @@ class SurfaceCollection:
 
         # --- Distance field (reuse collection's cached distance) ---
         distance_var = self.compute_distance_field(
-            mesh, variable_name=distance_var_name,
+            mesh, variable_name=distance_var_name or f"d_faults_{self._number}",
         )
 
         result = {
@@ -2607,7 +2951,7 @@ class SurfaceCollection:
             dist_values = np.abs(distance_var.data[:, 0])
 
             weight_var = uw.discretisation.MeshVariable(
-                weight_var_name, mesh, 1, degree=1,
+                weight_var_name or f"fault_w_{self._number}", mesh, 1, degree=1,
                 varsymbol=r"w_f",
             )
             weight_var.data[:, 0] = np.exp(-0.5 * (dist_values / fw_nd) ** 2)
@@ -3386,10 +3730,11 @@ def _fault_min_distance_np(P, polylines):
 
 
 def _fault_mmg_metric(mesh, faults, cell_size, n_across, h_far, name):
-    """Build the ``h⁻²`` isotropic metric MeshVariable for ``mesh.adapt``
-    (MMG): edge length ``cell_size`` in the band ``|d| < (n_across/2)·dx``,
-    ramping (smoothstep) to ``h_far`` outside. MMG *adds* nodes to honour
-    this absolute spacing, so the band is genuinely uniform."""
+    """Build the ``h⁻²`` isotropic metric MeshVariable for ``mesh.adapt`` (or
+    the mmg opt-in ``mesh.remesh``): edge length ``cell_size`` in the band
+    ``|d| < (n_across/2)·dx``, ramping (smoothstep) to ``h_far`` outside. Both
+    *add* nodes to honour this absolute spacing, so the band is genuinely
+    uniform. Building the metric needs no mmg."""
     dx = float(cell_size)
     D = (n_across / 2.0) * dx
     h_far = float(h_far) if h_far is not None else _mesh_h0(mesh)
@@ -3427,13 +3772,14 @@ def fault_metric(mesh, faults, method="ma", *, cell_size,
                                                        method="mmpde")``
     ``"anisotropic"``    2×2 tensor (sympy Matrix)     ``smooth_mesh_interior(
                                                        method="mmpde")``
-    ``"adapt"``/``"mmg"``  ``h⁻²`` MeshVariable          ``mesh.remesh(...)``
+    ``"adapt"``/``"mmg"``  ``h⁻²`` MeshVariable          ``mesh.adapt(...)``
     ===================  ============================  ===========================
 
     **``cell_size`` is honoured differently by each** — this is the key
     distinction, not a detail:
 
-    * ``"adapt"`` (MMG) **adds nodes**, so ``cell_size`` is an *absolute*,
+    * ``"adapt"`` **adds nodes** (``mesh.adapt``; ``mesh.remesh`` with mmg), so
+      ``cell_size`` is an *absolute*,
       *exact* target: you get a genuinely uniform band of that spacing
       (topology changes).
     * ``"ma"`` / ``"anisotropic"`` only **redistribute a fixed node budget**

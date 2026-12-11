@@ -60,6 +60,36 @@ flavours, and they share one usage pattern:
 | Transfer fidelity | exact (shared nodes) | exact (nested FE) | exact (shared nodes) |
 | Example | `docs/examples/submesh_investigation/test_region_ds_submesh.py` | `docs/examples/submesh_investigation/example_refined_companion.py` | `docs/examples/submesh_investigation/example_surface_extraction.py` |
 
+**Partitions and shared values.** Region and surface extraction preserve the parent-derived partition, even when
+only one rank contains the extracted mesh. PETSc's `isDistributed()` reports
+whether multiple ranks own points; a false result does not require redistributing
+an extracted child. Implicit redistribution would invalidate rank-local parent
+maps and the saved subpoint mapping. Shared field values are still reduced through
+the parent field DM, since a parent DOF owner need not own an extracted cell.
+Prolongation requires shared child values to agree within an absolute tolerance
+of `1e-14` and relative tolerance of `1e-12`. The parent DOF star forest reduces
+per-component minima and maxima before any target update; disagreement raises
+on every rank rather than silently averaging incompatible values. Surface
+extraction is collective, including ranks with no local faces.
+Independent child repartitioning requires migrating the parent--child mapping;
+it is not provided by coordinate-coincidence injection.
+
+**A Stokes solve is not refused on a child that leaves a rank without cells.**
+A preserved partition leaves a rank with no cells of the child whenever its
+share of the parent lies outside the region. A Stokes solver has kernels for
+the Jacobian and for the matrix its preconditioner is built from, and PETSc
+3.25 assembles the two in one pass that skips an assembly of the Jacobian on a
+rank without cells (`DMPlexComputeJacobianByKey`; #962). The solver's local
+Jacobian routine therefore hands PETSc one matrix and one set of kernels to a
+call (`UW_DMPlexSNESComputeJacobianFEM` in `petsc_compat.h`), which costs a
+second sweep over the cells for each Jacobian. It is a workaround, to be removed
+when PETSc assembles alike on every rank, and the header stops the build on a
+PETSc release it has not been verified against.
+`tests/parallel/test_0786_stokes_rank_without_cells_parallel.py` runs a scalar
+and a Stokes solve on such a child, and a Stokes solve on two small meshes
+whose partition leaves a rank without cells. A constrained solve and a
+multigrid hierarchy with such a rank have no test.
+
 The subdomain and resolution-level examples solve the **same** annulus +
 radial-buoyancy Stokes problem so those two flavours are directly
 comparable: one solves on a *subdomain* of the annulus, the other on a

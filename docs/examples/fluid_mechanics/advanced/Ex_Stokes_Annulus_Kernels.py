@@ -145,7 +145,6 @@ stokes.tolerance = 1.0e-6
 
 stokes.petsc_options.setValue("ksp_monitor", None)
 stokes.petsc_options.setValue("snes_monitor", None)
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
 
 t_init = sympy.sin(5*th) * sympy.exp(-1000.0 * ((r - r_int) ** 2)) 
 
@@ -189,9 +188,8 @@ vnorm = I0.evaluate()
 
 # print(norm/vnorm, vnorm)
 
-with meshball.access(v_soln):
-    dv = uw.function.evaluate(norm * v_theta_fn_xy, v_soln.coords) / vnorm
-    v_soln.data[...] -= dv 
+dv = uw.function.evaluate(norm * v_theta_fn_xy.T, v_soln.coords) / vnorm
+v_soln.array[...] -= dv
 
 with meshball.access(v_soln1):
     v_soln1.data[...] = v_soln.data[...]
@@ -212,7 +210,7 @@ uw.pprint(f"AN: Pressure (C0): {pstats0}")
 # +
 ## Now solve with normals from nodal projection
 
-stokes._reset()
+stokes.reset.all()
 
 stokes.bodyforce = sympy.Matrix([0,0])
 Gamma = meshball.Gamma / sympy.sqrt(meshball.Gamma.dot(meshball.Gamma))
@@ -239,10 +237,8 @@ stokes.solve(zero_init_guess=True)
 I0 = uw.maths.Integral(meshball, v_theta_fn_xy.dot(v_soln.sym))
 norm = I0.evaluate()
 
-with meshball.access(v_soln):
-    dv = uw.function.evaluate(norm * v_theta_fn_xy, v_soln.coords) / vnorm
-    v_soln.data[...] -= dv 
-
+dv = uw.function.evaluate(norm * v_theta_fn_xy.T, v_soln.coords) / vnorm
+v_soln.array[...] -= dv
 # print(norm/vnorm, vnorm)
 # -9.662093930530614e-09 0.024291704747453444
 

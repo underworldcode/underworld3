@@ -172,8 +172,8 @@ if MATERIAL == "swarm":
 
     def write_materials(index):
         """Particle fields, for the viscosity snapshots of Fig. 5."""
-        rho_swarm.data[:, 0] = uw.function.evaluate(materials.rho, materials.coords)[:, 0, 0]
-        eta_swarm.data[:, 0] = uw.function.evaluate(materials.eta, materials.coords)[:, 0, 0]
+        rho_swarm.array[:, 0, 0] = uw.function.evaluate(materials.rho, materials.coords)[:, 0, 0][:, 0, 0]
+        eta_swarm.array[:, 0, 0] = uw.function.evaluate(materials.eta, materials.coords)[:, 0, 0][:, 0, 0]
         materials.write_timestep(
             filename="swarm", swarmname="materials", outputPath=outputPath, index=index,
             swarmVars=[materials.index, rho_swarm, eta_swarm],
@@ -212,8 +212,8 @@ elif MATERIAL == "cls":
 
     def write_materials(index):
         """Blended fields on the mesh, for the viscosity snapshots of Fig. 5."""
-        eta_mesh.data[:, 0] = uw.function.evaluate(materials.eta, eta_mesh.coords)[:, 0, 0]
-        rho_mesh.data[:, 0] = uw.function.evaluate(materials.rho, rho_mesh.coords)[:, 0, 0]
+        eta_mesh.array[:, 0, 0] = uw.function.evaluate(materials.eta, eta_mesh.coords)[:, 0, 0][:, 0, 0]
+        rho_mesh.array[:, 0, 0] = uw.function.evaluate(materials.rho, rho_mesh.coords)[:, 0, 0][:, 0, 0]
         mesh.write_timestep(
             "materials", meshUpdates=True, meshVars=[eta_mesh, rho_mesh],
             outputPath=outputPath, index=index,
@@ -243,12 +243,13 @@ driving_buoyancy = (-1.0 * rho / 3300.0 * rho_g + rho_g) * yhat
 # buoyant material each representation actually carries. If the twins disagree
 # here, they will disagree on topography amplitude for that reason alone, and
 # no amount of surface-side debugging will explain it.
-if uw.mpi.rank == 0:
-    print("  integrated driving buoyancy = %.6e   <-- compare between the twins"
-          % float(uw.maths.Integral(mesh, driving_buoyancy[1]).evaluate()))
-    print("  (analytic for a sharp disc  = %.6e)"
+# The integral is collective: every rank computes it, rank 0 prints it.
+integrated_buoyancy = float(uw.maths.Integral(mesh, driving_buoyancy[1]).evaluate())
+uw.pprint("  integrated driving buoyancy = %.6e   <-- compare between the twins"
+          % integrated_buoyancy)
+uw.pprint("  (analytic for a sharp disc  = %.6e)"
           % (np.pi * plume_r**2 * (1.0 - plume_rho / 3300.0) * rho_g))
-    print("")
+uw.pprint("")
 
 stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
 stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel

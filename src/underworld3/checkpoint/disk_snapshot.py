@@ -47,7 +47,7 @@ import numpy as np
 import underworld3 as uw
 from underworld3.utilities._io import _short_io_path
 
-from .snapshot import _solvers_of
+from .snapshot import _agreed_problem, _solvers_of
 
 
 DISK_SNAPSHOT_SCHEMA_VERSION = 1
@@ -491,39 +491,101 @@ def read_snapshot(model, path: str) -> None:
     """
     import h5py
 
-    md = read_snapshot_metadata(path)
-    write_size = int(md.get("mpi_ranks_at_write", 1))
-    if write_size != int(uw.mpi.size):
-        raise ValueError(
-            f"snapshot at {path} was written on {write_size} MPI rank(s); "
-            f"this run uses {uw.mpi.size}. Exact disk restart requires the "
-            "same rank count; use mesh.write_timestep/read_timestep for "
-            "coordinate-remapped field transfer."
-        )
+    # Every rank opens the wrapper; on a file system that is not shared it can
+    # be missing or unreadable on some ranks only, and the restore below is
+    # collective, so the outcome is agreed. A built-in error class is kept
+    # (a missing file stays FileNotFoundError, a foreign file ValueError).
+    md, problem, error = None, None, RuntimeError
+    try:
+        md = read_snapshot_metadata(path)
+    except Exception as err:
+        problem = f"{type(err).__name__}: {err}" if not str(err) else str(err)
+        error = type(err) if type(err).__module__ == "builtins" else RuntimeError
+        try:
+            error(problem)
+        except Exception:
+            error = RuntimeError
+    if problem is None:
+        # read per rank, so agreed with the read
+        write_size = int(md.get("mpi_ranks_at_write", 1))
+        if write_size != int(uw.mpi.size):
+            problem, error = (
+                f"snapshot at {path} was written on {write_size} MPI rank(s); "
+                f"this run uses {uw.mpi.size}. Exact disk restart requires the "
+                "same rank count; use mesh.write_timestep/read_timestep for "
+                "coordinate-remapped field transfer."
+            ), ValueError
+    uw.mpi.collective_raise(problem, error=error)
 
     bulk_dir = _bulk_dir_for(path)
+    # agreed over the ranks: a file system that is not shared can differ from
+    # rank to rank, and the restore below is collective
+    problem = None
     if not os.path.isdir(bulk_dir):
-        raise FileNotFoundError(
+        problem = (
             f"snapshot bulk directory missing: {bulk_dir} (expected next "
             f"to wrapper {path})"
         )
+    uw.mpi.collective_raise(problem, error=FileNotFoundError)
 
     # Build {original_name -> registered Mesh} for lookup
     meshes = model._live_meshes()
     meshes_by_name = {m.name: m for m in meshes}
 
+    bearers_by_key = {
+        f"{type(o).__name__}_{o.instance_number}": o
+        for o in list(model._state_bearers)
+    }
     with h5py.File(path, "r") as f:
+        # The meshes, variables and history managers the file names are looked up
+        # before any variable is read, and the verdict is agreed across the ranks:
+        # an object collected on some ranks but still referenced on others made those
+        # ranks load (a collective read) and the others raise, and the job hung
+        # (#1041).
+        problem = None
+        for mesh_safe, g in f[_GROUP_MESHES].items():
+            mesh_name = str(g.attrs.get("name", mesh_safe))
+            mesh = meshes_by_name.get(mesh_name)
+            if mesh is None:
+                problem = (
+                    f"snapshot at {path} contains mesh {mesh_name!r} which "
+                    f"is not registered on this model "
+                    f"(registered: {sorted(meshes_by_name.keys())}). Nothing was loaded")
+                break
+            current = {v.clean_name for v in mesh.vars.values()}
+            absent = [str(vg.attrs["name"]) for vg in g["variables"].values()
+                      if str(vg.attrs["name"]) not in current]
+            if absent:
+                problem = (f"snapshot variable {absent[0]!r} not registered on "
+                           f"mesh {mesh_name!r}. Nothing was loaded")
+                break
+        if problem is None and _GROUP_PYTHON_STATE in f:
+            missing = [key for key in f[_GROUP_PYTHON_STATE].keys()
+                       if key not in bearers_by_key]
+            if missing:
+                problem = (
+                    f"snapshot at {path} contains state-bearer {missing[0]!r} "
+                    f"that is not registered on this model: the object "
+                    f"it was written from (a history manager, often a "
+                    f"solver's DuDt) has been collected, or was never "
+                    f"built here. Build the same solvers, and keep them, "
+                    f"before loading. Nothing was loaded")
+        # The swarm sidecars are per rank, so a bad one is seen by one rank
+        # only: they are read and checked here, with everything else, before
+        # anything is restored, and the verdict is agreed (#974).
+        swarm_payloads = {}
+        if problem is None and _GROUP_SWARMS in f:
+            problem, swarm_payloads = _checked_swarm_sidecars(
+                f[_GROUP_SWARMS], model, path, bulk_dir)
+        problem = _agreed_problem(problem)
+        if problem is not None:
+            raise ValueError(problem)
+
         meshes_group = f[_GROUP_MESHES]
         for mesh_safe in meshes_group.keys():
             g = meshes_group[mesh_safe]
             mesh_name = str(g.attrs.get("name", mesh_safe))
-            mesh = meshes_by_name.get(mesh_name)
-            if mesh is None:
-                raise ValueError(
-                    f"snapshot at {path} contains mesh {mesh_name!r} which "
-                    f"is not registered on this model "
-                    f"(registered: {sorted(meshes_by_name.keys())})"
-                )
+            mesh = meshes_by_name[mesh_name]       # present: checked above
 
             current_vars = {v.clean_name: v for v in mesh.vars.values()}
             vars_g = g["variables"]
@@ -531,12 +593,7 @@ def read_snapshot(model, path: str) -> None:
                 v_attrs = vars_g[var_safe].attrs
                 var_name = str(v_attrs["name"])
                 external_file = str(v_attrs["external_file"])
-                var = current_vars.get(var_name)
-                if var is None:
-                    raise ValueError(
-                        f"snapshot variable {var_name!r} not registered on "
-                        f"mesh {mesh_name!r}"
-                    )
+                var = current_vars[var_name]       # present: checked above
                 with _short_io_path(
                     os.path.join(bulk_dir, external_file)
                 ) as short_external_file:
@@ -546,21 +603,11 @@ def read_snapshot(model, path: str) -> None:
                         same_layout=True,
                     )
 
-        # Phase 3a: restore state-bearer dataclasses.
+        # Phase 3a: restore state-bearer dataclasses (all present: checked above).
         if _GROUP_PYTHON_STATE in f:
             ps_group = f[_GROUP_PYTHON_STATE]
-            bearers_by_key = {
-                f"{type(o).__name__}_{o.instance_number}": o
-                for o in list(model._state_bearers)
-            }
             for key in ps_group.keys():
-                obj = bearers_by_key.get(key)
-                if obj is None:
-                    raise ValueError(
-                        f"snapshot at {path} contains state-bearer {key!r} "
-                        f"that is not registered on this model"
-                    )
-                _read_state_bearer_into(ps_group[key], obj)
+                _read_state_bearer_into(ps_group[key], bearers_by_key[key])
 
         # Phase 3c: solver step state. A solver the file does not describe
         # (built since, or a file written before solver states were kept) goes
@@ -578,39 +625,10 @@ def read_snapshot(model, path: str) -> None:
             if trace is not None:
                 trace._restore_step_state(None)
 
-        # Phase 3b + 6: restore swarms from per-rank sidecars.
-        if _GROUP_SWARMS in f:
-            sw_group = f[_GROUP_SWARMS]
-            if "mpi_size_at_write" in sw_group.attrs:
-                write_size = int(sw_group.attrs["mpi_size_at_write"])
-                if write_size != int(uw.mpi.size):
-                    raise ValueError(
-                        f"snapshot at {path} was written on {write_size} "
-                        f"MPI rank(s); this run is on {uw.mpi.size}. "
-                        f"Cross-rank-count restore is not supported by the "
-                        f"snapshot mechanism — use mesh.write_timestep for "
-                        f"that case."
-                    )
-
-            swarms_by_safe = {
-                _swarm_safe_name(s): s for s in list(model._swarms.values())
-            }
-            rank = int(uw.mpi.rank)
-            size = int(uw.mpi.size)
-            for swarm_safe in sw_group.keys():
-                g = sw_group[swarm_safe]
-                swarm = swarms_by_safe.get(swarm_safe)
-                if swarm is None:
-                    raise ValueError(
-                        f"snapshot at {path} contains swarm {swarm_safe!r} "
-                        f"that is not registered on this model"
-                    )
-                # Resolve the per-rank sidecar name from the pattern.
-                pattern = str(g.attrs["sidecar_pattern"])
-                sidecar_name = pattern.format(rank=rank, size=size)
-                _read_swarm_from_sidecar(
-                    swarm, os.path.join(bulk_dir, sidecar_name)
-                )
+        # Phase 3b + 6: restore swarms from the per-rank sidecars read and
+        # agreed above.
+        for swarm, payload in swarm_payloads.values():
+            _apply_swarm_sidecar(swarm, payload)
 
 
 # ----- Phase 3b: swarm sidecars --------------------------------------------
@@ -658,11 +676,15 @@ def _write_swarm_to_sidecar(swarm, sidecar_path: str) -> dict:
     """
     import h5py
 
-    coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
-        (-1, swarm.dim)
-    )
-    coords = np.asarray(coord_field).copy()
-    swarm.dm.restoreField("DMSwarmPIC_coor")
+    if swarm._never_populated:
+        # no particle here yet, and the field cannot be read (#702)
+        coords = np.zeros((0, swarm.dim))
+    else:
+        coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
+            (-1, swarm.dim)
+        )
+        coords = np.asarray(coord_field).copy()
+        swarm.dm.restoreField("DMSwarmPIC_coor")
 
     var_records: list[dict] = []
     with h5py.File(sidecar_path, "w") as f:
@@ -703,10 +725,56 @@ def _write_swarm_to_sidecar(swarm, sidecar_path: str) -> dict:
     }
 
 
-def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
-    """Restore swarm state from a sidecar file. Mirrors
-    :meth:`Swarm.apply_snapshot_payload` exactly — clear local
-    particles, re-add at saved coords, write var data back."""
+def _checked_swarm_sidecars(sw_group, model, path, bulk_dir):
+    """Read and check every swarm's sidecar for this rank: ``(problem,
+    payloads)``, ``problem`` an error message or None and ``payloads``
+    ``{safe name: (swarm, payload)}``. Rank-local; the caller agrees the
+    verdict before anything is restored (#974)."""
+    if "mpi_size_at_write" in sw_group.attrs:
+        write_size = int(sw_group.attrs["mpi_size_at_write"])
+        if write_size != int(uw.mpi.size):
+            return (f"snapshot at {path} was written on {write_size} "
+                    f"MPI rank(s); this run is on {uw.mpi.size}. "
+                    f"Cross-rank-count restore is not supported by the "
+                    f"snapshot mechanism — use mesh.write_timestep for "
+                    f"that case."), {}
+    swarms_by_safe = {_swarm_safe_name(s): s for s in list(model._swarms.values())}
+    payloads = {}
+    for swarm_safe in sw_group.keys():
+        swarm = swarms_by_safe.get(swarm_safe)
+        if swarm is None:
+            return (f"snapshot at {path} contains swarm {swarm_safe!r} "
+                    f"that is not registered on this model"), {}
+        try:
+            pattern = str(sw_group[swarm_safe].attrs["sidecar_pattern"])
+            sidecar = os.path.join(bulk_dir, pattern.format(rank=int(uw.mpi.rank),
+                                                             size=int(uw.mpi.size)))
+        except Exception as err:   # sanctioned: reported into the collective verdict
+            return (f"rank {uw.mpi.rank}: swarm {swarm_safe!r} has no readable "
+                    f"sidecar pattern ({type(err).__name__}: {err}). Nothing was "
+                    f"loaded"), {}
+        problem, payload = _read_swarm_sidecar_checked(swarm, sidecar)
+        if problem is not None:
+            return f"rank {uw.mpi.rank}: {problem}. Nothing was loaded", {}
+        payloads[swarm_safe] = (swarm, payload)
+    return None, payloads
+
+
+def _read_swarm_sidecar_checked(swarm, sidecar_path: str):
+    """One swarm's sidecar for this rank, read and checked against the target
+    swarm before anything is changed: ``(problem, payload)``, ``payload``
+    ``(saved_coords, {variable: data})``. Rank-local, and it cannot raise:
+    whatever goes wrong reading or checking this rank's sidecar is reported
+    as this rank's problem, into the agreement that follows (#974). A raise
+    here would leave the other ranks waiting in it."""
+    try:
+        return _read_and_check_swarm_sidecar(swarm, sidecar_path)
+    except Exception as err:   # sanctioned: reported into the collective verdict
+        return (f"sidecar at {sidecar_path} could not be read: "
+                f"{type(err).__name__}: {err}"), None
+
+
+def _read_and_check_swarm_sidecar(swarm, sidecar_path: str):
     import h5py
 
     with h5py.File(sidecar_path, "r") as f:
@@ -717,26 +785,62 @@ def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
         var_data: dict[str, np.ndarray] = {}
         if "variables" in f:
             for name in f["variables"].keys():
-                var_data[name] = np.asarray(f["variables"][name][...])
+                node = f["variables"][name]
+                if not isinstance(node, h5py.Dataset):
+                    return (f"sidecar at {sidecar_path}: variable {name!r} is not "
+                            f"a dataset"), None
+                var_data[name] = np.asarray(node[...])
 
     if captured_size != uw.mpi.size:
-        raise ValueError(
-            f"sidecar at {sidecar_path}: was written on "
-            f"{captured_size} MPI rank(s); this run is on {uw.mpi.size}. "
-            f"Cross-rank-count snapshot restore is out of scope — restart "
-            f"on the same rank count or use mesh.write_timestep for the "
-            f"flexible-restart path."
-        )
+        return (f"sidecar at {sidecar_path}: was written on "
+                f"{captured_size} MPI rank(s); this run is on {uw.mpi.size}. "
+                f"Cross-rank-count snapshot restore is out of scope — restart "
+                f"on the same rank count or use mesh.write_timestep for the "
+                f"flexible-restart path."), None
     if captured_rank != uw.mpi.rank:
-        raise ValueError(
-            f"sidecar at {sidecar_path}: written by rank {captured_rank}; "
-            f"this is rank {uw.mpi.rank}. Wrong per-rank sidecar opened."
-        )
+        return (f"sidecar at {sidecar_path}: written by rank {captured_rank}; "
+                f"this is rank {uw.mpi.rank}. Wrong per-rank sidecar opened."), None
     if captured_mesh_name and captured_mesh_name != swarm.mesh.name:
-        raise ValueError(
-            f"sidecar at {sidecar_path}: parent mesh was "
-            f"{captured_mesh_name!r}, target swarm is on {swarm.mesh.name!r}"
-        )
+        return (f"sidecar at {sidecar_path}: parent mesh was "
+                f"{captured_mesh_name!r}, target swarm is on {swarm.mesh.name!r}"), None
+    if saved_coords.ndim != 2 or saved_coords.shape[1] != swarm.dim:
+        return (f"sidecar at {sidecar_path}: coordinates have shape "
+                f"{saved_coords.shape}; this swarm's particles have {swarm.dim} "
+                f"coordinates"), None
+
+    # The same variable set both ways: the writer saves every variable but
+    # PETSc's own (DMSwarm*), so each of those must be in the sidecar.
+    current_vars = {v.clean_name: v for v in swarm._vars.values()
+                    if not v.name.startswith("DMSwarm")}
+    missing = sorted(set(current_vars) - set(var_data))
+    if missing:
+        return (f"sidecar at {sidecar_path} lacks swarm variable "
+                f"{missing[0]!r}; restore requires the same variable set"), None
+
+    # The shape each variable will have once the saved particles are re-added:
+    # the saved count, by the variable's own component shape.
+    n_saved = int(saved_coords.shape[0])
+    for var_name, saved in var_data.items():
+        var = current_vars.get(var_name)
+        if var is None:
+            return (f"sidecar variable {var_name!r} is not present on the "
+                    f"target swarm; restore requires the same variable set"), None
+        current = np.asarray(var.data)
+        if not np.can_cast(saved.dtype, current.dtype, casting="same_kind"):
+            return (f"swarm variable {var_name!r}: sidecar dtype {saved.dtype} "
+                    f"cannot be written into {current.dtype}"), None
+        expected = (n_saved,) + tuple(current.shape[1:])
+        if tuple(saved.shape) != expected:
+            return (f"swarm variable {var_name!r} shape mismatch on restore: "
+                    f"sidecar {saved.shape} vs current {expected}"), None
+    return None, (saved_coords, var_data)
+
+
+def _apply_swarm_sidecar(swarm, payload) -> None:
+    """Restore swarm state from a checked sidecar payload. Mirrors
+    :meth:`Swarm.apply_snapshot_payload` exactly — clear local
+    particles, re-add at saved coords, write var data back."""
+    saved_coords, var_data = payload
 
     # Clear local population. removePoint is O(1) per call (last point),
     # so this is O(N) total — same approach as Swarm.apply_snapshot_payload.
@@ -758,6 +862,11 @@ def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
         rank_field[...] = uw.mpi.rank
         swarm.dm.restoreField("DMSwarm_rank")
 
+    # a rank that restored no particle into a fresh swarm is still never
+    # populated while the others are not: it becomes an empty rank, so the
+    # variable writes below (and their proxy updates) run alike
+    swarm._agree_never_populated()
+
     # Invalidate canonical-data caches so subsequent var.data reads
     # re-resolve to the rebuilt PETSc fields.
     swarm._invalidate_canonical_data()
@@ -765,23 +874,15 @@ def _read_swarm_from_sidecar(swarm, sidecar_path: str) -> None:
     # Restore counted as a population change (matches in-memory path).
     swarm._population_generation += 1
 
-    # Write per-variable captured data back into the freshly-rebuilt
-    # swarm.
+    # Write per-variable captured data back into the freshly-rebuilt swarm
+    # (checked against it before anything was changed).
     current_vars = {v.clean_name: v for v in swarm._vars.values()}
     for var_name, saved in var_data.items():
-        var = current_vars.get(var_name)
-        if var is None:
-            raise ValueError(
-                f"sidecar variable {var_name!r} is not present on the "
-                f"target swarm; restore requires the same variable set"
-            )
-        current = np.asarray(var.data)
-        if current.shape != saved.shape:
-            raise ValueError(
-                f"swarm variable {var_name!r} shape mismatch on restore: "
-                f"sidecar {saved.shape} vs current {current.shape}"
-            )
-        current[...] = saved
+        # Write THROUGH the canonical array so the PETSc pack callback fires
+        # (as Swarm.apply_snapshot_payload does, #313): writing into the
+        # detached view above left the DMSwarm field at its post-realloc
+        # values, which the cells proxy and the next cache invalidation read.
+        current_vars[var_name].data[...] = saved
 
 
 # ----- Phase 3a: state-bearer (Snapshottable) serialisation ----------------

@@ -7,7 +7,7 @@ joined the zone's blocks only under ``UW_FAC_STRUCTURAL=1``, against the
 documentation, which said they were always added. On a placed split fault those
 rows are the band, the split duplicates and the fill around them, which the
 coarse level cannot represent, and whole-level SOR converges them slowly: on the
-add-on matrix's row 5 (a TI band keyed beside a split fault, h_b/S = 24) the
+add-on matrix's TI-band case (a TI band keyed beside a split fault, h_b/S = 24) the
 velocity solve took 820 iterations, summed over 17 applications, against 94 with
 the union.
 

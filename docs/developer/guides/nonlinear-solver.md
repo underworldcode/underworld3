@@ -131,6 +131,22 @@ the warm-up, the reduction is measured from the cold residual, and
 The Newton stage that follows stops at `tolerance`·‖F(u_cold)‖, where one uninterrupted
 solve would.
 
+**Where a solve stops (the convergence reference).** Every solve stops at
+`T = max(tolerance · max(‖F(u₀)‖, R), atol)` (the rotated free-slip loop adds its `atol`
+instead: `tolerance · ref + atol`), where `R` is what the equation declares: ‖F(0)‖ for a stationary equation, so a warm start or a continuation step
+(δ, η, a BC change) is held to the cold start's target and does not chase `tolerance`
+of its own small first residual; and 0 for a time step through a DDt, a viscoelastic
+step, or a weakly imposed nonzero velocity (Nitsche or a penalty), which are measured
+against their own first residual. Each linear solve inside Newton stops at 0.1·T, and
+always cuts its own residual at least tenfold. Two consequences to plan for: an answer
+is as accurate as `tolerance` asks and no more (a linear solve no longer gets an exact
+second Newton step for free), so ask for the accuracy you need; and a stationary
+equation re-solved in a time loop under slowly changing forcing can take no step at
+all while the change stays inside T, so its answer lags the forcing by up to the
+tolerance (Stokes already did this before the policy). Override per solver with
+`solver._convergence_reference_rule = "increment"` or `"stationary"`. Design:
+`docs/developer/design/CONVERGENCE_REFERENCE_POLICY_2026-11.md`.
+
 Changing `consistent_jacobian` or `newton_pressure_coupling` after a solve recompiles the
 Jacobian on the next one; the report always describes the tangent that ran.
 
@@ -244,7 +260,10 @@ Requirements and traps, all measured:
 - **Keep the GRADED tail.** `_adapt_nested` stores one MG level per doubling of
   resolution (`_subsample_mg_levels`; per-bisection-pass levels were measured
   2.3–7.3× slower). Handing the solver a base-only tail instead — coarse base
-  straight to the fully adapted mesh — **triples the V-cycle count**.
+  straight to the fully adapted mesh — **triples the V-cycle count**. The
+  resolution of a generation is the 5th percentile of its cell diameters over
+  the whole mesh, so the choice of levels does not depend on the partition
+  (#865).
 - **V-cycle counts are insensitive to element quality here, and that is a PASS not
   a failed measurement.** On a fault child the velocity block takes 2 iterations
   (iso) or 2–3 (TI) across meshes ranging from 156° to 105° max angle. The

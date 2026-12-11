@@ -70,6 +70,11 @@ class BoundingSurface:
         self.label = str(label)
         self.kind = kind
         self.is_free = bool(is_free) or kind == "free"
+        # Set by release(): the kind the surface was declared as, and what its
+        # boundary's vertices may have left it by.
+        self._prev_kind = None
+        self.release_reason = None
+        self._restore_warning_given = False
         # An INTERIOR surface (an embedded interface such as the Internal
         # circle/sphere of the *InternalBoundary meshes) is snapped-to by
         # adapt() so refinement follows its true geometry, but is NOT
@@ -90,8 +95,9 @@ class BoundingSurface:
             if self.centre is None or self.radius is None:
                 raise ValueError(
                     "radial BoundingSurface requires centre and radius")
-            # radius == 0 is legitimate: a *solid* sphere/annulus registers its
-            # inner ("Lower") boundary at radius 0 (the centre point). Reject
+            # radius == 0 describes a point, which the class accepts; the
+            # constructors never register one (register_radial_surfaces skips
+            # it, since a solid disc or ball has no inner boundary). Reject
             # only NEGATIVE or non-finite radii (those give invalid projections).
             if not (np.isfinite(self.radius) and self.radius >= 0.0):
                 raise ValueError(
@@ -147,8 +153,21 @@ class BoundingSurface:
         ``_gamma_p1_at_vertices`` did in git history) and re-solve only for
         free surfaces. See docs/developer/design/boundary-slip-strategy.md.
         """
+        coords = np.ascontiguousarray(coords, dtype=float)
+        # A rigid surface knows its own normal. Up to sign, which a tangent slide
+        # does not see, and at the true surface rather than the faceted one. The
+        # projection below costs an evaluate per label per mover iteration.
+        if self.kind == "plane" and not self.is_free:
+            return (np.broadcast_to(self.normal, coords.shape).copy(),
+                    np.ones(coords.shape[0], dtype=bool))
+        if self.kind == "radial" and not self.is_free:
+            away = coords - self.centre
+            length = np.linalg.norm(away, axis=1)
+            valid = length > 0.0
+            away[valid] /= length[valid, None]
+            return away, valid
         from underworld3.meshing.smoothing import _slip_normals
-        return _slip_normals(self._mesh, np.ascontiguousarray(coords, dtype=float))
+        return _slip_normals(self._mesh, coords)
 
     # -- tangent slide -------------------------------------------------------
     def tangent_project(self, coords, reference):
@@ -197,11 +216,19 @@ class BoundingSurface:
         return coords
 
     # -- state transition ----------------------------------------------------
-    def release(self):
+    def release(self, reason=None):
         """Flip a rigid (``radial``/``plane``) surface to ``free``: subsequent
         :meth:`restore` follows the live discrete surface instead of the analytic
-        target. Records the previous kind on ``self._prev_kind``."""
-        self._prev_kind = self.kind
+        target. Records the previous kind on ``self._prev_kind``.
+
+        A released surface is no longer the mesh's declaration that the boundary
+        is that circle, sphere or plane (``mesh.analytic_surface`` refuses it).
+        ``reason`` says, for that refusal, what the boundary's vertices may have
+        left it by. Releasing a surface that is already released changes nothing.
+        """
+        if self.kind != "free":
+            self._prev_kind = self.kind
+            self.release_reason = reason
         self.kind = "free"
         self.is_free = True
         return self
@@ -217,6 +244,18 @@ class BoundingSurface:
 
 
 # -- constructor-side registration helpers ---------------------------------
+def _release_if_refinement_left_it(mesh, surface):
+    """A constructor registers its walls after the mesh, and its refinement
+    hierarchy, are built. Where the refinement callback had to leave vertices of
+    a boundary where refinement placed them (moving them onto the surface would
+    have turned cells inside out), the boundary is not on the surface being
+    registered, so its declaration is released at once."""
+    if surface.label in mesh._refinement_left_off_surface:
+        surface.release(
+            "refinement left some of its vertices where the refinement callback could "
+            "not move them onto the surface without turning a cell inside out")
+
+
 def register_radial_surfaces(mesh, centre, label_radius, interior=()):
     """Register ``radial`` surfaces: ``label_radius = {label_name: radius}``.
 
@@ -228,9 +267,14 @@ def register_radial_surfaces(mesh, centre, label_radius, interior=()):
     centre = np.asarray(centre, dtype=float).ravel()
     interior = set(interior)
     for lab, r in label_radius.items():
-        mesh.register_tangent_slip_provider(
+        # A radius of zero is the centre of a solid disc or ball: the mesh has no
+        # such boundary, and a point is not a wall to slide on.
+        if r == 0.0:
+            continue
+        surface = mesh.register_tangent_slip_provider(
             lab, BoundingSurface(mesh, lab, "radial", centre=centre, radius=r,
                                  interior=lab in interior))
+        _release_if_refinement_left_it(mesh, surface)
 
 
 def register_plane_surfaces(mesh, label_plane):
@@ -238,8 +282,9 @@ def register_plane_surfaces(mesh, label_plane):
 
     Called by box constructors for axis-aligned (or general) faces."""
     for lab, (p, n) in label_plane.items():
-        mesh.register_tangent_slip_provider(
+        surface = mesh.register_tangent_slip_provider(
             lab, BoundingSurface(mesh, lab, "plane", point=p, normal=n))
+        _release_if_refinement_left_it(mesh, surface)
 
 
 def register_box_face_surfaces(mesh, minCoords, maxCoords):

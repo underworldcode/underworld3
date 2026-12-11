@@ -53,8 +53,12 @@ feature/Z ────────────────────┘
 
 - Branch from `development`, **current** `development`: fetch first, and read the open
   and recently merged PRs that touch the subsystem before starting (the session
-  bootstrap in `CLAUDE.md` spells out the check). A branch cut from a stale base or
-  from another feature branch re-does work that is already in a PR.
+  bootstrap in `AGENTS.md` spells out the check). A branch cut from a stale base or
+  from another feature branch re-does work that is already in a PR. A related PR open
+  for more than about a week is itself a finding: say so at the start and ask whether
+  to merge it, build on it, or wait. Do not rely on the maintainer noticing the overlap.
+  (Case: the fault multigrid session of 2026-10-13 re-diagnosed parallel fault defects
+  that PR #672, open for weeks, had already fixed, then paid a seven-file merge.)
 - PR back to `development` when ready.
 - Reviewed by human + Copilot. CI runs on the PR.
 - Incorporate `development` whenever a related PR merges, not only periodically

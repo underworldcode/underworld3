@@ -153,7 +153,6 @@ poisson.petsc_options.setValue("pc_mg_type", "kaskade")
 # poisson.petsc_options["mg_levels_ksp_type"] = "fgmres"
 # poisson.petsc_options["mg_levels_ksp_max_it"] = 100
 poisson.petsc_options["mg_levels_ksp_converged_maxits"] = None
-# poisson.petsc_options["mg_coarse_pc_type"] = "svd"
 
 # -
 
@@ -193,8 +192,8 @@ for step in range(0, 50):
 
 
 
-mesh_numerical_soln = uw.function.evalf(poisson.u.fn, mesh.X.coords)
-mesh_analytic_soln = uw.function.evalf(1.0 - mesh.N.y, mesh.X.coords)
+mesh_numerical_soln = uw.function.evaluate(poisson.u.fn, mesh.X.coords).squeeze()
+mesh_analytic_soln = uw.function.evaluate(1.0 - mesh.N.y, mesh.X.coords).squeeze()
 if not np.allclose(mesh_analytic_soln, mesh_numerical_soln, rtol=0.0001):
     print("Unexpected values encountered.")
 

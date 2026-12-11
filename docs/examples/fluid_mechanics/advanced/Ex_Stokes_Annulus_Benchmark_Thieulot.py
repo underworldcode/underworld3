@@ -280,11 +280,11 @@ if analytical:
             v_r.subs({r: r_uw, theta: th_uw}),
             v_theta.subs({r: r_uw, theta: th_uw})
         ])
-        p_ana.data[:, 0] = uw.function.evalf(p.subs({r: r_uw, theta: th_uw}), p_ana.coords)
-        rho_ana.data[:, 0] = uw.function.evalf(rho.subs({r: r_uw, theta: th_uw}), rho_ana.coords)
+        p_ana.array[:, 0, 0] = uw.function.evaluate(p.subs({r: r_uw, theta: th_uw}), p_ana.coords)[:, 0, 0]
+        rho_ana.array[:, 0, 0] = uw.function.evaluate(rho.subs({r: r_uw, theta: th_uw}), rho_ana.coords)[:, 0, 0]
 
-    v_ana.data[:, 0] = uw.function.evalf(v_ana_expr[0], v_ana.coords)
-    v_ana.data[:, 1] = uw.function.evalf(v_ana_expr[1], v_ana.coords)
+    v_ana.array[:, 0, 0] = uw.function.evaluate(v_ana_expr[0], v_ana.coords)[:, 0, 0]
+    v_ana.array[:, 0, 1] = uw.function.evaluate(v_ana_expr[1], v_ana.coords)[:, 0, 0]
 
 # %% [markdown]
 """
@@ -372,14 +372,15 @@ stokes.add_natural_bc(vel_penalty * v_diff, mesh.boundaries.Upper.name)
 stokes.add_natural_bc(vel_penalty * v_diff, mesh.boundaries.Lower.name)
 
 # For k=0, pressure is indeterminate - add Dirichlet BC
+# (add_condition takes the solver's field number: velocity 0, pressure 1)
 if k == 0:
     stokes.add_condition(
-        p_uw.field_id, "dirichlet",
+        1, "dirichlet",
         sympy.Matrix([0]), mesh.boundaries.Lower.name,
         components=(0)
     )
     stokes.add_condition(
-        p_uw.field_id, "dirichlet",
+        1, "dirichlet",
         sympy.Matrix([0]), mesh.boundaries.Upper.name,
         components=(0)
     )
@@ -401,7 +402,6 @@ stokes.petsc_options["ksp_type"] = "fgmres"
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_type", "kaskade")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_cycle_type", "w")
 
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
 stokes.petsc_options["fieldsplit_velocity_ksp_type"] = "fcg"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_type"] = "chebyshev"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_max_it"] = 5
@@ -612,9 +612,9 @@ lower_indx = uw.discretisation.petsc_discretisation.petsc_dm_find_labeled_points
 upper_indx = uw.discretisation.petsc_discretisation.petsc_dm_find_labeled_points_local(mesh.dm, 'Upper')
 
 # Get theta from x, y
-lower_theta = uw.function.evalf(th_uw, mesh.X.coords[lower_indx])
+lower_theta = uw.function.evaluate(th_uw, mesh.X.coords[lower_indx]).squeeze()
 lower_theta[lower_theta < 0] += 2 * np.pi
-upper_theta = uw.function.evalf(th_uw, mesh.X.coords[upper_indx])
+upper_theta = uw.function.evaluate(th_uw, mesh.X.coords[upper_indx]).squeeze()
 upper_theta[upper_theta < 0] += 2 * np.pi
 
 # %%
@@ -630,10 +630,10 @@ if analytical:
         p_ana_lower[:, 0] = 0
         p_ana_upper[:, 0] = 0
     else:
-        p_ana_lower[:, 0] = uw.function.evalf(p.subs({r: r_uw, theta: th_uw}), mesh.X.coords[lower_indx])
-        p_ana_upper[:, 0] = uw.function.evalf(p.subs({r: r_uw, theta: th_uw}), mesh.X.coords[upper_indx])
-    p_uw_lower[:, 0] = uw.function.evalf(p_uw.sym, mesh.X.coords[lower_indx])
-    p_uw_upper[:, 0] = uw.function.evalf(p_uw.sym, mesh.X.coords[upper_indx])
+        p_ana_lower[:, 0] = uw.function.evaluate(p.subs({r: r_uw, theta: th_uw}), mesh.X.coords[lower_indx]).squeeze()
+        p_ana_upper[:, 0] = uw.function.evaluate(p.subs({r: r_uw, theta: th_uw}), mesh.X.coords[upper_indx]).squeeze()
+    p_uw_lower[:, 0] = uw.function.evaluate(p_uw.sym, mesh.X.coords[lower_indx]).squeeze()
+    p_uw_upper[:, 0] = uw.function.evaluate(p_uw.sym, mesh.X.coords[upper_indx]).squeeze()
 
     # Velocity arrays
     v_ana_lower = np.zeros_like(mesh.X.coords[lower_indx])
@@ -641,12 +641,12 @@ if analytical:
     v_uw_lower = np.zeros_like(mesh.X.coords[lower_indx])
     v_uw_upper = np.zeros_like(mesh.X.coords[upper_indx])
 
-    v_ana_lower[:, 0] = uw.function.evalf(v_ana_expr[0], mesh.X.coords[lower_indx])
-    v_ana_lower[:, 1] = uw.function.evalf(v_ana_expr[1], mesh.X.coords[lower_indx])
-    v_ana_upper[:, 0] = uw.function.evalf(v_ana_expr[0], mesh.X.coords[upper_indx])
-    v_ana_upper[:, 1] = uw.function.evalf(v_ana_expr[1], mesh.X.coords[upper_indx])
-    v_uw_lower = uw.function.evalf(v_uw.sym, mesh.X.coords[lower_indx])
-    v_uw_upper = uw.function.evalf(v_uw.sym, mesh.X.coords[upper_indx])
+    v_ana_lower[:, 0] = uw.function.evaluate(v_ana_expr[0], mesh.X.coords[lower_indx]).squeeze()
+    v_ana_lower[:, 1] = uw.function.evaluate(v_ana_expr[1], mesh.X.coords[lower_indx]).squeeze()
+    v_ana_upper[:, 0] = uw.function.evaluate(v_ana_expr[0], mesh.X.coords[upper_indx]).squeeze()
+    v_ana_upper[:, 1] = uw.function.evaluate(v_ana_expr[1], mesh.X.coords[upper_indx]).squeeze()
+    v_uw_lower = uw.function.evaluate(v_uw.sym, mesh.X.coords[lower_indx]).squeeze()
+    v_uw_upper = uw.function.evaluate(v_uw.sym, mesh.X.coords[upper_indx]).squeeze()
 
 # Sort arrays for plotting
 sort_lower = lower_theta.argsort()

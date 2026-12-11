@@ -6,6 +6,350 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Reference quantities need non-dimensional scaling on (December 2026)
+
+A behaviour change that removes a mode which gave wrong answers. Switching
+non-dimensional scaling off in a model with reference quantities is refused:
+`uw.use_nondimensional_scaling(False)`, `nondimensional_scaling_context(False)`
+and `set_reference_quantities(..., nondimensional_scaling=False)` raise a
+`ValueError` that says why. In that mode values were read in SI in some places,
+in model units in others and in their own units in `unwrap`, so a value could
+come back scaled twice (a 300 K wall read back as 300,000 K) or off by its unit's
+factor (a viscosity in MPa s used as Pa s).
+
+Two modes remain, and they give the same answers: no reference quantities (every
+value SI, scaling off), and reference quantities with scaling on (the default
+once they are set). To switch scaling off, reset the model first
+(`uw.reset_default_model()`). Scripts that compared "dimensional" and
+"non-dimensional" solves of one model now compare an SI model with a scaled one.
+A later change is planned to make scaling off with reference quantities work in
+SI throughout.
+
+
+### TransientDarcy's storage and Richards' capacity have units (November 2026, #1326)
+
+Specific storage and moisture capacity are per unit length (1/m). Their default
+was a bare 1, read as 1/m without reference quantities and as 1/L0 with them, so
+the same script gave a different head in each units mode; their setters refused a
+quantity. Now a quantity of 1/length is taken (directly, as raw pint, or in a
+named expression), another dimension is refused, and in a model with reference
+quantities a bare nonzero number (numpy numbers and a named expression holding
+one included) is refused. The default there is 1/m, held with its units; without
+reference quantities it stays 1 (read as 1/m).
+
+
+### Without reference quantities, a quantity in any units means its SI value (November 2026, #1325)
+
+A behaviour change that fixes wrong answers. In a model with no reference
+quantities (the default) a quantity given in units other than SI base units was
+used by its bare magnitude whenever it reached the solver through a parameter, an
+expression, a body force or `evaluate`: the number was read as if it were in SI.
+Examples, each now right:
+
+- a viscosity of `uw.quantity(1e21, "MPa*s")` was used as 1e21 Pa s (a million times too small);
+- a diffusivity in mm²/s as m²/s, a permeability in mm/s as m/s;
+- a velocity in cm/yr or km/Myr as m/s where it enters an expression (an
+  advection velocity `V_fn`, a velocity inside a constitutive parameter); a rate
+  such as a source in K/hour as K/s;
+- a body force in kPa/m as Pa/m; a length in km or mm as m; a time in kyr or Myr
+  handed to a time-derivative manager as seconds;
+- `uw.function.evaluate` of an expression holding `uw.quantity(1000, "mm")` gave 1000.
+
+Now such a quantity reduces to its SI base value (`to_base_units()`) in both
+reducers, `unwrap` (every parameter, expression, JIT constant and `evaluate`) and
+`uw.non_dimensionalise`, and in the solvers' source terms. The forms converted
+are a `uw.quantity`, a raw pint quantity (`3 * uw.units.km`), a unit-aware array,
+a quantity converted with `.to(...)`, and a named expression holding any of
+these. A `delta_` unit converts as a difference: `uw.quantity(9, "delta_degF")`
+is 5. Boundary values given as quantities were converted
+already, and plain numbers and quantities in SI units give the same answers as
+before, bit for bit. A temperature in degC or degF is its absolute temperature in
+kelvin, and a `delta_` unit a difference, following the offset-temperature rules.
+Scripts that gave non-SI quantities without reference quantities change their
+answers: the new ones are right. With reference quantities and scaling on nothing
+changes. With reference quantities and scaling off, a quantity reached the
+solver by its magnitude in its own units; that mode is now refused: reference
+quantities need non-dimensional scaling on (#1340).
+
+`uw.get_units` follows: without reference quantities it gives an expression's
+SI units, the units of the value `unwrap` and `evaluate` give (a named 1 km
+unwraps to 1000 and is in metres; `L1 * x` is in metres). Two pairs go
+together, and only these: `(q.value, q.units)`, a quantity's or named
+expression's declared magnitude and unit, and `(uw.unwrap(e), uw.get_units(e))`
+(or `evaluate` and its units). Joining a value from one with a unit from the
+other is wrong (1000 with km). A bare quantity and a unit-aware array keep their
+declared units.
+
+A temperature in degC or degF is a point on its scale, so inside a product it is
+its absolute temperature: `alpha * uw.quantity(20, "degC")` uses 293.15 K. A
+temperature meant as a difference must be given as one,
+`uw.quantity(20, "delta_degC")`. (This was already so with reference quantities,
+and for a `uw.quantity` without them; it now holds for a raw pint quantity, a
+unit-aware array and a `.to(...)` quantity without references too.)
+
+### `NavierStokesSLCN` with a viscoelastic model: stable at order 2; old checkpoints do not restart identically (November 2026, #1300)
+
+The momentum flux of a viscoelastic `NavierStokesSLCN` is now the model's stress, as
+in `Stokes`, not an Adams-Moulton average of the stress history, which integrated the
+stress in time a second time and diverged at BDF order 2. The history is built at the
+model's order. Results change at every order, and a viscoelastic `NavierStokesSLCN`
+checkpoint written before this change does not restart identically after it: restart
+such a run on the version that wrote it. Viscous-only runs are unchanged. (#1300)
+
+### A sum of named quantities follows a later reassignment (November 2026, #1334)
+
+A behaviour change that fixes a stale value. `W = L1 + L2`, with both named
+expressions holding quantities, was folded into a new quantity when it was built,
+so reassigning `L1.sym` afterwards changed nothing: `W` kept the old value in
+`unwrap` and in every later solve. A sum of named quantities of one dimension now
+stays the sum of the two named expressions, as a difference `L1 - L2` already did,
+so a reassignment reaches it. Each term counts at its own units (its SI value
+without reference quantities), so `1 km + 500 m` is 1500 m.
+
+The sum is now a SymPy expression, not a named expression: `(L1 + L2).value`,
+`.units` and `.to(...)` are no longer there, as they were not for `L1 - L2`. Use
+`uw.get_units(L1 + L2)` for its units and `uw.unwrap(L1 + L2)` for its value. To
+keep a handle on it, name it: `uw.expression("W", L1 + L2)` is reassigned as one
+and read by `uw.get_units` and `uw.unwrap` (its `.units` is not set and `.to` is
+refused, as for any named expression holding an expression).
+
+A sum of temperatures is still folded, so the offset-temperature rules apply, and
+quantities of different dimensions are still refused.
+
+
+### A units model refuses bare numbers for dimensional parameters, and plain arrays in `mesh.deform` (November 2026, #1182, #1081)
+
+Two API breaks, both following the units ruling of 2026-11-13: in a model with
+reference quantities an ambiguous number is refused rather than guessed at.
+
+- **Parameters.** A finite nonzero bare number assigned to a parameter that declares
+  a dimension (a viscosity, a diffusivity, a stress) is refused at the setter; the
+  message shows the `uw.quantity(value, "<units>")` form. A dimensional parameter
+  left at its bare-number default (the viscosity's 1) is refused when a solve or an
+  `evaluate` first reads it. Zero and infinity, numbers inside expressions, and
+  models without reference quantities are unchanged. Scripts that set
+  `Parameters.shear_viscosity_0 = 1.0` in a units model now give units; a value
+  meant as one model unit is `uw.dimensionalise(1.0, target_dimensionality=...)`
+  (the test suite's `model_units` helper). (#1182)
+- **`mesh.deform`.** A plain array is refused in a units model, whatever its values:
+  it could be metres or model units, and the size-based guess that decided it
+  before failed when the length scale is near 1. Pass coordinates with units
+  (`mesh.X.coords` plus a displacement with units) or model coordinates marked
+  `units="dimensionless"`. Coordinates marked dimensionless are taken as model
+  coordinates whatever their size: the mark is the caller's statement, and no
+  size check second-guesses it. (#1081)
+- **`SwarmVariable.array`.** Assignment goes through the view, as for a
+  `MeshVariable`: a unit-aware value is converted, and a plain array in a units
+  model is refused as ambiguous. It used to be stored as non-dimensional, 1000
+  times too large for a 1000 K reference. (#993)
+
+### adapt's node_budget is one budget for the whole mesh (November 2026, #1122)
+
+`Mesh.adapt(..., node_budget=N)` caps the cells marked in each refinement pass at
+N, highest metric first. Each rank applied the cap to its own cells, so P ranks
+marked up to N x P cells per pass, and which cells they were depended on the
+partition: the refined mesh, and the multigrid levels built from it, changed with
+the rank count. The cap is now taken over the whole mesh, and cells of equal
+metric are ordered by centroid (smallest x, then y, then z), so the adapted mesh
+is the same at any rank count. In serial only the choice among cells of equal
+metric changes, which argsort made before: on a guide-surface fixture with
+`node_budget=50` the last edge_split level goes from 2956 to 2690 cells, and nvb
+and sbr are unchanged. Iteration counts recorded on such a budgeted mesh may
+move. Without a budget nothing changes.
+
+### The monotone clamp bounds a value by the cell it was interpolated in (November 2026, #682, #994)
+
+`evaluate` and `global_evaluate` with `monotone="clamp"` (or `True`) used to clip each
+value into the range of the `dim + 1` source DOFs nearest the point, from a kd-tree over
+the asking rank's own nodes. Those nodes need not enclose the point, so a P1 field
+linear in x and y was clipped at 5 of 400 interior points in serial (by up to 1.7e-2).
+In parallel they are the wrong rank's nodes for a point another rank owns: 48 and 74 of
+400 points were wrong at np 2, by up to 0.61. On a rank with fewer than `dim + 1` DOFs
+the query failed on that rank alone. The bound is now the per-component range of the
+source variable's DOFs in the closure of the cell the evaluator interpolated the value
+in, P2 and higher edge, face and cell DOFs included, applied on the rank that evaluated
+the point. The cell is the evaluator's own (`DMInterpolationEvaluate_UW` takes its
+closure), so nothing is located twice. A point no cell owns keeps its inverse-distance
+value, which is bounded already. The bound does not depend on the partition for a
+point inside a cell; a point exactly on a face cells share takes the bound of the cell
+the evaluating rank found, until the locator settles such ties by the mesh. Clamped
+results change wherever the clamp acted: the
+semi-Lagrangian `monotone_mode="clamp"`, which the free-surface solver's composition
+transport sets, and `REMESH_MONOTONE=clamp` (off by default).
+`UW_MONOTONE_CLAMP_BOUND=nearest` restores the earlier bound. `"pick"` is unchanged.
+
+### A Stokes solve completes on a mesh with a rank that holds no cells (November 2026, #962)
+
+A Stokes or constrained solve assembles two matrices, the Jacobian and the one its
+preconditioner is built from. PETSc assembles both in one pass, and on a rank with
+no cells that pass leaves early and skips an assembly of the Jacobian that every
+other rank makes: the solve stopped in MPI or hung. A small mesh on many ranks
+and a region extracted from a parent can both leave a rank without cells. The
+solvers now hand PETSc one matrix and one set of kernels to a call, which every
+rank assembles alike; on one rank both matrices are bit for bit the ones PETSc's
+single pass gives. The refusal that stood in front of the defect is removed. A
+constrained solve and a multigrid hierarchy with such a rank have no test yet.
+
+This is a workaround for a defect in PETSc (3.25.0 to 3.26.1 and `main`), and it
+reads tables PETSc keeps private, so the build now stops on any PETSc outside
+3.25.x and every stated requirement says 3.25.x: the pixi environments,
+`pyproject.toml`, `setup.cfg`, the conda recipe, `uw doctor`, the custom PETSc
+build script and the install page. The workaround goes when PETSc assembles alike
+on every rank.
+
+### An adapted mesh keeps the same multigrid levels at any rank count (November 2026, #865)
+
+`Mesh.adapt` keeps one refinement generation per halving of the cell size as a
+multigrid level. It sized a generation by the smallest of the ranks' own
+5th-percentile cell diameters, which moved with how the cells were dealt out: the
+same adapted mesh kept two add-on levels at 1 to 6 ranks and one at 7 and 8. The
+size is now the 5th percentile over the whole mesh, found without gathering the
+cells. Serial hierarchies are unchanged. In parallel the levels are the serial
+ones wherever the refinement gives the serial generations (with `repair=True` or
+a `node_budget` it does not), so an iteration count recorded in parallel on an
+adapted mesh can move.
+
+### The Nitsche condition's continuity-row term is assembled (November 2026, #1072)
+
+`add_nitsche_bc` on a Stokes solver builds two wall terms, one for the momentum rows
+and one for the continuity rows. PETSc integrates a boundary term only for the field
+its boundary entry is registered with, and the condition was registered with the
+velocity field alone, so the continuity-row term was never assembled. Its sign was
+also opposite to the one the `+q div(u)` continuity residual needs. The assembled
+pressure-velocity block was then not minus the transpose of the velocity-pressure
+block, and a closed box with Nitsche on some walls had a system with no solution: the
+solve ended in a failed line search at whatever residual it had reached. A solve
+could also report convergence on a small step with a wrong pressure: the SolCx
+benchmark with Nitsche free slip on its top wall did so at 16 and 32 cells across,
+with a stress error of order ten or more.
+
+Each Nitsche condition now registers a second boundary entry on the pressure field,
+the continuity-row residual and its Jacobian are wired to that entry, and the term is
+`-(n.d)(u.d - g)`. On a manufactured free-slip solution in a box, at cell sizes 1/8,
+1/16 and 1/32, the Nitsche velocity and pressure errors are within 4 % of the
+essential condition's and each solve takes one Newton step. Before, the pressure
+error was 2.7 to 4.4 times the essential one and no solve converged. The flow through
+the wall is the same to 1 %: 1.4e-3, 1.9e-4 and 2.4e-5 of the largest velocity at the
+three cell sizes.
+
+Every Stokes answer with a Nitsche condition whose direction is not tangential
+changes, including solves that converged before: on an annulus with a no-slip inner
+wall and Nitsche free slip on the outer wall, the difference from the rotated
+free-slip answer goes from 1.60e-3 to 1.23e-3 at 8 cells across and from 2.33e-4 to
+1.87e-4 at 16.
+
+### The fault-band patch factors in quotient minimum degree (November 2026, #895)
+
+The FAC patch smoother solves a fault band's block by LU, and under PETSc's default
+ordering the fill of that long, narrow block followed its row numbering: 8.1e9 to
+2.35e10 flops for the same block, varying with the rank count. Quotient minimum degree
+cuts the fill 25 to 58 times and makes it nearly the same at any rank count. The block's
+triangular solves, which every smoother application pays, run 3.5 to 6 times faster,
+and the add-on matrix's fault-network solves 2.3 to 4 times faster, with the same
+iterations and slip.
+### One convergence reference for every solver (November 2026, #911, #985, #924)
+
+PETSc measures a nonlinear solve relative to the residual of the guess it starts
+from, so a warm start near the answer was asked for a fraction of an already small
+residual and kept iterating; and each linear solve inside Newton was asked for a
+fraction of its own right-hand side, which on the last step of a tight solve is below
+round-off (test_0022's rotated solve ran its last increment into a 300-iteration cap,
+18 to 52 minutes on CI). Every solve now measures one reference and two targets, on
+the native and the rotated routes alike
+(`docs/developer/design/CONVERGENCE_REFERENCE_POLICY_2026-11.md`):
+
+- The nonlinear target is `max(rtol * max(||F(x0)||, R), atol)` (the rotated loop adds
+  its `atol`), where `R` is what the equation declares: `||F(0)||` for a stationary equation, so a warm start is held to
+  the cold start's target; zero for a solve with memory (a time step through a DDt,
+  a viscoelastic step) or a weakly imposed nonzero datum (Nitsche or a penalty), which
+  are measured against their own first residual as before. Under the `max` a time
+  loop was 20 to 70 times less accurate, and a warm re-solve of a Nitsche-driven lid
+  up to 1300 times.
+- Each linear solve stops at a tenth of the nonlinear target, and always cuts its own
+  residual at least tenfold (inexact Newton). A linear rtol the user, or the library,
+  set explicitly is left alone, and Eisenstat-Walker still sets the rtol on the
+  saddle-point route.
+- The rotated loop honours a user-set `snes_rtol`, `snes_atol` and `snes_stol` (#924).
+
+test_0022 takes 13.6 s on a laptop (Apple M4 Max) against 758 s. Answers are now as accurate as the
+tolerance asks, and no more: a linear solve no longer gets a second, exact Newton
+step for free. `evaluate()` of an expression with derivatives goes through a
+projection asked for `snes_rtol = 1e-6`, and returns values to that, where it was
+often near round-off before.
+
+### Rotated free slip takes its rotation modes from the mesh (November 2026, #906)
+
+A spherical shell with rotated free slip on both walls and the default normal
+returned an answer with an arbitrary rigid rotation in it. The rotated route
+built the Cartesian rotations and kept only those that passed a 1e-8 test
+against the discrete constraints. On a faceted sphere the facet-averaged normal
+is not radial at the nodes, so every rotation failed the test by 0.0075 to
+0.0164 (a 0.5 shell built on macOS), and none was removed. On a 0.3 shell built on
+macOS the answer carried a rotation of rate 4.66 in a v_rms of 3.93, against 1.81
+under the analytic radial normal.
+
+The modes now come from `mesh.nullspace_rotations`, which the mesh factories
+fill and the standard Stokes path already read. A declared mode has its
+constrained rows zeroed, so v·n = 0 stays exact, and it is still tested against
+the assembled operator, so a no-slip wall rejects it. It skips the constraint
+test only where faceting is the only reason it could fail it: every rotated wall
+takes the default normal, the modes rotate about one centre, and each wall's
+vertices are equidistant from it to 1e-9 relative. A free surface that has
+deformed fails that check; the mode then takes the constraint test like an
+undeclared one, and the solve warns. A rotation that is only near-null there is
+kept, not removed as a gauge, because the deformation may not eliminate the null
+space; a model that wants it gone projects it out after the solve. On the macOS 0.3 shell the rotation left has
+rate 1.1e-15 and v_rms is 1.807, against 1.806 under the analytic normal.
+Meshes adapted, cut, split, placed into or moved by the add-on partition inherit
+the declaration, and the setter refuses a field that is not a rigid rotation.
+A mesh that declares nothing keeps the old detection. The modes are built from
+non-dimensional coordinates, which also fixes a units-model solve (#877).
+
+### Refining a spherical mesh no longer folds cells (November 2026, #946, #903)
+
+gmsh meshes a sphere in its (longitude, latitude) parameter plane. Near a pole it can
+join four wall nodes along the long diagonal of their quadrilateral, which creases
+the wall toward the centre. On a shell's inner wall the pocket under such a crease
+is meshed as one cell with all four vertices on the sphere. Regular refinement only
+subdivides it, but the refinement callback then snaps the midpoint of the creased
+edge outward past the unsnapped midpoint of the other diagonal, and the children
+fold. A 0.5-cell shell folded 3 cells on macOS and 5 on Linux. On the Linux mesh,
+every velocity multigrid solve of a rotated free-slip Stokes problem ran to its
+iteration cap. A macOS mesh with the same fold, built from another gmsh seed, did
+the same with an LU or an SVD coarse solve and with either wall normal.
+
+- Every gmsh generator with spherical walls now flips creased wall edges before the
+  volume mesh, so each wall patch is triangulated as its convex hull. The
+  generators are SphericalShell, SphericalShellInternalBoundary, SegmentofSphere,
+  CubedSphere, the segmented shell and ball, and RegionalSphericalBox. The flips
+  are pure Python on rank 0, about 1 s per 12,000 surface triangles.
+- The mesh hierarchy applies any refinement callback through a guard. A vertex
+  whose move turns a triangle or tetrahedron inside out goes back where refinement
+  placed it, and one warning gives the total. The guard covers meshes that do not
+  come from gmsh. It costs about 1 s on a 0.4-0.9 million cell mesh, at
+  construction.
+- In parallel, the copies of a vertex are reconciled before the check, the moved copy
+  winning. A callback moves only the vertices of the labelled facets a rank holds, so
+  before this a refined wall vertex could end off its wall depending on the rank count,
+  and at np 8 cells could invert where every rank saw its own copy untangled.
+- A crease on a curve between two wall patches is not flipped, so meshes built of
+  patches still hold vertices back at refinement, with a warning (#949). Measured by
+  vertices held at refinement 1 and 2:
+  - CubedSphere(simplex=True), numElements 3: 3 and 47; numElements 2: 0 and 24.
+  - SegmentedSphericalShell (cellSize 0.5, 3 segments): 2 and 61.
+  - RegionalSphericalBox (±70°, 3×3×2): 4 and 32.
+  Held vertices stay up to 4% of the radius off the wall (22% on that regional box).
+- The segmented shell and ball tagged their volume with Upper's value, so the
+  Upper label took interior vertices and the callback dragged them onto the
+  sphere. The volume is now 99999, as elsewhere.
+- A label missing from a DM now yields no points, where it yielded vertex 0, in
+  both copies of the lookup. A refined ball (radiusInner=0) had moved that vertex
+  to the origin and then divided by its zero radius (#903).
+
+Most spherical meshes change, by the flips, and recorded answers on them move with
+them. test_1111's shell is re-recorded on its new mesh: the shifted LU and a dense
+SVD coarse solve agree on it to every printed digit.
+
 ### The multigrid coarse solve: one rule on every route (November 2026, #901)
 
 The rotated free-slip route solved its coarse level with a dense SVD whenever

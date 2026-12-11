@@ -378,7 +378,9 @@ class FaultNetwork:
             s = Surface(f"FN_{n}", base,     # refine the junction gaps too
                         np.column_stack([p, np.zeros(len(p))]),
                         symbol=n[:1])
-            s.discretize()
+            # geometry only (the metric reads unsigned_distance, which
+            # discretises lazily); discretize() would fill distance fields
+            # on the base mesh that nothing reads
             surfs.append(s)
 
         def metric(pts_, _ss=surfs, _h=h, _hf=h_far, _b=band, _r=ramp):
@@ -598,6 +600,7 @@ class FaultNetwork:
             dm, simplex=True, qdegree=qdegree,
             coordinate_system_type=base.CoordinateSystem.coordinate_type,
             boundaries=Enum("boundaries", members), verbose=False)
+        mesh._inherit_rotation_modes(base)
         from underworld3.utilities.addon_partition import inherit_provenance
         inherit_provenance(mesh, host)
         band = mesh.cells_labelled("Band", 71)

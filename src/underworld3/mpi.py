@@ -23,6 +23,7 @@ size :: int
 
 from mpi4py import MPI as _MPI
 import atexit as _atexit
+import functools as _functools
 import faulthandler as _faulthandler
 import os as _os
 import secrets as _secrets
@@ -62,6 +63,104 @@ rank = comm.rank
 # results. On its own communicator a verdict meets only verdicts, and a rank
 # that never reaches it leaves the others waiting at a known place (#886).
 verdict_comm = comm.Dup()
+
+
+class Verdict(tuple):
+    """One rank's failure verdict: ``(message, error, kwargs, site)``. ``site``
+    names the kind of exchange, so a verdict of one kind never pairs silently
+    with another (#874)."""
+
+    __slots__ = ()
+
+    def __new__(cls, message, error=RuntimeError, kwargs=None, site=""):
+        return super().__new__(cls, (message, error, dict(kwargs or {}), site))
+
+    def __getnewargs__(self):
+        # the allgather pickles it: rebuild from the four fields, not from the
+        # tuple as one argument
+        return tuple(self)
+
+    message = property(lambda self: self[0])
+    error = property(lambda self: self[1])
+    kwargs = property(lambda self: self[2])
+    site = property(lambda self: self[3])
+
+
+def first_verdict(message, *, site, error=RuntimeError, kwargs=None):
+    """The first failing rank's :class:`Verdict`, the same on every rank, or None
+    when no rank failed. ``message`` is None on a rank with nothing to report.
+    COLLECTIVE on ``verdict_comm``.
+
+    Every verdict exchange in the library goes through this one call, so any
+    two that pair make the same sequence of calls: a one-integer flag
+    allreduce, and only when it is set an allgather of every rank's envelope.
+    A healthy path pays the small allreduce alone. When it is set, every rank
+    sends its envelope, healthy ones too, with their ``site``; if two kinds of
+    exchange have paired (a rank at one site, another at a different one),
+    every rank raises the same mismatch error naming both, with the first
+    failing rank's message, rather than reading one site's payload as
+    another's (#874, the review of #1218).
+
+    ``error`` must be importable at module level: the envelope is pickled
+    through the allgather, and a class is pickled by reference."""
+    mine = Verdict(message, error, kwargs, site)
+    if size == 1:
+        return mine if message is not None else None
+    if not verdict_comm.allreduce(int(message is not None), op=_MPI.MAX):
+        return None
+    every = verdict_comm.allgather(mine)
+    sites = sorted({v.site for v in every})
+    first = next(v for v in every if v.message is not None)
+    if len(sites) > 1:
+        # the same text on every rank, with the failing rank's message
+        failing = next(r for r, v in enumerate(every) if v.message is not None)
+        raise RuntimeError(
+            f"verdict exchange mismatch: ranks paired at different kinds of "
+            f"agreement point {sites}; the collective path has parted. The "
+            f"first failure (rank {failing}, at {first.site!r}): {first.message}")
+    return first
+
+
+def collective_raise(problem, error=RuntimeError, **error_kwargs):
+    """One synchronisation point for rank-local failures in collective paths.
+
+    ``problem`` is ``None`` or an error message string. The verdicts are
+    allgathered and, if any rank failed, the SAME error is raised on EVERY
+    rank — the same contract as fault_split's refusals. Without this, a
+    rank-local raise (a rotation build, an interface assembler, a swarm or
+    checkpoint check that depends on the rank's particles or file system)
+    leaves the other ranks blocked in the next collective instead of
+    aborting: a deadlock where an error was meant. COLLECTIVE — every rank
+    must reach it.
+
+    ``error`` (with ``error_kwargs``) is the class raised: a hierarchy build
+    passes ``custom_mg.CollectiveBuildError`` so the ranks retry or degrade
+    together, as its other checks do.
+
+    Every rank raises the class of the FIRST failing rank's call, with that
+    rank's message: two calls that pair can pass different classes (an
+    ``agreed_build`` exit and a guard inside the build), and the ranks must
+    still raise one class, or a caller that catches one of them parts the
+    ranks (#874, the review of #1218).
+
+    The exchange is a one-integer flag first, and the messages are gathered
+    only when some rank failed, so a healthy path costs one small allreduce.
+    World-collective: the verdict communicator is a duplicate of the world.
+    """
+    # on the verdict communicator (first_verdict): a rank still inside a
+    # collective of the path cannot be paired with this exchange
+    first = first_verdict(problem, site="mpi.collective_raise",
+                          error=error, kwargs=error_kwargs)
+    if first is None:
+        return
+    problem, error, error_kwargs = first.message, first.error, first.kwargs
+    if problem is not None:
+        exc = error(problem, **error_kwargs)
+        # every rank raises this one together: an agreed_build context passes
+        # it through rather than agreeing a second time (#874)
+        exc.agreed = True
+        raise exc
+
 
 # State tracking for selective execution
 _in_selective_ranks = False
@@ -317,8 +416,9 @@ def collective_operation(func):
 
         return func(*args, **kwargs)
 
-    wrapper.__name__ = func.__name__
-    wrapper.__doc__ = func.__doc__
+    # name, docstring, qualified name and signature (through __wrapped__):
+    # help() and inspect show the method's own arguments
+    _functools.update_wrapper(wrapper, func)
     wrapper._is_collective = True
     return wrapper
 

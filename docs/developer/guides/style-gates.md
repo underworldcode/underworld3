@@ -13,8 +13,10 @@ a single stdlib-only scanner: `scripts/check_deprecated_patterns.py`.
 | `mesh-data` | §7 | `mesh.data` (coordinate read) | `mesh.X.coords` |
 | `hedging-name` | §3 | `def maybe_*` / `def try_*` / `def do_*` (and `_`-private forms) | a name stating what the function DOES |
 | `except-pass` | §4 | `except ...:` + bare `pass` with no comment nearby | a comment stating the sanctioned failure mode |
+| `field-number` | §6 | `add_condition(` whose first argument ends in `.field_id`; `f_id=` given a `.field_id`; `f_id` compared with a `.field_id` (also gated on `tests/` and `docs/`) | the solver's own field number: velocity 0, pressure 1, multipliers from 2 |
+| `internal-label` | (public text) | a working list's row label: the word UNFILED followed by a number, in any text file git tracks under `src/`, `tests/`, `docs/`, `scripts/`, `.github/` or the top level, comments included; never allowlisted | the GitHub issue or PR (`#NNNN`); file an issue for open work |
 
-Detection is line-based and deliberately simple; the exact heuristics (and the
+Detection is line-based and deliberately simple (`internal-label` reads whole files, so a label broken across a line end is seen); session codes are a review rule, not a pattern, since they collide with mathematics (a Sobolev space, a continuity class); the exact heuristics (and the
 documented exclusions, e.g. commented-out lines and `self.data` inside Mesh
 methods) are in the scanner's module docstring. A related regression net —
 `tests/test_0641_wave_c_api_shims.py` in the `level_1 + tier_a` CI gate —

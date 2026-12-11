@@ -2,6 +2,7 @@ from typing import Optional, Tuple, Union
 from enum import Enum
 from contextlib import contextmanager
 
+import numbers
 import os
 import weakref
 import threading
@@ -31,6 +32,32 @@ import underworld3.timing as timing
 ## Introduce these two specific types of coordinate tracking vector objects
 
 from sympy.vector import CoordSys3D
+
+
+class _SolverRegister:
+    """The solvers built on a mesh, held weakly, in the order they were built.
+
+    A mesh move or DM change marks each live solver for rebuild, and a
+    snapshot captures its step state. A plain list kept every solver ever
+    built on the mesh alive for as long as the mesh, with its SNES and its
+    PETSc options (#1041). Like the model's own registries, it does not
+    extend a solver's lifetime: a snapshot or transcript that names a
+    dropped solver's state cannot be restored into it.
+    """
+
+    def __init__(self):
+        self._solvers = weakref.WeakValueDictionary()
+        self._count = 0
+
+    def append(self, solver):
+        self._solvers[self._count] = solver
+        self._count += 1
+
+    def __iter__(self):
+        return iter(self._solvers.values())
+
+    def __len__(self):
+        return len(self._solvers)
 
 
 @contextmanager
@@ -102,8 +129,16 @@ def _gmsh_to_h5(
     markVertices=False,
     useRegions=True,
     useMultipleTags=True,
+    comm=None,
 ):
-    """Convert a Gmsh file to PETSc HDF5 without loading the resulting DM."""
+    """Convert a Gmsh file to PETSc HDF5 without loading the resulting DM.
+
+    ``comm`` is the communicator the caller will build the mesh on. A caller on
+    a one-rank communicator is converting on one rank alone, inside its own
+    rank-0 block, so the closing barrier on the world communicator is skipped:
+    no other rank would reach it. Such a caller orders its own write before the
+    collective read that follows.
+    """
 
     h5_filename = filename + ".h5"
     options = PETSc.Options()
@@ -166,7 +201,8 @@ def _gmsh_to_h5(
         _clear_gmsh_import_options()
 
     # The barrier ensures every rank sees the complete atomically-renamed file.
-    uw.mpi.barrier()
+    if comm is None or comm.getSize() > 1:
+        uw.mpi.barrier()
 
     return filename + ".h5"
 
@@ -195,6 +231,7 @@ def _from_gmsh(
         markVertices=markVertices,
         useRegions=useRegions,
         useMultipleTags=useMultipleTags,
+        comm=comm,
     )
 
     return _from_plexh5(h5_filename, comm, return_sf=True)
@@ -215,6 +252,9 @@ def _from_plexh5(
     if comm == None:
         comm = PETSc.COMM_WORLD
 
+    # resolved before _short_io_path changes into the file's directory: a
+    # relative path resolved inside it names a file that does not exist
+    source_file = os.path.realpath(filename)
     with _short_io_path(filename) as io_filename:
         viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=comm)
         h5plex = PETSc.DMPlex().create(comm=comm)
@@ -222,7 +262,21 @@ def _from_plexh5(
         viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
         try:
             sf0 = h5plex.topologyLoad(viewer)
+            # the file whose point numbering sf0 maps from: read_checkpoint
+            # checks a variable file against it (#1310)
+            sf0.setAttr("_uw_source_file", source_file)
             h5plex.coordinatesLoad(viewer, sf0)
+            # DMPlexCoordinatesLoad restores the coordinates with their stored
+            # block size but leaves the embedding dimension at the topological
+            # one, so a manifold (triangles in three-space) came back with
+            # cdim = 2 under three-component coordinates, and the coordinate
+            # space rebuild then failed on a 576 != 384 length mismatch (#870).
+            # Every rank must agree on cdim, so the block size is reduced.
+            from mpi4py import MPI as _MPI
+            loaded_cdim = comm.tompi4py().allreduce(
+                int(h5plex.getCoordinatesLocal().getBlockSize()), op=_MPI.MAX)
+            if loaded_cdim != h5plex.getCoordinateDim():
+                h5plex.setCoordinateDim(loaded_cdim)
             h5plex.labelsLoad(viewer, sf0)
             h5plex.markBoundaryFaces("All_Boundaries", 1001)
         finally:
@@ -247,6 +301,248 @@ def _hierarchy_sidecar_name(mesh_filename):
     """
     base, ext = os.path.splitext(mesh_filename)
     return f"{base}.hierarchy.L0{ext}"
+
+
+# Name of the per-vertex reference-coordinate vector that ``Mesh.write`` stores
+# in a refined mesh's checkpoint (#690). The reference position of a fine vertex
+# is where refining the coarsest level puts it, before any refinement callback
+# or mesh motion. That is what a reload rebuilds, so it pairs the file's
+# vertices with the rebuilt ones exactly, however far the saved mesh has moved.
+_REFERENCE_COORDINATES = "uw_reference_coordinates"
+
+
+def _vertex_coordinates(dm):
+    """Coordinates of ``dm``'s local vertices, one row per vertex in point order."""
+    from underworld3.utilities._plex_topology import section_offsets
+
+    cdim = dm.getCoordinateDim()
+    vs, ve = dm.getDepthStratum(0)
+    array = dm.getCoordinatesLocal().array_r
+    offsets = section_offsets(dm.getCoordinateSection(), numpy.arange(vs, ve))
+    return array[offsets[:, None] + numpy.arange(cdim)].reshape(-1, cdim)
+
+
+def _holds_cell_coordinates(dm):
+    """Does ``dm`` hold its coordinates cell by cell, as a periodic mesh does?"""
+    cell_coordinates = dm.getCellCoordinatesLocal()
+    return cell_coordinates is not None and bool(cell_coordinates.handle)
+
+
+def _vertex_section_dm(dm, name):
+    """Clone of ``dm`` whose local section holds ``cdim`` values on each vertex.
+
+    Its local vector is laid out one row per vertex, in point order."""
+    cdim = dm.getCoordinateDim()
+    sdm = dm.clone()
+    sdm.setName(name)
+    section = PETSc.Section().create(comm=dm.getComm())
+    section.setNumFields(1)
+    section.setFieldComponents(0, cdim)
+    section.setChart(*dm.getChart())
+    for v in range(*dm.getDepthStratum(0)):
+        section.setDof(v, cdim)
+        section.setFieldDof(v, 0, cdim)
+    section.setUp()
+    sdm.setLocalSection(section)
+    section.destroy()
+    return sdm
+
+
+def _load_reference_coordinates(filename, dm, sf):
+    """Per-vertex reference coordinates saved with a refined mesh, or None.
+
+    ``dm`` and ``sf`` are the DM loaded from ``filename`` and the SF from the
+    file's points to it. Returns one row per local vertex of ``dm``, in point
+    order. A file written before #690 was fixed has no such vector. Collective.
+    """
+    import h5py
+
+    present = None
+    if uw.mpi.rank == 0:
+        with h5py.File(filename, "r") as fh:
+            present = f"topologies/{dm.getName()}/dms/{_REFERENCE_COORDINATES}" in fh
+    if not uw.mpi.comm.bcast(present, root=0):
+        return None
+
+    cdim = dm.getCoordinateDim()
+    sdm = dm.clone()
+    sdm.setName(_REFERENCE_COORDINATES)
+    with _short_io_path(filename) as io_filename:
+        viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=dm.getComm())
+        viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
+        try:
+            lvec = underworld3.cython.petsc_discretisation.petsc_dmplex_load_local_vector(
+                dm, viewer, sdm, sf, _REFERENCE_COORDINATES
+            )
+        finally:
+            viewer.popFormat()
+            viewer.destroy()
+    section = sdm.getLocalSection()
+    vs, ve = dm.getDepthStratum(0)
+    offsets = numpy.array([section.getOffset(v) for v in range(vs, ve)], dtype=numpy.int64)
+    reference = lvec.array_r[offsets[:, None] + numpy.arange(cdim)].reshape(-1, cdim).copy()
+    lvec.destroy()
+    sdm.destroy()
+    return reference
+
+
+def _rows_as_keys(rows):
+    """View each row of an integer array as one opaque, sortable key."""
+    rows = numpy.ascontiguousarray(rows, dtype=numpy.int64)
+    return rows.view(numpy.dtype((numpy.void, 8 * rows.shape[1]))).ravel()
+
+
+def _closure_vertex_rows(dm, vertex_ids):
+    """Group ``dm``'s non-vertex points by (depth, closure size).
+
+    Each point is keyed by the sorted ids (``vertex_ids``, indexed by vertex
+    point minus the first vertex) of the vertices in its closure. In a
+    conforming mesh these name an edge, face or cell uniquely. Returns
+    ``{(depth, n): (points, rows)}``.
+    """
+    vs, ve = dm.getDepthStratum(0)
+    groups = {}
+    for depth in range(1, dm.getDepth() + 1):
+        for p in range(*dm.getDepthStratum(depth)):
+            closure = dm.getTransitiveClosure(p)[0]
+            verts = closure[(closure >= vs) & (closure < ve)]
+            groups.setdefault((depth, len(verts)), []).append(
+                (p, numpy.sort(vertex_ids[verts - vs]))
+            )
+    return {
+        key: (
+            numpy.array([p for p, _ in entries], dtype=numpy.int64),
+            numpy.array([row for _, row in entries], dtype=numpy.int64),
+        )
+        for key, entries in groups.items()
+    }
+
+
+def _match_file_points(loaded, sf0, rebuilt, reference):
+    """Map every point of ``rebuilt`` to its point in a mesh file (#690).
+
+    ``loaded`` is the fine DM read from the file, and ``sf0`` the SF from the
+    file's points to it. ``rebuilt`` is the fine level the reload rebuilt by
+    refining the coarse sidecar: the same mesh, numbered and distributed
+    differently. ``reference`` holds the reference coordinates of ``loaded``'s
+    vertices (one row per vertex), or None for a file written before they
+    were saved; the saved coordinates then stand in for them.
+
+    Vertices are matched by reference position; every other point by the file
+    ids of its closure vertices. Returns ``(sf, saved)``: an SF from the file's
+    points to ``rebuilt``'s points (the contract of the SF a plain reload
+    composes), and the saved coordinates of ``rebuilt``'s vertices. Returns
+    None on every rank if any point could not be matched. Collective.
+    """
+    from mpi4py import MPI
+    from scipy.spatial import cKDTree
+
+    comm = uw.mpi.comm
+    exact = comm.allreduce(reference is not None, op=MPI.LAND)
+
+    # File id of each loaded point: its root in sf0, numbered globally.
+    nroots, ilocal, iremote = sf0.getGraph()
+    root_offsets = numpy.concatenate(
+        [[0], numpy.cumsum(comm.allgather(nroots))]
+    ).astype(numpy.int64)
+    iremote = numpy.asarray(iremote, dtype=numpy.int64).reshape(-1, 2)
+    ps, pe = loaded.getChart()
+    loaded_ids = numpy.full(pe - ps, -1, dtype=numpy.int64)
+    if ilocal is None or len(ilocal) == 0:
+        leaves = numpy.arange(len(iremote))
+    else:
+        leaves = numpy.asarray(ilocal)
+    loaded_ids[leaves - ps] = root_offsets[iremote[:, 0]] + iremote[:, 1]
+
+    vs, ve = loaded.getDepthStratum(0)
+    saved = _vertex_coordinates(loaded)
+    if reference is None:
+        reference = saved
+    vertex_ids = loaded_ids[vs - ps : ve - ps]
+
+    # Every rank holds the whole vertex table, as the sidecar reload already
+    # broadcast whole coordinate arrays. Shared vertices appear more than once.
+    all_ids = numpy.concatenate(comm.allgather(vertex_ids))
+    all_ref = numpy.concatenate(comm.allgather(reference))
+    all_saved = numpy.concatenate(comm.allgather(saved))
+    all_ids, first = numpy.unique(all_ids, return_index=True)
+    all_ref, all_saved = all_ref[first], all_saved[first]
+
+    # The rebuilt vertices sit at their reference positions (refinement of
+    # the coarsest level, with no callback, not yet stamped).
+    rvs, rve = rebuilt.getDepthStratum(0)
+    rebuilt_ref = _vertex_coordinates(rebuilt)
+    ok = bool(numpy.all(vertex_ids >= 0)) and len(all_ref) > 0
+    if ok and len(rebuilt_ref):
+        distance, nearest = cKDTree(all_ref).query(rebuilt_ref)
+        if exact:
+            extent = max(float(numpy.ptp(all_ref, axis=0).max()), 1.0)
+            ok = float(distance.max()) <= 1.0e-8 * extent
+        rebuilt_vertex_ids = all_ids[nearest]
+        ok = ok and len(numpy.unique(rebuilt_vertex_ids)) == len(rebuilt_vertex_ids)
+    else:
+        nearest = numpy.zeros(len(rebuilt_ref), dtype=numpy.int64)
+        rebuilt_vertex_ids = numpy.full(len(rebuilt_ref), -1, dtype=numpy.int64)
+
+    # Every other point: by the file ids of its closure vertices.
+    rps, rpe = rebuilt.getChart()
+    rebuilt_ids = numpy.full(rpe - rps, -1, dtype=numpy.int64)
+    rebuilt_ids[rvs - rps : rve - rps] = rebuilt_vertex_ids
+    loaded_groups = _closure_vertex_rows(loaded, vertex_ids)
+    rebuilt_groups = _closure_vertex_rows(rebuilt, rebuilt_vertex_ids)
+    all_groups = comm.allgather(
+        {k: (rows, loaded_ids[points - ps]) for k, (points, rows) in loaded_groups.items()}
+    )
+    for key, (points, rows) in rebuilt_groups.items():
+        if not ok:
+            break
+        parts = [g[key] for g in all_groups if key in g]
+        if not parts:
+            ok = False
+            break
+        table = _rows_as_keys(numpy.concatenate([r for r, _ in parts]))
+        table_ids = numpy.concatenate([i for _, i in parts])
+        order = numpy.argsort(table)
+        table, table_ids = table[order], table_ids[order]
+        wanted = _rows_as_keys(rows)
+        where = numpy.minimum(numpy.searchsorted(table, wanted), len(table) - 1)
+        if not numpy.all(table[where] == wanted):
+            ok = False
+            break
+        rebuilt_ids[points - rps] = table_ids[where]
+    ok = ok and bool(numpy.all(rebuilt_ids >= 0))
+
+    if not comm.allreduce(ok, op=MPI.LAND):
+        return None
+
+    owner = numpy.searchsorted(root_offsets, rebuilt_ids, side="right") - 1
+    remote = numpy.stack([owner, rebuilt_ids - root_offsets[owner]], axis=1)
+    sf = PETSc.SF().create(comm=rebuilt.getComm())
+    sf.setGraph(
+        nroots,
+        numpy.arange(rps, rpe, dtype=PETSc.IntType),
+        remote.astype(PETSc.IntType).ravel(),
+    )
+    sf.setUp()
+    return sf, all_saved[nearest]
+
+
+def _require_metric_remesher(what, cause=None):
+    """Raise a plain error when this PETSc has no metric remesher (mmg, parmmg or
+    pragmatic). ``what`` names the route. These routes are an external opt-in:
+    conda-forge's PETSc has none, and without one PETSc fails deep inside
+    DMAdaptMetric. Called when that PETSc call has failed, so that a DM whose
+    adaptMetric is supplied otherwise (a test's stand-in) is not refused. Not
+    collective (every rank reads the same build). ``cause`` is the PETSc error,
+    which the RuntimeError is raised from."""
+    if not any(PETSc.Sys.hasExternalPackage(p) for p in ("mmg", "parmmg", "pragmatic")):
+        raise RuntimeError(
+            f"{what} needs a PETSc built with a metric remesher (mmg, parmmg for "
+            f"parallel 3-D, or pragmatic), an external opt-in that this PETSc (as "
+            f"conda-forge's) does not have. Without one: mesh.adapt(metric, "
+            f"max_levels=...) refines a base built with refinement>=1 into a child "
+            f"mesh, uw.meshing.node_redistribution moves the nodes to a metric, and "
+            f"refinement= builds a multigrid hierarchy.") from cause
 
 
 def _mesh_coords_update_callback(array, change_context):
@@ -307,6 +603,19 @@ def _mesh_coords_update_callback(array, change_context):
         # would mask the original exception (round-2 review).
         raise
 
+    # This write reached the mesh without mesh.deform (which a mesh that carries no
+    # variables yet allows). It may have moved a boundary off the surface declared
+    # for it, so it releases the declarations as deform does.
+    if not (getattr(mesh, "_in_remesh_transfer", False)
+            or getattr(mesh, "_coord_mutation_depth", 0) > 0):
+        mesh._release_bounding_surfaces(
+            "the mesh coordinates were written directly since it was declared, so the "
+            "boundary may no longer lie on it")
+        # As in deform: points are returned to the boundary the mesh now has,
+        # not to the constructor's circles or faces.
+        mesh._geometry_deformed = True
+        mesh._bnd_restore_cache = None
+
     # Increment mesh version to notify registered swarms of coordinate changes
     with mesh._mesh_update_lock:
         mesh._mesh_version += 1
@@ -360,6 +669,263 @@ def _compose_prolongations(fine, coarse):
     width = int(cols.max()) + 1
     return (uniq // width, uniq % width, summed)
 
+def _is_rigid_rotation(mode, X):
+    """Whether the sympy field ``mode`` of the coordinates ``X`` is a rigid rotation
+    ``A (x - c)``: affine, with A antisymmetric and nonzero, and zero on its axis, so
+    that ``A c = -mode(0)`` has a solution. A screw adds a part along the axis and has
+    none. Checked numerically to a relative 1e-12, so a float coefficient with
+    round-off asymmetry or an unsimplified constant is accepted."""
+    grad = mode.jacobian(X)
+    if grad.free_symbols:
+        grad = sympy.simplify(grad)
+    if grad.free_symbols:
+        return False
+    A = numpy.array(grad.evalf(), dtype=float)
+    m0 = numpy.array(mode.subs(dict(zip(X, [0] * len(X)))).evalf(), dtype=float).ravel()
+    scale = numpy.linalg.norm(A)
+    if scale == 0.0 or numpy.linalg.norm(A + A.T) > 1.0e-12 * scale:
+        return False
+    centre = numpy.linalg.lstsq(A, -m0, rcond=None)[0]
+    return bool(numpy.linalg.norm(A @ centre + m0)
+                <= 1.0e-12 * scale * max(1.0, numpy.linalg.norm(centre)))
+
+
+def _apply_refinement_callback(dm, refinement_callback):
+    r"""Apply a refinement callback to a refined DM without letting it invert a cell.
+
+    A refinement callback moves vertices of a freshly refined mesh, typically the new
+    boundary vertices onto a curved boundary. Regular refinement subdivides every cell,
+    so before the callback no cell is inverted. A vertex moved past its neighbours turns
+    the cells between them inside out: on a concave wall, a snapped midpoint can overtake
+    an interior vertex that is not snapped (#946). Of each cell the callback inverted,
+    the vertex it moved furthest goes back where refinement placed it, until no cell is
+    inverted. Returns the number put back, over all ranks, and this rank's mask of them
+    (indexed like the DM's vertices): those vertices are not where the callback meant
+    them to be.
+
+    In parallel the copies of one vertex can disagree after the callback. A callback
+    finds the vertices it moves through the labels a rank holds, and a rank can hold a
+    shared vertex without holding every labelled facet around it. The copy that moved is
+    the intended one, so every copy takes it before any cell is checked. Copies that
+    moved agree, because the callback is a function of the vertex's position.
+
+    Cells are checked when they are simplices of the coordinate dimension; a manifold
+    mesh or a mesh of quadrilaterals or hexahedra is not checked. A callback that writes
+    a non-finite coordinate raises. Collective: every rank sees the same verdicts.
+    """
+    from underworld3.utilities._plex_topology import closure_points, section_offsets
+
+    dim, cdim = dm.getDimension(), dm.getCoordinateDim()
+    refined = dm.getCoordinatesLocal().array.reshape(-1, cdim).copy()
+    refinement_callback(dm)
+
+    coordinates = dm.getCoordinatesLocal()
+    moved_to = coordinates.array.reshape(-1, cdim).copy()
+    moved = numpy.any(moved_to != refined, axis=1)
+    shifts, _ = _sum_over_sharers(dm, numpy.where(moved[:, None], moved_to - refined, 0.0))
+    movers, _ = _sum_over_sharers(dm, numpy.repeat(moved[:, None].astype(float), cdim, axis=1))
+    movers = movers[:, 0]
+    moved_to = numpy.where((movers > 0.0)[:, None],
+                           refined + shifts / numpy.maximum(movers, 1.0)[:, None], refined)
+    _, broken = _flag_on_every_sharer(dm, ~numpy.isfinite(moved_to).all(axis=1))
+    if broken:
+        raise RuntimeError(f"The refinement callback wrote non-finite coordinates at "
+                           f"{broken} vertices.")
+
+    total = 0
+    vs, ve = dm.getDepthStratum(0)
+    put_back = numpy.zeros(ve - vs, dtype=bool)
+    if dim == cdim:
+        cs, ce = dm.getHeightStratum(0)
+        rows = section_offsets(dm.getCoordinateSection(), numpy.arange(vs, ve)) // cdim
+        cells = closure_points(dm, numpy.arange(cs, ce), 0)
+        if cells.shape[1] == dim + 1 and (cells >= 0).all():
+            cells = rows[cells - vs]
+        else:
+            cells = numpy.empty((0, dim + 1), dtype=numpy.int64)
+
+        def orientation(x):
+            return numpy.sign(numpy.linalg.det(x[cells[:, 1:]] - x[cells[:, :1]]))
+
+        reference = orientation(refined)
+        shift = numpy.linalg.norm(moved_to - refined, axis=1)
+        held = numpy.zeros(len(refined), dtype=bool)
+        while True:
+            current = numpy.where(held[:, None], refined, moved_to)
+            inverted = cells[orientation(current) != reference]
+            reach = numpy.where(held[inverted], 0.0, shift[inverted])
+            culprits = numpy.zeros(len(refined), dtype=bool)
+            culprits[inverted[numpy.arange(len(inverted)), reach.argmax(axis=1)]] = True
+            culprits, count = _flag_on_every_sharer(dm, culprits & ~held)
+            if count == 0:
+                break
+            held |= culprits
+        _, total = _flag_on_every_sharer(dm, held)
+        moved_to = numpy.where(held[:, None], refined, moved_to)
+        put_back = held[rows]
+
+    coordinates.array[...] = moved_to.ravel()
+    dm.setCoordinatesLocal(coordinates)
+    return total, put_back
+
+
+def _labels_holding_vertices(dm, vertices, names):
+    """Those of the boundary labels ``names`` that hold, on any rank, one of the
+    flagged ``vertices`` (a mask indexed like the DM's vertices). A label holds a
+    vertex if it tags the vertex or a facet the vertex belongs to. ``names`` is the
+    same sequence on every rank. Collective: every rank gets the same answer."""
+    from mpi4py import MPI
+    from underworld3.meshing.smoothing.graph import _pinned_mask
+
+    local = numpy.array(
+        [dm.hasLabel(name) and numpy.any(_pinned_mask(dm, (name,)) & vertices)
+         for name in names], dtype=numpy.int32)
+    anywhere = numpy.zeros_like(local)
+    uw.mpi.comm.Allreduce(local, anywhere, op=MPI.MAX)
+    return {name for name, held in zip(names, anywhere) if held}
+
+
+def _facets_that_can_hold_the_nearest_point(pts, fpts, centroids, tree):
+    """For each point, the facets (indices in ascending order) on which its nearest
+    point over all facets ``fpts`` can lie. ``tree`` holds the facet ``centroids``.
+
+    A facet's centroid lies on the facet, so the nearest point is no farther than
+    the nearest centroid, at distance ``d1``. A facet holding a point that near has
+    its centroid within ``d1 + reach``, where ``reach`` is the largest distance from
+    a centroid to its facet's vertices. Exact: the nearest point taken over these
+    facets, in ascending order, is the one taken over all of them, ties included."""
+    reach = float(numpy.sqrt(((fpts - centroids[:, None, :]) ** 2).sum(axis=2).max()))
+    candidates = [None] * len(pts)
+    todo = numpy.arange(len(pts))
+    k = min(16, len(fpts))
+    while len(todo):
+        d, idx = tree.query(pts[todo], k, sqr_dists=False)
+        d = numpy.asarray(d, dtype=float).reshape(len(todo), k)
+        idx = numpy.asarray(idx).reshape(len(todo), k)
+        bound = d[:, :1] + reach
+        complete = (d[:, -1] > bound[:, 0]) | (k == len(fpts))
+        for row in numpy.flatnonzero(complete):
+            candidates[todo[row]] = numpy.sort(idx[row][d[row] <= bound[row, 0]])
+        todo = todo[~complete]
+        k = min(2 * k, len(fpts))
+    return candidates
+
+
+def _corner_normals(fpts, normals, vertex_ids):
+    """The outward normals of the boundary at its vertices and (in 3-D) its edges,
+    from the facets ``fpts`` with outward unit ``normals`` and the global numbers
+    ``vertex_ids`` of their vertices. Where several facets meet no one facet's
+    normal decides the side of a point: beyond a corner, the vector from the corner
+    to the point can lie along one wall, square to the other's normal. The normal
+    at a vertex is the angle-weighted sum of the normals of the facets meeting
+    there, and at an edge the sum of the two facets sharing it; the sign of a
+    point's offset from its nearest boundary point along it is the side of the
+    boundary the point is on, at a convex corner and at a reentrant one alike
+    (Baerentzen and Aanaes, IEEE TVCG 11, 2005). Facets meet where they share a
+    vertex's global number.
+
+    Returns ``(vid, verts, vertex_normal, edge_key, edge_normal)``: each facet's
+    vertices as indices into ``verts``, the vertices, their unit normals, the
+    sorted keys of the edges and the edges' unit normals (empty in 2-D). Built
+    with the gathered facets and cached with them."""
+    nf, nv, cdim = fpts.shape
+    numbers, vid = numpy.unique(vertex_ids.ravel(), return_inverse=True)
+    vid = vid.reshape(nf, nv)
+    verts = numpy.empty((len(numbers), cdim))
+    verts[vid.ravel()] = fpts.reshape(-1, cdim)
+
+    # the facets meeting at a vertex, each weighted by its angle there (in 2-D
+    # every angle is the same)
+    vertex_normal = numpy.zeros((len(verts), cdim))
+    for k in range(nv):
+        if cdim == 2:
+            weight = numpy.ones(nf)
+        else:
+            e1 = fpts[:, (k + 1) % 3] - fpts[:, k]
+            e2 = fpts[:, (k + 2) % 3] - fpts[:, k]
+            cos = (numpy.einsum("ij,ij->i", e1, e2)
+                   / (numpy.linalg.norm(e1, axis=1) * numpy.linalg.norm(e2, axis=1)))
+            weight = numpy.arccos(numpy.clip(cos, -1.0, 1.0))
+        numpy.add.at(vertex_normal, vid[:, k], weight[:, None] * normals)
+    vertex_normal /= numpy.linalg.norm(vertex_normal, axis=1)[:, None]
+
+    if cdim == 3:
+        # the two facets that share each edge
+        pairs = numpy.sort(numpy.concatenate(
+            [vid[:, [0, 1]], vid[:, [1, 2]], vid[:, [0, 2]]]), axis=1)
+        edges, eid = numpy.unique(pairs, axis=0, return_inverse=True)
+        edge_normal = numpy.zeros((len(edges), 3))
+        numpy.add.at(edge_normal, eid.ravel(), numpy.tile(normals, (3, 1)))
+        edge_normal /= numpy.linalg.norm(edge_normal, axis=1)[:, None]
+        edge_key = edges[:, 0] * len(verts) + edges[:, 1]
+    else:
+        edge_key = numpy.empty(0, dtype=numpy.int64)
+        edge_normal = numpy.empty((0, cdim))
+    return vid, verts, vertex_normal, edge_key, edge_normal
+
+
+def _outward_normals_at_nearest_points(closest, normals, corners, found, span):
+    """The outward normals for the side test of points against their nearest
+    boundary points ``closest``. Each lies on facet ``found``, in the span of the
+    facet's vertices marked in ``span``, as the nearest-point search decides it
+    from the region of the facet that holds the point: all of them inside the
+    facet, two on an edge, one at a vertex. ``normals`` are the facets' outward
+    unit normals and ``corners`` what :func:`_corner_normals` built from them.
+    Returns the nearest points and the normals.
+
+    Inside a facet the normal is that facet's; on an edge or at a vertex it is the
+    edge's or the vertex's (:func:`_corner_normals`). The vertex itself is
+    returned as the nearest point there, so the restore moves the point off every
+    wall meeting at it."""
+    vid, verts, vertex_normal, edge_key, edge_normal = corners
+    closest = closest.copy()
+    nvec = normals[found].copy()
+    held_by = span.sum(axis=1)
+
+    rows = numpy.flatnonzero(held_by == 1)
+    which = vid[found[rows], numpy.argmax(span[rows], axis=1)]
+    closest[rows] = verts[which]
+    nvec[rows] = vertex_normal[which]
+
+    rows = numpy.flatnonzero(held_by == 2) if len(edge_key) else numpy.empty(0, dtype=int)
+    if len(rows):
+        ends = numpy.sort(vid[found[rows]][span[rows]].reshape(-1, 2), axis=1)
+        nvec[rows] = edge_normal[numpy.searchsorted(
+            edge_key, ends[:, 0] * len(verts) + ends[:, 1])]
+    return closest, nvec
+
+
+def _sum_over_sharers(dm, values):
+    """The sum, over every rank's copy of each vertex, of ``values``, an array indexed
+    like the local coordinate array; each copy gets the sum. Also returns how many
+    vertices have a nonzero sum, over all ranks. Collective."""
+    cdm = dm.getCoordinateDM()
+    cdim = dm.getCoordinateDim()
+    local, glob = cdm.createLocalVec(), cdm.createGlobalVec()
+    local.array[...] = numpy.asarray(values, dtype=float).ravel()
+    glob.set(0.0)
+    cdm.localToGlobal(local, glob, addv=PETSc.InsertMode.ADD_VALUES)
+    marks = glob.duplicate()
+    marks.array[...] = numpy.repeat(
+        numpy.any(glob.array.reshape(-1, cdim) != 0.0, axis=1).astype(float), cdim)
+    count = int(round(marks.sum() / cdim))
+    marks.destroy()
+    cdm.globalToLocal(glob, local, addv=PETSc.InsertMode.INSERT_VALUES)
+    summed = local.array.reshape(-1, cdim).copy()
+    local.destroy()
+    glob.destroy()
+    return summed, count
+
+
+def _flag_on_every_sharer(dm, flags):
+    """A vertex flagged on any rank that holds it, flagged on every rank that holds it,
+    and the global number of flagged vertices. ``flags`` is indexed like the rows of
+    the local coordinate array. Collective."""
+    cdim = dm.getCoordinateDim()
+    summed, count = _sum_over_sharers(dm, numpy.repeat(flags[:, None].astype(float), cdim, axis=1))
+    return summed[:, 0] > 0.0, count
+
+
 class Mesh(Stateful, uw_object):
     r"""
     Unstructured mesh with PETSc DMPlex backend.
@@ -373,8 +939,10 @@ class Mesh(Stateful, uw_object):
     ----------
     plex_or_meshfile : PETSc.DMPlex or str
         Either a PETSc DMPlex object or path to a mesh file (gmsh, exodus).
-    degree : int, optional
-        Polynomial degree for the coordinate field (default 1).
+    degree : int, default=1
+        Degree of the mesh coordinates. Only 1, straight-sided cells, is
+        supported, and any other value raises (#978). A variable's own
+        ``degree`` sets the order of its field.
     simplex : bool, optional
         True for simplicial elements (triangles/tets), False for quads/hexes.
     coordinate_system_type : CoordinateSystemType, optional
@@ -432,8 +1000,11 @@ class Mesh(Stateful, uw_object):
         units=None,
         verbose=False,
         *args,
+        _preserve_partition=False,
         **kwargs,
     ):
+        Mesh._require_straight_sided_cells(degree, plex_or_meshfile)
+
         self.instance = Mesh.mesh_instances
         Mesh.mesh_instances += 1
 
@@ -481,8 +1052,42 @@ class Mesh(Stateful, uw_object):
 
         # Mesh coordinate version tracking for swarm coordination
         self._mesh_version = 0
+        # Committed moves of the geometry (mesh.deform and every mover): what a FAC
+        # patch was built on (#1017). Not _mesh_version, which a snapshot restore
+        # checks, so a mover leaves a snapshot restorable. A restore does not count:
+        # it puts the coarse levels back with this mesh, and the patch built before
+        # the move applies again.
+        self._move_version = 0
+        # The vertex coordinates the mesh was made with, and whether
+        # _deform_mesh has run since: the geometry its cells' parents on the
+        # level below are read on (fault_mg.reference_vertices, #1091). Taken
+        # by _record_as_built when the mesh is built. The flag is set by a
+        # call that restores or repeats the coordinates too (a reload's stamp,
+        # ephemeral_coords).
+        self._as_built_vertices = None
+        self._moved_since_built = False
+        # The vertex coordinates the transfers to the level below are built
+        # on once the mesh has moved (fault_mg.as_built_nodes): the as-built
+        # ones, or those a relax of the mesh where it was made left
+        # (_record_transfer_geometry).
+        self._transfer_vertices = None
+        # For a mesh made on a moved one: the pair (level, vertices), its
+        # vertices in the geometry of that level (addon_partition.inherit_provenance).
+        self._addon_reference = None
+        # The coarse levels of a refined hierarchy move with the finest level
+        # (_move_coarse_levels_with_the_finest): each coarse level's map from its
+        # vertices to the finest level's, its vertices as built (both taken on
+        # the first call), and the finest geometry version they last followed.
+        self._refined_hierarchy = False
+        self._coarse_vertex_maps = None
+        self._coarse_built_vertices = None
+        self._coarse_levels_at_version = None
         self._registered_swarms = weakref.WeakSet()
         self._registered_surfaces = weakref.WeakSet()  # Surfaces using this mesh
+        # surface variables with a proxy here, held strongly in creation order
+        self._surface_variables = []
+        # surfaces with distance fields here, held strongly in creation order
+        self._distance_surfaces = []
         self._registered_submeshes = weakref.WeakSet()  # Submeshes from extract_region
         self._registered_children = weakref.WeakSet()    # SBR refinement children from adapt()
 
@@ -524,6 +1129,9 @@ class Mesh(Stateful, uw_object):
         self._analytic_return_coords_to_bounds = return_coords_to_bounds
         self._geometry_deformed = False
         self._bnd_restore_cache = None
+        # Boundary labels whose vertices refinement had to leave off the surface
+        # its callback moves them to (set by _build_refined_hierarchy).
+        self._refinement_left_off_surface = frozenset()
 
         ## This is where we can refine the dm if required, and rebuild / redistribute
 
@@ -545,17 +1153,22 @@ class Mesh(Stateful, uw_object):
         # which means the navigation indices use self.dm directly.
         self._nav_dm = None
 
-        if getattr(self, "_sidecar_coarsest", None) is not None:
-            self._splice_hierarchy_from_sidecar()
+        if (
+            getattr(self, "_sidecar_coarsest", None) is not None
+            and self._splice_hierarchy_from_sidecar()
+        ):
+            pass  # hierarchy restored; otherwise reload the fine mesh flat below
 
         elif not refinement is None and refinement > 0:
-            self._build_refined_hierarchy(refinement, refinement_callback)
+            self._build_refined_hierarchy(refinement, refinement_callback, boundaries)
 
         elif not coarsening is None and coarsening > 0:
             self._build_coarsened_hierarchy(coarsening)
 
         else:
-            if not self.dm.isDistributed():
+            # An extracted region can occupy one rank without needing a new
+            # partition. Redistributing it breaks its rank-local parent maps.
+            if not _preserve_partition and not self.dm.isDistributed():
                 self.sf1 = self.dm.distribute()
 
             # On manifold meshes (dim != cdim — e.g. SphericalManifold
@@ -583,6 +1196,9 @@ class Mesh(Stateful, uw_object):
             self.sf = self.sf0.compose(self.sf1)
         else:
             self.sf = self.sf0  # could be None !
+        if not hasattr(self, "_sf_source_file"):
+            self._sf_source_file = (None if self.sf0 is None
+                                    else self.sf0.getAttr("_uw_source_file"))
 
         if self.name is None:
             self.name = "mesh"
@@ -621,10 +1237,10 @@ class Mesh(Stateful, uw_object):
         self._vars = {}
         self._block_vars = {}
 
-        # a list of equation systems that will
-        # need to be rebuilt if the mesh coordinates change
+        # the equation systems that need to be rebuilt if the mesh
+        # coordinates change; held weakly (#1041)
 
-        self._equation_systems_register = []
+        self._equation_systems_register = _SolverRegister()
 
         # Operator on_remesh(ctx) hooks (SemiLagrangian / Lagrangian DDt,
         # solver-coupled history transfers). Stored as weakrefs so a
@@ -654,12 +1270,12 @@ class Mesh(Stateful, uw_object):
         self._lvec = None
         self.petsc_fe = None
 
-        # Rigid-body rotation null modes for this geometry.
-        # Mesh factories override this for closed surfaces (annulus, sphere).
-        # Each entry is a SymPy Matrix velocity field in mesh coordinates.
-        self._nullspace_rotations = []
+        # Rigid-body rotation null modes for this geometry: None until declared.
+        # Mesh factories declare them for closed surfaces (annulus, sphere); a
+        # user declares them through the nullspace_rotations setter. Each entry
+        # is a SymPy Matrix velocity field in mesh coordinates.
+        self._nullspace_rotations = None
 
-        self.degree = degree
         self.qdegree = qdegree
 
         # Populate the element information for this mesh. This is intended to be
@@ -711,36 +1327,45 @@ class Mesh(Stateful, uw_object):
         # Navigation / coordinates etc
         self.nuke_coords_and_rebuild(verbose)
 
+        # before the stamp below, which is a move: a reloaded mesh was made
+        # where its hierarchy was rebuilt
+        self._record_as_built()
+
         # Apply a deferred FMG-hierarchy deformed-coordinate stamp (set in the
         # reload/splice branch above). The hierarchy + working dm were rebuilt
-        # with reference coordinates; now the mesh is fully constructed we map
-        # each local vertex to its canonical twin by an EXACT reference-coordinate
-        # lookup and apply the saved deformed coordinates through _deform_mesh().
+        # with reference coordinates; the splice matched each local vertex to its
+        # point in the file (#690) and stashed (reference, saved) rows for this
+        # rank's vertices. Each row of the local coordinate array is found by
+        # its (unchanged) reference position, and the saved coordinates are
+        # applied through _deform_mesh().
         _pending = getattr(self, "_pending_hierarchy_stamp", None)
         if _pending is not None:
             self._pending_hierarchy_stamp = None
-            if os.environ.get("UW_NOSTAMP") != "1":
-                from underworld3 import kdtree as _kdtree
+            from scipy.spatial import cKDTree
 
-                _ref_canon, _def_canon, _cdim = _pending
-                _ref_local = numpy.ascontiguousarray(
-                    self.dm.getCoordinatesLocal().array.reshape(-1, _cdim)
+            _ref_rows, _saved_rows, _cdim = _pending
+            _ref_local = self.dm.getCoordinatesLocal().array_r.reshape(-1, _cdim)
+            if len(_ref_local):
+                _d, _idx = cKDTree(_ref_rows).query(_ref_local)
+                _moved = float(_d.max()) > 0.0
+                _new = _saved_rows[_idx]
+            else:
+                _moved = False
+                _new = _ref_local.copy()
+            # Raised on every rank together: a rank-local raise would leave the
+            # others waiting in _deform_mesh's collectives.
+            from mpi4py import MPI as _MPI
+
+            if uw.mpi.comm.allreduce(_moved, op=_MPI.LOR):
+                raise RuntimeError(
+                    "FMG hierarchy restore: the coordinates of the rebuilt "
+                    "mesh changed between the reload match and the stamp."
                 )
-                _tree = _kdtree.KDTree(numpy.ascontiguousarray(_ref_canon))
-                _tree.build_index()
-                _idx, _d2, _found = _tree.find_closest_point(_ref_local)
-                if _d2.size and float(numpy.sqrt(_d2.max())) > 1.0e-8:
-                    raise RuntimeError(
-                        "FMG hierarchy restore: deformed-coordinate stamp is not "
-                        f"exact (max lookup distance "
-                        f"{float(numpy.sqrt(_d2.max())):.2e}); the reloaded "
-                        "reference geometry does not match the saved fine."
-                    )
-                # Restoring saved deformed geometry; fields are reloaded
-                # separately from the checkpoint, so this is a sanctioned
-                # internal coordinate move (no live-state transfer needed).
-                with self._coord_mutation():
-                    self._deform_mesh(_def_canon[_idx].reshape(-1, _cdim))
+            # Restoring saved deformed geometry; fields are reloaded
+            # separately from the checkpoint, so this is a sanctioned
+            # internal coordinate move (no live-state transfer needed).
+            with self._coord_mutation():
+                self._deform_mesh(_new.reshape(-1, _cdim))
 
         if verbose and uw.mpi.rank == 0:
             print(
@@ -1106,47 +1731,28 @@ class Mesh(Stateful, uw_object):
         levels misaligns at uneven np and aborts inside
         DMPlexComputeInterpolatorNested.)
 
-        The refine-built fine carries *reference* coordinates, so the saved
-        (deformed) fine coordinates are stamped onto it afterwards. The
-        reference geometry rebuilt here (refine-of-coarsest) is bit-identical
-        to the one at save time, so every distributed fine vertex maps to
-        exactly one canonical vertex by an *exact* nearest-reference lookup,
-        and the deformed value is read straight from the saved fine's
-        canonical-ordered coordinates. (See the checkpoint-hierarchy design
-        note.)
+        The rebuilt fine level is the saved fine mesh, numbered and
+        distributed differently, and at its *reference* coordinates. Each of
+        its points is matched to its point in the file (#690):
+        vertices by reference position, using the reference coordinates the
+        file stores (or, for an older file, the saved coordinates as a
+        stand-in), and every other point by its closure vertices. The match
+        gives the SF from the file's points to the rebuilt DM, which
+        checkpointed fields are reloaded through, and the saved coordinates,
+        which are stamped on at the end of ``__init__``.
+
+        Returns False, collectively and with the mesh untouched, when the
+        match does not close (an older file of a mesh that has moved far
+        from its reference geometry); the caller then reloads the fine mesh
+        without the hierarchy, which is always correct.
         """
         n_coarse = self._sidecar_n_coarse
         cdim = self._sidecar_coarsest.getCoordinateDim()
+        coarsest = self._sidecar_coarsest
+        self._sidecar_coarsest = None
 
-        # --- canonical (reference, deformed) coordinate pair, on rank 0 ---
-        # BOTH arrays are built rank-locally on COMM_SELF so they share ONE
-        # canonical ordering (serial .h5 load order == serial refine order,
-        # verified). That shared ordering is what makes deformed_canon[k] and
-        # reference_canon[k] the *same physical vertex* — the stamp pairs them
-        # by that index. (Reading the deformed coords from the COMM_WORLD
-        # undistributed load instead can use a different vertex ordering and
-        # silently scrambles the stamp.) COMM_SELF work is rank-local, so it
-        # cannot perturb the collective distribute of self._sidecar_coarsest.
-        if uw.mpi.rank == 0:
-            _df = _from_plexh5(self._sidecar_meshfile, PETSc.COMM_SELF)
-            deformed_canon = (
-                _df.getCoordinatesLocal().array.reshape(-1, cdim).copy()
-            )
-            _cs = _from_plexh5(
-                _hierarchy_sidecar_name(self._sidecar_meshfile),
-                PETSc.COMM_SELF,
-            )
-            for _ in range(n_coarse):
-                _cs.setRefinementUniform()
-                _cs = _cs.refine()
-            reference_canon = (
-                _cs.getCoordinatesLocal().array.reshape(-1, cdim).copy()
-            )
-        else:
-            deformed_canon = None
-            reference_canon = None
-        deformed_canon = uw.mpi.comm.bcast(deformed_canon, root=0)
-        reference_canon = uw.mpi.comm.bcast(reference_canon, root=0)
+        loaded, sf0 = self.dm, self.sf0
+        reference = _load_reference_coordinates(self._sidecar_meshfile, loaded, sf0)
 
         # --- aligned hierarchy: distribute the coarsest, then local refine,
         #     EXACTLY as _build_refined_hierarchy does (proven to
@@ -1155,15 +1761,32 @@ class Mesh(Stateful, uw_object):
         #     plain refine() loop. refine() flags the regular refinement
         #     itself — setting it by hand on a non-uniformly-refined DM
         #     instead corrupts the nested interpolator and the solve diverges.
-        self._sidecar_coarsest.setRefinementUniform()
-        if not self._sidecar_coarsest.isDistributed():
-            self.sf1 = self._sidecar_coarsest.distribute()
-        self.dm_hierarchy = [self._sidecar_coarsest]
+        coarsest.setRefinementUniform()
+        if not coarsest.isDistributed():
+            coarsest.distribute()
+        hierarchy = [coarsest]
         for i in range(n_coarse):
-            dm_refined = self.dm_hierarchy[i].refine()
-            dm_refined.setCoarseDM(self.dm_hierarchy[i])
-            self.dm_hierarchy.append(dm_refined)
+            dm_refined = hierarchy[i].refine()
+            dm_refined.setCoarseDM(hierarchy[i])
+            hierarchy.append(dm_refined)
 
+        matched = _match_file_points(loaded, sf0, hierarchy[-1], reference)
+        if matched is None:
+            if uw.mpi.rank == 0:
+                import warnings
+
+                warnings.warn(
+                    f"{self._sidecar_meshfile}: the saved fine mesh could not be "
+                    "matched to its refined coarse sidecar (a checkpoint written "
+                    "before #690 was fixed, of a mesh that has moved). Reloading it "
+                    "without its multigrid hierarchy; solvers will not have FMG.",
+                    stacklevel=3,
+                )
+            return False
+        sf, saved = matched
+
+        self.dm_hierarchy = hierarchy
+        self._refined_hierarchy = True
         self.dm_h = self.dm_hierarchy[-1]
         self.dm_h.setName("uw_hierarchical_dm")
 
@@ -1173,6 +1796,12 @@ class Mesh(Stateful, uw_object):
         # 0-field coarse levels and fails.
         self.dm = self.dm_h.clone()
 
+        # The matched SF replaces sf0 (which maps the file to the loaded DM,
+        # now discarded); there is no later distribute to compose with.
+        # (it maps the same file's points, so the source recorded at load stands)
+        self._sf_source_file = (None if sf0 is None else sf0.getAttr("_uw_source_file"))
+        self.sf0, self.sf1 = sf, None
+
         # Defer the deformed-coordinate stamp: the hierarchy and working dm
         # are built with REFERENCE coordinates here, and the saved deformed
         # coordinates are applied through the normal _deform_mesh() path at
@@ -1180,11 +1809,11 @@ class Mesh(Stateful, uw_object):
         # exist). A raw setCoordinatesLocal() at this point — before the
         # coordinate cache/callbacks are set up — leaves the mesh in an
         # inconsistent state and the geometric multigrid solve diverges. Stash
-        # the canonical (reference, deformed) pair for the deferred apply.
-        self._pending_hierarchy_stamp = (reference_canon, deformed_canon, cdim)
-        self._sidecar_coarsest = None
+        # the (reference, saved) pair of this rank's vertices for the apply.
+        self._pending_hierarchy_stamp = (_vertex_coordinates(self.dm), saved, cdim)
+        return True
 
-    def _build_refined_hierarchy(self, refinement, refinement_callback):
+    def _build_refined_hierarchy(self, refinement, refinement_callback, boundaries):
         """Distribute the DM and build a uniformly refined FMG hierarchy.
 
         Each level is a plain ``refine()`` of the previous one (never
@@ -1208,17 +1837,54 @@ class Mesh(Stateful, uw_object):
             dm_refined.setCoarseDM(self.dm_hierarchy[i])
 
             if callable(refinement_callback):
-                refinement_callback(dm_refined)
+                _apply_refinement_callback(dm_refined, refinement_callback)
 
             self.dm_hierarchy.append(dm_refined)
 
+        self._refined_hierarchy = True
         self.dm_h = self.dm_hierarchy[-1]
         self.dm_h.setName("uw_hierarchical_dm")
 
         # Is this needed here, after the above calls ?
+        # The second pass re-applies the callback to every level from the state the
+        # first left, so it holds back again every vertex that needs it: its sum is
+        # the number left off the callback's surface, over the hierarchy.
         if callable(refinement_callback):
+            held = 0
+            # The boundaries those vertices belong to are not on the surface the
+            # callback moves them to: a constructor that registers such a
+            # boundary's surface afterwards has it released (bounding_surface).
+            left_off_surface = set()
+            # The pressure-pin point labels (Centre) are not walls.
+            boundary_names = sorted(
+                member.name for member in (boundaries or ())
+                if member.name not in ("All_Boundaries", "Null_Boundary", "Centre"))
             for dm in self.dm_hierarchy:
-                refinement_callback(dm)
+                count, put_back = _apply_refinement_callback(dm, refinement_callback)
+                held += count
+                if count:
+                    left_off_surface |= _labels_holding_vertices(dm, put_back, boundary_names)
+            self._refinement_left_off_surface = frozenset(left_off_surface)
+            # the walls are each rank's own, gathered for the message (#949);
+            # gathered before the branch, so every rank with a callback is here
+            walls = sorted(set().union(*uw.mpi.comm.allgather(left_off_surface)))
+            if held:
+                remedy = getattr(refinement_callback, "remedy", None)
+                with uw.selective_ranks(0) as selected:
+                    if selected:
+                        import warnings
+
+                        warnings.warn(
+                            f"The refinement callback would have turned cells inside "
+                            f"out. {held} vertices it moved, over the hierarchy's "
+                            f"{len(self.dm_hierarchy)} levels, stay where refinement "
+                            f"placed them instead"
+                            + (f", off the walls {walls}: a condition or a surface "
+                               f"placed on those walls sees them off the wall"
+                               if walls else "")
+                            + " (#946)." + (f" {remedy}" if remedy else ""),
+                            UserWarning,
+                        )
 
         # Single level equivalent dm (needed for aux vars ?? Check this - LM)
         self.dm = self.dm_h.clone()
@@ -1233,6 +1899,10 @@ class Mesh(Stateful, uw_object):
 
         Note: coarsening callbacks are not supported — the coarse meshes
         do not carry the boundary labels a callback would need.
+
+        PETSc coarsens a mesh through DMAdaptMetric, so ``coarsening=`` needs a
+        PETSc built with mmg (an external opt-in that conda-forge's PETSc does not
+        have); ``refinement=`` builds a hierarchy on any build.
         """
         # Does this have any effect on a coarsening strategy ?
         self.dm.setRefinementUniform()
@@ -1242,7 +1912,11 @@ class Mesh(Stateful, uw_object):
 
         self.dm_hierarchy = [self.dm]
         for i in range(coarsening):
-            dm_coarsened = self.dm_hierarchy[i].coarsen()
+            try:
+                dm_coarsened = self.dm_hierarchy[i].coarsen()
+            except PETSc.Error as err:
+                _require_metric_remesher("Mesh(coarsening=...)", err)
+                raise
             self.dm_hierarchy[i].setCoarseDM(dm_coarsened)
             self.dm_hierarchy.append(dm_coarsened)
 
@@ -1422,6 +2096,46 @@ class Mesh(Stateful, uw_object):
         from ..utilities.unit_aware_coordinates import patch_coordinate_units
 
         patch_coordinate_units(self)
+
+    @staticmethod
+    def _require_straight_sided_cells(degree, plex=None):
+        """Raise unless ``degree``, a mesh's coordinate degree, is the integer 1,
+        and unless ``plex``, when one is given, carries coordinates of degree 1.
+
+        Particle location, cell geometry, boundary normals and mesh motion all
+        read the coordinates as straight-sided cells (#978). The constructors in
+        ``uw.meshing`` call this before they generate anything, and
+        ``Mesh.__init__`` calls it first. ``degree`` is an argument and the
+        coordinate space is a property of the plex, both of which every rank
+        holds alike, so every rank refuses together.
+        """
+        if isinstance(degree, bool) or not isinstance(degree, numbers.Integral) or degree != 1:
+            raise ValueError(
+                f"Mesh: degree={degree!r} is not supported; mesh coordinates are degree 1 "
+                "(straight-sided cells). For a higher-order field, give the MeshVariable "
+                "its own degree, e.g. MeshVariable('v', mesh, 2, degree=2).")
+
+        if not isinstance(plex, PETSc.DM):
+            return
+        coordinate_dm = plex.getCoordinateDM()
+        if coordinate_dm.getNumFields() == 0:
+            return
+        # a plex as generated or read has vertex coordinates and no finite
+        # element here; one given a coordinate space has, and it has a degree
+        space = coordinate_dm.getField(0)[0]
+        if not isinstance(space, PETSc.FE):
+            return
+        plex_degree = space.getBasisSpace().getDegree()[0]
+        if plex_degree != 1:
+            raise ValueError(
+                f"Mesh: the plex carries coordinates of degree {plex_degree}; mesh "
+                "coordinates are degree 1 (straight-sided cells). For a higher-order field, "
+                "give the MeshVariable its own degree, e.g. MeshVariable('v', mesh, 2, degree=2).")
+
+    @property
+    def degree(self) -> int:
+        """Degree of the mesh coordinates: always 1, and read-only (#978)."""
+        return 1
 
     @property
     def dim(self) -> int:
@@ -1913,14 +2627,33 @@ class Mesh(Stateful, uw_object):
 
     def clone_dm_hierarchy(self):
         """
-        Clone the dm hierarchy on the mesh
+        Clone the dm hierarchy on the mesh, its coarse levels moved with the
+        finest (:meth:`_move_coarse_levels_with_the_finest`). Collective.
         """
 
+        from underworld3.cython.petsc_maths import dm_force_coordinate_field
+
+        self._move_coarse_levels_with_the_finest()
         dm_hierarchy = self.dm_hierarchy
 
+        # A clone does not carry the coordinate field (DMClone copies the
+        # coordinates, not the DMField over them), so PETSc creates it lazily
+        # the first time an assembly needs a cell's geometry -- and a rank
+        # holding no cells never does in the residual. Creating a PETSc object
+        # on the mesh's communicator takes a tag from that communicator, so the
+        # ranks' tag counters drift apart, and a later two-sided exchange on it
+        # (the next mesh load's label read) waits on messages under a tag the
+        # other ranks never use. The field is created here, where every rank
+        # clones. dm_force_coordinate_field also strips every label but depth
+        # and celltype from the clone's coordinate DM. On a refined mesh the
+        # levels' coordinate DMs carry the boundary labels, so the clones lose
+        # them; the solver reads its labels from the clone itself, not from its
+        # coordinate DM (#96).
         new_dm_hierarchy = []
         for dm in dm_hierarchy:
-            new_dm_hierarchy.append(dm.clone())
+            clone = dm.clone()
+            dm_force_coordinate_field(clone)
+            new_dm_hierarchy.append(clone)
 
         for i, dm in enumerate(new_dm_hierarchy[:-1]):
             new_dm_hierarchy[i + 1].setCoarseDM(new_dm_hierarchy[i])
@@ -1952,8 +2685,9 @@ class Mesh(Stateful, uw_object):
         Returns
         -------
         dict
-            The subset of ``candidates`` present on ``subdm`` with a
-            non-empty stratum, preserving candidate order.
+            Candidates with a non-empty stratum anywhere on the DM communicator,
+            preserving candidate order: the same on every rank, so solver
+            boundary registration is rank independent. Collective.
         """
         present = set()
         for i in range(subdm.getNumLabels()):
@@ -1980,6 +2714,12 @@ class Mesh(Stateful, uw_object):
             lsis = lab.getStratumIS(value)
             if lsis is not None and lsis.getSize() > 0:
                 present.add(name)
+        # A boundary may have no points on this rank while present on its peers.
+        # Its name must nevertheless be in every rank's enum: boundary-condition
+        # registration and solver setup look the same names up on all ranks.
+        # (The label itself already exists on every rank: a filtered DM carries
+        # the parent's label list, empty strata included.)
+        present = set().union(*subdm.comm.tompi4py().allgather(present))
         return {name: v for name, v in candidates.items() if name in present}
 
     def extract_region(self, label_name, label_value=None):
@@ -2061,6 +2801,7 @@ class Mesh(Stateful, uw_object):
             boundaries=sub_boundaries,
             coordinate_system_type=self.CoordinateSystemType,
             verbose=False,
+            _preserve_partition=True,
         )
 
         # Store lineage
@@ -2115,6 +2856,11 @@ class Mesh(Stateful, uw_object):
             Stratum value within the label. If ``None``, resolved from
             ``self.boundaries[label_name].value``.
 
+        Notes
+        -----
+        Collective on the parent communicator: every rank must call this method,
+        including ranks with no local marked faces.
+
         Returns
         -------
         Mesh
@@ -2148,32 +2894,25 @@ class Mesh(Stateful, uw_object):
                     f"Available: {[b.name for b in self.boundaries]}"
                 )
 
-        # --- loud-fail if the parent has no faces marked with this label ---
+        # Reject globally empty surfaces, not ranks outside the surface.
         # NB: never call getStratumIS(v) for a value not in the live value set
         # — that hard-aborts PETSc on some labels (cf. the "Centre" pseudo-
         # label). Probe getValueIS() first.
-        label = self.dm.getLabel(label_name)
-        if label is None:
-            raise ValueError(
-                f"Parent DM has no label '{label_name}'. "
-                f"Cannot extract a surface submesh from it."
-            )
-        vals_is = label.getValueIS()
+        # getLabel returns a null handle, not None, for a missing label, and
+        # getValueIS on it aborts PETSc: ask hasLabel first.
+        vals_is = (self.dm.getLabel(label_name).getValueIS()
+                   if self.dm.hasLabel(label_name) else None)
         live_values = (
             set(int(v) for v in vals_is.getIndices())
             if vals_is is not None else set()
         )
-        if int(label_value) not in live_values:
+        sis = (self.dm.getLabel(label_name).getStratumIS(label_value)
+               if int(label_value) in live_values else None)
+        local_faces = sis.getSize() if sis is not None else 0
+        if uw.mpi.comm.allreduce(local_faces) == 0:
             raise ValueError(
-                f"Label '{label_name}' has no stratum with value {label_value} "
-                f"on the parent (live values: {sorted(live_values)}). "
-                f"There is no surface to extract."
-            )
-        sis = label.getStratumIS(label_value)
-        if sis is None or sis.getSize() == 0:
-            raise ValueError(
-                f"Label '{label_name}' (value {label_value}) has an empty face "
-                f"stratum on the parent. There is no surface to extract."
+                f"Label '{label_name}' (value {label_value}) has a globally empty "
+                f"face stratum. There is no surface to extract."
             )
 
         # Stage 1: cd-1 DM (with the phantom upward-DAG stratum).
@@ -2217,6 +2956,7 @@ class Mesh(Stateful, uw_object):
             boundaries=sub_boundaries,
             coordinate_system_type=self.CoordinateSystemType,
             verbose=verbose,
+            _preserve_partition=True,
         )
 
         # Submesh lineage — same shape as extract_region
@@ -2292,8 +3032,10 @@ class Mesh(Stateful, uw_object):
 
         sub_rows, parent_rows = self._build_vertex_map()
 
-        new_sub_coords = numpy.array(self.X.coords)
-        new_sub_coords[sub_rows] = self.parent.X.coords[parent_rows]
+        # Model coordinates, the frame _deform_mesh writes.
+        new_sub_coords = numpy.array(self._coords).reshape(-1, self.cdim)
+        parent_coords = numpy.asarray(self.parent._coords).reshape(-1, self.parent.cdim)
+        new_sub_coords[sub_rows] = parent_coords[parent_rows]
 
         # Submesh follows its parent's geometry; this is a sanctioned
         # internal coordinate move (the parent owns the transfer).
@@ -2332,6 +3074,14 @@ class Mesh(Stateful, uw_object):
         """
         var._setup_ds()
         var._set_vec(available=True)
+
+    @staticmethod
+    def _any_rank_failed(failure):
+        """Whether ``failure`` is set on any rank, the same answer on all of them.
+        COLLECTIVE, on the communicator no PETSc object shares."""
+        return uw.mpi.first_verdict(
+            None if failure is None else f"{type(failure).__name__}: {failure}",
+            site="Mesh._any_rank_failed") is not None
 
     def _idw_transfer_to_var(self, old_coords, old_data, var):
         """Inverse-distance-weighted transfer of backed-up DOF values.
@@ -2431,6 +3181,8 @@ class Mesh(Stateful, uw_object):
             self._mesh_version += 1
             self._topology_version += 1
             self.nuke_coords_and_rebuild(verbose=False)
+            # another topology: what this mesh was made with is its new grid
+            self._record_as_built()
 
         # Rebuild vertex map (for restrict/prolongate)
         self._vertex_map = None
@@ -2546,6 +3298,80 @@ class Mesh(Stateful, uw_object):
 
         sub_var.pack_raw_data_to_petsc(new_data, sync=True)
 
+    def _reduce_injection(self, parent_var, sub_var, sub_rows, parent_rows):
+        """Combine every rank's copy of each injected value at its parent owner.
+
+        Returns ``(matched, injected)``: a mask over the parent variable's local
+        rows that received a submesh value on any rank, and the value for each
+        (the mean of the agreeing copies). Collective; raises on every rank if
+        shared copies disagree or are not finite. See :meth:`prolongate`.
+        """
+        from mpi4py import MPI
+
+        shape = numpy.asarray(parent_var.data).shape
+        indexset, field_dm = self.parent.dm.createSubDM(parent_var.field_id)
+        values = parent_var.vec.duplicate()
+        counts = parent_var.vec.duplicate()
+        global_values = parent_var._gvec.duplicate()
+        global_counts = parent_var._gvec.duplicate()
+        overlap = None
+        try:
+            values.set(0.0)
+            counts.set(0.0)
+            # Variable-to-variable injection copies the stored nondimensional values.
+            source = numpy.asarray(sub_var.data)[sub_rows]
+            values.array.reshape(shape)[parent_rows] = source
+            # Reconcile every coincident copy through the DOF overlap, including
+            # owners with no local child match. Neutral entries do not contribute.
+            minimum = numpy.full(values.getLocalSize(), numpy.inf)
+            maximum = numpy.full(values.getLocalSize(), -numpy.inf)
+            minimum.reshape(shape)[parent_rows] = source
+            maximum.reshape(shape)[parent_rows] = source
+            if uw.mpi.size > 1:
+                overlap = field_dm.getSectionSF()
+                owned_minimum = numpy.full(global_values.getLocalSize(), numpy.inf)
+                owned_maximum = numpy.full(global_values.getLocalSize(), -numpy.inf)
+                # Section-SF roots use the owned global-vector layout; leaves
+                # use the local vector, which also includes ghost entries.
+                for leaves, roots, operation in (
+                    (minimum, owned_minimum, MPI.MIN),
+                    (maximum, owned_maximum, MPI.MAX),
+                ):
+                    overlap.reduceBegin(MPI.DOUBLE, leaves, roots, operation)
+                    overlap.reduceEnd(MPI.DOUBLE, leaves, roots, operation)
+                minimum, maximum = owned_minimum, owned_maximum
+            present = minimum <= maximum
+            disagree = not numpy.all(numpy.isclose(
+                minimum[present], maximum[present], rtol=1e-12, atol=1e-14,
+            ))
+            invalid = disagree or not numpy.all(numpy.isfinite(source))
+            if uw.mpi.comm.allreduce(int(invalid)):
+                raise ValueError(
+                    "prolongate received inconsistent or nonfinite shared submesh values; "
+                    "synchronize the source field before injection"
+                )
+            counts.array.reshape(shape)[parent_rows] = 1.0
+            global_values.set(0.0)
+            global_counts.set(0.0)
+            field_dm.localToGlobal(values, global_values, addv=PETSc.InsertMode.ADD_VALUES)
+            field_dm.localToGlobal(counts, global_counts, addv=PETSc.InsertMode.ADD_VALUES)
+            field_dm.globalToLocal(global_values, values, addv=False)
+            field_dm.globalToLocal(global_counts, counts, addv=False)
+            multiplicity = counts.array.reshape(shape)
+            matched = multiplicity > 0
+            return matched, values.array.reshape(shape)[matched] / multiplicity[matched]
+        finally:
+            # The section SF is a reference the DM keeps; holding it here and not
+            # releasing it grew memory on every parallel prolongate (#858 review).
+            if overlap is not None:
+                overlap.destroy()
+            values.destroy()
+            counts.destroy()
+            global_values.destroy()
+            global_counts.destroy()
+            field_dm.destroy()
+            indexset.destroy()
+
     def prolongate(self, sub_var, parent_var, mode="replace"):
         """Copy data from a submesh variable to a parent-mesh variable.
 
@@ -2558,6 +3384,18 @@ class Mesh(Stateful, uw_object):
         mode : str
             ``"replace"`` overwrites parent values at submesh DOFs.
             ``"add"`` adds submesh values into parent.
+
+        Notes
+        -----
+        A parent DOF owner need not retain any extracted-region cells. Local
+        coordinate matches can therefore exist only on another rank's parent
+        ghosts. Reduce matching contributions and their multiplicities through
+        the parent field DM before writing owner values. Shared copies must
+        agree within ``1e-14 + 1e-12 * abs(value)``; inconsistent values raise
+        collectively before modifying the target. Averaging agreeing copies
+        preserves injection, including ``add`` semantics; unmatched
+        parent DOFs keep their original values. No global coordinate gather or
+        interpolation is used.
 
         Raises
         ------
@@ -2573,15 +3411,15 @@ class Mesh(Stateful, uw_object):
 
         sub_rows, parent_rows = self._build_dof_map(parent_var, sub_var)
 
-        new_data = numpy.array(parent_var.data)
-
-        if mode == "replace":
-            new_data[parent_rows] = sub_var.data[sub_rows]
-        elif mode == "add":
-            new_data[parent_rows] += sub_var.data[sub_rows]
-        else:
+        if mode not in ("replace", "add"):
             raise ValueError(f"mode must be 'replace' or 'add', got '{mode}'")
 
+        new_data = numpy.array(parent_var.data)
+        matched, injected = self._reduce_injection(parent_var, sub_var, sub_rows, parent_rows)
+        if mode == "replace":
+            new_data[matched] = injected
+        else:
+            new_data[matched] += injected
         parent_var.pack_raw_data_to_petsc(new_data, sync=True)
 
         parent_var._data_is_dirty = True
@@ -2598,6 +3436,7 @@ class Mesh(Stateful, uw_object):
     #  (FE-exact, the quality path); parallel (np>1) falls back to the
     #  partition-agnostic ``global_evaluate`` REMAP (swarm-migration based).
     # ------------------------------------------------------------------ #
+
     def _refine_prolongate(self, parent_var, child_var, mode="replace"):
         """Coarse parent -> fine child interpolation (this mesh is the child)."""
         if self._relationship_kind != "refinement":
@@ -2606,14 +3445,22 @@ class Mesh(Stateful, uw_object):
         cv = getattr(child_var, "_base_var", child_var)
 
         if uw.mpi.size > 1:
-            out = numpy.asarray(
-                uw.function.global_evaluate(pv.sym, numpy.asarray(cv.coords))
-            ).reshape(cv.data.shape)
+            from underworld3.discretisation.discretisation_mesh_variables import _evaluated_in_storage_layout
+            # Evaluated at the non-dimensional coordinates the DM holds, and laid out
+            # by _data_layout, which a flat reshape is not for a MATRIX or a
+            # symmetric tensor.
+            from underworld3.function.functions_unit_system import _internal_resampling
+            with _internal_resampling():
+                out = _evaluated_in_storage_layout(
+                    cv, uw.function.global_evaluate(pv.sym, numpy.asarray(cv.coords_nd)))
         else:
             from underworld3.utilities import custom_mg
             cc = numpy.asarray(self.parent._get_coords_for_basis(pv.degree, pv.continuous))
             fc = numpy.asarray(self._get_coords_for_basis(cv.degree, cv.continuous))
-            P = custom_mg.barycentric_prolongation(cc, fc)
+            # A field transfer needs every row right, not every coarse column
+            # reached: the orphan repair (a multigrid fix, #424) would overwrite
+            # rows with an injection from a far node.
+            P = custom_mg.barycentric_prolongation(cc, fc, repair_orphans=False)
             out = (P @ numpy.asarray(pv.data)).reshape(cv.data.shape)
 
         new = numpy.array(cv.data)
@@ -2633,9 +3480,14 @@ class Mesh(Stateful, uw_object):
         cv = getattr(child_var, "_base_var", child_var)
 
         if uw.mpi.size > 1:
-            out = numpy.asarray(
-                uw.function.global_evaluate(cv.sym, numpy.asarray(pv.coords))
-            ).reshape(pv.data.shape)
+            from underworld3.discretisation.discretisation_mesh_variables import _evaluated_in_storage_layout
+            # Evaluated at the non-dimensional coordinates the DM holds, and laid out
+            # by _data_layout, which a flat reshape is not for a MATRIX or a
+            # symmetric tensor.
+            from underworld3.function.functions_unit_system import _internal_resampling
+            with _internal_resampling():
+                out = _evaluated_in_storage_layout(
+                    pv, uw.function.global_evaluate(cv.sym, numpy.asarray(pv.coords_nd)))
         else:
             from underworld3.utilities import custom_mg
             cc = numpy.asarray(self.parent._get_coords_for_basis(pv.degree, pv.continuous))
@@ -2653,7 +3505,12 @@ class Mesh(Stateful, uw_object):
                 # and silently reports the field at the DISPLACED position, an
                 # O(snap_frac x h) error that nothing downstream can see.
                 # Interpolate instead, which is what the parallel path above does.
-                P = custom_mg.barycentric_prolongation(fc, cc)
+                # The child's DOFs are the "coarse" cloud here and outnumber
+                # the parent's, so most of them are orphans; the repair (a
+                # multigrid fix, #424) overwrote a parent row with an
+                # injection from a nearby child node for each one, an O(h)
+                # error on every such row. A field transfer needs no repair.
+                P = custom_mg.barycentric_prolongation(fc, cc, repair_orphans=False)
                 out = (P @ numpy.asarray(cv.data)).reshape(pv.data.shape)
 
         new = numpy.array(pv.data)
@@ -2725,20 +3582,27 @@ class Mesh(Stateful, uw_object):
         # mesh coordinates to other mesh coordinates.
 
         # Dual-space options control node placement on simplices and must be set
-        # before createDefault(). Currently only P1 coordinate meshes are used,
-        # but these are needed for higher-order (curved) coordinate meshes.
+        # before createDefault(). Mesh coordinates are degree 1 (#978), with
+        # nodes at the vertices only.
         options = PETSc.Options()
-        options.setValue(f"meshproj_{self.mesh_instances}_petscspace_degree", self.degree)
-        options.setValue(f"meshproj_{self.mesh_instances}_petscdualspace_lagrange_continuity", True)
-        options.setValue(f"meshproj_{self.mesh_instances}_petscdualspace_lagrange_node_endpoints", False)
+        fe_prefix = f"meshproj_{self.mesh_instances}_"
+        fe_keys = {f"{fe_prefix}petscspace_degree": self.degree,
+                   f"{fe_prefix}petscdualspace_lagrange_continuity": True,
+                   f"{fe_prefix}petscdualspace_lagrange_node_endpoints": False}
+        for key, value in fe_keys.items():
+            options.setValue(key, value)
 
         self.petsc_fe = PETSc.FE().createDefault(
             self.dim,
             self.cdim,
             self.isSimplex,
             self.qdegree,
-            f"meshproj_{self.mesh_instances}_",
+            fe_prefix,
         )
+        # createDefault has read them; left in place they grew the global options
+        # database by three keys for every mesh ever built (#950)
+        for key in fe_keys:
+            options.delValue(key)
 
         if verbose and uw.mpi.rank == 0:
             print(
@@ -3134,6 +3998,10 @@ class Mesh(Stateful, uw_object):
         # spherical shell in SERIAL — see :meth:`boundary_normal`. It also cannot
         # be made to agree across ranks, because each rank's tree is built from
         # its own local coordinates.)
+        # A facet on a partition seam lies between two ranks' cells: interior,
+        # even where this rank holds only one of them. Read on every rank,
+        # before the rank-local walk, since it is collective (#1135).
+        seam = self._seam_points()
         indexset, subdm = dm.createSubDM(var.field_id)
         try:
             try:
@@ -3147,6 +4015,14 @@ class Mesh(Stateful, uw_object):
                     # requested for an INTERNAL boundary comes back zero.
                     # (rotated_bc keeps the raw PETSc normal there instead;
                     # neither is a supported use of this routine today.)
+                    # In parallel an internal boundary's facet on a seam has one
+                    # LOCAL cell, so ``exterior`` alone took it for an outer
+                    # facet: an Internal surface then claimed the vertices where
+                    # it meets the walls on that rank, and the slip normal there
+                    # was refused (#1135). The seam test is topological, from
+                    # the point star forest.
+                    if int(f) in seam:
+                        continue
                     measure, nrm, exterior = facet_measure_and_normal(dm, f)
                     if not exterior:
                         continue
@@ -3450,10 +4326,119 @@ class Mesh(Stateful, uw_object):
         value = getattr(member, "value", member)
         return value
 
+    def _boundaries_that_mark_faces(self):
+        """The members of ``self.boundaries`` whose value marks a face (a
+        height-1 point) of ``UW_Boundaries`` on some rank, in enum order.
+
+        A solver refuses a condition on a boundary that marks no point (#1211).
+        Many stock meshes list a boundary with no faces behind it: ``Centre``
+        on an ``Annulus`` marks nothing, and on a solid shell it marks a
+        vertex. Faces are counted, not points, so a boundary of vertices or of
+        cells is left out.
+
+        Collective: the counts are summed over every rank, so every rank
+        returns the same list.
+        """
+        import numpy as np
+        import underworld3 as uw
+
+        members = list(self.boundaries)
+        label = self.dm.getLabel("UW_Boundaries") if self.dm.hasLabel("UW_Boundaries") else None
+        f_start, f_end = self.dm.getHeightStratum(1)
+        local = np.zeros(len(members), dtype=np.int64)
+        if label is not None:
+            for k, b in enumerate(members):
+                if label.getStratumSize(b.value):
+                    points = np.asarray(label.getStratumIS(b.value).getIndices())
+                    local[k] = np.count_nonzero((points >= f_start) & (points < f_end))
+        total = np.zeros_like(local)
+        self.dm.getComm().tompi4py().Allreduce(local, total, op=uw.MPI.SUM)
+        return [b for b, n in zip(members, total) if n > 0]
+
+    def _boundaries_covering_the_exterior_once(self):
+        """Boundaries whose faces cover the exterior of the mesh, each face once.
+
+        For library code that puts one condition on the whole boundary. Every
+        stock mesh lists ``All_Boundaries``, the faces ``markBoundaryFaces``
+        finds, and also lists the named boundaries that share those faces: a
+        condition on all of them puts each exterior face's term in twice
+        (#1211, measured on the ``EulerianSUPG`` inflow). So ``All_Boundaries``
+        alone where it marks faces.
+
+        Otherwise the boundaries that mark faces and are not internal surfaces,
+        provided no face is in two of them and every exterior face is in one.
+        A mesh that lists overlapping boundaries (an internal patch and its
+        halves, say) has no such cover, nor has one whose boundaries leave
+        exterior faces out, nor one with no exterior boundary; each is refused
+        rather than guessed at. Collective.
+        """
+        import numpy as np
+        import underworld3 as uw
+
+        faced = self._boundaries_that_mark_faces()
+        exterior = [b for b in faced if b.name == "All_Boundaries"]
+        if exterior:
+            return exterior
+        cover = [b for b in faced if not self._boundary_is_internal(b.name)]
+        if not cover:
+            raise ValueError(
+                "This mesh has no boundary that marks exterior faces, so a condition "
+                "on the whole boundary has nowhere to go. Name the boundaries instead.")
+        label = self.dm.getLabel("UW_Boundaries")
+        f_start, f_end = self.dm.getHeightStratum(1)
+        seen = np.zeros(max(f_end - f_start, 0), dtype=np.int64)
+        for b in cover:
+            if label.getStratumSize(b.value):         # a null IS on a rank without the value
+                points = np.asarray(label.getStratumIS(b.value).getIndices())
+                points = points[(points >= f_start) & (points < f_end)]
+                seen[points - f_start] += 1
+        comm = self.dm.getComm().tompi4py()
+        if comm.allreduce(bool(np.any(seen > 1)), op=uw.MPI.LOR):
+            raise ValueError(
+                f"This mesh lists boundaries that share faces "
+                f"({', '.join(b.name for b in cover)}) and no All_Boundaries faces, so "
+                f"a condition on the whole boundary would count some faces twice. "
+                f"Name the boundaries instead.")
+        exterior = self._exterior_face_mask()
+        missing = int(np.count_nonzero(exterior & (seen == 0)))
+        if comm.allreduce(missing, op=uw.MPI.SUM):
+            raise ValueError(
+                f"This mesh's exterior boundaries ({', '.join(b.name for b in cover)}) "
+                f"leave some exterior faces in no boundary, and it has no "
+                f"All_Boundaries faces, so a condition on the whole boundary would "
+                f"miss them. Name the boundaries instead.")
+        return cover
+
+    def _exterior_face_mask(self):
+        """Which of this rank's faces (height-1 points, from the start of the
+        stratum) lie on the exterior of the whole mesh. Collective.
+
+        The faces ``markBoundaryFaces`` marks: one cell in the whole mesh, not
+        on this rank, so a face on a partition boundary is interior wherever it
+        is held. Local support sizes cannot tell: a face on an internal surface
+        that a partition boundary runs along has one cell on each rank holding
+        it (review of #1235, ``BoxInternalBoundary`` at np 2).
+        """
+        import numpy as np
+
+        dm = self.dm
+        f_start, f_end = dm.getHeightStratum(1)
+        scratch = "uw_exterior_faces_scratch"
+        dm.createLabel(scratch)
+        dm.markBoundaryFaces(scratch, 1)
+        label = dm.getLabel(scratch)
+        mask = np.zeros(max(f_end - f_start, 0), dtype=bool)
+        if label.getStratumSize(1):
+            points = np.asarray(label.getStratumIS(1).getIndices())
+            points = points[(points >= f_start) & (points < f_end)]
+            mask[points - f_start] = True
+        dm.removeLabel(scratch)
+        return mask
+
     def _boundary_is_internal(self, boundary_name):
-        """True if boundary ``boundary_name`` is an internal surface — its
-        facets have a cell on BOTH sides (support size 2) — rather than part
-        of the mesh exterior (support size 1).
+        """True if boundary ``boundary_name`` is an internal surface: some of its
+        facets have a cell on both sides in the whole mesh, rather than lying on
+        its exterior (:meth:`_exterior_face_mask`).
 
         Collective on first call per boundary (the local answer is
         MAX-reduced so every rank agrees even when it owns no facets of the
@@ -3469,10 +4454,11 @@ class Mesh(Stateful, uw_object):
         if cached is not None:
             return cached
 
-        dm = self.dm
+        exterior = self._exterior_face_mask()
+        f_start = self.dm.getHeightStratum(1)[0]
         local = 0
         for f in self._boundary_facets(boundary_name):
-            if dm.getSupportSize(f) == 2:
+            if not exterior[f - f_start]:
                 local = 1
                 break
         result = bool(uw.mpi.comm.allreduce(local, op=MPI.MAX))
@@ -3566,6 +4552,11 @@ class Mesh(Stateful, uw_object):
 
         Assigning to this attribute overrides both (the setter replaces the analytic
         closure and is honoured until the geometry deforms).
+
+        The general facet restore is collective: it tests every point against the
+        boundary facets gathered from all ranks, so a point gets the same answer
+        whichever rank asks (#1176), and every rank must call it, including a rank
+        with no points to restore. The analytic closures are local.
         """
         if (getattr(self, "_geometry_deformed", False)
                 or self._analytic_return_coords_to_bounds is None):
@@ -3582,16 +4573,24 @@ class Mesh(Stateful, uw_object):
     def return_coords_to_bounds(self, fn):
         self._analytic_return_coords_to_bounds = fn
 
-    def _boundary_facet_geometry(self):
-        """Boundary facets of the CURRENT geometry as ``(facet_pts, outward_normals)``,
-        cached against the coordinate-array version so it refreshes after a deform."""
+    def _boundary_facet_geometry(self, with_corner_normals=False):
+        """Boundary facets of the CURRENT geometry of the whole mesh, gathered from
+        every rank, as ``(facet_pts, outward_normals)``: the same arrays, in the same
+        order, on every rank (#1176), each facet once. With ``with_corner_normals``,
+        also the normals at the boundary's vertices and edges
+        (:func:`_corner_normals`). Cached against the coordinates, so it refreshes
+        after a deform. Collective."""
+        from mpi4py import MPI
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
         coords = numpy.ascontiguousarray(self.data)
         stamp = (coords.shape, float(coords.sum()))
-        cache = getattr(self, "_bnd_restore_cache", None)
-        if cache is not None and cache[0] == stamp:
-            return cache[1], cache[2]
+        cache = self._bnd_restore_cache
+        # A rank whose own coordinates did not change rebuilds with the others:
+        # the gather below is collective.
+        stale = cache is None or cache[0] != stamp
+        if not uw.mpi.comm.allreduce(stale, op=MPI.LOR):
+            return cache[1:] if with_corner_normals else cache[1:3]
 
         cdim = self.cdim
         # The DM's boundary label separates domain faces from partition faces;
@@ -3600,11 +4599,18 @@ class Mesh(Stateful, uw_object):
         # that seam. Only a mesh without the label falls back to the search.
         facets, opp = self._labelled_boundary_facets()
         if facets is None:
+            # TODO(BUG): on a distributed mesh without the All_Boundaries label the
+            # topological search also returns partition faces, and gathering them
+            # restores interior points to a seam (#1176).
             facets, opp = _boundary_facets(self, cdim)
-        if facets is None:                      # non-simplicial: no general restore
-            self._bnd_restore_cache = (stamp, None, None)
-            return None, None
+        # Non-simplicial: no general restore. Agreed over ranks, so that every rank
+        # takes the same path (a rank with no cells finds no facets, not None).
+        if uw.mpi.comm.allreduce(facets is None, op=MPI.LOR):
+            self._bnd_restore_cache = (stamp, None, None, None)
+            return self._bnd_restore_cache[1:] if with_corner_normals else (None, None)
         fpts = coords[facets]                   # (nf, k, cdim)
+        numbering = numpy.asarray(self.dm.getVertexNumbering().getIndices(), dtype=numpy.int64)
+        gid = numpy.where(numbering < 0, -numbering - 1, numbering)[facets]
         if cdim == 2:
             e = fpts[:, 1] - fpts[:, 0]
             n = numpy.column_stack([e[:, 1], -e[:, 0]])
@@ -3615,8 +4621,26 @@ class Mesh(Stateful, uw_object):
         inward = coords[opp] - fpts[:, 0]
         flip = numpy.einsum("ij,ij->i", n, inward) > 0.0
         n[flip] *= -1.0
-        self._bnd_restore_cache = (stamp, fpts, n)
-        return fpts, n
+        # Which side of the boundary a point is on, and the wall it goes back to, are
+        # properties of the point and the whole mesh. A rank's own facets are part of
+        # the boundary only: with them alone, a point whose nearest wall lies on
+        # another rank is tested against some other facet's plane, and an interior
+        # point can be moved onto a wall (#1176). In rank order, so that every rank
+        # holds the same arrays and takes the same nearest facet on a tie.
+        k = fpts.shape[1]
+        fpts = numpy.concatenate(uw.mpi.comm.allgather(fpts.reshape(-1, k, cdim)))
+        n = numpy.concatenate(uw.mpi.comm.allgather(n.reshape(-1, cdim)))
+        gid = numpy.concatenate(uw.mpi.comm.allgather(gid.reshape(-1, k)))
+        # A facet two ranks both hold is gathered twice: keep its first copy, so
+        # that the facets meeting at a corner each count once in its normal.
+        _, first = numpy.unique(numpy.sort(gid, axis=1), axis=0, return_index=True)
+        keep = numpy.sort(first)
+        fpts, n, gid = fpts[keep], n[keep], gid[keep]
+        # The normals at the boundary's vertices and edges are built here, once per
+        # geometry, not on every call.
+        corners = _corner_normals(fpts, n, gid)
+        self._bnd_restore_cache = (stamp, fpts, n, corners)
+        return (fpts, n, corners) if with_corner_normals else (fpts, n)
 
     def _labelled_boundary_facets(self):
         """Boundary facets and the opposite cell vertex from the DM's own
@@ -3646,25 +4670,35 @@ class Mesh(Stateful, uw_object):
     def _facet_return_coords_to_bounds(self, coords):
         """General restore: snap points lying OUTSIDE the current boundary to just inside
         the nearest boundary facet. Interior points are returned untouched (the
-        outward-normal side test), so this is safe to apply to every trace-back foot."""
+        outward-normal side test), so this is safe to apply to every trace-back foot.
+
+        The facets are those of the whole mesh, so a point gets the same answer on
+        every rank that asks about it. Collective: every rank calls it, with or
+        without points of its own."""
         from underworld3.meshing.smoothing.graph import (
             _nearest_on_facets_2d, _nearest_on_facets_3d)
 
-        fpts, nrm = self._boundary_facet_geometry()
+        fpts, nrm, corners = self._boundary_facet_geometry(with_corner_normals=True)
         if fpts is None:                        # fall back to the analytic closure
             fn = self._analytic_return_coords_to_bounds
             return fn(coords) if fn is not None else coords
 
         pts = numpy.ascontiguousarray(numpy.asarray(coords, dtype=float))
         cdim = self.cdim
-        if cdim == 2:
-            closest = _nearest_on_facets_2d(pts, fpts)
-        else:
-            closest = _nearest_on_facets_3d(pts, fpts)
-        # side test against the normal of the facet owning `closest` (nearest centroid)
-        tree = uw.kdtree.KDTree(numpy.ascontiguousarray(fpts.mean(axis=1)))
-        owner = numpy.asarray(tree.query(numpy.ascontiguousarray(closest), 1)[1]).flatten()
-        nvec = nrm[owner]
+        nearest_on = _nearest_on_facets_2d if cdim == 2 else _nearest_on_facets_3d
+        centroids = numpy.ascontiguousarray(fpts.mean(axis=1))
+        tree = uw.kdtree.KDTree(centroids)
+        closest = numpy.empty_like(pts)
+        found = numpy.empty(len(pts), dtype=int)
+        span = numpy.empty((len(pts), fpts.shape[1]), dtype=bool)
+        for i, candidates in enumerate(_facets_that_can_hold_the_nearest_point(
+                pts, fpts, centroids, tree)):
+            near, which, held = nearest_on(pts[i:i + 1], fpts[candidates], with_facet=True)
+            closest[i], found[i], span[i] = near[0], candidates[which[0]], held[0]
+        # side test against the outward normal where the nearest point lies: the
+        # facet's, or the corner's where facets meet
+        closest, nvec = _outward_normals_at_nearest_points(
+            closest, nrm, corners, found, span)
         outside = numpy.einsum("ij,ij->i", pts - closest, nvec) > 0.0
         # get_min_radius is collective: read it on every rank, not only on the
         # ranks that have a point to restore
@@ -3687,6 +4721,70 @@ class Mesh(Stateful, uw_object):
         if not hasattr(self, "_bounding_surfaces") or self._bounding_surfaces is None:
             self._bounding_surfaces = {}
         return self._bounding_surfaces
+
+    def analytic_surface(self, label):
+        """The exact circle, sphere or plane this mesh declares for boundary ``label``.
+
+        A method that uses an analytic shortcut on a wall (its exact radius and
+        centre, or the plane it lies in) reads it here, and must not take the
+        geometry from its caller. The registration is the declaration: the
+        constructors of the annulus, shell and box meshes register their walls,
+        and :meth:`register_tangent_slip_provider` registers others. Nothing is
+        measured. An operation that writes coordinates either keeps a wall on
+        its declared surface by construction (a mover holds a pinned wall, and
+        restores a sliding one onto the surface) or releases the declaration:
+        :meth:`deform` and a direct write to the coordinates release every
+        surface; a mover releases each wall it neither pins nor restores;
+        :meth:`boundary_slip` releases a label passed as free; refinement
+        releases a wall where it had to leave a vertex off the surface. A
+        released surface is refused, with the reason.
+
+        Parameters
+        ----------
+        label : str or Enum
+            A boundary name in :attr:`boundaries`, or the member itself.
+
+        Returns
+        -------
+        BoundingSurface
+            The registered surface, of kind ``"radial"`` (``centre``,
+            ``radius``) or ``"plane"`` (``point``, ``normal``), in the mesh's
+            coordinate units.
+
+        Raises
+        ------
+        ValueError
+            If no surface is registered for ``label``, if the registered
+            surface is not analytic, or if it was released (the message
+            gives the reason). The verdict is the same on every rank.
+        """
+        name = label.name if isinstance(label, Enum) else label
+        surface = self.bounding_surfaces.get(name)
+        if surface is None:
+            raise ValueError(
+                f"no analytic surface is registered for boundary {name!r} of this "
+                f"mesh; registered: {sorted(self.bounding_surfaces)}")
+        if surface.kind in ("radial", "plane") and not surface.is_free:
+            return surface
+        if surface._prev_kind in ("radial", "plane"):
+            reason = surface.release_reason or "the boundary may no longer lie on it"
+            raise ValueError(
+                f"the {surface._prev_kind} surface of boundary {name!r} was released: "
+                f"{reason}")
+        raise ValueError(
+            f"boundary {name!r} is registered as {surface.kind!r}, which is not an "
+            f"analytic surface (radial or plane)")
+
+    def _release_bounding_surfaces(self, reason, labels=None):
+        """Release the analytic (``radial`` / ``plane``) surfaces registered for
+        ``labels``, or all of them: an operation is about to write, or has
+        written, coordinates without keeping those boundaries on their declared
+        surfaces. Called with the same arguments on every rank."""
+        for label, surface in self.bounding_surfaces.items():
+            if labels is not None and label not in labels:
+                continue
+            if surface.kind in ("radial", "plane"):
+                surface.release(reason)
 
     def register_tangent_slip_provider(self, label, surface):
         """Install a :class:`BoundingSurface` object for a boundary ``label``
@@ -3741,6 +4839,47 @@ class Mesh(Stateful, uw_object):
             numpy.asarray(coords, dtype=float),
             numpy.asarray(reference, dtype=float))
 
+    def _seam_points(self):
+        """The mesh points this rank shares with another through the point star
+        forest: a leaf here, or a root with leaves elsewhere. A facet among them
+        lies between two ranks' cells, so it is interior to the mesh even when
+        this rank holds only one of its cells. Empty in serial. Collective (the
+        root degrees are an SF reduction)."""
+        dm = self.dm
+        if dm.getComm().getSize() == 1:
+            return set()
+        sf = dm.getPointSF()
+        _nroots, leaves, _remote = sf.getGraph()
+        degree = numpy.asarray(sf.computeDegree())               # collective
+        shared = set(int(p) for p in (leaves if leaves is not None else []))
+        shared.update(int(p) for p in numpy.flatnonzero(degree > 0))
+        return shared
+
+    def _drop_seam_facets(self, facets):
+        """``facets`` without those on a partition seam. Collective.
+
+        ``smoothing._boundary_facets`` finds a rank's boundary facets as those
+        in one local cell, so a facet between two ranks' cells counted on both,
+        and an internal surface along the seam (``BoxInternalBoundary``'s
+        ``Internal``) gained facets serial lacks: its vertices then slid where
+        serial pins them (2.0e-2 off serial at np 4, #1103 review). A facet on
+        a seam is shared through the point star forest (a leaf here, or a root
+        with leaves elsewhere); a true boundary facet is not. The identity is
+        the mesh point, not coordinates: a split fault's Plus and Minus
+        replicas coincide by design, and a coordinate key dropped both."""
+        dm = self.dm
+        shared = self._seam_points()                             # collective
+        if facets is None or not len(facets):
+            return facets
+        vS = dm.getDepthStratum(0)[0]
+        # the FULL join: getJoin walks one level up, so the three vertices of
+        # a tet facet have no common edge and joined to nothing (3-D seam
+        # facets were never dropped)
+        keep = numpy.array([not shared.intersection(int(q) for q in dm.getFullJoin(
+                             [int(v) + vS for v in facet]))
+                         for facet in facets], dtype=bool)
+        return facets[keep]
+
     def boundary_slip(self, slip_spec=True, reference_coords=None,
                       boundary_labels=None):
         """Build ``(is_pinned, project)`` for tangent slip on this mesh's
@@ -3772,9 +4911,37 @@ class Mesh(Stateful, uw_object):
             ``is_pinned`` is the per-vertex pinned mask (local-chart order);
             ``project(Y)`` slides+restores the slip vertices of ``Y`` in place
             and returns it.
+
+        Notes
+        -----
+        .. note::
+
+           Building the projector for a label passed as free (``{label:
+           False}``) releases that label's declared surface, whether or not
+           ``project`` is then applied: :meth:`analytic_surface` refuses it
+           from here on, and ``adapt`` no longer snaps new vertices onto it.
+           The label has no circle, sphere or plane any more, so its
+           tangent-slide normals come from the mesh (a collective projection
+           of the boundary normal: building the projector takes about 0.03 s
+           on a 2-D annulus of cell size 0.1, against 0.001 s with the
+           analytic normal), and a mover run differs from one made with the
+           analytic normal at the 1e-5 level in the vertex positions. A later call asking for the label
+           to be restored restores nothing, and warns.
+
+        .. note::
+
+           A boundary whose declared surface was released (by a free slip, by
+           :meth:`deform`, by a direct write to ``mesh.X.coords``, or by a
+           refinement that could not put its vertices on it) is not restored
+           onto that surface when a later call asks for it to be: its vertices
+           slide along the wall as it is. The call warns, once per surface for
+           the life of the mesh, so a later call on the same surface is silent.
+           Interior surfaces are not named: their vertices are pinned. A user
+           who knows the wall is still the circle, sphere or plane declares it
+           again with :meth:`register_tangent_slip_provider`.
         """
-        from underworld3.meshing.smoothing import (
-            _pinned_mask, _auto_pinned_labels, _owned_vertex_mask)
+        from underworld3.meshing.smoothing import _pinned_mask, _owned_vertex_mask
+        from underworld3.meshing.smoothing.graph import _pinned_labels_or_default
         from underworld3.meshing.smoothing import _boundary_facets
         from underworld3.meshing.bounding_surface import BoundingSurface
 
@@ -3786,15 +4953,58 @@ class Mesh(Stateful, uw_object):
             reference_coords = numpy.asarray(self.X.coords, dtype=float)
         ref = numpy.asarray(reference_coords, dtype=float)
 
-        all_labels = (tuple(boundary_labels) if boundary_labels is not None
-                      else _auto_pinned_labels(self))
+        all_labels = _pinned_labels_or_default(self, boundary_labels)
         # _pinned_mask closes every tagged point (edge in 2D, face in 3D)
         # down to its vertices, so face-only 3D labels classify correctly.
-        is_bnd = _pinned_mask(dm, all_labels)
+        # Which boundaries a vertex lies on is read from the labelled facets in
+        # its closure. A vertex on a partition seam sees only its own rank's
+        # facets: a box corner whose two edges are on different ranks counted
+        # one label on each, was classed as a slip vertex, and slid off the
+        # domain (#1086). Every mask is combined over the ranks holding the
+        # vertex, so each rank classifies it as serial does.
+        from mpi4py import MPI
+        from underworld3.meshing.smoothing.graph import _reduce_over_sharing_ranks
+
+        def shared_mask(local):
+            return _reduce_over_sharing_ranks(dm, local, MPI.BOR)
+
+        is_bnd = shared_mask(_pinned_mask(dm, all_labels))
 
         slip_labels, free_labels = self._resolve_slip_spec(slip_spec)
-        # Per-label vertex masks (closure of each label's tagged facets).
-        masks = {lab: _pinned_mask(dm, (lab,)) for lab in slip_labels}
+        # A free label is slid and not restored, so it is no longer declared to
+        # lie on its analytic surface. Released here, where the projector is
+        # built: the request is the same on every rank, while which rank slides a
+        # vertex of the label, and whether a mover keeps a trial step, is not.
+        self._release_bounding_surfaces(
+            "it was slid as a free surface, without restoring its vertices onto it",
+            labels=free_labels)
+        # A label asked to be restored whose surface has been released has
+        # nothing to be restored onto. The surfaces' state is the same on every
+        # rank, so the ranks agree on what to say, and rank 0 says it once. An
+        # interior surface is left out: its vertices are pinned, never slid.
+        for label in slip_labels:
+            surface = self.bounding_surfaces.get(label)
+            if (label in free_labels or surface is None or surface.interior
+                    or surface._prev_kind is None or surface._restore_warning_given):
+                continue
+            surface._restore_warning_given = True
+            with uw.selective_ranks(0) as selected:
+                if selected:
+                    import warnings
+
+                    warnings.warn(
+                        f"slip with restore was asked for boundary {label!r}, whose "
+                        f"declared {surface._prev_kind} surface was released "
+                        f"({surface.release_reason}). Its vertices slide along the "
+                        f"wall as it is and are not restored onto that surface. If "
+                        f"the wall is still that surface, declare it again with "
+                        f"mesh.register_tangent_slip_provider.", UserWarning,
+                        stacklevel=2)
+        # Per-label vertex masks (closure of each label's tagged facets). The
+        # rank's own masks pick its reference facets below; the shared ones
+        # classify the vertices.
+        local_masks = {lab: _pinned_mask(dm, (lab,)) for lab in slip_labels}
+        masks = {lab: shared_mask(m) for lab, m in local_masks.items()}
 
         # Resolve a BoundingSurface for every slip label. Constructor-registered
         # labels (radial / plane) restore analytically; a slip label with NO
@@ -3813,16 +5023,28 @@ class Mesh(Stateful, uw_object):
         # exists for adapt()'s refinement snapping.
         surf = {lab: s for lab, s in dict(self.bounding_surfaces).items()
                 if not getattr(s, "interior", False)}
+        # A facet surface is the label's boundary facets over ALL ranks (#1103):
+        # restored onto its own rank's facets only, a vertex that slid past
+        # their end was clamped there (3e-2 to 5e-2 off serial), and a rank
+        # owning slip vertices of a label without any of its facets raised
+        # alone. Gathering also makes the usable labels the same on every rank
+        # (#1082), which the collective normal projection below needs.
         unreg = [lab for lab in slip_labels if lab not in surf]
         if unreg:
             facets, _opp = _boundary_facets(self, cdim)
-            if facets is not None and facets.size:
-                for lab in unreg:
-                    fac_in = masks[lab][facets].all(axis=1)
-                    if fac_in.any():
-                        surf[lab] = BoundingSurface(
-                            self, lab, "facet",
-                            reference_facets=ref[facets[fac_in]])
+            if uw.mpi.size > 1:
+                # every rank, a rank with no cells (facets None) included: it is
+                # a collective
+                facets = self._drop_seam_facets(facets)
+            for lab in unreg:
+                if facets is not None and facets.size:
+                    local = ref[facets[local_masks[lab][facets].all(axis=1)]]
+                else:
+                    local = numpy.zeros((0, cdim, cdim))
+                gathered = numpy.concatenate(uw.mpi.comm.allgather(local))
+                if len(gathered):
+                    surf[lab] = BoundingSurface(self, lab, "facet",
+                                                reference_facets=gathered)
         usable = [lab for lab in slip_labels if lab in surf]
         masks = {lab: masks[lab] for lab in usable}
         count = numpy.zeros(n_verts, dtype=int)
@@ -3841,8 +5063,6 @@ class Mesh(Stateful, uw_object):
         # owned, so this is a no-op.) is_pinned stays the full geometric
         # classification, which is rank-consistent for shared vertices.
         slip_b = numpy.nonzero(slip_mask & _owned_vertex_mask(dm))[0]
-        if slip_b.size == 0:
-            return is_pinned, (lambda Y: Y)
         old_slip = ref[slip_b]
         labels_b = vert_label[slip_b]
 
@@ -3859,10 +5079,10 @@ class Mesh(Stateful, uw_object):
         # reference position under the slide; the surface restore still applies.
         normals_b = numpy.zeros((slip_b.size, cdim))
         valid_b = numpy.zeros(slip_b.size, dtype=bool)
+        # Every rank calls normals() for every usable label, with no vertices if
+        # it has none: a facet surface's normals are a collective projection.
         for lab in usable:
             sel = labels_b == lab
-            if not sel.any():
-                continue
             nrm, val = surf[lab].normals(old_slip[sel])
             normals_b[sel] = nrm
             valid_b[sel] = val
@@ -3890,20 +5110,76 @@ class Mesh(Stateful, uw_object):
                                 reference_coords=None, boundary_labels=None):
         """In-place convenience over :meth:`boundary_slip`: slide+restore the
         slip vertices of ``coords`` (a full local-chart vertex array) and return
-        it. For callers that just want coordinates snapped back (a checkpoint
-        reload, a diagnostic, the free-surface module)."""
+        it. For callers that just want coordinates snapped back (a diagnostic,
+        the free-surface module).
+
+        It restores onto a declared surface only. A mesh reloaded from a file
+        declares none, and writing saved coordinates into ``mesh.X.coords``
+        releases the surfaces a constructor declared, so after a checkpoint
+        reload the slip vertices slide along the wall as it was saved and are
+        not put back on the constructor's circle or sphere. After the write the
+        call warns; on a reloaded mesh, which never declared a surface, it does
+        not.
+
+        The projector of :meth:`boundary_slip` moves the vertices a rank owns.
+        This method then copies each owner's value to the other ranks holding
+        the vertex, as the movers do after projecting, so the array returned
+        is the same for every copy of a vertex. Collective.
+
+        As in :meth:`boundary_slip`, a label passed as free (``{label: False}``)
+        has its declared surface released by this call."""
         _is_pinned, project = self.boundary_slip(
             slip_spec, reference_coords=reference_coords,
             boundary_labels=boundary_labels)
-        return project(numpy.asarray(coords, dtype=float))
+        projected = project(numpy.asarray(coords, dtype=float))
+        if uw.mpi.size > 1:
+            coord_dm = self.dm.getCoordinateDM()
+            local, owned = coord_dm.createLocalVec(), coord_dm.createGlobalVec()
+            local.array[:] = projected.ravel()
+            coord_dm.localToGlobal(local, owned, addv=False)
+            coord_dm.globalToLocal(owned, local)
+            projected[...] = local.array.reshape(projected.shape)
+            local.destroy()
+            owned.destroy()
+        return projected
 
     @timing.routine_timer_decorator
+    def _owned_row_mask(self):
+        """Which rows of the vertex coordinates (``_coords``, and so
+        ``X.coords``) this rank owns: False for a vertex another rank owns
+        (a leaf of the point SF), mapped through the coordinate section. A
+        global reduction of coordinates counts each vertex once, on its
+        owner. Local (no collective), cached while the coordinate buffer
+        stands."""
+        cached = getattr(self, "_owned_row_mask_cache", None)
+        if cached is not None and cached[0] == id(self._coords):
+            return cached[1]
+        import underworld3 as uw
+        rows = numpy.asarray(self._coords).shape[0]
+        mask = numpy.ones(rows, dtype=bool)
+        if uw.mpi.size > 1:
+            leaves = self.dm.getPointSF().getGraph()[1]
+            if leaves is not None:
+                section = self.dm.getCoordinateSection()
+                start, end = section.getChart()
+                cdim = self.cdim
+                for point in numpy.asarray(leaves):
+                    if not (start <= point < end):
+                        continue
+                    dof = section.getDof(int(point))
+                    if dof:
+                        offset = section.getOffset(int(point))
+                        mask[offset // cdim:(offset + dof) // cdim] = False
+        self._owned_row_mask_cache = (id(self._coords), mask)
+        return mask
+
     def update_lvec(self, swarm_sync=True):
         """
         This method creates and/or updates the mesh variable local vector.
         If the local vector is already up to date, this method will do nothing.
 
-        ``swarm_sync=False`` skips the swarm-dependency hook below. It MUST
+        ``swarm_sync=False`` skips the swarm-dependency hook below (and the
+        surface-variable refresh beside it). It MUST
         be passed at call sites that only a SUBSET of ranks reach (e.g. the
         refresh calls inside ``petsc_interpolate`` — ranks with zero interior
         points skip that function entirely): the hook performs collective
@@ -3915,9 +5191,9 @@ class Mesh(Stateful, uw_object):
         # Swarm dependencies first (issues #215 Bug 3 / #289): run any
         # deferred particle migration and refresh stale swarm-variable
         # proxies BEFORE the staleness check below — the refresh writes
-        # proxy MeshVariable data, which is what sets _stale_lvec. Solvers
-        # read the proxy DM directly, so the lazy `.sym` refresh alone
-        # cannot guarantee freshness at assembly. Collective; flag-guarded
+        # proxy MeshVariable data, which is what sets _stale_lvec. This is
+        # where a proxy is refreshed (`.sym` does not refresh);
+        # solvers read the proxy DM directly. Collective; flag-guarded
         # no-op when nothing changed. Ordered deterministically so all
         # ranks act on swarms in the same sequence.
         if swarm_sync and not getattr(self, "_swarm_sync_in_progress", False):
@@ -3928,8 +5204,16 @@ class Mesh(Stateful, uw_object):
                     key=lambda s: s._instance_number,
                 ):
                     swarm._sync_before_assembly()
+                # surface variables' proxies, the same way (#1362)
+                from underworld3.meshing.surfaces import _refresh_surface_proxies
+                _refresh_surface_proxies(self)
             finally:
                 self._swarm_sync_in_progress = False
+            # Writes through views of the stored numbers (#1335) are
+            # synchronised here, on the all-ranks path only: one reduction
+            # agrees which variables any rank wrote, then each runs its
+            # ordinary pack-and-synchronise once, on every rank.
+            self._synchronise_view_writes()
 
         if self._stale_lvec:
             if not self._lvec:
@@ -3969,6 +5253,38 @@ class Mesh(Stateful, uw_object):
             self.dm.globalToLocal(a_global, self._lvec)
             self.dm.restoreGlobalVec(a_global)
             self._stale_lvec = False
+
+    def _synchronise_view_writes(self):
+        """Agree and synchronise the variables written through views (#1335).
+
+        A write through a view of a variable's stored numbers lands in the
+        writing rank's local values and marks the variable, rank-locally. Here,
+        on every rank, one ``MPI_MAX`` reduction over a flag per DM field
+        agrees which variables any rank marked, whatever the number of writes
+        on each rank (none included); each agreed variable is then packed and
+        synchronised once, in field order, as a direct write would have done.
+        All ranks hold the same variables, as the field loop in
+        ``update_lvec`` already assumes.
+        """
+        from mpi4py import MPI
+        import underworld3 as uw
+
+        by_field = {}
+        for var in list(self.vars.values()):
+            if var is not None:
+                by_field[var.field_id] = var
+        nfields = self.dm.getNumFields()
+        marked = numpy.zeros(nfields, dtype=numpy.int32)
+        for field_id, var in by_field.items():
+            if getattr(var, "_view_writes_pending", False) and 0 <= field_id < nfields:
+                marked[field_id] = 1
+        agreed = numpy.zeros_like(marked)
+        uw.mpi.comm.Allreduce(marked, agreed, op=MPI.MAX)
+        for field_id in numpy.flatnonzero(agreed):
+            var = by_field.get(int(field_id))
+            if var is None:
+                continue
+            var._flush_canonical_to_petsc(var.data)      # clears the mark
 
     @property
     def lvec(self) -> PETSc.Vec:
@@ -4058,8 +5374,12 @@ class Mesh(Stateful, uw_object):
             "  Use instead:\n"
             "    • mesh.deform(new_coords, dt=…)        — impose an arbitrary "
             "node displacement (free surface / prescribed motion)\n"
-            "    • mesh.remesh(metric) / mesh.adapt(metric_field)\n"
-            "    • uw.meshing.smooth_mesh_interior(…) / uw.meshing.follow_metric(…)\n"
+            "    • uw.meshing.node_redistribution(mesh, metric) / "
+            "uw.meshing.smooth_mesh_interior(…) / uw.meshing.follow_metric(…)\n"
+            "    • mesh.adapt(metric, max_levels=…)       — a refined child mesh "
+            "(the base built with refinement>=1)\n"
+            "    • mesh.remesh(metric)                     — needs a PETSc built "
+            "with mmg (external opt-in)\n"
             "  These route the field + SL/DDt-history transfer "
             "(remesh_with_field_transfer). For trusted scheme-internal trial "
             "meshes that will be discarded, use `with mesh.ephemeral_coords(): …`."
@@ -4090,7 +5410,7 @@ class Mesh(Stateful, uw_object):
         intermediate meshes are genuinely ephemeral — only the final
         committed move (via :meth:`deform`) updates fields + history.
         """
-        saved = numpy.asarray(self.X.coords).copy()
+        saved = numpy.asarray(self._coords).reshape(-1, self.cdim).copy()
         self._coord_mutation_depth += 1
         try:
             yield
@@ -4099,6 +5419,46 @@ class Mesh(Stateful, uw_object):
                 self._deform_mesh(saved)
             finally:
                 self._coord_mutation_depth -= 1
+
+    def _model_coordinates_from(self, coords):
+        """``coords`` as model coordinates, the frame the DM holds and _deform_mesh writes.
+
+        Coordinates with units are converted by the model's length scale, in any
+        length unit; a unit that is not a length is refused. A plain array is model
+        coordinates, as evaluate reads one, and so are dimensionless coordinates. They
+        are read in this model's frame: values scaled by another model cannot be told
+        apart. In a units model a plain array is refused: it could be metres or model
+        units (#1081).
+        """
+        from underworld3.utilities.unit_aware_array import UnitAwareArray
+
+        scale = (self.CoordinateSystem._length_scale
+                 if getattr(self.CoordinateSystem, "_scaled", False) else 1.0)
+        units = getattr(coords, "units", None)
+        if units is not None and not (1.0 * uw.units(str(units))).dimensionality:
+            # Coordinates marked dimensionless are model coordinates, by the
+            # caller's statement (#1081).
+            coords = coords.to("dimensionless")
+            return numpy.asarray(getattr(coords, "magnitude", coords), dtype=float)
+        if units is not None:
+            if (1.0 * uw.units(str(units))).dimensionality != (1.0 * uw.units("m")).dimensionality:
+                raise ValueError(f"mesh coordinates must be a length, not {units}")
+            if not isinstance(coords, UnitAwareArray):        # a pint Quantity
+                coords = UnitAwareArray(numpy.asarray(coords.magnitude), units=str(units))
+            model = uw.non_dimensionalise(coords)
+            return numpy.asarray(getattr(model, "magnitude", model), dtype=float)
+        model = numpy.asarray(coords, dtype=float)
+        # In a model with reference quantities a plain array is ambiguous (metres,
+        # or model units?) and is refused, as a bare number for a dimensional
+        # parameter is (#1081; units ruling, 2026-11-13). The rule depends only on
+        # the model, so every rank decides the same.
+        if uw.get_default_model().has_units():
+            raise ValueError(
+                "mesh.deform: a plain array is ambiguous in a model with reference "
+                "quantities. Pass coordinates with units, e.g. mesh.X.coords plus a "
+                "displacement with units, or model coordinates marked as such, e.g. "
+                "UnitAwareArray(model_coords, units=\"dimensionless\") (#1081).")
+        return model
 
     def deform(self, new_coords, *, dt=None, zero=None, verbose=False):
         """Move the mesh to ``new_coords``, transferring all fields + history.
@@ -4113,7 +5473,11 @@ class Mesh(Stateful, uw_object):
         Parameters
         ----------
         new_coords : ndarray
-            Target vertex coordinates (shape of ``mesh.X.coords``).
+            Target vertex coordinates, in the shape of ``mesh.X.coords``. Coordinates
+            with units, such as ``mesh.X.coords`` itself in a model with reference
+            quantities, are converted. Without reference quantities a plain array is
+            model coordinates; with them it is refused, and model coordinates are
+            passed marked ``units="dimensionless"`` (#1081).
         dt : float, optional
             Timestep for the ALE ``v_mesh = Δx/dt`` correction. Required when
             SemiLagrangian history is present and the move is advective (a
@@ -4129,7 +5493,7 @@ class Mesh(Stateful, uw_object):
         """
         from underworld3.discretisation.remesh import remesh_with_field_transfer
 
-        _nc = numpy.asarray(new_coords)
+        _nc = self._model_coordinates_from(new_coords)
 
         # The geometry is about to move, so any ANALYTIC return_coords_to_bounds closure
         # (captured with the original radii/extent) no longer describes the boundary:
@@ -4138,9 +5502,9 @@ class Mesh(Stateful, uw_object):
         # reason — a rigid `radial`/`plane` surface would keep restoring to the old shape.
         self._geometry_deformed = True
         self._bnd_restore_cache = None
-        for _surf in getattr(self, "_bounding_surfaces", {}).values():
-            if getattr(_surf, "kind", None) in ("radial", "plane") and hasattr(_surf, "release"):
-                _surf.release()
+        self._release_bounding_surfaces(
+            "the mesh has been deformed since it was declared, so the boundary may no "
+            "longer lie on it")
 
         def _do_move():
             self._deform_mesh(_nc)
@@ -4216,6 +5580,243 @@ class Mesh(Stateful, uw_object):
                 pass
         return result
 
+    def _sync_hierarchy_finest_coordinates(self):
+        """Give the finest hierarchy level the coordinates ``self.dm`` now has.
+
+        For a mesh built with ``refinement`` (or coarsening) ``self.dm`` is a
+        clone of ``dm_hierarchy[-1]``, so the two share point numbering but
+        not, after a move, coordinates. Solvers build on a clone of the
+        hierarchy, so without this they assemble on the pre-move geometry
+        while integrals and evaluation use the moved one (#1037).
+
+        The coarse levels follow at the next solve
+        (:meth:`_move_coarse_levels_with_the_finest`). For PETSc's geometric
+        multigrid their coordinates cost nothing either way: the nested
+        interpolation is topological and the coarse operators are Galerkin
+        products. Custom-P transfers are built from coordinates. A moved
+        simplex pair is read where it was made (``fault_mg.as_built_nodes``),
+        so its transfers are those of the unmoved mesh; a quadrilateral or
+        hexahedral pair is read where it stands, the coarse level moved with
+        the fine one.
+
+        The level gets a copy of the global coordinates; its local vector is
+        regenerated from them. Its coordinate field (cell geometry, quadrature
+        Jacobians) is then rebuilt the way ``nuke_coords_and_rebuild`` rebuilds
+        ``self.dm``'s, since a solver's clone of the level inherits it.
+        """
+        hierarchy = getattr(self, "dm_hierarchy", None)
+        if not hierarchy or hierarchy[-1] is self.dm:
+            return
+        finest = hierarchy[-1]
+        g = self.dm.getCoordinates().duplicate()
+        self.dm.getCoordinates().copy(g)
+        finest.setCoordinates(g)
+        self._rebuild_level_coordinate_field(finest)
+        # The rebuild releases the level's old coordinate DM, section and
+        # vectors to petsc4py's deferred-destroy list, six entries a move.
+        # Every rank is here (the move is collective), so free them now rather
+        # than let a long run of moves accumulate them.
+        PETSc.garbage_cleanup(self.dm.getComm())
+
+    def _rebuild_level_coordinate_field(self, level):
+        """Rebuild the coordinate field (cell geometry, quadrature Jacobians) of a
+        hierarchy level whose coordinates were just set, the way
+        ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s. A solver's clone of
+        the level does not inherit the field (``DMClone`` copies the coordinates,
+        not the ``DMField`` over them): ``clone_dm_hierarchy`` creates the
+        clone's own, on every rank (#1271)."""
+        if PETSc.Sys.getVersion() <= (3, 20, 5) and PETSc.Sys.getVersionInfo()["release"] == True:
+            level.projectCoordinates(self.petsc_fe)
+        elif hasattr(level, "createCoordinateSpace"):
+            from underworld3.cython.petsc_discretisation import (
+                petsc_dm_create_coordinate_space_within_plex,
+            )
+            from underworld3.cython.petsc_maths import dm_force_coordinate_field
+            petsc_dm_create_coordinate_space_within_plex(level, self.degree)
+            dm_force_coordinate_field(level)
+        elif PETSc.Sys.getVersion() >= (3, 24, 0):
+            level.setCoordinateDisc(disc=self.petsc_fe, localized=False, project=False)
+        else:
+            level.setCoordinateDisc(disc=self.petsc_fe, project=False)
+
+    def _move_coarse_levels_with_the_finest(self):
+        """Give each coarse level of a refined hierarchy the displacement its
+        vertices have on the finest level. Collective.
+
+        A coarse level stands where the fine one does, so that anything that
+        reads its geometry (a quadrilateral or hexahedral transfer, the normals
+        of a rotated boundary on a coarse level, a coarse level taken as a mesh)
+        sees the moved domain (Louis's ruling, 2026-11-19: the coarse levels
+        move, by injection of the fine-level coordinates). Every vertex of a
+        coarse level is a vertex of each finer level
+        (``_plex_topology.inherited_vertices``, the refinement's own map), so a
+        coarse vertex takes its finest vertex's displacement since the mesh was
+        made (``_transfer_vertices``): exact and topological, with no search.
+        The displacement, not the position, so that a level a refinement
+        callback snapped onto a curved wall stands where it was made until the
+        mesh moves.
+
+        Lazy: called where the levels are read (:meth:`clone_dm_hierarchy` for a
+        solver, :meth:`_coarse_level_meshes` for the custom multigrid), and a
+        no-op unless the finest geometry changed since the last call
+        (``_geometry_version``, which every coordinate change bumps, a restore
+        and ``ephemeral_coords`` included, so the levels come back with them).
+        Both copies of a level move: the hierarchy DM and its cached wrap, whose
+        record of where it was made is kept, so a transfer read as built
+        (``fault_mg.as_built_nodes``) is the one the pair had before the move.
+
+        Not for a coarsened hierarchy (its levels are not nested), a mesh holding
+        cell-wise coordinates (periodic), or a hierarchy the finest level no
+        longer matches (a remesh gave it another topology): those keep their
+        levels where they are.
+        """
+        from underworld3.utilities._plex_topology import inherited_vertices, section_offsets
+
+        hierarchy = getattr(self, "dm_hierarchy", None)
+        if (not self._refined_hierarchy or not hierarchy or len(hierarchy) < 2
+                or self._transfer_vertices is None):
+            return
+        if self._coarse_levels_at_version == self._geometry_version:
+            return
+        # A mesh that has never moved has its levels where they were made.
+        # The flag is set on every rank by the collective move.
+        if not self._moved_since_built:
+            self._coarse_levels_at_version = self._geometry_version
+            return
+        comm = self.dm.getComm().tompi4py()
+        if comm.allreduce(hierarchy[-1].getChart() != self.dm.getChart(), op=uw.MPI.LOR):
+            return
+
+        if self._coarse_vertex_maps is None:
+            # Taken before any coarse level has moved: the maps are the
+            # refinement's, and the coarse vertices are where they were made.
+            maps = [None] * (len(hierarchy) - 1)
+            to_finest = None
+            for k in range(len(hierarchy) - 2, -1, -1):
+                fine_start = hierarchy[k + 1].getDepthStratum(0)[0]
+                one_level = inherited_vertices(hierarchy[k]) - fine_start
+                to_finest = one_level if to_finest is None else to_finest[one_level]
+                maps[k] = to_finest
+            self._coarse_vertex_maps = maps
+            self._coarse_built_vertices = [_vertex_coordinates(dm) for dm in hierarchy[:-1]]
+            self._stamp_coarse_wraps_as_built(
+                (getattr(self, "_coarse_level_meshes_cache", None) or [None])[:-1])
+
+        displacement = _vertex_coordinates(self.dm) - self._transfer_vertices
+        wraps = getattr(self, "_coarse_level_meshes_cache", None)
+        cdim = self.cdim
+        for k, level in enumerate(hierarchy[:-1]):
+            moved = self._coarse_built_vertices[k] + displacement[self._coarse_vertex_maps[k]]
+            vs, ve = level.getDepthStratum(0)
+            offsets = section_offsets(level.getCoordinateSection(), numpy.arange(vs, ve))
+            # A new vector: clones of the level taken before share the old one
+            # and keep their geometry.
+            coordinates = level.getCoordinatesLocal().duplicate()
+            level.getCoordinatesLocal().copy(coordinates)
+            coordinates.array[offsets[:, None] + numpy.arange(cdim)] = moved
+            level.setCoordinatesLocal(coordinates)
+            self._rebuild_level_coordinate_field(level)
+            if wraps is not None:
+                wrap = wraps[k]
+                wvs, wve = wrap.dm.getDepthStratum(0)      # a clone: the same points
+                woffsets = section_offsets(wrap.dm.getCoordinateSection(),
+                                           numpy.arange(wvs, wve))
+                local = numpy.array(wrap.dm.getCoordinatesLocal().array)
+                local[woffsets[:, None] + numpy.arange(cdim)] = moved
+                with wrap._coord_mutation():
+                    wrap._deform_mesh(local.reshape(-1, cdim))
+                wrap._moves_with_the_finest = True
+        PETSc.garbage_cleanup(self.dm.getComm())
+        # Recorded once the levels have moved: a failure part way leaves the
+        # next call to move them again.
+        self._coarse_levels_at_version = self._geometry_version
+
+    def _coarsest_level_as_built(self):
+        """The coarsest hierarchy level where it was made: the level itself if it
+        has not moved with the finest, otherwise a clone of it carrying the
+        coordinates it was made with. A checkpoint saves this, so a write gives
+        the same file whether or not a solve moved the levels before it. The
+        caller destroys a clone."""
+        from underworld3.utilities._plex_topology import section_offsets
+
+        level = self.dm_hierarchy[0]
+        if self._coarse_built_vertices is None:
+            return level
+        clone = level.clone()
+        coordinates = level.getCoordinatesLocal().duplicate()
+        level.getCoordinatesLocal().copy(coordinates)
+        vs, ve = level.getDepthStratum(0)
+        offsets = section_offsets(level.getCoordinateSection(), numpy.arange(vs, ve))
+        coordinates.array[offsets[:, None] + numpy.arange(self.cdim)] = \
+            self._coarse_built_vertices[0]
+        clone.setCoordinatesLocal(coordinates)
+        return clone
+
+    def _stamp_coarse_wraps_as_built(self, wraps):
+        """Give wraps made of moved coarse levels the record of where the level
+        was made, so a transfer read as built is the one the pair had before the
+        move (:meth:`_move_coarse_levels_with_the_finest`)."""
+        if self._coarse_built_vertices is None:
+            return
+        for wrap, built in zip(wraps, self._coarse_built_vertices):
+            if wrap is None:
+                continue
+            wrap._as_built_vertices = built
+            wrap._transfer_vertices = built
+            # True on every rank, as a move sets it: the collective
+            # _moved_off_transfer_geometry decides whether it stands off its
+            # record. A comparison of this rank's vertices alone would differ
+            # between ranks under a move that touches part of the mesh, and the
+            # ranks would part at that collective.
+            wrap._moved_since_built = True
+            wrap._moves_with_the_finest = True
+
+    def _record_as_built(self):
+        """Keep the vertex coordinates the mesh stands on as the ones it was made
+        with. Called once the coordinates of a new DM are in place, when the
+        mesh is built and wherever it is given another topology, and never by
+        a move.
+
+        The record has to exist before anything moves the mesh. A mover may
+        write into the coordinate vector of the DM before it calls
+        :meth:`_deform_mesh` (the halo exchanges of the MMPDE mover and of the
+        Laplacian smoother do, at more than one rank), so that call is too
+        late to read the built grid (#1091). The record costs one copy of the
+        vertex coordinates per mesh. A mesh built over a DM that had already
+        moved records the coordinates it was given: a cut reaches the level
+        below through ``_addon_reference``. The add-on partition's copy of a
+        moved level is the same mesh redistributed, and is given that level's
+        own record afterwards (``addon_partition.partition_addon``). A periodic
+        mesh holds its coordinates cell by cell and keeps no record."""
+        self._record_transfer_geometry()
+        self._as_built_vertices = self._transfer_vertices
+        self._moved_since_built = False
+        self._addon_reference = None
+
+    def _record_transfer_geometry(self):
+        """Keep the vertex coordinates the mesh stands on as the ones its
+        transfers to the level below are built on (``fault_mg.as_built_nodes``).
+
+        For a new DM, and for :meth:`relax` on a mesh that stands where its
+        transfers are built: the relax repairs the shapes the refinement left
+        and is part of making the mesh, so the transfers are built on the
+        relaxed coordinates. A move after it is taken back to this geometry.
+        The parent of a cell is still read on the as-built record
+        (``fault_mg.reference_vertices``), which a relax leaves alone."""
+        self._transfer_vertices = (None if _holds_cell_coordinates(self.dm)
+                                   else _vertex_coordinates(self.dm))
+
+    def _moved_off_transfer_geometry(self):
+        """Do the vertices stand anywhere but on the coordinates the transfers
+        are built on? Collective. The comparison is exact, so coordinates that
+        were written and put back (``ephemeral_coords``, a restore, a deform
+        back to rest) are not a move, and any other change is one."""
+        if self._transfer_vertices is None:
+            return False
+        moved = not numpy.array_equal(_vertex_coordinates(self.dm),
+                                      self._transfer_vertices)
+        return bool(self.dm.comm.tompi4py().allreduce(int(moved)))
+
     def _deform_mesh(self, new_coords: numpy.ndarray, verbose=False,
                      active_vars=None):
         """
@@ -4248,12 +5849,14 @@ class Mesh(Stateful, uw_object):
         self._assert_coord_mutation_allowed()
 
         with self._mesh_update_lock:
+            self._moved_since_built = True
             coord_vec = self.dm.getCoordinatesLocal()
             coords = coord_vec.array.reshape(-1, self.cdim)
             coords[...] = new_coords[...]
 
             self.dm.setCoordinatesLocal(coord_vec)
             self.nuke_coords_and_rebuild(active_vars=active_vars)
+            self._sync_hierarchy_finest_coordinates()
 
             # Rebuild the _coords array view.  nuke_coords_and_rebuild may
             # replace the coordinate vector internally (createCoordinateSpace),
@@ -4633,6 +6236,17 @@ class Mesh(Stateful, uw_object):
 
         Each entry represents a rigid rotation: v = omega x r.
 
+        The standard Stokes path reads these for ``petsc_use_nullspace``, and
+        rotated free slip takes its rotation modes from them (#906). A mesh
+        built without them (a gmsh import, a wrapped DM) declares its modes by
+        assignment, ``mesh.nullspace_rotations = [sympy.Matrix([-y, x])]``;
+        assigning ``[]`` declares that it has none. A mesh that does not declare
+        has its rotations detected: rotated free slip keeps those that satisfy the
+        discrete constraints. A declared mode is exempt from that test only while
+        every rotated wall's vertices are equidistant from the rotation's centre;
+        a deformed wall, such as a free surface, loses the exemption. Meshes
+        adapted or cut from a declaring mesh inherit its modes.
+
         Returns
         -------
         list of sympy.Matrix
@@ -4645,7 +6259,37 @@ class Mesh(Stateful, uw_object):
         >>> shell = uw.meshing.SphericalShell(...)
         >>> shell.nullspace_rotations   # 3 rotation matrices
         """
-        return self._nullspace_rotations
+        return list(self._nullspace_rotations or [])
+
+    def _inherit_rotation_modes(self, parent):
+        """Take ``parent``'s declared rotation modes, rewritten in this mesh's
+        coordinates (each mesh has its own coordinate symbols). A mesh derived from
+        it (adapted, cut, split, placed into) keeps its walls, and rotated free slip
+        checks at each solve that a mode still leaves every wall in place (#906)."""
+        modes = getattr(parent, "_nullspace_rotations", None)
+        if modes is not None:
+            to_self = dict(zip(parent.X, self.X))
+            modes = [sympy.Matrix(m).xreplace(to_self) for m in modes]
+        self._nullspace_rotations = modes
+
+    @nullspace_rotations.setter
+    def nullspace_rotations(self, modes):
+        modes = [sympy.Matrix(m) for m in modes]
+        coords = set(self.X)
+        for m in modes:
+            if len(m) != self.cdim:
+                raise ValueError(
+                    f"a rotation mode needs {self.cdim} components on this mesh, "
+                    f"got {len(m)}: {m.T}")
+            if not m.free_symbols <= coords:
+                raise ValueError(
+                    f"a rotation mode is a field of the mesh coordinates {tuple(self.X)} "
+                    f"only, got {m.T}")
+            if not _is_rigid_rotation(m, list(self.X)):
+                raise ValueError(f"a rotation mode is a rigid rotation, omega x (r - c): "
+                                 f"affine, with a nonzero antisymmetric gradient, and "
+                                 f"zero on its axis (a screw is not one), got {m.T}")
+        self._nullspace_rotations = modes
 
     @property
     def r(self) -> Tuple[sympy.vector.BaseScalar]:
@@ -4735,13 +6379,16 @@ class Mesh(Stateful, uw_object):
         else:
             coords = model_coords
 
-        # Wrap with unit-aware array if units are specified
+        # Wrap with unit-aware array if units are specified. A vertex on a
+        # partition boundary is on several ranks: the counting global
+        # reductions count it once, on its owner
+        from underworld3.utilities.nd_array_callback import mesh_vertex_coordinates
         if self.units is not None:
             from underworld3.utilities.unit_aware_array import UnitAwareArray
 
-            return UnitAwareArray(coords, units=self.units)
+            return mesh_vertex_coordinates(UnitAwareArray(coords, units=self.units), self)
 
-        return coords
+        return mesh_vertex_coordinates(coords, self)
 
     @points.setter
     def points(self, value):
@@ -4981,6 +6628,11 @@ class Mesh(Stateful, uw_object):
         time scale or FreeSurface time metadata.
 
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (.sym does not refresh).
+        self.update_lvec()
+
         if create_xdmf:
             for var in meshVars or []:
                 if getattr(var, "is_integration_point", False):
@@ -5140,11 +6792,29 @@ class Mesh(Stateful, uw_object):
             iset.destroy()
             subdm.destroy()
 
+    def _petsc_layout_token(self):
+        """This rank's part of the mesh's parallel layout: the chart, the cell
+        count and the point SF's graph. Adding a variable rebuilds the DM but
+        keeps these, and so does moving the mesh. The same token on every rank
+        at a read means a vector this mesh wrote loads directly. Rank-local."""
+        import hashlib
+        pS, pE = self.dm.getChart()
+        cS, cE = self.dm.getHeightStratum(0)
+        digest = hashlib.sha1()
+        if uw.mpi.size > 1:
+            _nroots, leaves, remotes = self.dm.getPointSF().getGraph()
+            for arr in (leaves, remotes):
+                if arr is not None:
+                    digest.update(numpy.ascontiguousarray(arr).tobytes())
+        return (uw.mpi.size, int(pS), int(pE), int(cE - cS), digest.hexdigest())
+
     def _write_petsc_reload_file(self, checkpoint_file, variables, mode="w"):
         """Write compact DMPlex reload metadata and native global vectors."""
 
         old_dm_name = self.dm.getName()
         self.dm.setName("uw_mesh")
+        # resolved before _short_io_path changes directory (see _from_plexh5)
+        written_key = os.path.realpath(checkpoint_file)
 
         with _short_io_path(checkpoint_file) as io_filename:
             viewer = PETSc.ViewerHDF5().create(
@@ -5163,6 +6833,13 @@ class Mesh(Stateful, uw_object):
                     self._write_petsc_reload_variable(viewer, var)
 
                 uw.mpi.barrier()
+                # this mesh, in this layout, wrote the file: read_checkpoint on
+                # it may read it back directly (same_layout) when its own point
+                # map is for another file (#1310)
+                written = getattr(self, "_petsc_reload_written", None)
+                if written is None:
+                    written = self._petsc_reload_written = {}
+                written[written_key] = self._petsc_layout_token()
             finally:
                 viewer.popGroup()
                 viewer.popFormat()
@@ -5220,6 +6897,11 @@ class Mesh(Stateful, uw_object):
             convention ``<base>.mesh.<variable>.<index>.h5``. This mode does
             not support ``unique_id=True`` or ``separate_variable_files=False``.
         """
+        # A swarm proxy reaches the file from its own vector, refreshed by
+        # nothing on the way out: bring every stale one up to date first, on
+        # every rank together (.sym does not refresh).
+        self.update_lvec()
+
         import warnings
 
         warnings.warn(
@@ -5378,12 +7060,15 @@ class Mesh(Stateful, uw_object):
 
         coords = numpy.asarray(payload["coords"])
         expected_shape = numpy.asarray(self._coords).shape
+        # the shapes are per rank and the move below is collective: agreed
+        problem = None
         if coords.shape != expected_shape:
-            raise SnapshotInvalidatedError(
+            problem = (
                 f"mesh {self.name!r}: coordinate shape changed "
                 f"({coords.shape} vs current {expected_shape}); programming "
                 f"error since _mesh_version matched"
             )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
         # Snapshot restore: variables are reloaded just below, so this is a
         # sanctioned internal coordinate move (no live-state transfer needed).
         # Only when the geometry actually moved: a move bumps the mesh version
@@ -5396,22 +7081,33 @@ class Mesh(Stateful, uw_object):
             with self._coord_mutation():
                 self._deform_mesh(coords)
 
+        # Every variable is synced and checked before any is written (the
+        # coordinates above have already moved), and the first problem agreed
+        # over the ranks: the shapes are per rank, and
+        # the sync and the scatter below are collective, so no rank may leave
+        # the loop early.
         current_vars = {var.clean_name: var for var in self.vars.values()}
+        problem = None
         for var_clean_name, saved_array in payload["vars"].items():
             var = current_vars.get(var_clean_name)
             if var is None:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} "
                     f"from snapshot is no longer present"
                 )
+                continue
             var._sync_lvec_to_gvec()
             current_shape = numpy.asarray(var._gvec.array).shape
             if saved_array.shape != current_shape:
-                raise SnapshotInvalidatedError(
+                problem = problem or (
                     f"mesh {self.name!r}: variable {var_clean_name!r} gvec "
                     f"shape changed ({saved_array.shape} vs current "
                     f"{current_shape})"
                 )
+        uw.mpi.collective_raise(problem, error=SnapshotInvalidatedError)
+
+        for var_clean_name, saved_array in payload["vars"].items():
+            var = current_vars[var_clean_name]
             var._gvec.array[...] = saved_array
             iset, subdm = self.dm.createSubDM(var.field_id)
             subdm.globalToLocal(var._gvec, var._lvec, addv=False)
@@ -5420,6 +7116,62 @@ class Mesh(Stateful, uw_object):
             self._stale_lvec = True
 
     @timing.routine_timer_decorator
+    def _view_reference_coordinates(self, viewer):
+        """Write each fine vertex's reference coordinates beside the mesh (#690).
+
+        The reference position is where refining the coarsest hierarchy level
+        (as saved in the sidecar) puts the vertex, with no refinement callback
+        and no mesh motion: exactly the geometry a reload rebuilds. Stored as
+        a vertex vector on ``self.dm``, so a reload on any number of ranks
+        reads it in the file's own vertex order and pairs the saved mesh with
+        the rebuilt one exactly. Skipped (on every rank) if ``self.dm`` is no
+        longer the refinement of the coarsest level. Collective.
+        """
+        # The coarsest level is already flagged for uniform refinement (by
+        # _build_refined_hierarchy or the reload splice); refine() leaves it as is.
+        # Where it was made, as the sidecar saves it: it may have moved with the
+        # finest since (_move_coarse_levels_with_the_finest).
+        coarsest = self._coarsest_level_as_built()
+        reference = coarsest
+        for _ in range(len(self.dm_hierarchy) - 1):
+            refined = reference.refine()
+            if reference is not coarsest:
+                reference.destroy()
+            reference = refined
+        if coarsest is not self.dm_hierarchy[0]:
+            coarsest.destroy()
+
+        same = reference.getChart() == self.dm.getChart() and all(
+            reference.getDepthStratum(d) == self.dm.getDepthStratum(d)
+            for d in range(self.dm.getDepth() + 1)
+        )
+        from mpi4py import MPI
+
+        if not uw.mpi.comm.allreduce(same, op=MPI.LAND):
+            reference.destroy()
+            return
+
+        sdm = _vertex_section_dm(self.dm, _REFERENCE_COORDINATES)
+        lvec = sdm.createLocalVec()
+        lvec.array[...] = _vertex_coordinates(reference).ravel()
+        gvec = sdm.createGlobalVec()
+        sdm.localToGlobal(lvec, gvec, addv=PETSc.InsertMode.INSERT_VALUES)
+        gvec.setName(_REFERENCE_COORDINATES)
+        # Stored under the DM name the reload gives the loaded mesh
+        # (_from_plexh5), which is where _load_reference_coordinates looks.
+        old_name = self.dm.getName()
+        self.dm.setName("uw_mesh")
+        viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
+        try:
+            self.dm.sectionView(viewer, sdm)
+            self.dm.globalVectorView(viewer, sdm, gvec)
+        finally:
+            viewer.popFormat()
+            if old_name is not None:
+                self.dm.setName(old_name)
+            for obj in (gvec, lvec, sdm, reference):
+                obj.destroy()
+
     def write(
         self,
         filename: str,
@@ -5465,6 +7217,8 @@ class Mesh(Stateful, uw_object):
                     )
                     viewer.pushFormat(viewer_format)
                 viewer(self.dm)
+                if petsc_format is not False and len(self.dm_hierarchy) > 1:
+                    self._view_reference_coordinates(viewer)
             finally:
                 if petsc_format is not None:
                     viewer.popFormat()
@@ -5543,7 +7297,7 @@ class Mesh(Stateful, uw_object):
         # single-DM HDF5 file (PETSc's HDF5_PETSC format holds one DMPlex per
         # file). Collective write. See _hierarchy_sidecar_name and the .h5 reload.
         if len(self.dm_hierarchy) > 1:
-            coarse_dm = self.dm_hierarchy[0]
+            coarse_dm = self._coarsest_level_as_built()
             sidecar = _hierarchy_sidecar_name(filename)
             with _short_io_path(sidecar) as io_filename:
                 cviewer = PETSc.ViewerHDF5().create(io_filename, "w", comm=PETSc.COMM_WORLD)
@@ -5556,6 +7310,8 @@ class Mesh(Stateful, uw_object):
                     coarse_dm.setName(saved_name)
                     cviewer.popFormat()
                     cviewer.destroy()
+                    if coarse_dm is not self.dm_hierarchy[0]:
+                        coarse_dm.destroy()
 
     def vtk(self, filename: str):
         """
@@ -5734,7 +7490,7 @@ class Mesh(Stateful, uw_object):
         self._cell_node_array[key] = rows.reshape(cEnd - cStart, expected)
         return self._cell_node_array[key]
 
-    def _get_coords_for_basis(self, degree, continuous):
+    def _get_coords_for_basis(self, degree, continuous, vertices=None):
         """The coordinates of the nodes of a degree-``degree`` Lagrange field, an
         ``(n, cdim)`` array in the local layout of :meth:`_basis_coordinate_dm`
         (ghost nodes included).
@@ -5742,6 +7498,13 @@ class Mesh(Stateful, uw_object):
         The interpolation matrix comes from UW3's copy of PETSc's nested
         interpolator, which assembles also on a rank that holds cells but owns
         none of their nodes (#902; ``petsc_dm_create_interpolation_within_plex``).
+
+        ``vertices`` reads the nodes on other vertex coordinates than those the
+        mesh stands on: one row per local vertex in point order, as
+        ``_vertex_coordinates`` gives them, each rank's owned rows being the
+        ones read. The matrix holds the place of every node in its cell and no
+        coordinate, so vertices recorded earlier give the nodes of that time
+        bit for bit.
         """
         from underworld3.cython.petsc_discretisation import (
             petsc_dm_create_interpolation_within_plex,
@@ -5751,7 +7514,10 @@ class Mesh(Stateful, uw_object):
         dmnew = self._basis_coordinate_dm(degree, continuous)
 
         matInterp = petsc_dm_create_interpolation_within_plex(dmold, dmnew)
-        coordsOld = self.dm.getCoordinates()
+        if vertices is None:
+            coordsOld = self.dm.getCoordinates()
+        else:
+            coordsOld = self._coordinate_vector_of(vertices)
         coordsNewL = dmnew.getLocalVec()
         coordsNewG = dmnew.getGlobalVec()
         matInterp.mult(coordsOld, coordsNewG)
@@ -5759,6 +7525,8 @@ class Mesh(Stateful, uw_object):
 
         arrcopy = coordsNewL.array.reshape(-1, self.cdim).copy()
 
+        if vertices is not None:
+            coordsOld.destroy()
         dmnew.restoreGlobalVec(coordsNewG)
         dmnew.restoreLocalVec(coordsNewL)
         # Clean up the PETSc interpolation objects built above. Without this
@@ -5768,6 +7536,22 @@ class Mesh(Stateful, uw_object):
         dmnew.destroy()
 
         return arrcopy
+
+    def _coordinate_vector_of(self, vertices):
+        """A global coordinate vector holding ``vertices``, one row per local
+        vertex in point order (``_vertex_coordinates``). Each rank's owned rows
+        are the ones kept. The caller destroys it."""
+        from underworld3.utilities._plex_topology import section_offsets
+
+        dm = self.dm
+        vs, ve = dm.getDepthStratum(0)
+        offsets = section_offsets(dm.getCoordinateSection(), numpy.arange(vs, ve))
+        local = dm.getCoordinatesLocal().duplicate()
+        local.array[offsets[:, None] + numpy.arange(self.cdim)] = vertices
+        held = dm.getCoordinates().duplicate()
+        dm.getCoordinateDM().localToGlobal(local, held)
+        local.destroy()
+        return held
 
     def _coord_rows_for_points(self, nav_dm, points):
         """Row indices into the navigation coordinate array (``_nav_coords``)
@@ -6322,10 +8106,17 @@ class Mesh(Stateful, uw_object):
 
     def points_in_domain(self, points, strict_validation=True):
         """
-        Determine if the given points lie in this domain.
-        Uses a mesh-boundary skeletonization array to determine whether the point is
-        inside the boundary or outside. If close to the boundary, it checks if points
-        are in a cell.
+        Determine if the given points lie in this rank's part of the domain.
+        On a straight-sided simplex mesh, a point is in it when a local cell
+        contains it (the exact locator), or lies within the evaluation face
+        tolerance of a local cell. Other meshes use a mesh-boundary
+        skeletonization array to decide inside from outside, and check the
+        points close to the boundary against the cells.
+
+        The claim is not exclusive: a point on a partition seam lies in the
+        cells of every rank on that seam, and each of them claims it. To give
+        each point to one rank, use :meth:`_points_owned_here`, as
+        :meth:`Swarm.add_particles_with_coordinates` does.
 
         Parameters
         ----------
@@ -6333,12 +8124,70 @@ class Mesh(Stateful, uw_object):
             Coordinate array in any physical unit system (will be auto-converted).
             Plain numbers are assumed to be in model coordinates.
         strict_validation : bool
-            Whether to perform strict validation near boundaries
+            Whether to perform strict validation near boundaries. Only other
+            meshes read it: on a straight-sided simplex mesh the claim is
+            containment (or the face tolerance near the boundary) either way.
 
         """
         return self._classify_points_in_domain(points, strict_validation)[0]
 
-    def _classify_points_in_domain(self, points, strict_validation=True):
+    def _points_owned_here(self, points, strict_validation=True):
+        """Which of ``points`` this rank owns, when every rank is given the
+        same points: each point :meth:`points_in_domain` claims goes to the
+        lowest rank that claims it, so exactly one rank owns it.
+
+        Only a point in a cell on a partition seam can be claimed by more than
+        one rank (the cells of different ranks meet only there), so only those
+        are compared. Each rank gathers the claimed points in its seam cells,
+        and a point is the same point on two ranks when its coordinates are
+        identical: the ranks were given the same array. A rank given a point
+        no other rank was given keeps it, so pre-partitioned input is kept as
+        it was. A point no rank claims is owned by none, as before.
+
+        Collective: every rank reaches the seam-point reduction and the gather,
+        an empty rank included.
+        """
+        claimed, cells = self._classify_points_in_domain(points, strict_validation)
+        claimed = numpy.asarray(claimed, dtype=bool)
+        if self.dm.getComm().getSize() == 1:
+            return claimed
+
+        from underworld3.utilities._plex_topology import closure_points
+
+        shared = self._seam_points()                             # collective
+        v0, v1 = self.dm.getDepthStratum(0)
+        seam_vertices = numpy.array(sorted(p for p in shared if v0 <= p < v1),
+                                    dtype=numpy.int64)
+        cells = numpy.asarray(cells, dtype=numpy.int64)
+        # A claimed point whose cell this rank did not locate (the sign test of a
+        # mesh that is not straight-sided simplices) is compared too.
+        compared = claimed & (cells < 0)
+        located = numpy.flatnonzero(claimed & (cells >= 0))
+        if located.shape[0] > 0 and seam_vertices.shape[0] > 0:
+            owning, where = numpy.unique(cells[located], return_inverse=True)
+            vertices = closure_points(self.dm, owning, 0)
+            on_seam = numpy.isin(vertices, seam_vertices).any(axis=1)
+            compared[located[on_seam[where]]] = True
+
+        # Shaped by the mesh, not the input: a rank given no points has an
+        # empty array, and must still reach the gather below.
+        mine = numpy.asarray(points, dtype=float).reshape(-1, self.cdim)[compared]
+        counts = numpy.array(uw.mpi.comm.allgather(int(mine.shape[0])), dtype=int)
+        if counts.sum() == 0:
+            return claimed
+        every = numpy.concatenate(uw.mpi.comm.allgather(mine), axis=0)
+        rank_of = numpy.repeat(numpy.arange(counts.shape[0]), counts)
+        _, group = numpy.unique(every, axis=0, return_inverse=True)
+        group = group.reshape(-1)
+        owner = numpy.full(group.max() + 1, counts.shape[0], dtype=int)
+        numpy.minimum.at(owner, group, rank_of)
+        offset = int(counts[:uw.mpi.rank].sum())
+        here = group[offset:offset + mine.shape[0]]
+        owned = claimed.copy()
+        owned[numpy.flatnonzero(compared)] = owner[here] == uw.mpi.rank
+        return owned
+
+    def _classify_points_in_domain(self, points, strict_validation=True, exact_location=False):
         """In/out classification, keeping the owning cells it had to locate.
 
         ``points_in_domain`` located the near-boundary points and threw the
@@ -6352,21 +8201,29 @@ class Mesh(Stateful, uw_object):
             Coordinate array in any physical unit system (will be
             auto-converted).
         strict_validation : bool
-            Whether to perform strict validation near boundaries.
+            Whether to perform strict validation near boundaries. Ignored on a
+            straight-sided simplex mesh, where the claim is containment either
+            way.
+        exact_location : bool
+            Evaluation's classification (passed by ``evaluate_nd``): on a
+            simplex mesh in serial, the face tolerance is tested against the
+            cell the walk left the mesh through.
 
         Returns
         -------
         in_or_not : numpy.ndarray of bool
             Exactly what :meth:`points_in_domain` returns.
         cells : numpy.ndarray of int
-            Owning cell for the points the classification actually located,
-            at the evaluation face tolerance (:meth:`_robust_owning_cells`).
-            ``-1`` everywhere else — for an EXTERIOR point that means "not in
-            the local mesh"; for an INTERIOR point it means "not looked up",
-            because the boundary-sign test settled it without a search. A
-            caller that needs a cell for every interior point locates the
-            ``-1`` entries itself, and only when it needs them: nothing here
-            searches on the classifier's behalf.
+            On a straight-sided simplex mesh, every point is located, so this
+            holds the owning cell of every claimed point (the containing cell,
+            or the one the face tolerance claimed it for) and ``-1`` exactly
+            where ``in_or_not`` is False; a caller need not locate those points
+            again. On other meshes, the owning cell for the points the
+            classification actually located, at the evaluation face tolerance
+            (:meth:`_robust_owning_cells`), and ``-1`` everywhere else: for an
+            EXTERIOR point that means "not in the local mesh"; for an INTERIOR
+            point it means "not looked up", because the boundary-sign test
+            settled it without a search.
         """
         # Convert points to model coordinates using the unified conversion function
         # This handles all coordinate formats: plain numbers, unit-aware coordinates, lists, tuples, arrays
@@ -6396,13 +8253,57 @@ class Mesh(Stateful, uw_object):
         # cell set that does not exist.
         cStart, cEnd = self.dm.getHeightStratum(0)
         if cEnd == cStart:
-            return numpy.zeros(model_points.shape[0], dtype=bool)
+            return numpy.zeros(model_points.shape[0], dtype=bool), cells
 
         # Cd-1 surface mesh: no boundary-face control points exist
         # (see _mark_local_boundary_faces_inside_and_out). Per the
         # surface-mesh contract, query points are assumed to lie on
         # the manifold; the closest-local-cell test is the right
         # filter, not an inside/outside split.
+        if self._simplex_locator() is not None:
+            # On a simplex mesh the exact locator decides, for evaluation and for
+            # points_in_domain alike: a point is interior when a local cell
+            # contains it, or the face tolerance of _robust_owning_cells claims
+            # it. The boundary-face sign test below stood in for containment far
+            # from the local boundary, and on a strongly sheared mesh it called a
+            # contained point exterior (#1123): a swarm's migration then put that
+            # particle on no rank, while global_evaluate's ownership had it.
+            # Style Charter section 12: containment, not a sign test.
+            if exact_location:
+                # evaluation: the serial exit-cell tolerance test (#1175)
+                cells = numpy.asarray(
+                    self._robust_owning_cells(model_points, for_evaluation=True),
+                    dtype=numpy.int64)
+                return cells >= 0, cells
+            # Claims: exact containment first. A point no local cell contains
+            # takes the face tolerance development applied near the boundary,
+            # so claims change only by contained points: in parallel the
+            # evaluation tolerance (_robust_owning_cells), in serial the
+            # cell-wall test's own (_get_closest_local_cells_internal).
+            locator = self._simplex_locator()
+            cells, _, _ = self._walk_to_owning_cells(locator, model_points)
+            lost = numpy.flatnonzero(cells < 0)
+            # Only near the local boundary, as development applied it: the face
+            # tolerance cannot claim a point farther away, and testing every
+            # point outside the domain cost 7.6 of 11 s on 1e6 points.
+            if lost.shape[0] > 0 and self.boundary_face_control_points_kdtree is not None:
+                dist2, _ = self.boundary_face_control_points_kdtree.query(
+                    model_points[lost], k=1, sqr_dists=True)
+                lost = lost[numpy.asarray(dist2).ravel() < 2 * max_radius ** 2]
+            if lost.shape[0] > 0:
+                if self._eval_use_robust_location():
+                    # _robust_owning_cells' own tolerance search, without walking
+                    # these points a second time
+                    cells[lost] = numpy.asarray(
+                        self._get_closest_local_cells_internal(
+                            model_points[lost], tol=self._EVAL_FACE_TOL),
+                        dtype=numpy.int64)
+                else:
+                    near = numpy.asarray(
+                        self._get_closest_local_cells_internal(model_points[lost]),
+                        dtype=numpy.int64)
+                    cells[lost] = near
+            return cells >= 0, cells
         if self.boundary_face_control_points_kdtree is None:
             in_or_not = self._get_closest_local_cells_internal(model_points) != -1
             return in_or_not, cells
@@ -6828,15 +8729,24 @@ class Mesh(Stateful, uw_object):
         )
 
     # Face tolerance for the parallel evaluation locator (relative to the
-    # control-point separation). Tight: it admits points genuinely on a
-    # cell face/edge (containment value ~0) but rejects points sitting inside
-    # a *different* cell (value strongly negative), so a rank never claims a
-    # point another rank owns. A point in the (closed) domain is then found by
-    # exactly one rank (verified: 360/360, owners==1), and the migration routes
-    # it to that owner.
+    # control-point separation): a point within a thin slab outside a local
+    # cell's face (about 1e-2 of the separation, an absolute 1e-5 in model
+    # units) counts as in that cell. It admits points genuinely on a face or
+    # edge, and rejects points well inside a different cell. It does NOT make
+    # ownership unique: a point within the slab of a partition seam is claimed
+    # by the ranks on both sides (measured on #1175: 30 to 2,690 points
+    # per run claimed twice), and the rank that does not contain it evaluates
+    # it in a cell that does not (up to 2.8e-4 off, 1e-5 typical).
+    # global_evaluate therefore hands each point it holds without containing it
+    # to a rank that contains it, after its migration (#1178,
+    # _hand_points_to_containing_rank in function/_function.pyx); the face
+    # tolerance decides only for points no rank contains.
     _EVAL_FACE_TOL = 1.0e-2
+    # Containment to rounding, relative like _EVAL_FACE_TOL. A point some local
+    # cell contains to this tolerance is evaluated in that cell (#1115).
+    _EVAL_CONTAIN_TOL = 1.0e-10
 
-    def _robust_owning_cells(self, coords: numpy.ndarray) -> numpy.ndarray:
+    def _robust_owning_cells(self, coords: numpy.ndarray, for_evaluation=False) -> numpy.ndarray:
         """Per-point owning cell for parallel evaluation (coords in model units).
 
         This is the strict barycentric/cell-wall locator
@@ -6859,14 +8769,164 @@ class Mesh(Stateful, uw_object):
         one with the nearest centroid — see the tie-break note on
         :meth:`_get_closest_local_cells_internal` for what that changed and
         why it is visible only to discontinuous fields.
+
+        Two passes (#1115). A point that a local cell contains to rounding
+        (``_EVAL_CONTAIN_TOL``) gets that cell. Only a point no local cell
+        contains is given the face tolerance. With the face tolerance alone, a
+        point just inside one cell, within 1e-2 of a face it shares, could come
+        back in the neighbour: the evaluator then clamped it onto the shared
+        face, an error of about |grad f| times its distance from the face,
+        even for a field the element represents exactly. The set of points a
+        rank claims is unchanged; only which of its cells evaluates them.
         """
         coords = numpy.asarray(coords)
         if coords.shape[0] == 0:
             return numpy.array([], dtype=numpy.int64)
-        return numpy.asarray(
-            self._get_closest_local_cells_internal(coords, tol=self._EVAL_FACE_TOL),
-            dtype=numpy.int64,
-        )
+        locator = self._simplex_locator()
+        beyond_reach = None
+        if locator is not None:
+            cells, beyond_reach, exit_cell = self._walk_to_owning_cells(locator, coords)
+            if for_evaluation and uw.mpi.size == 1:
+                # Evaluation in serial only: a point the walk could not place in
+                # a local cell is given the face tolerance against the cell it
+                # left the mesh through, not the 50-centroid search, which costs
+                # a point outside the domain 51 containment tests. In serial the
+                # local boundary is the domain boundary, and the two agree on
+                # every point measured (1.02e6, including points 1e-6 and 1e-8
+                # off boundary vertices). In parallel a point within the
+                # tolerance of a partition seam can be met by another cell than
+                # the exit cell, so there the full pass below decides, as for
+                # claims. The rank count is the same on every rank: no
+                # collective depends on this branch.
+                lost = numpy.flatnonzero((cells < 0) & (exit_cell >= 0))
+                if lost.shape[0] > 0:
+                    near = self._test_if_points_in_cells_internal(
+                        coords[lost], exit_cell[lost], tol=self._EVAL_FACE_TOL)
+                    cells[lost[near]] = exit_cell[lost[near]]
+                return cells
+        else:
+            cells = numpy.asarray(
+                self._get_closest_local_cells_internal(coords, tol=self._EVAL_CONTAIN_TOL),
+                dtype=numpy.int64,
+            )
+        # A point no local cell contains keeps today's claim: the face
+        # tolerance below decides whether this rank answers for it. The set of
+        # points a rank claims is unchanged; only which cell holds a contained
+        # point is decided exactly (the locator rework, #1175).
+        # A point beyond every local cell's reach is not handed to the face
+        # tolerance either: that pass rejects it by the same reach test, after
+        # a kd-tree query and a containment test it does not need.
+        if beyond_reach is None:
+            lost = numpy.flatnonzero(cells < 0)
+        else:
+            # The face tolerance can only claim a point within its slab of a
+            # local face, which is within that face's size of its control
+            # point. A lost point farther than twice the local cell reach from
+            # every local boundary face control point is not handed to it.
+            # Rank-local on purpose: this runs only where points are lost, so
+            # nothing here may be collective (get_max_radius is).
+            candidate = (cells < 0) & ~beyond_reach
+            tree = getattr(self, "boundary_face_control_points_kdtree", None)
+            reach = getattr(self, "_local_cell_reach", None)
+            if tree is not None and reach and candidate.any():
+                which = numpy.flatnonzero(candidate)
+                dist2, _ = tree.query(coords[which], k=1, sqr_dists=True)
+                far = numpy.asarray(dist2).ravel() >= (2.0 * reach) ** 2
+                candidate[which[far]] = False
+            lost = numpy.flatnonzero(candidate)
+        if lost.shape[0] > 0:
+            cells[lost] = numpy.asarray(
+                self._get_closest_local_cells_internal(coords[lost], tol=self._EVAL_FACE_TOL),
+                dtype=numpy.int64,
+            )
+        return cells
+
+    def _contained_in_local_cells(self, coords):
+        """Whether a local cell contains each point (coords in model units),
+        with no face tolerance: the exact walk on a simplex mesh
+        (:meth:`_walk_to_owning_cells`), containment to rounding
+        (``_EVAL_CONTAIN_TOL``) on other meshes. Rank-local."""
+        coords = numpy.asarray(coords)
+        cStart, cEnd = self.dm.getHeightStratum(0)
+        if coords.shape[0] == 0 or cEnd == cStart:
+            return numpy.zeros(coords.shape[0], dtype=bool)
+        locator = self._simplex_locator()
+        if locator is not None:
+            cells, _, _ = self._walk_to_owning_cells(locator, coords)
+        else:
+            cells = self._get_closest_local_cells_internal(coords, tol=self._EVAL_CONTAIN_TOL)
+        return numpy.asarray(cells) >= 0
+
+    def _simplex_locator(self):
+        """The exact barycentric locator for this mesh's local cells, or None
+        where it does not apply (quadrilaterals, hexahedra, curved cells,
+        2-manifolds: they keep the cell-wall test). Rebuilt with the kd-tree,
+        i.e. whenever the coordinates change."""
+        self._build_kd_tree_index()
+        cached = getattr(self, "_simplex_locator_cache", None)
+        if cached is not None and cached[0] is self._index:
+            return cached[1]
+        locator = None
+        # Decided from mesh-wide facts only (isSimplex is agreed over ranks at
+        # construction), so every rank, an empty one included, takes the same
+        # path: a rank with no cells gets a locator that locates nothing.
+        if (self._nav_dm is None and self.dm.getDimension() == self.cdim
+                and self.degree == 1 and self.isSimplex):
+            from underworld3.discretisation._simplex_locator import SimplexLocator
+            try:
+                locator = SimplexLocator(
+                    self.dm,
+                    lambda v: self._nav_coords[self._coord_rows_for_points(self.dm, v)])
+            except ValueError:
+                # not simplices, or not straight-sided: the cell-wall test
+                locator = None
+        self._simplex_locator_cache = (self._index, locator)
+        return locator
+
+    def _walk_to_owning_cells(self, locator, coords):
+        """Containing cell per point by the face-crossing walk, from the cell of
+        the nearest control point; a point still lost is walked again from its
+        few nearest centroids (a non-convex local mesh can wall it off). -1 where
+        no local cell contains the point. A point several cells contain gets the
+        lowest-numbered cell in the star of the entity it lies on. Also returns
+        which points are beyond every local cell's reach (not walked)."""
+        if locator.n_cells == 0:
+            return (numpy.full(coords.shape[0], -1, dtype=numpy.int64),
+                    numpy.ones(coords.shape[0], dtype=bool),
+                    numpy.full(coords.shape[0], -1, dtype=numpy.int64))
+        distance, nearest = self._index.query(coords, k=1, sqr_dists=False)
+        distance = numpy.asarray(distance).reshape(-1)
+        start = numpy.asarray(self._indexMap[numpy.asarray(nearest).reshape(-1)],
+                              dtype=numpy.int64) - locator.cStart
+        cells = numpy.full(coords.shape[0], -1, dtype=numpy.int64)
+        # A point farther from every control point than any local cell reaches
+        # is in no local cell: it is not walked (the same rejection as the
+        # cell-wall path's, _LOCATOR_REACH_MARGIN).
+        reach = getattr(self, "_local_cell_reach", None)
+        near = (numpy.ones(coords.shape[0], dtype=bool) if not reach
+                else distance <= self._LOCATOR_REACH_MARGIN * reach)
+        exit_cell = numpy.full(coords.shape[0], -1, dtype=numpy.int64)
+        cells[near], exit_cell[near] = locator.locate(coords[near], start[near], return_exit=True)
+        lost = numpy.flatnonzero((cells < 0) & near)
+        if lost.shape[0] > 0:
+            k = min(4, locator.n_cells)
+            _, cc = self._centroid_index.query(coords[lost], k=k, sqr_dists=False)
+            cc = numpy.asarray(cc, dtype=numpy.int64).reshape(lost.shape[0], -1)
+            cells[lost] = locator.locate(coords[lost], cc[:, 0],
+                                         restarts=[cc[:, j] for j in range(1, cc.shape[1])])
+            # The walk and its restarts can still miss a contained point (on a
+            # strongly sheared mesh a partition seam or the wall can wall it off:
+            # #1183). The exact fallback tests every cell whose bounding box
+            # holds the point, so a point some local cell contains is found.
+            still = lost[cells[lost] < 0]
+            if still.shape[0] > 0:
+                cells[still] = locator.cells_containing(coords[still])
+        found = cells >= 0
+        cells[found] += locator.cStart
+        exit_cell[cells >= 0] = -1
+        has_exit = exit_cell >= 0
+        exit_cell[has_exit] += locator.cStart
+        return cells, ~near, exit_cell
 
     def _audit_cell_face_geometry(self):
         """Measure the two quantities that bound the cell-wall estimator's
@@ -6962,7 +9022,7 @@ class Mesh(Stateful, uw_object):
         if cached is not None and cached[0] == key:
             return cached[1]
 
-        if bool(self.dm.isSimplex()) or (self.dim != self.cdim):
+        if bool(self.isSimplex) or (self.dim != self.cdim):
             cap = "exact"
         else:
             sag_rel, viol_rel = self._audit_cell_face_geometry()
@@ -7095,12 +9155,39 @@ class Mesh(Stateful, uw_object):
         if (
             not hasattr(self, "_domain_kdtree")
             or self._domain_kdtree is None
-            or getattr(self, "_domain_kdtree_version", -1) != self._mesh_version
+            or getattr(self, "_domain_kdtree_geometry_version", -1) != self._geometry_version
         ):
             centroids = self._get_domain_centroids()
             self._domain_kdtree = uw.kdtree.KDTree(centroids)
-            self._domain_kdtree_version = self._mesh_version
+            self._domain_kdtree_geometry_version = self._geometry_version
         return self._domain_kdtree
+
+    @uw.collective_operation
+    def _get_domain_boxes(self):
+        """Every rank's vertex bounding box, padded: ``(lo, hi)``, each
+        ``(size, cdim)``, the same on every rank. A point a rank's domain holds
+        is inside its unpadded box; the pad covers a point just outside the
+        mesh that the locator still gives a cell. That slab has a relative part
+        (the face tolerance, ``_EVAL_FACE_TOL``, of a cell) and an absolute
+        one, from the locator's 1e-3 control-point offset: about 1e-5 model
+        units outside a wall, 3e-5 at a corner. So the pad is the larger of
+        four face tolerances of the largest cell radius and an absolute floor
+        of ten face tolerances of that offset (1e-4); without the floor, on
+        cells finer than about 7.5e-4 a point some rank claims fell outside
+        every box and a migrate that deletes lost points deleted it. A point
+        outside all of them is in no rank's domain. A rank with no cells has
+        an empty box (``lo = +inf``). Collective: one small allgather."""
+        import underworld3 as uw
+
+        coords = numpy.asarray(self.dm.getCoordinatesLocal().array).reshape(-1, self.cdim)
+        if coords.size:
+            lo, hi = coords.min(axis=0), coords.max(axis=0)
+        else:
+            lo, hi = numpy.full(self.cdim, numpy.inf), numpy.full(self.cdim, -numpy.inf)
+        pad = max(4.0 * self._EVAL_FACE_TOL * self.get_max_radius(),
+                  10.0 * self._EVAL_FACE_TOL * 1.0e-3)
+        boxes = uw.mpi.comm.allgather((lo - pad, hi + pad))
+        return (numpy.array([b[0] for b in boxes]), numpy.array([b[1] for b in boxes]))
 
     def get_min_radius_old(self) -> float:
         """
@@ -7241,9 +9328,13 @@ class Mesh(Stateful, uw_object):
 
         return vsize, vmean, vmin, vmax, vsum, vnorm2, vrms
 
+    # TODO(BUG): MeshVariable is not imported in this module, so this method raises
+    # NameError when called.
     def meshVariable_mask_from_label(self, label_name, label_value):
         """Extract single label value and make a point mask - note: this produces a mask on the mesh points and
         assumes a 1st order mesh. Cell labels are not respected in this function."""
+
+        from underworld3.discretisation import MeshVariable
 
         meshVar = MeshVariable(
             f"Mask_{label_name}_{label_value}",
@@ -7315,7 +9406,13 @@ class Mesh(Stateful, uw_object):
     @timing.routine_timer_decorator
     def _wrap_coarse_level(self, dm):
         """Wrap a (static) coarse-hierarchy DM as a UW Mesh carrying this mesh's
-        boundary labels — a coarse level for the custom-P geometric-MG hierarchy."""
+        boundary labels — a coarse level for the custom-P geometric-MG hierarchy.
+
+        The wrap keeps the partition the level has: it nests under the finer
+        level. A level whose cells all sit on one rank reads as not distributed
+        (``DMPlexIsDistributed``), and the constructor would distribute it
+        afresh, so that the add-on levels are no longer co-partitioned
+        (#1307)."""
         return Mesh(
             dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -7323,12 +9420,24 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
+
+    def _cached_finest_wrap_is_stale(self, wrap):
+        """Whether the cached wrap of the finest level predates a move. Collective."""
+        stale = not numpy.array_equal(
+            wrap.dm.getCoordinatesLocal().array,
+            self.dm_hierarchy[-1].getCoordinatesLocal().array)
+        if uw.mpi.size > 1:
+            from mpi4py import MPI
+            stale = uw.mpi.comm.allreduce(stale, op=MPI.LOR)
+        return stale
 
     def _coarse_level_meshes(self):
         """The static coarse-mesh tail (one Mesh per base hierarchy level,
-        coarsest..base-finest), built once and cached — they never change
-        because the base hierarchy is static across adapts.
+        coarsest..base-finest), built once and cached: the base hierarchy is
+        static across adapts. Their coordinates move with this mesh's
+        (:meth:`_move_coarse_levels_with_the_finest`), their cells never change.
 
         Each wrap is tagged with its ``(hierarchy token, level)`` slot — and so
         is this mesh itself, whose ``dm`` is the finest hierarchy level. Two
@@ -7337,7 +9446,16 @@ class Mesh(Stateful, uw_object):
         EXACT nested prolongation instead of a point-located one (#425/#629).
         The token is a plain sentinel object: identity ties the family together
         without a reference cycle back to this mesh."""
+        self._move_coarse_levels_with_the_finest()
         cached = getattr(self, "_coarse_level_meshes_cache", None)
+        if cached is not None and self._cached_finest_wrap_is_stale(cached[-1]):
+            # A move since the cache was built gave dm_hierarchy[-1] new
+            # coordinates (#1037). Re-wrap it in the same slot, so an adapt's
+            # multigrid tail starts from the geometry the child is refined from.
+            fresh = self._wrap_coarse_level(self.dm_hierarchy[-1])
+            fresh._refine_slot = cached[-1]._refine_slot
+            fresh._mg_static = True
+            cached[-1] = fresh
         if cached is None:
             cached = [self._wrap_coarse_level(d) for d in self.dm_hierarchy]
             token = object()
@@ -7347,6 +9465,7 @@ class Mesh(Stateful, uw_object):
                 w._mg_static = True
             self._refine_slot = (token, len(cached) - 1)
             self._coarse_level_meshes_cache = cached
+            self._stamp_coarse_wraps_as_built(cached[:-1])
         return cached
 
     @property
@@ -7358,8 +9477,8 @@ class Mesh(Stateful, uw_object):
         levels of the mesh it was made from, which its solvers pick up without a
         ``set_custom_fmg`` call), the levels are that tail followed by this mesh.
         Otherwise they are the mesh's own hierarchy: ``n + 1`` levels for
-        ``refinement=n`` or ``coarsening=n``, and the mesh alone when it was
-        built with neither.
+        ``refinement=n`` or ``coarsening=n`` (which needs a PETSc built with
+        mmg), and the mesh alone when it was built with neither.
 
         The coarse levels of a refinement hierarchy are meshes in their own
         right, carrying this mesh's boundary labels; those of a coarsening
@@ -7462,8 +9581,11 @@ class Mesh(Stateful, uw_object):
                 f"{self.cdim}): every node would have to be constrained "
                 "to the surface. Implemented today: 2D simplex (triangle) "
                 "and 3D simplex (tetrahedral) meshes, via the MMPDE mover.")
-        if not bool(self.dm.isSimplex()) or self.cdim not in (2, 3):
-            kind = "simplex" if bool(self.dm.isSimplex()) else "tensor-product (quad/hex)"
+        # self.isSimplex is agreed across ranks at construction. The DM's own
+        # isSimplex() is rank-local and False on a rank with no cells, which
+        # would raise there while the other ranks wait in the mover (#1082).
+        if not self.isSimplex or self.cdim not in (2, 3):
+            kind = "simplex" if self.isSimplex else "tensor-product (quad/hex)"
             raise NotImplementedError(
                 f"node redistribution is not implemented for {self.cdim}D "
                 f"{kind} meshes. Implemented today: 2D simplex (triangle) "
@@ -7756,9 +9878,16 @@ class Mesh(Stateful, uw_object):
                 f"method_kwargs['reference']={ref!r} contradicts it. For "
                 "the mesh-reference frame call "
                 "mesh.redistribute_nodes(metric).")
-        return self.redistribute_nodes(
+        # A relax of a mesh that stands where its transfers are built is part
+        # of making it, in the adapt that refined it or in a call of its own.
+        # On a mesh that has moved it is one more move.
+        where_made = not self._moved_off_transfer_geometry()
+        result = self.redistribute_nodes(
             sympy.sympify(1) if metric is None else metric,
             verbose=verbose, method_kwargs=method_kwargs, **kwargs)
+        if where_made:
+            self._record_transfer_geometry()
+        return result
 
     def _boundaries_with(self, name):
         """This mesh's boundary enum, extended with one more named boundary.
@@ -7847,11 +9976,13 @@ class Mesh(Stateful, uw_object):
         zone = numpy.zeros(cE - cS, dtype=bool)
 
         value = self.boundaries[name].value
-        label = dm.getLabel(name)
-        # An empty stratum hands back a null IS that segfaults in getIndices().
-        # A rank owning no part of the surface is the normal case at np>2.
-        if label is None or label.getStratumSize(value) == 0:
+        # A boundary the DM holds no label for supports no cell; getLabel does
+        # not return None for it (#1163). An empty stratum hands back a null IS
+        # that segfaults in getIndices(), and a rank owning no part of the
+        # surface is the normal case at np>2.
+        if not dm.hasLabel(name) or dm.getLabel(name).getStratumSize(value) == 0:
             return zone
+        label = dm.getLabel(name)
 
         fS, fE = dm.getHeightStratum(1)
         for f in label.getStratumIS(value).getIndices():
@@ -7993,6 +10124,7 @@ class Mesh(Stateful, uw_object):
         child._refine_dofs_coincide = False
         child.regions = self.regions
         child._parent_mesh_version = self._mesh_version
+        child._inherit_rotation_modes(self)
         child._surface_info = info
         if getattr(self, "_embedded_surfaces", None):
             child._embedded_surfaces = set(self._embedded_surfaces)
@@ -8244,20 +10376,38 @@ class Mesh(Stateful, uw_object):
         lines = [numpy.array([segs[0][0]] + [b for _a, b in segs])
                  for segs in _fault_collect_polylines(surface)]
 
-        cut_dm, info = _cut(self.dm, lines, snap_frac=snap_frac,
+        # the faults already split into this mesh keep their record through
+        # the cut, or the cut is refused (fault_split.add_fault, #1099)
+        from underworld3.utilities.fault_split import (
+            _carried_fault_records, _hand_on_fault_records,
+            _track_fault_records)
+        dm, tracked = _track_fault_records(self)
+        cut_dm, info = _cut(dm, lines, snap_frac=snap_frac,
                             label=name, label_value=value,
                             snap_quality=snap_quality, snap_dist=snap_dist)
         if repair:
             cut_dm, info = self._repair_cut(cut_dm, lines, info, repair_reach,
                                             verbose)
+        # a cut that labelled nothing, or only part of the surface, is refused
+        # rather than handed on
+        from underworld3.utilities.fault_split import _refuse_an_empty_or_partial_cut
+        for line in lines:
+            _refuse_an_empty_or_partial_cut(cut_dm, name, value, line,
+                                            caller="add_conforming_surface",
+                                            domain=self, base_dm=dm)
+        earlier = (None if tracked is None
+                   else _carried_fault_records(cut_dm, tracked, [name]))
         if verbose:
             uw.pprint(f"[surface {name!r}] split {info['n_split']} edges, "
                       f"{info['n_on_surface']} vertices on the surface; "
                       f"{info['n_cut_edges']} surface facets, "
                       f"min angle {info['min_angle']:.2f} deg")
 
-        return self._adopt_cut_child(cut_dm, boundaries, info,
-                                     mg_coarsening_ratio, verbose)
+        child = self._adopt_cut_child(cut_dm, boundaries, info,
+                                      mg_coarsening_ratio, verbose)
+        if earlier is not None:
+            _hand_on_fault_records(child, self, *earlier)
+        return child
 
     def add_conforming_sheet(self, points, triangles, name, *,
                              clearance=0.6, setback=0.0, size=None,
@@ -8339,12 +10489,23 @@ class Mesh(Stateful, uw_object):
                 self, mark_sheets([(points, triangles)], clearance), layers=2,
                 verbose=verbose)
         boundaries = host._boundaries_with(name)
+        # the faults already split into this mesh keep their record through
+        # the placement, or it is refused (fault_split.add_fault, #1099)
+        from underworld3.utilities.fault_split import (
+            _carried_fault_records, _hand_on_fault_records,
+            _track_fault_records)
+        dm, tracked = _track_fault_records(host)
         cut_dm, info = place_sheet(
-            host.dm, points, triangles, label=name,
+            dm, points, triangles, label=name,
             label_value=boundaries[name].value, clearance=clearance,
-            verbose=verbose, setback=setback, size=size)
+            verbose=verbose, setback=setback, size=size,
+            split_faults_are_interior=tracked is not None)
+        earlier = (None if tracked is None
+                   else _carried_fault_records(cut_dm, tracked, [name]))
         child = host._adopt_cut_child(cut_dm, boundaries, info,
                                       mg_coarsening_ratio, verbose)
+        if earlier is not None:
+            _hand_on_fault_records(child, host, *earlier)
         # a placed sheet is a fault surface to be: every later partition
         # keeps it whole (addon_partition.embedded_surface_names)
         child._embedded_surfaces = (
@@ -8392,6 +10553,14 @@ class Mesh(Stateful, uw_object):
         add-on is partitioned once for the faults before the cut
         (``utilities.addon_partition``), so nothing moves afterwards.
 
+        A mesh that already carries split faults keeps them: the result
+        holds the earlier faults with their pairing beside the new ones,
+        and its add-on levels are cut for the new faults only. A new fault
+        must keep clear of the earlier ones. One that crosses or touches an
+        earlier fault is refused, and a 3-D sheet needs the clearance from
+        an earlier fault that it needs from a domain wall. A solve warns
+        about a split fault it gives no law and leaves free on a side.
+
         ``cut=False`` labels the mesh edges already on each polyline (the
         embedded spines of a placed band); ``across_seams=True`` then
         splits a spine THROUGH the partition seams it crosses (the band
@@ -8419,6 +10588,7 @@ class Mesh(Stateful, uw_object):
         ``docs/developer/design/FAULT_MULTIGRID_HIERARCHIES.md``.
         """
         from underworld3.utilities.fault_split import add_fault
+        earlier = {spec[1] for spec in getattr(self, "_fault_specs", None) or []}
         child = add_fault(self, faults, verbose=verbose, cut=cut,
                           exclude=exclude, blind=blind,
                           across_seams=across_seams, **place_kwargs)
@@ -8440,10 +10610,17 @@ class Mesh(Stateful, uw_object):
             tail = list(tail)
             idx = addon_level_indices(tail)
             if idx:
+                # only the faults this call added: a level already carries the
+                # earlier ones, and keeps them through the replay (#1099)
                 split = split_tail_levels([tail[k] for k in idx],
-                                          child._fault_specs,
+                                          [spec for spec in child._fault_specs
+                                           if spec[1] not in earlier],
                                           verbose=verbose)
                 for k, m in zip(idx, split):
+                    # the split level stands where the level it replaces stood
+                    held = child._addon_reference
+                    if held is not None and held[0] is tail[k]:
+                        child._addon_reference = (m, held[1])
                     tail[k] = m
             child._custom_mg_coarse_meshes = tail
         return child
@@ -8521,8 +10698,12 @@ class Mesh(Stateful, uw_object):
             the on-rank imbalance). Each level re-marks against the metric.
         node_budget : int or None
             Optional cap on the number of *seed* cells marked per level (highest-
-            metric first). **Caveat:** this caps the marked seeds, *not* the
-            resulting DOFs — SBR's conforming closure re-refines the whole
+            metric first). The cap is for the whole mesh, not per rank, so the
+            cells marked do not depend on the partition. Ties, including a flat
+            metric, go to the smallest x, then y, then z, so on a plateau the
+            budget is spent from the low-x end of the feature first. ``0`` marks
+            nothing. **Caveat:** this caps the marked seeds, *not* the resulting
+            DOFs — SBR's conforming closure re-refines the whole
             connected patch from any seed in it, so a seed cap does not bound the
             added DOFs and cannot, on its own, concentrate the finest level near a
             feature. To make the **finest level hug a feature** (a funnel) with
@@ -8562,7 +10743,10 @@ class Mesh(Stateful, uw_object):
             per doubling at the same iteration count. ``2.0`` (halve `h` each
             level) is the standard choice and the measured default; raise it for
             fewer, cheaper levels or lower it if a problem needs a gentler
-            sequence.
+            sequence. The cell size of a generation is the 5th percentile of
+            its cell diameters over the whole mesh, so the choice of levels
+            does not depend on the partition: where the refinement gives the
+            same generations at any rank count, the same levels are kept.
         repair : bool, default False
             Run a reconnection (Lawson flip) pass after each ``edge_split``
             generation, repairing the element shapes the split leaves behind. 2-D
@@ -8707,7 +10891,7 @@ class Mesh(Stateful, uw_object):
         # (adaptivity capstone stage 1c).
         _nvbx = None
         if engine == "nvb":
-            if not bool(self.dm.isSimplex()) or self.dim not in (2, 3):
+            if not bool(self.isSimplex) or self.dim not in (2, 3):
                 raise NotImplementedError(
                     "adapt(engine='nvb') supports 2D triangle and 3D "
                     "tetrahedral meshes."
@@ -8721,8 +10905,9 @@ class Mesh(Stateful, uw_object):
                     raise NotImplementedError(
                         "adapt(engine='nvb') at np>1 needs the native uwnvb "
                         "transform (underworld3.utilities._nvb_transform), "
-                        "which is not built in this environment. Build the "
-                        "custom-PETSc/amr env, or use engine='sbr' at np>1."
+                        "which every underworld3 build compiles (setup.py) but "
+                        "this one failed to import: rebuild (./uw build), or use "
+                        "engine='sbr' at np>1."
                     )
             else:
                 # 3D: prefer the native driver when built (same preference
@@ -8738,8 +10923,8 @@ class Mesh(Stateful, uw_object):
                     raise NotImplementedError(
                         "adapt(engine='nvb') at np>1 needs the native uwnvb "
                         "transform (underworld3.utilities._nvb_transform), "
-                        "which is not built in this environment. Build the "
-                        "custom-PETSc/amr env."
+                        "which every underworld3 build compiles (setup.py) but "
+                        "this one failed to import: rebuild (./uw build)."
                     )
                 if _nvbx is not None:
                     from underworld3.utilities.nvb import (
@@ -8815,6 +11000,19 @@ class Mesh(Stateful, uw_object):
                 return None
 
             return numpy.clip(eval_metric(centroids), 1e-30, None)
+
+        def budget_cut(sel, M, centroids):
+            """The ``node_budget`` cells of highest metric among the candidates
+            ``sel``, over the whole mesh. Collective when a budget is set.
+
+            One budget for the mesh, not one per rank: cut per rank, P ranks
+            marked up to P budgets, and which cells depended on the seams
+            (#1122). Ties go to the smaller centroid, which no partition moves.
+            """
+            if node_budget is None:
+                return sel
+            from underworld3.utilities import edge_split
+            return sel[edge_split.top_over_ranks(M[sel], centroids[sel], node_budget)]
 
         def cell_geometry(dm):
             """Per-cell centroid and size for every cell of a simplicial DM.
@@ -8938,35 +11136,11 @@ class Mesh(Stateful, uw_object):
                     "sagitta ~ cell size). Refine the base mesh or adapt "
                     "without registered bounding surfaces.")
 
-        # Refine from the mesh's CURRENT geometry. Node redistribution
-        # (redistribute_nodes) moves mesh.dm's coordinates while the static
-        # base hierarchy keeps the originals — without this carry, an adapt
-        # after a redistribution would silently refine the unmoved mesh.
-        # When moved, the base-finest MG tail level is swapped for the moved
-        # copy below; the coarser tail levels keep their original geometry
-        # (the coordinate-based custom-P transfers accept non-nested pairs).
+        # Refine from the mesh's current geometry. A move keeps the finest
+        # hierarchy level in step with mesh.dm (#1037), so it is the geometry
+        # the child is refined from, and the cached multigrid tail is re-wrapped
+        # to match (_coarse_level_meshes).
         base_finest = self.dm_hierarchy[-1]
-        _cur_coords = self.dm.getCoordinatesLocal().array
-        _moved = not numpy.array_equal(
-            _cur_coords, base_finest.getCoordinatesLocal().array)
-        if uw.mpi.size > 1:
-            from mpi4py import MPI
-            _moved = uw.mpi.comm.allreduce(_moved, op=MPI.LOR)
-        if _moved:
-            base_finest = base_finest.clone()
-            # DMClone shares the coordinates Vec by reference — writing
-            # through getCoordinatesLocal().array here would silently move
-            # the "static" hierarchy level (self.dm_hierarchy[-1]) under
-            # the parent mesh. Install a duplicate instead; the clone gets
-            # the moved geometry, the hierarchy keeps the original.
-            _v = base_finest.getCoordinatesLocal().duplicate()
-            _v.array[:] = _cur_coords
-            base_finest.setCoordinatesLocal(_v)
-            if engine == "nvb" and self.dim == 3 and _nvbx is not None:
-                # the refinement-state seed was written on the unmoved base
-                # (in the guard above); re-seed on the moved geometry
-                from underworld3.utilities.nvb import write_tagged_state_label
-                write_tagged_state_label(base_finest)
 
         markers_per_level = []
         # relax=True is the RECOMMENDED default: relax once, at the end.
@@ -9039,6 +11213,9 @@ class Mesh(Stateful, uw_object):
         # is that offset; each generation's map comes back from `to_dm`.
         _nested_Ps = []
         _nested_parent_cells = []
+        # per pass: whether a repair flipped a cell (a global count, so the same on
+        # every rank); no span through such a pass has a cell-parent map (#961)
+        _repaired_passes = []
         _vS0, _vE0 = base_finest.getDepthStratum(0)
         _coarse_vmap = {i: _vS0 + i for i in range(_vE0 - _vS0)}
 
@@ -9058,11 +11235,10 @@ class Mesh(Stateful, uw_object):
                 if M is not None and cur_h.size:
                     h_target = 1.0 / numpy.sqrt(M)
                     sel = numpy.where(cur_h > h_target)[0]
-                    if node_budget is not None and sel.size > node_budget:
-                        order = numpy.argsort(M[sel])[::-1]
-                        sel = sel[order[:node_budget]]
                 else:
                     sel = numpy.empty(0, dtype=int)   # rank owns no cells this level
+                if M is not None:
+                    sel = budget_cut(sel, M, centroids)
 
                 # Collective stop: refine while ANY rank still has cells to split
                 # (a rank with none may still bisect via the cross-rank closure).
@@ -9137,7 +11313,7 @@ class Mesh(Stateful, uw_object):
             # so fewer edges are independent per pass.
             n_pass = 8 * dim * max_levels
             current_dm = base_finest
-            _pct5_of_dm = {}
+            _size_of_dm = {}
             for level in range(n_pass):
                 centroids, _proxy_h, cs = cell_geometry(current_dm)
                 # The topology tables are read ONCE per pass and shared
@@ -9147,24 +11323,24 @@ class Mesh(Stateful, uw_object):
                 # cells" verdict is COLLECTIVE (rank-local branching on
                 # the raw metric is the np>1 deadlock class).
                 _edge_tables = None
+                diameter = numpy.empty(0)
                 M = marking_metric(centroids)
                 if M is not None and centroids.shape[0]:
                     h_target = 1.0 / numpy.sqrt(M)
                     diameter, _edge_tables = edge_split.cell_diameters(
                         current_dm, return_tables=True)
-                    # The marking pass has just measured this dm; the MG
-                    # level selection re-derives the same 5th percentile
-                    # per retained generation, so it is cached here
-                    # rather than re-walking every level's topology.
-                    _pct5_of_dm[id(current_dm)] = (
-                        float(numpy.percentile(diameter, 5))
-                        if diameter.size else float("inf"))
                     sel = numpy.where(diameter > h_target)[0]
-                    if node_budget is not None and sel.size > node_budget:
-                        order = numpy.argsort(M[sel])[::-1]
-                        sel = sel[order[:node_budget]]
                 else:
                     sel = numpy.empty(0, dtype=int)   # rank owns no cells
+                if M is not None:
+                    sel = budget_cut(sel, M, centroids)
+                    # The marking pass has just measured this dm, and the MG
+                    # level selection sizes each generation from the same
+                    # diameters, so the size is taken here rather than by
+                    # re-walking every level's topology. Collective: a rank
+                    # with no cells joins with none.
+                    _size_of_dm[id(current_dm)] = edge_split.resolved_cell_size(
+                        current_dm, diameters=diameter)
 
                 marked = [int(cs + j) for j in sel]
                 _coarse_for_P = current_dm
@@ -9199,6 +11375,7 @@ class Mesh(Stateful, uw_object):
                     current_dm, n_flips = reconnect.flip_to_reduce_max_angle(
                         current_dm)
                     _nested_parent_cells.append(None)
+                    _repaired_passes.append(n_flips > 0)
                     if verbose:
                         uw.pprint(0, f"[adapt] edge_split pass {level}: repaired "
                                      f"with {n_flips} flip(s)")
@@ -9211,6 +11388,7 @@ class Mesh(Stateful, uw_object):
                     # parents from the composed vertex transfer instead
                     # of falling back to the geometric builder.
                     _nested_parent_cells.append(None)
+                    _repaired_passes.append(False)
                 snap_level_boundaries(current_dm)
                 if _relax_mode == "per-generation":
                     _mg = Mesh(current_dm.clone(),
@@ -9271,9 +11449,7 @@ class Mesh(Stateful, uw_object):
                     if verbose:
                         uw.pprint(0, f"[adapt] nvb gen {level}: nothing to refine")
                     break
-                if node_budget is not None and sel.size > node_budget:
-                    order = numpy.argsort(M[sel])[::-1]
-                    sel = sel[order[:node_budget]]
+                sel = budget_cut(sel, M, centroids)   # serial path (see above)
                 marked = [int(cids[j]) for j in sel]
                 markers_per_level.append(marked)
                 _n_coarse_verts = len(nvb.coords)   # before this generation
@@ -9348,10 +11524,7 @@ class Mesh(Stateful, uw_object):
                         uw.pprint(0, f"[adapt] level {level}: no cells need refinement")
                     break
 
-                if node_budget is not None and refine.size > node_budget:
-                    # keep the highest-metric (finest-demand) cells first
-                    order = numpy.argsort(M[refine])[::-1]
-                    refine = refine[order[:node_budget]]
+                refine = budget_cut(refine, M, centroids)
 
                 cell_ids = [int(cs + j) for j in refine]
                 markers_per_level.append(cell_ids)
@@ -9370,6 +11543,9 @@ class Mesh(Stateful, uw_object):
                          f"({len(markers_per_level)} {engine} level(s))")
 
         # Wrap the refined finest as the child mesh (on-rank; no redistribute).
+        # With every cell on one rank the DM reads as not distributed and the
+        # constructor would distribute it afresh, unnesting it from its
+        # levels (#1319): the partition is kept.
         child = Mesh(
             current_dm.clone(),
             simplex=self.dm.isSimplex(),
@@ -9377,6 +11553,7 @@ class Mesh(Stateful, uw_object):
             qdegree=self.qdegree,
             boundaries=self.boundaries,
             verbose=False,
+            _preserve_partition=True,
         )
 
         if _relax_mode == "end":
@@ -9390,6 +11567,7 @@ class Mesh(Stateful, uw_object):
         child._relationship_kind = "refinement"
         child.regions = self.regions
         child._parent_mesh_version = self._mesh_version
+        child._inherit_rotation_modes(self)
         # Markers per refinement level (in each level's cell numbering) — the
         # checkpoint-by-marker payload (design only; storage is a follow-up).
         child._adapt_markers = markers_per_level
@@ -9402,8 +11580,9 @@ class Mesh(Stateful, uw_object):
             level_dms, _nested_Ps, _nested_parent_cells = self._subsample_mg_levels(
                 base_finest, level_dms, _nested_Ps, _nested_parent_cells,
                 ratio=mg_coarsening_ratio, verbose=verbose,
-                resolution_hint=(_pct5_of_dm if engine == "edge_split"
-                                 else None))
+                resolution_hint=(_size_of_dm if engine == "edge_split"
+                                 else None),
+                repaired=_repaired_passes)
 
         # Exact per-generation prolongations when the engine could supply them
         # (cell-list path). Empty for the native transform path, which falls
@@ -9428,13 +11607,6 @@ class Mesh(Stateful, uw_object):
         own_tail = getattr(self, "_custom_mg_coarse_meshes", None)
         coarse_tail = (list(own_tail) + [self]) if own_tail is not None \
             else self._coarse_level_meshes()
-        if _moved:
-            # the finest base level of the MG tail must carry the SAME moved
-            # geometry the child was refined from; coarser levels keep their
-            # original coordinates (custom-P transfers accept non-nested pairs)
-            _moved_wrap = self._wrap_coarse_level(base_finest)
-            _moved_wrap._mg_static = True
-            coarse_tail = coarse_tail[:-1] + [_moved_wrap]
         child._custom_mg_coarse_meshes = coarse_tail + intermediate
         child._custom_mg_builder = builder
 
@@ -9445,7 +11617,7 @@ class Mesh(Stateful, uw_object):
 
     def _subsample_mg_levels(self, base_finest, level_dms, nested_Ps,
                              nested_parent_cells, ratio=2.0, verbose=False,
-                             resolution_hint=None):
+                             resolution_hint=None, repaired=None):
         """Keep one multigrid level per DOUBLING OF RESOLUTION, not one per pass.
 
         A refinement engine takes as many passes as it needs to reach the size
@@ -9466,6 +11638,11 @@ class Mesh(Stateful, uw_object):
         the hierarchy; the whole-mesh median `h` is likewise flat and useless. So
         the resolution of the refined region is what decides a level.
 
+        **The measure belongs to the mesh, not to its partition.** It is one
+        percentile over every rank's cells together
+        (:func:`edge_split.resolved_cell_size`), so the generations kept do
+        not depend on how the cells are dealt out.
+
         The exact per-generation prolongations are COMPOSED across the generations
         a level skips, so the recorded transfer stays exact rather than falling
         back to the geometric builder.
@@ -9483,19 +11660,13 @@ class Mesh(Stateful, uw_object):
         def resolution(dm):
             """The size of the cells this level actually resolves with.
 
-            A low percentile rather than the strict minimum, so one thin cell
-            cannot declare a level; reduced with MIN so the finest region counts
-            wherever it happens to live. A caller that already measured a
-            dm during its own pass loop supplies the value through
-            ``resolution_hint`` instead of paying a second topology walk.
+            A caller that already measured a dm during its own pass loop
+            supplies the size through ``resolution_hint`` instead of paying a
+            second topology walk. Every rank holds the same keys.
             """
             if resolution_hint is not None and id(dm) in resolution_hint:
-                local = resolution_hint[id(dm)]
-            else:
-                d = edge_split.cell_diameters(dm)
-                local = (float(numpy.percentile(d, 5)) if d.size
-                         else float("inf"))
-            return uw.mpi.comm.allreduce(local, op=min)
+                return resolution_hint[id(dm)]
+            return edge_split.resolved_cell_size(dm)
 
         # An engine lands near the target, not on it (1.92, 1.97, 2.19 measured),
         # so the test is against a slightly slack ratio; without it a 1.99 step is
@@ -9548,7 +11719,13 @@ class Mesh(Stateful, uw_object):
             recorded = (nested_parent_cells[i]
                         if i == start and i < len(nested_parent_cells)
                         else None)
-            if recorded is not None:
+            # A repair flips cells after the split, so a fine cell can straddle two
+            # coarse cells; the map is then dropped for the whole span, on every
+            # rank. Deriving it anyway found a parent wherever the local flips
+            # happened not to straddle, so ranks disagreed (#961).
+            if repaired is not None and any(repaired[start:i + 1]):
+                parent_cells.append(None)
+            elif recorded is not None:
                 parent_cells.append(recorded)
             elif composed[-1] is not None:
                 from underworld3.utilities.nvb import (
@@ -9575,10 +11752,22 @@ class Mesh(Stateful, uw_object):
         automatically transferring all attached MeshVariables, updating Surfaces,
         and marking Solvers for rebuild on their next solve() call.
 
-        Contrast :meth:`adapt`, which performs *nested* skeleton-based refinement
-        on top of the static base and **returns a refined child** (the mesh is
-        not modified in place). ``remesh`` is the in-place, redistributing path;
-        prefer ``adapt`` when you want a parent/child geometric-MG hierarchy.
+        .. warning::
+           ``remesh`` is an **external opt-in**. It needs a PETSc built with the
+           mmg remesher (``--download-mmg``, and ``--download-parmmg`` for
+           parallel), which the conda-forge PETSc does not have, and no internal
+           path, default or test set depends on it. Its reach is limited: mmg
+           remeshes in serial in 2-D and 3-D, and parmmg in parallel in 3-D only,
+           so a 2-D mesh cannot be remeshed in parallel this way.
+
+        The supported ways to change a mesh's resolution need no extra build:
+        :meth:`adapt`, which refines on top of the static base and **returns a
+        refined child** with a parent/child geometric-MG hierarchy, in 2-D and
+        3-D and in parallel; node redistribution
+        (:func:`underworld3.meshing.node_redistribution`), which moves the nodes
+        to follow a metric with the topology and partition kept; and
+        :meth:`deform`. ``remesh`` is the in-place, redistributing path for when
+        the cells themselves must be regenerated.
 
         This method was formerly called ``adapt``; ``adapt`` now performs the
         nested SBR adapt-on-top.
@@ -9594,7 +11783,8 @@ class Mesh(Stateful, uw_object):
 
         Notes
         -----
-        The adaptation uses PETSc's mesh adaptation with MMG/pragmatic backend.
+        The adaptation is PETSc's ``DMAdaptMetric`` with the mmg (serial) or
+        parmmg (parallel, 3-D) backend; without one it raises and says so.
 
         **What happens automatically:**
 
@@ -9618,15 +11808,14 @@ class Mesh(Stateful, uw_object):
         # Store old state for transfer
         old_dm = self.dm
 
-        # Notify surfaces to mark their distance fields as stale
-        # Surface distance variables are just regular MeshVariables with lazy
-        # recomputation - they get reinitialized along with all other variables
+        # Notify surfaces (their variable proxies go stale); their distance
+        # fields are reinitialized with all other variables and refilled below
         for surface_ref in list(self._registered_surfaces):
             surface = surface_ref() if callable(surface_ref) else surface_ref
             if surface is not None:
                 if hasattr(surface, '_on_mesh_adapted'):
                     if verbose:
-                        print(f"[{uw.mpi.rank}] Notifying surface '{surface.name}' (marking distance stale)...", flush=True)
+                        print(f"[{uw.mpi.rank}] Notifying surface '{surface.name}' (marking proxies stale)...", flush=True)
                     surface._on_mesh_adapted(self)
 
         # Capture all user-supplied variables for reinitialization on the new mesh.
@@ -9646,6 +11835,12 @@ class Mesh(Stateful, uw_object):
         if self.regions is not None:
             depth_label = self.dm.getLabel("depth")
             cell_is = depth_label.getStratumIS(self.dim)
+            # TODO(BUG): rank-local. A rank holding no cells skips this branch,
+            # so it neither creates _CellRegions_ nor sets rgLabel_name, while
+            # the others pass rgLabel="_CellRegions_" to adaptMetric. It matters
+            # only once a parallel remesher is in the build (none of ours adapts
+            # on more than one rank); the label and the name must then be made
+            # on every rank (review of #1287).
             if cell_is:
                 cells = cell_is.getIndices()
                 self.dm.createLabel("_CellRegions_")
@@ -9660,20 +11855,26 @@ class Mesh(Stateful, uw_object):
                                 rg.setValue(c, region.value)
                 rgLabel_name = "_CellRegions_"
 
-        # Create the metric from the field
+        # Create the metric from the field, on every rank in step: a rank with
+        # no cells otherwise falls a tag behind and the next distribute hangs
+        # (#975)
         hvec = metric_field._lvec
-        metric_vec = self.dm.metricCreateIsotropic(hvec, metric_field.field_id)
+        metric_vec = adaptivity._isotropic_metric(self.dm, hvec, metric_field.field_id)
 
         if verbose:
             n_nodes_old = self.dm.getChart()[1] - self.dm.getChart()[0]
             print(f"[{uw.mpi.rank}] Mesh adaptation starting (nodes: ~{n_nodes_old})...", flush=True)
 
         # Perform the actual mesh adaptation
-        new_dm = self.dm.adaptMetric(
-            metric_vec,
-            bdLabel="CombinedBoundaries",
-            rgLabel=rgLabel_name,
-        )
+        try:
+            new_dm = self.dm.adaptMetric(
+                metric_vec,
+                bdLabel="CombinedBoundaries",
+                rgLabel=rgLabel_name,
+            )
+        except PETSc.Error as err:
+            _require_metric_remesher("mesh.remesh", err)
+            raise
 
         # Unstack boundary labels on the new dm
         adaptivity._dm_unstack_bcs(new_dm, self.boundaries, "CombinedBoundaries")
@@ -9705,13 +11906,19 @@ class Mesh(Stateful, uw_object):
             boundaries=self.boundaries,
         )
 
-        # Transfer variable data from old mesh to new mesh via evaluate.
+        # Transfer variable data from old mesh to new mesh via global_evaluate.
         # The old variables are still on ``self`` (old DM). Evaluate each old
         # variable's symbol at the *new mesh's DOF coords for that variable's
         # degree/continuity*, not at the new mesh's vertex set. The vertex
         # set only matches degree-1 continuous variables; for degree>=2 or
         # discontinuous variables the DOF count differs and the resulting
         # array would not fit into ``new_var.data``.
+        #
+        # Every rank takes part whether or not it holds DOFs of the old
+        # variable. The new node coordinates and the evaluation are both
+        # collective, and a rank's new nodes need not lie in its old cells: it
+        # may have had no old cells at all, so each node has to be evaluated on
+        # whichever rank holds it (#909).
         #
         # Cache target coords by (degree, continuous) so meshes with many
         # variables of the same basis don't pay for repeated cloned
@@ -9720,22 +11927,43 @@ class Mesh(Stateful, uw_object):
         target_coords_cache = {}
 
         for var_name, old_var in old_vars_data.items():
+            if old_var._lvec is None:
+                continue
+            failure = None
             try:
-                if old_var._lvec is not None and old_var.data.size > 0:
-                    if verbose:
-                        print(f"[{uw.mpi.rank}] Transferring '{var_name}'...", flush=True)
-                    basis_key = (old_var.degree, old_var.continuous)
-                    if basis_key not in target_coords_cache:
-                        target_coords_cache[basis_key] = (
-                            temp_mesh._get_coords_for_basis(*basis_key)
-                        )
-                    target_coords = target_coords_cache[basis_key]
-                    transferred_data[var_name] = uw.function.evaluate(
+                if verbose:
+                    print(f"[{uw.mpi.rank}] Transferring '{var_name}'...", flush=True)
+                basis_key = (old_var.degree, old_var.continuous)
+                if basis_key not in target_coords_cache:
+                    target_coords_cache[basis_key] = (
+                        temp_mesh._get_coords_for_basis(*basis_key)
+                    )
+                target_coords = target_coords_cache[basis_key]
+                # TODO(BUG): global_evaluate extrapolates a few nodes at np 8 on strip
+                # partitions, with or without an empty rank and with no flag here:
+                # worst on the wall x = 0 at 2 to 8 cells per rank (5 of 138 nodes,
+                # error 3.6e-2 on a field with values up to 3), and at interior
+                # points up to 50 cells per rank (error 1.1e-2). See issue #976.
+                # A library resampling at the new mesh's nodes: no far-point refusal.
+                from underworld3.function.functions_unit_system import _internal_resampling
+                with _internal_resampling():
+                    transferred_data[var_name] = uw.function.global_evaluate(
                         old_var.sym, target_coords
                     )
             except Exception as e:
+                # Sanctioned swallow (verbose-only report): a variable that
+                # cannot be transferred comes back zeroed, which the reset path
+                # below reports, rather than losing the adaptation.
+                failure = e
                 if verbose:
                     print(f"[{uw.mpi.rank}] Warning: transfer of '{var_name}' failed: {e}", flush=True)
+
+            # Restoring a variable below is collective, so every rank has to make
+            # the same choice: a raise on any rank after the collectives above
+            # resets the variable on all of them. A raise on one rank BEFORE them
+            # still hangs its peers there, since this exchange is never reached.
+            if self._any_rank_failed(failure):
+                transferred_data.pop(var_name, None)
 
         del temp_mesh
 
@@ -9757,6 +11985,8 @@ class Mesh(Stateful, uw_object):
 
             # Rebuild coordinate navigation
             self.nuke_coords_and_rebuild(verbose=False)
+            # another topology: what this mesh was made with is its new grid
+            self._record_as_built()
 
         # Destroy ALL old vectors upfront before reinitializing any variable.
         # This is critical because _setup_ds() iterates mesh._vars to backup/restore
@@ -9765,24 +11995,34 @@ class Mesh(Stateful, uw_object):
         for old_var in old_vars_data.values():
             self._destroy_variable_petsc_state(old_var)
 
-        # Reinitialize MeshVariables on the new mesh
-        # Note: Variables are reset to zero. Users should reinitialize with data.
+        from underworld3.discretisation.discretisation_mesh_variables import _evaluated_in_storage_layout
+
+        # Rebuild each MeshVariable on the new mesh and write back the values
+        # interpolated above; a variable whose transfer failed is left at zero.
         for var_name, old_var in old_vars_data.items():
             try:
                 self._reinit_variable_on_new_dm(old_var)
 
-                # Restore transferred data if available
+                # Restore transferred data if available. Packing is collective, so
+                # whether to pack is agreed first: laying out the values can fail
+                # where a rank has nodes and succeed where it has none.
                 if var_name in transferred_data:
+                    failure = None
                     try:
-                        data = transferred_data[var_name]
-                        # evaluate returns (N, a, b) shaped array; pack to (N, ncomp)
-                        data_flat = data.reshape(old_var.data.shape)
+                        data_flat = _evaluated_in_storage_layout(
+                            old_var, transferred_data[var_name])
+                    except Exception as e2:
+                        # Sanctioned swallow (verbose-only report): as for the
+                        # transfer above, the variable comes back zeroed.
+                        failure = e2
+
+                    if self._any_rank_failed(failure):
+                        if verbose:
+                            print(f"[{uw.mpi.rank}] Variable '{var_name}' reset (transfer failed: {failure})", flush=True)
+                    else:
                         old_var.pack_raw_data_to_petsc(data_flat, sync=True)
                         if verbose:
                             print(f"[{uw.mpi.rank}] Variable '{var_name}' transferred to adapted mesh", flush=True)
-                    except Exception as e2:
-                        if verbose:
-                            print(f"[{uw.mpi.rank}] Variable '{var_name}' reset (transfer failed: {e2})", flush=True)
                 else:
                     if verbose:
                         print(f"[{uw.mpi.rank}] Variable '{var_name}' reset on adapted mesh", flush=True)
@@ -9790,8 +12030,11 @@ class Mesh(Stateful, uw_object):
                 if verbose:
                     print(f"[{uw.mpi.rank}] Warning: Failed to reinitialize '{var_name}': {e}", flush=True)
 
-        # Note: Surfaces were already notified at the start of adapt()
-        # They will lazily recompute distance fields when accessed
+        # Surfaces whose distance is in use refill it on the new mesh now that
+        # its variables are rebuilt; collective, in the order they began to
+        # use it (the same list on every rank)
+        for surface in list(self._distance_surfaces):
+            surface._distance_changed()
 
         # Refresh the local cell-size field from the adapted geometry. The
         # generic variable transfer above re-interpolates it (meaningless for
@@ -10099,6 +12342,12 @@ def checkpoint_xdmf(
     numCells = cells.shape[0]
     numCorners = cells.shape[1]
     topology_precision = cells.dtype.itemsize
+    # The cell's own dimension, which PETSc records on the cells dataset. The
+    # embedding dimension alone cannot tell a manifold's cells from a volume's:
+    # triangles in three-space have three corners, a quadrilateral surface in
+    # three-space four, like a tetrahedron (#869).
+    cell_dim = cells.attrs.get("cell_dim")
+    cell_dim = int(cell_dim) if cell_dim is not None else spaceDim
 
     if numCorners <= 1:
         h5.close()
@@ -10138,29 +12387,18 @@ def checkpoint_xdmf(
 
     geometry_information = units_information(geometry_units, "          ")
 
-    # We only use a subset of the possible cell types
-    if spaceDim == 2:
-        if numCorners == 3:
-            topology_type = "Triangle"
-        elif numCorners == 4:
-            topology_type = "Quadrilateral"
-        else:
-            warnings.warn(f"Unexpected numCorners={numCorners} for 2D spaceDim. Expected 3 or 4.", stacklevel=2)
-            topology_type = "Quadrilateral"
-        geomType = "XY"
-    else:
-        # TODO(BUG): a manifold mesh (triangles in three-space, e.g.
-        # SphericalManifold) lands here with numCorners == 3 and is written as
-        # Hexahedron; it should be Triangle with XYZ geometry. Found 2026-10-09
-        # (thin-sheet work), not fixed — out of that scope. See issue #869.
-        if numCorners == 4:
-            topology_type = "Tetrahedron"
-        elif numCorners == 8:
-            topology_type = "Hexahedron"
-        else:
-            warnings.warn(f"Unexpected numCorners={numCorners} for 3D spaceDim. Expected 4 or 8.", stacklevel=2)
-            topology_type = "Hexahedron"
-        geomType = "XYZ"
+    # We only use a subset of the possible cell types: chosen by the cell's
+    # own dimension and corner count, the geometry by the embedding dimension
+    cell_types = {(2, 3): "Triangle", (2, 4): "Quadrilateral",
+                  (3, 4): "Tetrahedron", (3, 8): "Hexahedron"}
+    topology_type = cell_types.get((cell_dim, numCorners))
+    if topology_type is None:
+        fallback = "Quadrilateral" if cell_dim == 2 else "Hexahedron"
+        warnings.warn(
+            f"Unexpected numCorners={numCorners} for {cell_dim}-D cells in "
+            f"{spaceDim}-D space; writing {fallback}.", stacklevel=2)
+        topology_type = fallback
+    geomType = "XY" if spaceDim == 2 else "XYZ"
 
     ## Create the header
 
@@ -10488,8 +12726,10 @@ def petsc_dm_find_labeled_points_local(
 
     label = dm.getLabel(label_name)
     if not label:
+        # no points: callers index coordinates with the result, and [0] would
+        # move vertex 0 (#903); the Cython copy of this lookup does the same
         print(f"{uw.mpi.rank} Label {label_name} is not present on the dm", flush=True)
-        return np.array([0])
+        return np.array([], dtype=np.int64)
 
     pointIS = dm.getStratumIS("depth", 0)
     edgeIS = dm.getStratumIS("depth", 1)

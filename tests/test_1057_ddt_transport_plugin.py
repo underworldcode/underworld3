@@ -16,6 +16,7 @@ import pytest
 import sympy
 
 import underworld3 as uw
+from _units_helpers import model_length
 from underworld3.utilities._api_tools import Template
 
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
@@ -28,7 +29,8 @@ def mesh():
 
 
 def _gaussian(x, y, x0=0.5, y0=0.0, width=0.03):
-    return sympy.exp(-((x - x0) ** 2 + (y - y0) ** 2) / width)
+    L = model_length()
+    return sympy.exp(-((x / L - x0) ** 2 + (y / L - y0) ** 2) / width)
 
 
 def _is_zero(M):
@@ -200,7 +202,9 @@ def test_dimensional_timestep_reaches_the_manager_non_dimensional():
     semi-Lagrangian solver passes its Pint step straight through."""
     from underworld3.systems.ddt import _as_float
     q = uw.quantity(100.0, "kyr")
-    assert _as_float(q) == 100.0                       # no reference scales: the magnitude
+    # no reference scales: the SI value, seconds (#1325; it was 100, the
+    # magnitude in kyr, read as if it were seconds)
+    assert _as_float(q) == pytest.approx(100.0 * 1000 * 365.25 * 24 * 3600, rel=1e-12)
     orchestration_model = uw.get_default_model()
     orchestration_model.set_reference_quantities(
         length=uw.quantity(1000.0, "km"), time=uw.quantity(1.0, "Myr"))

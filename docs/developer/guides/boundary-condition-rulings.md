@@ -25,7 +25,10 @@ datum strongly.
   assembler evaluates (#560). Leave `normal=None` unless the constraint
   must follow the true surface rather than the mesh; an analytic normal is
   exact for the geometry but carries a consistency error against the
-  faceted assembly.
+  faceted assembly. Where the wall's facets are of unequal length (an
+  ellipse, or an adapted or graded circle) a given normal also costs most of
+  the wall slip: 43.7 % from the reference on an elliptical annulus against
+  0.19 % with the default (#1168, open).
 - It works inside the nonlinear SNES and with geometric multigrid, and is
   transparent to the tangent (`consistent_jacobian` behaves as it would
   without it).
@@ -42,7 +45,22 @@ Governing document: [rotated free-slip](../subsystems/rotated-freeslip.md).
 
 A hard rotated constraint cannot morph. A condition that changes character
 in time, a Dirichlet-to-Neumann ramp or a traction that switches on, is a
-Nitsche condition (`add_nitsche_bc`). Two rulings come with it:
+Nitsche condition (`add_nitsche_bc`). These rulings come with it:
+
+- The condition's traction and penalty read the constitutive model when
+  the solver builds its kernels, not when `add_nitsche_bc` is called. A
+  viscoelastic model is elastic only once a solve sets its step, so a
+  condition added before that now carries the elastic stress and its
+  history, as the volume does. Before #1391 it kept the viscous stress: on
+  an 8 x 8 box with a body force it was 29-80 % off rotated free slip after
+  one step. The traction is the model's flux only; a grad-div penalty or a
+  DEVSS term in the volume flux is not in it.
+- A transversely isotropic model stays further from rotated free slip
+  than an isotropic one (about 1 % at $\eta_1/\eta_0 = 0.1$ on that box,
+  viscous or viscoelastic) and converges more slowly. The viscous one is
+  1.1e-2, 3.5e-3 and 1.0e-3 at 8, 16 and 32 cells a side, about
+  $h^{1.8}$; an isotropic viscoelastic one converges at about $h^3$. The
+  cause is not settled (that part of #1391 is open).
 
 - The penalty scale must be recalibrated whenever the cell size is
   redefined (#734). A value of 10 was a cliff, a hundred times worse than
@@ -52,6 +70,10 @@ Nitsche condition (`add_nitsche_bc`). Two rulings come with it:
   so a solver carrying it takes the matrix route for its adjoint and
   refuses a parameter in a Dirichlet datum until the boundary tangent is
   in the reaction term.
+- On Stokes, a parameter in a Nitsche datum also enters the condition's
+  continuity-row term, which is tested against the pressure adjoint: pass
+  `lam=` (the pressure part of the `adjoint_solve` target) to
+  `sensitivity`, which refuses without it (#1143).
 
 ## Natural conditions: tractions and fluxes
 
@@ -61,6 +83,13 @@ external boundary, the declared analytic normal on an internal one, where
 PETSc's normal is orientation-ambiguous (#327). A parameter in a natural
 condition is differentiated by the adjoint as a facet part with nothing
 further from the user.
+
+In 3-D, an expression in the coordinates (a load, a radial normal) is
+evaluated at the point where the fields and basis are, on every triangular
+face whatever its orientation in its cell, so a load on a refined mesh keeps
+its moments, and a load on an internal surface does not depend on which of a
+face's two cells assembles it (#1188). Quadrilateral faces of hexahedral
+meshes are not covered.
 
 ## Essential data
 
@@ -78,6 +107,46 @@ given as `None` (or `sympy.oo`) are left free. Three things to know:
 - A datum given as a plain number is scaled by the model's units at
   registration; a symbolic datum is scaled when it is compiled. Either way
   the transcript's key shows the value as applied.
+
+## Physical circular walls on affine annulus meshes (experimental)
+
+`Stokes.add_cylindrical_wall_transfer` registers a lagged rotated normal
+constraint and tangential natural load for free slip on the true circle.
+`Stokes.add_cylindrical_zero_slip_transfer` registers a full-vector shifted
+Dirichlet condition. These replace the ordinary wall registration on each
+boundary. Both require nondimensional affine triangles, continuous
+P2 velocity/P1 regular pressure, and a complete inner/outer circle pair.
+
+Each wall's circle is the one the mesh declares for it
+(`mesh.analytic_surface(label)`), never a radius from the caller, and the
+same holds for the sheet and outer wall of `cylindrical_pressure_lifting`. A
+boundary the mesh does not declare as an origin-centred circle is refused:
+undeclared (a mesh read from a file declares nothing), released (after
+`mesh.deform` or a direct coordinate write), or declared as a plane. If a
+mover slides the walls and keeps them on their circles, the next lagged solve
+builds the wall geometry again and restarts the lagged datum from zero.
+
+Call `solve_cylindrical_wall_updates(walls=walls, updates=...)` for free slip,
+or `solve_cylindrical_zero_slip_updates` for zero slip, with the pressure
+nullspace enabled. The explicit update count performs one initial solve plus
+that many numerical wall updates. Check the returned physical-circle residuals
+and update changes; a solver convergence flag alone does not establish wall
+iteration convergence. Free-slip transfer also requires constant viscosity.
+
+Pressure splitting remains separate. For free-slip transfer, pass the known
+`pressure_jump` expression from `cylindrical_pressure_lifting`, or the scalar
+DG P1 `pressure_jump_field` from `pressure_split`; pass zero without splitting.
+The latter uses one-sided cell coefficients, without averaging a jump at
+facets. Keep the split's exterior natural datum on natural components.
+Zero-slip transfer needs only velocity, so it accepts either pressure-split
+workflow without a wall pressure input. The wall traction after these solves
+is read with the existing `boundary_normal_traction` and `boundary_flux`, on
+the polygonal wall. Method docstrings give the equations, references and
+limitations; see also [Prescribed pressure jumps](../../advanced/prescribed-pressure-jumps.md).
+
+These methods are opt-in and experimental: no stability or convergence theorem
+is claimed, and the wall updates are not recorded in the run transcript, so a
+run that uses them inside `model.step` understates what it did.
 
 ## The mesh side: conditions that come out empty
 

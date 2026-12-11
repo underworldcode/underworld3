@@ -275,7 +275,7 @@ stokes.bodyforce = sympy.Matrix([0, 0])
 # Distance function for inclusion surface
 hw = 1000.0 / res
 with pipemesh.access(r_inc):
-    r_inc.data[:, 0] = uw.function.evalf(r, pipemesh.X.coords, pipemesh.N)
+    r_inc.array[:, 0, 0] = uw.function.evaluate(r, pipemesh.X.coords, pipemesh.N)[:, 0, 0]
 
 surface_defn = sympy.exp(-(((r_inc.sym[0] - radius) / radius) ** 2) * hw)
 
@@ -312,7 +312,6 @@ stokes.petsc_options["ksp_type"] = "fgmres"
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_type", "mg")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_type", "kaskade")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_cycle_type", "w")
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
 stokes.petsc_options["fieldsplit_velocity_ksp_type"] = "fcg"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_type"] = "chebyshev"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_max_it"] = 2

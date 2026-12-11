@@ -140,7 +140,7 @@ def test_cold_viscoplastic_solve_survives_zero_strain_rate(mode, smoother):
 def test_consistent_newton_never_assembles_at_zero_strain_rate(zero_init_guess):
     """A viscoplastic Jacobian is NaN at zero strain rate, so the warm/cold machinery
     must make that state unreachable — including when the caller asks for a WARM start
-    on a solution that has never been written (adversarial review, M9).
+    on a solution that has never been written.
 
     The residual survives v=0 (the soft-min carries the infinite plastic branch to the
     viscous one); the tangent does not. Only the interposed Picard step keeps the
@@ -224,7 +224,7 @@ def test_solve_homotopy_marches_and_reports():
 
 def test_homotopy_restores_the_solver_tangent():
     """The march sets the tangent the model asks for, but must hand the solver back
-    as it found it (adversarial review, M5)."""
+    as it found it."""
     _, stokes = _viscoplastic_stokes()
     stokes.consistent_jacobian = False
     stokes.solve(homotopy=True, homotopy_options=dict(delta0=1.0, dmin=0.1))
@@ -337,7 +337,7 @@ def test_homotopy_rejects_arguments_it_would_have_to_ignore(kwargs):
 
 def test_homotopy_refuses_a_stress_history_solver():
     """A march is several solves; on a VEP solver each one would advance the elastic
-    stress history by a full timestep (adversarial review, C3). Refuse loudly rather
+    stress history by a full timestep. Refuse loudly rather
     than silently integrating N steps for one requested dt."""
     mesh = uw.meshing.UnstructuredSimplexBox(
         minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.5
@@ -387,7 +387,9 @@ def test_a_field_dependent_yield_needs_a_residual_strength():
     stokes.u.array[:, 0, 0] = X[:, 1]
     stokes.u.array[:, 0, 1] = 0.0
     eta = np.asarray(uw.function.evaluate(cm.viscosity.sym, mesh.X.coords)).ravel()
-    assert np.abs(eta - tau_res / (2 * 0.5)).max() < 1e-10, eta
+    # evaluate() reaches the strain rate through its projector, asked for 1e-6
+    # (snes_rtol): the bound is that, relative to the value
+    assert np.abs(eta - tau_res / (2 * 0.5)).max() < 1e-6 * tau_res / (2 * 0.5), eta
 
     cm.Parameters.yield_stress_min = -sympy.oo
     cm.viscosity                                   # the opt-out is honoured

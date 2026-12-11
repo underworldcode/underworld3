@@ -1,4 +1,6 @@
 #include "petsc.h"
+#include <petsc/private/petscdsimpl.h>   // the kernel tables of a PetscWeakForm
+#include "uw_face_orientation.h"     // boundary terms on rotated triangular faces (#1188)
 
 // Version-compatible wrapper for DMPlexFilter.
 // PETSc 3.25 added an MPI_Comm argument before the SF pointer.
@@ -14,8 +16,10 @@ static inline PetscErrorCode UW_DMPlexFilter(DM dm, DMLabel label, PetscInt valu
 #endif
 }
 
-// Add 1 boundary condition at a time (1 boundary, 1 component etc etc)
-
+// Add one boundary condition (one boundary, one set of components) and return
+// its index in *bd. Every failure is an error code for the caller to raise: a
+// label the DM does not hold (#1138), and whatever DMAddBoundary refuses, such
+// as a field number the DM does not have (found in the review of PR #1170).
 PetscErrorCode PetscDSAddBoundary_UW(DM dm,
                                      DMBoundaryConditionType type,
                                      const char name[],
@@ -27,17 +31,28 @@ PetscErrorCode PetscDSAddBoundary_UW(DM dm,
                                      void (*bcFunc_t)(void),
                                      const PetscInt ids,
                                      const PetscInt *id_values,
-                                     void *ctx)
+                                     void *ctx,
+                                     PetscInt *bd)
 {
+    DMLabel   label;
+    PetscBool held;
 
-    DMLabel label;
-    DMGetLabel(dm, labelname, &label);
-
-    PetscInt bd; // This is a return value that we pass back.
-
-    DMAddBoundary(dm, type, name, label, ids, id_values, field, num_const_components, components, bcFunc, bcFunc_t, ctx, &bd);
-
-    return bd;
+    PetscFunctionBeginUser;
+    PetscCall(DMGetLabel(dm, labelname, &label));
+    // A label made after distribution can exist only where it has points, so
+    // the ranks agree on it before any of them refuses, and a rank without it
+    // gets it empty: DMAddBoundary must be given a label on every rank.
+    held = label ? PETSC_TRUE : PETSC_FALSE;
+    PetscCallMPI(MPIU_Allreduce(MPI_IN_PLACE, &held, 1, MPIU_BOOL, MPI_LOR, PetscObjectComm((PetscObject)dm)));
+    PetscCheck(held, PetscObjectComm((PetscObject)dm), PETSC_ERR_ARG_WRONG,
+               "The DM has no label named %s for the boundary condition %s", labelname, name);
+    if (!label) {
+        PetscCall(DMCreateLabel(dm, labelname));
+        PetscCall(DMGetLabel(dm, labelname, &label));
+    }
+    PetscCall(DMAddBoundary(dm, type, name, label, ids, id_values, field, num_const_components,
+                            components, bcFunc, bcFunc_t, ctx, bd));
+    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 PetscErrorCode DMSetAuxiliaryVec_UW(DM dm, DMLabel label, PetscInt value, PetscInt part, Vec aux)
@@ -82,32 +97,12 @@ PetscErrorCode UW_DMPlexComputeResidualByKeyVolumeOnly(DM dm, PetscFormKey key, 
 #define UW_SIG_F0 PetscInt, PetscInt, PetscInt, const PetscInt[], const PetscInt[], const PetscScalar[], const PetscScalar[], const PetscScalar[], const PetscInt[], const PetscInt[], const PetscScalar[], const PetscScalar[], const PetscScalar[], PetscReal, const PetscReal[], const PetscReal[], PetscInt, const PetscScalar[], PetscScalar[]
 #define UW_SIG_G0 PetscInt, PetscInt, PetscInt, const PetscInt[], const PetscInt[], const PetscScalar[], const PetscScalar[], const PetscScalar[], const PetscInt[], const PetscInt[], const PetscScalar[], const PetscScalar[], const PetscScalar[], PetscReal, PetscReal, const PetscReal[], const PetscReal[], PetscInt, const PetscScalar[], PetscScalar[]
 
-PetscErrorCode UW_PetscDSSetBdTerms(PetscDS ds, DMLabel label, PetscInt label_val, PetscInt bd,
-                                    PetscInt f, PetscInt g, PetscInt part,
-                                    void (*bcFunc_f0)(UW_SIG_F0),
-                                    void (*bcFunc_f1)(UW_SIG_F0),
-                                    void (*bcFunc_g0)(UW_SIG_G0),
-                                    void (*bcFunc_g1)(UW_SIG_G0),
-                                    void (*bcFunc_g2)(UW_SIG_G0),
-                                    void (*bcFunc_g3)(UW_SIG_G0))
-
-{
-    PetscWeakForm wf;
-
-    // int idx0 = 0;
-    // int idx1 = 0;
-
-    PetscCall(PetscDSGetBoundary(ds, bd, &wf, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
-    // PetscCall(PetscDSGetWeakForm(ds, &wf));
-    PetscCall(PetscWeakFormAddBdResidual(wf, label, label_val, f, part, bcFunc_f0, bcFunc_f1));
-    // PetscCall(PetscWeakFormSetIndexBdResidual(wf, label, label_val, f, part, idx0, bcFunc_f0, idx1, bcFunc_f1));
-    //  PetscCall(PetscWeakFormAddBdJacobian(wf, label, label_val, f, g, part, bcFunc_g0, bcFunc_g1, bcFunc_g2, bcFunc_g3));
-    //  PetscCall(PetscWeakFormAddBdJacobianPreconditioner(wf, label, label_val, f, g, part, bcFunc_g0, bcFunc_g1, bcFunc_g2, bcFunc_g3));
-
-    return 1;
-}
-
-// These use the older interface :
+// These register a boundary's kernels with replace semantics: a solver that
+// rewires its kernels in place registers them again, and appending left every
+// earlier module's kernels on the boundary, each called and overwritten (#1069).
+// A NULL kernel is passed to PETSc as a NULL array, which deletes the key: a
+// non-NULL array of length 0 would keep a kernel already there, and leave a
+// zero-length entry that PETSc cannot enlarge later.
 
 PetscErrorCode
 UW_PetscDSSetBdResidual(PetscDS ds, DMLabel label, PetscInt label_val, PetscInt bd,
@@ -119,9 +114,11 @@ UW_PetscDSSetBdResidual(PetscDS ds, DMLabel label, PetscInt label_val, PetscInt 
     PetscWeakForm wf;
 
     PetscCall(PetscDSGetBoundary(ds, bd, &wf, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
-    PetscCall(PetscWeakFormAddBdResidual(wf, label, label_val, f, part, bcFunc_f0, bcFunc_f1));
+    PetscCall(PetscWeakFormSetBdResidual(wf, label, label_val, f, part,
+                                         bcFunc_f0 ? 1 : 0, bcFunc_f0 ? &bcFunc_f0 : NULL,
+                                         bcFunc_f1 ? 1 : 0, bcFunc_f1 ? &bcFunc_f1 : NULL));
 
-    return 1;
+    return PETSC_SUCCESS;
 }
 
 PetscErrorCode UW_PetscDSSetBdJacobian(PetscDS ds, DMLabel label, PetscInt label_val, PetscInt bd,
@@ -134,9 +131,11 @@ PetscErrorCode UW_PetscDSSetBdJacobian(PetscDS ds, DMLabel label, PetscInt label
     PetscWeakForm wf;
 
     PetscCall(PetscDSGetBoundary(ds, bd, &wf, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
-    PetscCall(PetscWeakFormAddBdJacobian(wf, label, label_val, f, g, part, bcFunc_g0, bcFunc_g1, bcFunc_g2, bcFunc_g3));
+    PetscCall(PetscWeakFormSetBdJacobian(wf, label, label_val, f, g, part,
+                                         bcFunc_g0 ? 1 : 0, bcFunc_g0 ? &bcFunc_g0 : NULL, bcFunc_g1 ? 1 : 0, bcFunc_g1 ? &bcFunc_g1 : NULL,
+                                         bcFunc_g2 ? 1 : 0, bcFunc_g2 ? &bcFunc_g2 : NULL, bcFunc_g3 ? 1 : 0, bcFunc_g3 ? &bcFunc_g3 : NULL));
 
-    return 1;
+    return PETSC_SUCCESS;
 }
 
 PetscErrorCode UW_PetscDSSetBdJacobianPreconditioner(PetscDS ds, DMLabel label, PetscInt label_val, PetscInt bd,
@@ -149,9 +148,11 @@ PetscErrorCode UW_PetscDSSetBdJacobianPreconditioner(PetscDS ds, DMLabel label, 
     PetscWeakForm wf;
 
     PetscCall(PetscDSGetBoundary(ds, bd, &wf, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
-    PetscCall(PetscWeakFormAddBdJacobianPreconditioner(wf, label, label_val, f, g, part, bcFunc_g0, bcFunc_g1, bcFunc_g2, bcFunc_g3));
+    PetscCall(PetscWeakFormSetBdJacobianPreconditioner(wf, label, label_val, f, g, part,
+                                                       bcFunc_g0 ? 1 : 0, bcFunc_g0 ? &bcFunc_g0 : NULL, bcFunc_g1 ? 1 : 0, bcFunc_g1 ? &bcFunc_g1 : NULL,
+                                                       bcFunc_g2 ? 1 : 0, bcFunc_g2 ? &bcFunc_g2 : NULL, bcFunc_g3 ? 1 : 0, bcFunc_g3 ? &bcFunc_g3 : NULL));
 
-    return 1;
+    return PETSC_SUCCESS;
 }
 
 PetscErrorCode UW_PetscDSViewWF(PetscDS ds)
@@ -227,14 +228,136 @@ PetscErrorCode UW_DMSetTime(DM dm, PetscReal time)
     return PETSC_SUCCESS;
 }
 
+// The kernel tables a Jacobian assembly reads from a weak form, volume then
+// boundary: those of the Jacobian, and those of the matrix the preconditioner
+// is built from.
+#define UW_NUM_JACOBIAN_TABLES 8
+static const PetscWeakFormKind UW_WF_JACOBIAN[UW_NUM_JACOBIAN_TABLES] = {
+    PETSC_WF_G0, PETSC_WF_G1, PETSC_WF_G2, PETSC_WF_G3,
+    PETSC_WF_BDG0, PETSC_WF_BDG1, PETSC_WF_BDG2, PETSC_WF_BDG3};
+static const PetscWeakFormKind UW_WF_PRECONDITIONER[UW_NUM_JACOBIAN_TABLES] = {
+    PETSC_WF_GP0, PETSC_WF_GP1, PETSC_WF_GP2, PETSC_WF_GP3,
+    PETSC_WF_BDGP0, PETSC_WF_BDGP1, PETSC_WF_BDGP2, PETSC_WF_BDGP3};
+
+typedef struct {
+    PetscWeakForm wf;
+    PetscHMapForm jacobian[UW_NUM_JACOBIAN_TABLES];
+    PetscHMapForm preconditioner[UW_NUM_JACOBIAN_TABLES];
+} UW_WeakFormTables;
+
+// The local Jacobian of a DM, with the Jacobian and the matrix the
+// preconditioner is built from assembled one to a call.
+//
+// When a discrete system has kernels for both and is handed two matrices, PETSc
+// assembles the two in one pass. On a rank with no cells that pass leaves
+// before it has read that there are two, and skips an assembly of the Jacobian
+// that the other ranks make (DMPlexComputeJacobianByKey; #962). Handed one
+// matrix, every rank assembles alike. PETSc's cell loop then reads the
+// Jacobian's kernels only, while its boundary loop still adds both sets, so
+// each call here hands it one matrix and leaves it one set to find: the
+// Jacobian with the preconditioner's tables set aside, then the
+// preconditioner's matrix with its tables in the Jacobian's place. Both are
+// decided by the discrete systems,
+// which are the same on every rank, and the tables go back before an error
+// leaves.
+//
+// This is a workaround for a PETSc defect, it reads PETSc's private kernel
+// tables, and it relies on what PETSc does with one matrix. The check below
+// names the releases all of that was verified against and stops the build on
+// any other.
+#if !(PETSC_VERSION_GE(3, 25, 0) && PETSC_VERSION_LT(3, 26, 0))
+#error "UW_DMPlexSNESComputeJacobianFEM (underworld3 issue 962) is verified against PETSc 3.25.x only. Before adding a release to this check: (1) if DMPlexComputeJacobianByKey now assembles the Jacobian on a rank with no cells, register DMPlexSNESComputeJacobianFEM again and delete the routine; (2) if not, confirm that PetscWeakForm still keeps its kernels in form[PETSC_WF_G0 .. PETSC_WF_BDGP3] and that DMPlexSNESComputeJacobianFEM handed one matrix twice still reads the Jacobian kernels only in its cell loop, then run tests/test_0786_stokes_jacobian_and_preconditioner_one_call_each.py and tests/parallel/test_0786_stokes_rank_without_cells_parallel.py."
+#endif
+
+// The kernel tables of every discrete system of the DM and of each of their
+// boundaries, as they stand.
+static PetscErrorCode UW_WeakFormTablesGet(DM dm, UW_WeakFormTables tables[])
+{
+    PetscInt Nds, s, bd, numBd, k, i = 0;
+
+    PetscFunctionBeginUser;
+    PetscCall(DMGetNumDS(dm, &Nds));
+    for (s = 0; s < Nds; ++s) {
+        PetscDS ds;
+
+        PetscCall(DMGetRegionNumDS(dm, s, NULL, NULL, &ds, NULL));
+        PetscCall(PetscDSGetWeakForm(ds, &tables[i++].wf));
+        PetscCall(PetscDSGetNumBoundary(ds, &numBd));
+        for (bd = 0; bd < numBd; ++bd) PetscCall(UW_PetscDSGetBoundaryWeakForm(ds, bd, &tables[i++].wf));
+    }
+    while (i--) {
+        for (k = 0; k < UW_NUM_JACOBIAN_TABLES; ++k) {
+            tables[i].jacobian[k]       = tables[i].wf->form[UW_WF_JACOBIAN[k]];
+            tables[i].preconditioner[k] = tables[i].wf->form[UW_WF_PRECONDITIONER[k]];
+        }
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode UW_DMPlexSNESComputeJacobianFEM(DM dm, Vec X, Mat J, Mat P, void *ctx)
+{
+    UW_WeakFormTables *tables;
+    PetscHMapForm      none = NULL;
+    PetscInt           Nds, s, numBd, k, n = 0, i;
+    PetscBool          hasJac, hasPrec, two = PETSC_FALSE, jacobianOnly = PETSC_FALSE;
+    PetscErrorCode     ierr, freed;
+
+    PetscFunctionBeginUser;
+    PetscCall(DMGetNumDS(dm, &Nds));
+    for (s = 0; s < Nds; ++s) {
+        PetscDS ds;
+
+        PetscCall(DMGetRegionNumDS(dm, s, NULL, NULL, &ds, NULL));
+        PetscCall(PetscDSHasJacobian(ds, &hasJac));
+        PetscCall(PetscDSHasJacobianPreconditioner(ds, &hasPrec));
+        if (hasJac && hasPrec) two = PETSC_TRUE;
+        if (hasJac && !hasPrec) jacobianOnly = PETSC_TRUE;
+        PetscCall(PetscDSGetNumBoundary(ds, &numBd));
+        n += 1 + numBd;
+    }
+    if (J == P || !two) {
+        PetscCall(DMPlexSNESComputeJacobianFEM(dm, X, J, P, ctx));
+        PetscFunctionReturn(PETSC_SUCCESS);
+    }
+    // PETSc's one pass puts such a system's Jacobian in the preconditioner's
+    // matrix, which two calls would not. No solver here builds such a DM.
+    PetscCheck(!jacobianOnly, PetscObjectComm((PetscObject)dm), PETSC_ERR_SUP,
+               "A discrete system with Jacobian kernels and no preconditioner kernels, beside one with both");
+
+    PetscCall(PetscMalloc1(n, &tables));
+    ierr = UW_WeakFormTablesGet(dm, tables);
+    if (!ierr) ierr = PetscHMapFormCreate(&none);
+    if (!ierr) {
+        for (i = 0; i < n; ++i)
+            for (k = 0; k < UW_NUM_JACOBIAN_TABLES; ++k) tables[i].wf->form[UW_WF_PRECONDITIONER[k]] = none;
+        ierr = DMPlexSNESComputeJacobianFEM(dm, X, J, J, ctx);
+        if (!ierr) {
+            for (i = 0; i < n; ++i)
+                for (k = 0; k < UW_NUM_JACOBIAN_TABLES; ++k) tables[i].wf->form[UW_WF_JACOBIAN[k]] = tables[i].preconditioner[k];
+            ierr = DMPlexSNESComputeJacobianFEM(dm, X, P, P, ctx);
+        }
+        for (i = 0; i < n; ++i) {
+            for (k = 0; k < UW_NUM_JACOBIAN_TABLES; ++k) {
+                tables[i].wf->form[UW_WF_JACOBIAN[k]]       = tables[i].jacobian[k];
+                tables[i].wf->form[UW_WF_PRECONDITIONER[k]] = tables[i].preconditioner[k];
+            }
+        }
+    }
+    // the first error is the one reported
+    freed = PetscHMapFormDestroy(&none);
+    if (!ierr) ierr = freed;
+    freed = PetscFree(tables);
+    if (!ierr) ierr = freed;
+    PetscCall(ierr);
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 PetscErrorCode UW_DMPlexSetSNESLocalFEM(DM dm, PetscBool flag, void *ctx)
 {
-
-#if PETSC_VERSION_LE(3, 20, 5)
-    return DMPlexSetSNESLocalFEM(dm, NULL, NULL, NULL);
-#else
-    return DMPlexSetSNESLocalFEM(dm, flag, NULL);
-#endif
+    PetscFunctionBeginUser;
+    PetscCall(DMPlexSetSNESLocalFEM(dm, flag, NULL));
+    PetscCall(DMSNESSetJacobianLocal(dm, UW_DMPlexSNESComputeJacobianFEM, NULL));
+    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 // Simplified wrapper for DMPlexComputeBdIntegral.
@@ -355,6 +478,7 @@ PetscErrorCode UW_DMCreateBdIntegralSandbox(DM src, DM *sandbox)
         PetscCall(DMSetField(sdm, i, label, obj));
     }
     PetscCall(DMCreateDS(sdm));
+    PetscCall(UW_DMPairFaceQuadratureByOrientation(sdm));
     PetscCall(DMSetLocalSection(sdm, srcSec));
 
     // Copy auxiliary data (viscosity, etc.) — just a pointer, no mutation

@@ -47,7 +47,8 @@ same topic are reference or historical material subordinate to the governing doc
 | Branching & releases | [guides/branching-strategy.md](guides/branching-strategy.md) |
 | Planning (GitHub Project, issues, discussions, wiki) | [guides/planning-on-github.md](guides/planning-on-github.md) |
 | Docstring format | NumPy/Sphinx with RST `:math:` — Charter §6 and the [Style Guide docstring section](UW3_Style_and_Patterns_Guide.md) |
-| Documentation file format | MyST Markdown (`.md`) for Sphinx — CLAUDE.md "Documentation Requests" section |
+| Identity, geometric search & tolerances | [UW3 Style Charter](UW3_STYLE_CHARTER.md) §12 |
+| Documentation file format | MyST Markdown (`.md`) for Sphinx — [Style Guide, Documentation Files](UW3_Style_and_Patterns_Guide.md#documentation-files) |
 
 ## Capability guides
 
@@ -66,6 +67,7 @@ pages, never copies. A change to a family is reviewed against its guides.
 | [Plasticity solvers](guides/plasticity-solvers.md) | viscoplastic and VEP Stokes |
 | [Adaptive meshing](guides/adaptive-meshing.md) | moving-mesh convection |
 | [Adapt-on-top faults](guides/adapt-on-top-faults.md) | fault models on adapted meshes |
+| [Fault multigrid](guides/fault-multigrid.md) | the hierarchy and the strong patch for faulted Stokes |
 | [Faults in convection](guides/faults-in-convection.md) | split-node faults in time-dependent Stokes |
 | [Free-surface convection](guides/free-surface-convection.md) | free-surface Stokes |
 | [Visualisation](guides/uw-visualisation.md), [CeTZ figures](guides/cetz-figures.md) | figures |
@@ -174,6 +176,8 @@ guides/nonlinear-solver
 guides/plasticity-solvers
 guides/adaptive-meshing
 guides/adapt-on-top-faults
+guides/fault-multigrid
+guides/faults-in-convection
 guides/free-surface-convection
 guides/uw-visualisation
 guides/cetz-figures
