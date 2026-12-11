@@ -684,6 +684,13 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         Unless :attr:`saddle_preconditioner` is explicitly set by the user, the
         four ``fieldsplit`` ``"a11"`` presets automatically supply
         ``1 / self.solid_model.viscosity`` for the Schur preconditioner blocks.
+
+        These six were measured on this coupling -- the 2-D manufactured
+        solution and the Drucker--Prager notch, in both pressure modes. They are
+        not a mixed-field recipe: another set of rows needs its own benchmark
+        before a preset is recommended for it, and the saddle term is there
+        because this system's pressure block is a mass matrix, not because every
+        mixed system wants one.
         """
         return self._solver_preset
 
