@@ -361,6 +361,12 @@ def compute_expression_units(expr):
                 return None
 
         elif isinstance(expr, sympy.Add):
+            # a sum of temperatures: kelvin, the size of unwrap's value, whether a
+            # temperature or a difference (a point less a difference is a point)
+            from underworld3.units import _temperature_sum_units
+            temperature = _temperature_sum_units(expr)
+            if temperature is not None:
+                return temperature
             return _common_units(expr.args, "sum")
 
         # Functions that pass units through. Min, Max and Piecewise take the
