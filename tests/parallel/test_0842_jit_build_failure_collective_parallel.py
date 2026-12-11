@@ -8,9 +8,11 @@ the compiler said. Now every rank raises, and the message carries the tail of th
 build's output.
 
 The build is made to fail with a compiler flag gcc and clang both reject, on an
-expression no earlier build has cached. Two more paths are agreed the same way: a
-rank that cannot see rank 0's published module compiles its own, and that build
-may fail there alone; and rank 0 may build and then fail to store the module.
+expression no earlier build has cached. Three more paths are agreed the same way:
+a rank that cannot see rank 0's published module compiles its own, and that build
+may fail there alone; rank 0 may build and then fail to store the module; and when
+some rank has no cache directory, every rank compiles its own copy and only rank
+0 stores it, so that store can fail there alone.
 
     python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_0842_jit_build_failure_collective_parallel.py
 """
@@ -119,3 +121,28 @@ def test_a_failed_cache_write_says_so_on_every_rank(monkeypatch, tmp_path_factor
             os.chmod(locked, 0o755)
     assert all(messages), f"some rank did not raise: {messages}"
     assert all("storing it in the JIT cache failed" in m for m in messages), messages
+
+
+def test_a_failed_cache_write_with_the_cache_off_elsewhere_raises_on_every_rank(
+        monkeypatch, tmp_path_factory):
+    """The cache is off on every rank but 0, so every rank compiles its own copy
+    and rank 0 alone stores it; the store fails. Rank 0 raised alone and the other
+    ranks went on, to wait in the solve's first collective."""
+    if uw.mpi.size < 2:
+        pytest.skip("needs a rank whose cache is off")
+    from underworld3.utilities import _jit_cache
+
+    root = _shared_tmp(tmp_path_factory)
+    if uw.mpi.rank == 0:
+        monkeypatch.setenv("UW_JIT_CACHE_DIR", os.path.join(root, "rank0"))
+
+        def broken(*args, **kwargs):
+            raise PermissionError("simulated cache write failure 0842")
+        monkeypatch.setattr(_jit_cache, "store_module", broken)
+    else:
+        monkeypatch.setenv("UW_JIT_CACHE", "0")
+    messages = _messages_of(_poisson(_fresh_field()))
+    assert all(messages), f"some rank did not raise: {messages}"
+    assert all("storing it in the JIT cache failed on rank(s) [0]" in m
+               for m in messages), messages
+    assert all("simulated cache write failure 0842" in m for m in messages), messages

@@ -6,7 +6,7 @@ field's local-to-global scatter, which carries no DOF an essential condition
 constrains: at a node where a rotated wall meets a wall pinning one component,
 that component kept each rank's own share, zero on a rank holding none of the
 node's facets. The normal there depended on the partition, and so did the
-traction read at the node (H1 measured 0.5 % at a stranded corner) and the
+traction read at the node (0.5 % measured at a stranded corner) and the
 value the corner's reduced constraint takes from the pinned part of the normal
 (#939). The sum now rides the DM's point star forest, every component.
 
@@ -22,8 +22,8 @@ at any rank count: the top-left square is split along the diagonal from the
 corner, and its lower triangle, which holds the corner and a Left facet but no
 Top facet, goes to rank 1 with the column below it; rank 0 holds the triangle
 with the corner's Top facet. (The default partitions did not strand it: at np 2
-the old fixture shared no Top node, and at np 3 it passed on development, H7's
-review of #1265. H1's shell partitions c941a/b, which strand it, failed on
+the old fixture shared no Top node, and at np 3 it passed on development, as the
+review of #1265 found. The shell partitions c941a/b, which strand it, failed on
 development and passed on the branch.) If the distributed mesh does not
 strand the corner, the tests skip.
 

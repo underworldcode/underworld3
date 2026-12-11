@@ -37,7 +37,7 @@ def test_a_crease_that_holds_vertices_back_names_the_walls_and_the_remedy():
             assert len(messages) == 1, messages
             # the count, and which walls hold the crease vertices, are the
             # platform's gmsh mesh's: on macOS all on Lower, on a Linux build
-            # not (H5, 2026-11-22); so any non-empty list of the shell's walls
+            # not (2026-11-22); so any non-empty list of the shell's walls
             held = re.search(r"(\d+) vertices it moved", messages[0])
             assert held and int(held.group(1)) > 0, messages[0]
             walls = re.search(r"off the walls (\[[^\]]*\])", messages[0])

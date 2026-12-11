@@ -131,7 +131,7 @@ class _CountingVerdicts:
 
 class _CheckedComm:
     """The build's mpi4py communicator, checking at run time that every
-    collective made inside an active agreed_build follows an agreement (W1's
+    collective made inside an active agreed_build follows an agreement (a
     review: the static rule cannot see a collective inside a helper)."""
 
     def __init__(self, comm, verdicts):
@@ -280,7 +280,7 @@ def test_a_failure_on_a_rank_with_no_cells_is_raised_on_every_rank(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-#  H1's round 2: the retry, the swallows, the envelope
+#  Review round 2: the retry, the swallows, the envelope
 # --------------------------------------------------------------------------- #
 def test_a_failure_inside_the_build_takes_the_rbf_retry(monkeypatch):
     """A failure in the FAC split, on one rank and once, is a builder failure:
@@ -299,7 +299,7 @@ def test_a_failure_inside_the_build_takes_the_rbf_retry(monkeypatch):
     monkeypatch.setattr(custom_mg, "_patch_links", failing_once)
     # the mesh-owned hierarchy (no set_custom_fmg): an explicit registration
     # surfaces a build error by design, the automatic pickup retries
-    # a body force, so the retried hierarchy has work to do (H1, round 3: the
+    # a body force, so the retried hierarchy has work to do (review round 3: the
     # walls' shear alone converged at the first iteration)
     with pytest.warns(UserWarning, match="retrying with the 'rbf' builder"):
         stokes = _ribbon_solve(explicit=False, bodyforce=(0.0, -1.0))
@@ -311,7 +311,7 @@ def test_a_failure_inside_the_build_takes_the_rbf_retry(monkeypatch):
     assert record is not None and "Once in the build" in record["detail"], record
     # and the retry really installed the RBF hierarchy: a broken RBF build
     # would degrade to the default preconditioner and still converge
-    # (H1, round 4)
+    # (review round 4)
     assert "custom_mg.build" not in stokes.pc_fallbacks, stokes.pc_fallbacks
     installed = getattr(stokes, "_custom_mg", None)
     assert isinstance(installed, dict) and \
@@ -397,7 +397,7 @@ def test_an_all_rank_check_keeps_its_own_builder_failure():
     """A CollectiveBuildError every rank raises from a check on agreed counts
     (not through an agreement point) keeps builder_failure=False through the
     context's exit: a check another builder cannot change must not trigger an
-    RBF rebuild (H1, round 3)."""
+    RBF rebuild (review round 3)."""
     from underworld3.utilities.agreed_build import agreed_build
     caught = None
     try:

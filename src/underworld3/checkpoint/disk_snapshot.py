@@ -491,22 +491,42 @@ def read_snapshot(model, path: str) -> None:
     """
     import h5py
 
-    md = read_snapshot_metadata(path)
-    write_size = int(md.get("mpi_ranks_at_write", 1))
-    if write_size != int(uw.mpi.size):
-        raise ValueError(
-            f"snapshot at {path} was written on {write_size} MPI rank(s); "
-            f"this run uses {uw.mpi.size}. Exact disk restart requires the "
-            "same rank count; use mesh.write_timestep/read_timestep for "
-            "coordinate-remapped field transfer."
-        )
+    # Every rank opens the wrapper; on a file system that is not shared it can
+    # be missing or unreadable on some ranks only, and the restore below is
+    # collective, so the outcome is agreed. A built-in error class is kept
+    # (a missing file stays FileNotFoundError, a foreign file ValueError).
+    md, problem, error = None, None, RuntimeError
+    try:
+        md = read_snapshot_metadata(path)
+    except Exception as err:
+        problem = f"{type(err).__name__}: {err}" if not str(err) else str(err)
+        error = type(err) if type(err).__module__ == "builtins" else RuntimeError
+        try:
+            error(problem)
+        except Exception:
+            error = RuntimeError
+    if problem is None:
+        # read per rank, so agreed with the read
+        write_size = int(md.get("mpi_ranks_at_write", 1))
+        if write_size != int(uw.mpi.size):
+            problem, error = (
+                f"snapshot at {path} was written on {write_size} MPI rank(s); "
+                f"this run uses {uw.mpi.size}. Exact disk restart requires the "
+                "same rank count; use mesh.write_timestep/read_timestep for "
+                "coordinate-remapped field transfer."
+            ), ValueError
+    uw.mpi.collective_raise(problem, error=error)
 
     bulk_dir = _bulk_dir_for(path)
+    # agreed over the ranks: a file system that is not shared can differ from
+    # rank to rank, and the restore below is collective
+    problem = None
     if not os.path.isdir(bulk_dir):
-        raise FileNotFoundError(
+        problem = (
             f"snapshot bulk directory missing: {bulk_dir} (expected next "
             f"to wrapper {path})"
         )
+    uw.mpi.collective_raise(problem, error=FileNotFoundError)
 
     # Build {original_name -> registered Mesh} for lookup
     meshes = model._live_meshes()
@@ -656,11 +676,15 @@ def _write_swarm_to_sidecar(swarm, sidecar_path: str) -> dict:
     """
     import h5py
 
-    coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
-        (-1, swarm.dim)
-    )
-    coords = np.asarray(coord_field).copy()
-    swarm.dm.restoreField("DMSwarmPIC_coor")
+    if swarm._never_populated:
+        # no particle here yet, and the field cannot be read (#702)
+        coords = np.zeros((0, swarm.dim))
+    else:
+        coord_field = swarm.dm.getField("DMSwarmPIC_coor").reshape(
+            (-1, swarm.dim)
+        )
+        coords = np.asarray(coord_field).copy()
+        swarm.dm.restoreField("DMSwarmPIC_coor")
 
     var_records: list[dict] = []
     with h5py.File(sidecar_path, "w") as f:
@@ -837,6 +861,11 @@ def _apply_swarm_sidecar(swarm, payload) -> None:
         rank_field = swarm.dm.getField("DMSwarm_rank")
         rank_field[...] = uw.mpi.rank
         swarm.dm.restoreField("DMSwarm_rank")
+
+    # a rank that restored no particle into a fresh swarm is still never
+    # populated while the others are not: it becomes an empty rank, so the
+    # variable writes below (and their proxy updates) run alike
+    swarm._agree_never_populated()
 
     # Invalidate canonical-data caches so subsequent var.data reads
     # re-resolve to the rebuilt PETSc fields.

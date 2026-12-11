@@ -4,7 +4,7 @@
 scrubs the launcher's variables from the child's environment so that the child
 runs as a singleton instead of trying to join the parent's job. The scrub dropped
 every ``OMPI_*`` variable, which also dropped the user's own Open MPI component
-selections. On kaiju, jobs set ``OMPI_MCA_io=^ompio`` to keep HDF5 off OMPIO, and
+selections. On an HPC cluster, jobs set ``OMPI_MCA_io=^ompio`` to keep HDF5 off OMPIO, and
 under load every HDF5 error 76 was in a spawned reference run that never saw it.
 
 The child now keeps the user's selections and parameters for io (and its

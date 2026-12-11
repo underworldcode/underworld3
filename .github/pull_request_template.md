@@ -13,5 +13,6 @@
 - [ ] No `pixi.toml` / `pixi.lock` or other dependency changes riding in an unrelated PR
 - [ ] AI-assisted work carries the attribution line below
 
-<!-- If AI-assisted, end the PR body with:
-Underworld development team with AI support from [Claude Code](https://claude.com/claude-code) -->
+<!-- If AI-assisted, end the PR body with the line below, naming the assistant used
+(e.g. Claude Code or Codex; it may be a link). No emoji.
+Underworld development team with AI support from <assistant name> -->

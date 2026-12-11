@@ -44,8 +44,7 @@ def _rebuild_and_drop(base, k, centre):
     tip_a, tip_b = np.array([centre, 0.5]) - half, np.array([centre, 0.5]) + half
     samples = np.column_stack([np.linspace(tip_a[0], tip_b[0], 9),
                                np.linspace(tip_a[1], tip_b[1], 9), np.zeros(9)])
-    guide = uw.meshing.Surface(f"guide{k}", base, samples)
-    guide.discretize()
+    guide = uw.meshing.Surface(f"guide{k}", base, samples)   # geometry only
     metric = guide.refinement_metric_function(
         h_near=0.0125, h_far=0.05, width=0.08, profile="linear")
     child = base.adapt(metric, max_levels=2)

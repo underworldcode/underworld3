@@ -38,7 +38,7 @@ def _gmax(value):
 def _on_every_rank(local):
     """Run the rank-local ``local()`` and agree on the outcome before any
     collective: a raise on one rank alone left the others waiting in the next
-    reduction (H1's review saw a mutant hang this way). Every rank raises if
+    reduction (a review saw a mutant hang this way). Every rank raises if
     any did, naming the ranks; otherwise each gets its own result."""
     try:
         value, error = local(), None

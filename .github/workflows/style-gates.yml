@@ -38,7 +38,8 @@ jobs:
           echo "Running the deprecated-pattern scanner (stdlib only)..."
           if ! python scripts/check_deprecated_patterns.py; then
             echo ""
-            echo "FAILED: your change introduces a pattern banned by the UW3 Style Charter."
+            echo "FAILED: your change introduces a pattern banned by the UW3 Style Charter,"
+            echo "or an internal row label in public text (cite the issue or PR instead)."
             echo ""
             echo "  Charter:    docs/developer/UW3_STYLE_CHARTER.md (S3 naming, S4 comments, S6 field numbers, S7 data access)"
             echo "  Guide:      docs/developer/guides/style-gates.md"

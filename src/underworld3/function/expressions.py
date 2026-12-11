@@ -106,6 +106,15 @@ def _unwrap_atom(atom, mode='nondimensional'):
             # User display: show dimensional value
             return atom.value if atom.value is not None else atom.sym
         elif mode == 'nondimensional':
+            # Without reference quantities a quantity stands for its SI base value
+            # (#1325); it was its magnitude in its own units
+            from underworld3.units import _has_reference_scales, _si_base_magnitude
+            held = atom.sym
+            if (atom.has_units and isinstance(held, UWQuantity)
+                    and not isinstance(held, UWexpression)
+                    and getattr(held, "_pint_qty", None) is not None
+                    and not _has_reference_scales(underworld3.get_default_model())):
+                return sympy.sympify(_si_base_magnitude(held))
             # JIT/evaluate: non-dimensionalize if scaling active
             if atom.has_units and underworld3._is_scaling_active():
                 try:
@@ -140,6 +149,10 @@ def _unwrap_atom(atom, mode='nondimensional'):
             # UWexpression atoms), so for keep-constants we resolve it to a
             # value just like nondimensional rather than leaving it unresolved.
             import underworld3
+            from underworld3.units import _has_reference_scales, _si_base_magnitude
+            if (atom.has_units and getattr(atom, "_pint_qty", None) is not None
+                    and not _has_reference_scales(underworld3.get_default_model())):
+                return sympy.sympify(_si_base_magnitude(atom))    # SI (#1325)
             if underworld3._is_scaling_active() and atom.has_units:
                 try:
                     return float(atom.data)
@@ -606,6 +619,18 @@ def unwrap_for_evaluate(expr, scaling_active=None):
 
     model = uw.get_default_model()
     should_scale = scaling_active and model.has_units()
+    # Without reference quantities a quantity stands for its SI base value, not
+    # its magnitude in its own units (#1325)
+    from underworld3.units import _has_reference_scales, _si_base_magnitude
+    no_references = not _has_reference_scales(model)
+
+    def unscaled(quantity_or_expression):
+        held = quantity_or_expression
+        while isinstance(held, UWexpression):     # through every named wrapper
+            held = held.sym
+        if no_references and getattr(held, "_pint_qty", None) is not None:
+            return _si_base_magnitude(held)
+        return quantity_or_expression.value
 
     # Step 2: Handle UWCoordinate directly (placeholder - no scaling)
     if isinstance(expr, UWCoordinate):
@@ -623,14 +648,14 @@ def unwrap_for_evaluate(expr, scaling_active=None):
             if should_scale:
                 return sympy.sympify(float(expr.data)), result_dimensionality
             else:
-                return sympy.sympify(float(expr.value)), result_dimensionality
+                return sympy.sympify(float(unscaled(expr))), result_dimensionality
         else:
             return sympy.sympify(expr.value), result_dimensionality
 
     elif isinstance(expr, UWQuantity):
         if should_scale:
             return sympy.sympify(expr.data), result_dimensionality
-        return sympy.sympify(expr.value), result_dimensionality
+        return sympy.sympify(unscaled(expr)), result_dimensionality
 
     elif hasattr(expr, 'sym'):
         sym_expr = expr.sym
@@ -655,7 +680,7 @@ def unwrap_for_evaluate(expr, scaling_active=None):
                     if should_scale:
                         substitutions[sym] = float(sym.data)
                     else:
-                        substitutions[sym] = float(sym.value)
+                        substitutions[sym] = float(unscaled(sym))
                 else:
                     # RECURSIVE UNWRAP: When a UWexpression has no units but wraps
                     # a composite expression, recursively unwrap to nondimensionalize
@@ -668,7 +693,7 @@ def unwrap_for_evaluate(expr, scaling_active=None):
                 if should_scale:
                     substitutions[sym] = float(sym.data)
                 else:
-                    substitutions[sym] = float(sym.value)
+                    substitutions[sym] = float(unscaled(sym))
 
             # BaseScalar, MeshVariable.sym, etc.: pass through unchanged
 
@@ -724,6 +749,18 @@ def _a_delta_or_a_point(q):
     return getattr(q, "_offset_unit", None) is not None or str(pq.units).startswith("delta_")
 
 
+def _a_lazy_sum(a, b):
+    """Whether the sum of two held quantities stays symbolic (#1334): both have
+    units of one dimension, and it is not a temperature. A temperature sum is
+    folded, so the offset-temperature rules refuse what they refuse (a point
+    plus a point); quantities of different dimensions are folded, so pint
+    refuses them."""
+    qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
+    if qa is None or qb is None or qa.dimensionality != qb.dimensionality:
+        return False
+    return qa.dimensionality != qa._REGISTRY.kelvin.dimensionality
+
+
 def _quantity_as_expression(quantity):
     """Wrap a bare UWQuantity as its own UWexpression atom, so that a sum or
     difference with a symbolic operand keeps it in the tree and unwrap
@@ -733,6 +770,107 @@ def _quantity_as_expression(quantity):
     else:
         latex_name = str(quantity.value)
     return UWexpression(latex_name, quantity, _unique_name_generation=True)
+
+
+def _held_quantity_units(term):
+    """The pint units of a term that holds a quantity: a UWQuantity, a named
+    expression holding one, or a lazy sum of them; None for anything else."""
+    from .quantities import UWQuantity
+    if isinstance(term, _LazySum):
+        return term._sum_units()
+    if isinstance(term, sympy.Mul):
+        # a number times a held quantity (2*L1, -L2) has its units
+        coefficient, rest = term.as_coeff_Mul()
+        if coefficient.is_Number and rest is not term:
+            return _held_quantity_units(rest)
+        return None
+    if isinstance(term, UWexpression):
+        term = term._sym
+    if isinstance(term, UWQuantity) and term._pint_qty is not None:
+        return term._pint_qty.units
+    return None
+
+
+class _LazySum(sympy.Add):
+    """A sum of named quantities of one dimension, kept symbolic so that a later
+    reassignment of a term is seen (#1334). Folded, the sum was a quantity,
+    and pint refused a term of another dimension added to it; a term added to (or
+    subtracted from) a lazy sum is checked the same way, with pint's message. A
+    term without units is taken, as it was by the folded sum. A number times,
+    over or negating a lazy sum is a lazy sum (SymPy distributes the number into
+    a plain Add). A Matrix does not add to it: TypeError, as for a folded sum."""
+
+    # Above a named expression's 10.0, so ``U + W`` reaches ``W.__radd__``;
+    # below a Matrix's 10.01, which keeps its own dispatch.
+    _op_priority = 10.001
+
+    def _sum_units(self):
+        for term in self.args:
+            units = _held_quantity_units(term)
+            if units is not None:
+                return units
+        return None
+
+    def _checked(self, other):
+        from .quantities import UWQuantity
+        mine, theirs = self._sum_units(), _held_quantity_units(other)
+        if mine is not None and theirs is not None:
+            # pint refuses another dimension: "Cannot convert from ... to ..."
+            (1 * theirs).to(mine)
+        if isinstance(other, UWQuantity):
+            return _quantity_as_expression(other)
+        return other
+
+    def __add__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self, self._checked(other))
+
+    def __radd__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self._checked(other), self)
+
+    def __sub__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self, -self._checked(other))
+
+    def __rsub__(self, other):
+        if isinstance(other, sympy.MatrixBase):
+            return NotImplemented
+        return _LazySum(self._checked(other), -self)
+
+    def _scaled(self, factor):
+        # term by term with sympy.Mul, not the terms' own operators, which
+        # would fold a named quantity times a number into a new quantity
+        return _LazySum(*(sympy.Mul(factor, term) for term in self.args))
+
+    @staticmethod
+    def _a_number(other):
+        # Python and NumPy numbers (np.int64, np.float32) and SymPy's, not bool
+        import numbers
+        if isinstance(other, (bool, np.bool_)):
+            return False
+        return isinstance(other, (numbers.Number, np.number, sympy.Number))
+
+    def __mul__(self, other):
+        if self._a_number(other):
+            return self._scaled(sympy.sympify(other))
+        return super().__mul__(other)
+
+    def __rmul__(self, other):
+        if self._a_number(other):
+            return self._scaled(sympy.sympify(other))
+        return super().__rmul__(other)
+
+    def __truediv__(self, other):
+        if self._a_number(other):
+            return self._scaled(1 / sympy.sympify(other))
+        return super().__truediv__(other)
+
+    def __neg__(self):
+        return self._scaled(sympy.S.NegativeOne)
 
 
 # A missing attribute, told apart from one whose value is None.
@@ -984,6 +1122,9 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if value is not None and sym is not None:
             raise ValueError("Both 'sym' and 'value' provided - use only one")
 
+        from .quantities import from_raw_pint
+        sym = from_raw_pint(sym)
+
         # If units are provided and sym is a plain numeric value, wrap it in UWQuantity
         # Don't wrap if sym is already a UWQuantity, UWexpression, or SymPy expression
         if units is not None and not isinstance(sym, UWQuantity):
@@ -1032,6 +1173,8 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
     @sym.setter
     def sym(self, new_value):
         """Update the wrapped value."""
+        from .quantities import from_raw_pint
+        new_value = from_raw_pint(new_value)
         # TRANSPARENT CONTAINER PRINCIPLE: Store the object directly
         self._wrapped = new_value
 
@@ -1508,6 +1651,11 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if isinstance(other, UWexpression):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity) and isinstance(other._sym, UWQuantity):
+                if _a_lazy_sum(self._sym, other._sym):
+                    # stays a sum of the two named expressions, as a difference
+                    # does, so reassigning either later is seen (folded, it kept
+                    # the old value; #1334)
+                    return _LazySum(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1527,6 +1675,10 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         if isinstance(other, UWQuantity):
             # TRANSPARENT CONTAINER: If self.sym is UWQuantity, use proper Pint arithmetic
             if isinstance(self._sym, UWQuantity):
+                if _a_lazy_sum(self._sym, other):
+                    # stays a sum, as a difference does, so reassigning the named
+                    # one later is seen (#1334)
+                    return _LazySum(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(
