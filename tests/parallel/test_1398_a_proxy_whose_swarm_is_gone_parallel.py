@@ -1,11 +1,15 @@
-"""A stale proxy whose swarm is gone is refused in parallel too (#1398), also
-where only some ranks changed the particles before the swarm went.
+"""A stale proxy whose swarm is gone is refused in parallel too (#1398), on
+every rank together, also where the staleness, or the swarm's absence,
+differs by rank.
 
-``global_evaluate`` is collective, so every rank refuses together.
-``evaluate`` may be called on one rank alone, so it checks that rank's
-proxy only and never waits on the others.
+An evaluate that reads a swarm proxy is collective: before any refresh it
+agrees over the ranks which proxies can never be refreshed and are behind,
+and every rank refuses together. Before, a rank that refused stopped while
+the others waited in the refresh (case E below), and a swarm gone on some
+ranks only left the others in a refresh alone (case B).
 
     python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1398_a_proxy_whose_swarm_is_gone_parallel.py
+    python scripts/mpi_supervisor.py --silence 120 -- mpirun -n 3 python -m pytest --with-mpi tests/parallel/test_1398_a_proxy_whose_swarm_is_gone_parallel.py
 """
 import gc
 
@@ -17,10 +21,27 @@ import underworld3 as uw
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_b,
               pytest.mark.timeout(180, method="thread")]
 
+_POINTS = np.array([[0.5, 0.5], [0.1, 0.9]])
+_EVALUATORS = {"evaluate": lambda e: uw.function.evaluate(e, _POINTS),
+               "global_evaluate": lambda e: uw.function.global_evaluate(e, _POINTS)}
 
-def _orphan_stale_on_rank_0(location):
-    """A proxy read once while fresh everywhere, then changed on rank 0 only,
-    and its swarm collected."""
+# (ranks that change the particles after the proxy was read fresh,
+#  ranks that drop the swarm)
+_CASES = {
+    "swarm gone everywhere, stale on rank 0": ({0}, "all"),
+    "swarm gone everywhere, stale on the last rank (E)": ({"last"}, "all"),
+    "swarm gone on rank 0, stale on the last rank only (B)": ({"last"}, {0}),
+    "swarm gone on rank 0, stale everywhere": ("all", {0}),
+}
+
+
+def _ranks(spec):
+    if spec == "all":
+        return set(range(uw.mpi.size))
+    return {uw.mpi.size - 1 if r == "last" else r for r in spec}
+
+
+def _orphaned_stale(location, stale_on, gone_on):
     uw.reset_default_model()
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=1.0 / 8, regular=False)
@@ -29,36 +50,30 @@ def _orphan_stale_on_rank_0(location):
     swarm.populate(fill_param=2)
     var.data[:, 0] = 1.0
     expression = var.sym[0]
-    uw.function.global_evaluate(expression, np.array([[0.5, 0.5]]))   # fresh everywhere
-    if uw.mpi.rank == 0:
-        var.data[:, 0] = 5.0                                           # stale on rank 0 only
+    uw.function.global_evaluate(expression, _POINTS)                   # fresh everywhere
+    if uw.mpi.rank in _ranks(stale_on):
+        var.data[:, 0] = 5.0
+    kept = [] if uw.mpi.rank in _ranks(gone_on) else [swarm]
     del swarm
     gc.collect()
-    return expression
+    return expression, kept
 
 
 def _refused(evaluate, expression):
     """Whether evaluating is refused as an orphaned stale proxy. Returns
     instead of raising, so a rank that is not refused still reaches the
-    collective check and the test fails rather than hangs."""
+    agreement below and the test fails rather than hangs there."""
     try:
-        evaluate(expression, np.array([[0.5, 0.5]]))
+        evaluate(expression)
     except RuntimeError as error:
         return "outlive" in str(error)
     return False
 
 
+@pytest.mark.parametrize("case", list(_CASES))
+@pytest.mark.parametrize("evaluator", list(_EVALUATORS))
 @pytest.mark.parametrize("location", ["cells", "nodes"])
-def test_global_evaluate_refuses_on_every_rank(location):
-    expression = _orphan_stale_on_rank_0(location)
-    refused = _refused(uw.function.global_evaluate, expression)
-    assert all(uw.mpi.comm.allgather(refused))                         # every rank refused
-
-
-@pytest.mark.parametrize("location", ["cells", "nodes"])
-def test_evaluate_on_the_stale_rank_alone_refuses_without_waiting(location):
-    expression = _orphan_stale_on_rank_0(location)
-    refused = True
-    if uw.mpi.rank == 0:                                               # rank-local call
-        refused = _refused(uw.function.evaluate, expression)
-    assert all(uw.mpi.comm.allgather(refused))                         # no rank was left waiting
+def test_every_rank_refuses_together(location, evaluator, case):
+    expression, kept = _orphaned_stale(location, *_CASES[case])
+    refused = _refused(_EVALUATORS[evaluator], expression)
+    assert all(uw.mpi.comm.allgather(refused))

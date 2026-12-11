@@ -1889,6 +1889,8 @@ class SolverBaseClass(uw_object):
 
         Raises a clear error if variables from a different mesh are
         found, rather than letting the JIT fail with a cryptic message.
+        Runs on every solve, collectively; it also refuses a swarm proxy that
+        can never be refreshed and is behind its particles (#1398).
         """
         from underworld3.function.expressions import extract_meshes
 
@@ -1939,6 +1941,11 @@ class SolverBaseClass(uw_object):
                 f"Use var.copy_into() to transfer data before building expressions."
             )
 
+        # A swarm proxy these expressions read that can never be refreshed
+        # and is behind its particles (its swarm or variable gone) would be
+        # solved with silently; refused on every rank together (#1398).
+        from underworld3.swarm import _meshvars_read_by, _refuse_proxies_never_refreshed
+        _refuse_proxies_never_refreshed(_meshvars_read_by(exprs))
 
         return
 

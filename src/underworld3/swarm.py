@@ -6696,6 +6696,71 @@ def _proxy_ids(var):
     return _ids_of(meshvars)
 
 
+def _refuse_proxies_never_refreshed(meshvars):
+    """Refuse, on every rank together, reading a swarm proxy that can never be
+    refreshed and is behind its particles (#1398).
+
+    A swarm variable holds its swarm by weak reference, and the swarm holds
+    its variables the same way. Once either has been collected while the
+    proxy was behind (never projected, or the particles changed since), its
+    numbers never match the particles again. Each rank says, per proxy read,
+    whether its swarm or variable is gone there and whether it is behind
+    there; a proxy that is gone on any rank and behind on any rank is refused.
+    The decision is agreed before any refresh: a refresh is collective, and a
+    rank whose swarm is gone takes no part in it.
+
+    Collective whenever ``meshvars`` holds a swarm proxy. Every caller runs on
+    every rank with the same ``meshvars`` (an evaluate or a gradient that
+    reads a proxy, a solve), so every rank agrees, in the same order.
+    """
+    proxies = [mv for mv in meshvars if hasattr(mv, "_proxy_owner_ref")]
+    if not proxies:
+        return
+    state = {}
+    for mv in proxies:
+        swarm_ref = getattr(mv, "_proxy_swarm_ref", None)
+        owner_ref = mv._proxy_owner_ref
+        gone = (swarm_ref is not None and swarm_ref() is None) or owner_ref() is None
+        behind = bool(getattr(mv, "_proxy_stale_mirror", False))
+        name = getattr(mv, "clean_name", getattr(mv, "name", "?"))
+        was_gone, was_behind = state.get(name, (False, False))
+        state[name] = (was_gone or gone, was_behind or behind)
+    if uw.mpi.size > 1:
+        agreed = {}
+        for rank_state in uw.mpi.comm.allgather(state):
+            for name, (gone, behind) in rank_state.items():
+                was_gone, was_behind = agreed.get(name, (False, False))
+                agreed[name] = (was_gone or gone, was_behind or behind)
+        state = agreed
+    refused = sorted(name for name, (gone, behind) in state.items() if gone and behind)
+    if refused:
+        raise RuntimeError(
+            f"reading the proxy {', '.join(refused)} of a swarm variable that, or whose "
+            "swarm, has been garbage collected while the proxy was not up to date: it "
+            "can never be refreshed, and its values do not match the particles. "
+            "Variables cannot outlive their parent swarm: keep the swarm and the "
+            "variable while an expression that reads it is used.")
+
+
+def _meshvars_read_by(exprs):
+    """The mesh variables the expressions read, found as ``extract_meshes``
+    finds their meshes: by the applied functions' variable references."""
+    import sympy
+    from underworld3.function.expressions import UWexpression
+    found = []
+    for fn in exprs:
+        if isinstance(fn, UWexpression):
+            fn = fn.sym
+        if not hasattr(fn, "atoms"):
+            continue
+        for atom in fn.atoms(sympy.Function):
+            ref = getattr(type(atom), "meshvar", None)
+            var = ref() if callable(ref) else ref
+            if var is not None and all(var is not v for v in found):
+                found.append(var)
+    return found
+
+
 def _sync_swarms_holding(mesh, meshvars):
     """Refresh, agreed over the ranks, every swarm on ``mesh`` whose proxy is
     one of ``meshvars``, and every surface variable whose proxy is; nothing
@@ -6708,6 +6773,7 @@ def _sync_swarms_holding(mesh, meshvars):
     """
     if mesh is None:
         return
+    _refuse_proxies_never_refreshed(meshvars)       # agreed, before any refresh (#1398)
     wanted = _ids_of(meshvars)
     for swarm in sorted(getattr(mesh, "_registered_swarms", ()),
                         key=lambda s: s._instance_number):

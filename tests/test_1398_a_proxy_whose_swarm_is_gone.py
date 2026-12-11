@@ -105,3 +105,46 @@ def test_a_stale_proxy_whose_variable_is_gone_is_refused(location):
     with pytest.raises(RuntimeError, match="outlive"):
         uw.function.evaluate(expression, _POINT)
     assert swarm.local_size > 0                   # the swarm itself is alive
+
+
+def _stokes_driven_by_a_swarm_density(mesh):
+    import sympy
+    swarm = uw.swarm.Swarm(mesh)
+    rho = uw.swarm.SwarmVariable("rho1398", swarm, 1, proxy_degree=1)
+    swarm.populate(fill_param=2)
+    rho.data[:, 0] = 1.0
+    v = uw.discretisation.MeshVariable("v1398", mesh, mesh.dim, degree=2)
+    p = uw.discretisation.MeshVariable("p1398", mesh, 1, degree=1)
+    stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    x, y = mesh.X
+    stokes.bodyforce = sympy.Matrix([[0, -rho.sym[0] * sympy.sin(sympy.pi * x)]])
+    for wall in ("Top", "Bottom", "Left", "Right"):
+        stokes.add_dirichlet_bc((0.0, 0.0), wall)
+    stokes.solve()
+    return swarm, rho, v, stokes
+
+
+def test_a_solve_reading_a_stale_proxy_whose_swarm_is_gone_is_refused():
+    """The density changed after the last solve, then the swarm went: the
+    solver would solve silently with the old projection."""
+    swarm, rho, v, stokes = _stokes_driven_by_a_swarm_density(_mesh())
+    rho.data[:, 0] = 3.0
+    del swarm
+    gc.collect()
+    with pytest.raises(RuntimeError, match="outlive"):
+        stokes.solve()
+
+
+def test_a_solve_reading_a_fresh_proxy_whose_swarm_is_gone_solves():
+    swarm, rho, v, stokes = _stokes_driven_by_a_swarm_density(_mesh())
+    rho.data[:, 0] = 3.0
+    stokes.solve()                                # the proxy is fitted to 3
+    speed = np.abs(np.asarray(v.data)).max()
+    del swarm
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        stokes.solve()
+    assert np.abs(np.asarray(v.data)).max() == pytest.approx(speed, rel=1.0e-6)
