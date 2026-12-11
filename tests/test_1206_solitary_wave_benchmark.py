@@ -74,7 +74,7 @@ numbers the same relations one lower, so its Eq. (7) is the implicit
 radius-porosity relation and its Eq. (10) the radial form used for the 2-D
 profile.
 
-Run: python -m pytest tests/test_1152_solitary_wave_benchmark.py -v
+Run: python -m pytest tests/test_1206_solitary_wave_benchmark.py -v
 """
 
 import numpy as np

@@ -36,11 +36,11 @@ solver's own defaults, both the reference problem from
 np = 2 (relative L2 ~1e-12).
 
 Verified on `SNES_MixedField` at np = 2: global max|T + x| = 3.0e-12, and
-every rank agrees. Encoded as `tests/parallel/ptest_1150_parallel_natural_bc.py`.
+every rank agrees. Encoded as `tests/parallel/ptest_1212_parallel_natural_bc.py`.
 
 The one deliberate exception to "do not override the factorisation" is the point
 pin on a degenerate `xi_inv = 0` system: the operator keeps its constant null
-space, so `ptest_1149_parallel_pin.py` uses a `pc_factor_shift` to make it
+space, so `ptest_1211_parallel_pin.py` uses a `pc_factor_shift` to make it
 factorisable. That test only asserts the collective vertex selection and the
 pinned value, both of which are unaffected by the factorisation choice; it passes
 at np = 2, 4 and 6.
@@ -76,7 +76,7 @@ constant mode is a genuine null space. A direct factorisation then fails with
 pin, or even a full Dirichlet *edge* on the pressure. So it is not a
 point-label-versus-facet problem: the essential BC is not eliminating the row.
 
-Current workaround, used in `tests/test_1148_mixed_natural_and_pin_bcs.py`:
+Current workaround, used in `tests/test_1204_mixed_natural_and_pin_bcs.py`:
 
 ```python
 solver.petsc_options["pc_factor_shift_type"] = "nonzero"
@@ -103,7 +103,7 @@ Verified with `mpirun -np 2` and `-np 4` on the `xi_inv = 0` case. The pin at
 `(0.5, 0.5)` is the cross-point where all four subdomains meet, so every rank
 holds it as a ghost: each reports one labelled point, the gathered coordinate
 union contains exactly one vertex, and every rank converges with the pinned dof
-equal to 5.0. `tests/parallel/ptest_1149_parallel_pin.py` encodes this.
+equal to 5.0. `tests/parallel/ptest_1211_parallel_pin.py` encodes this.
 
 Collectives are `allgather` plus an integer `SUM`. Predefined numpy reductions
 must not be used here — mpi4py's operators compare the Python objects, so

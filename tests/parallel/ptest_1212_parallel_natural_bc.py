@@ -12,7 +12,7 @@ a silently dropped surface term still converges, just to the wrong field.
 Run:
 
     cd tests/parallel
-    mpirun -np 2 python ./ptest_1150_parallel_natural_bc.py
+    mpirun -np 2 python ./ptest_1212_parallel_natural_bc.py
 
 Asserts:
   1. Every rank converges.

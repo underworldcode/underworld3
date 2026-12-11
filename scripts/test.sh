@@ -371,21 +371,22 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_1115*py  # a failed rotated solve raises (#907)
   batch 4 tests/test_1134*py  # an unsplit level keeps the FAC cover gate (#918)
   batch 4 tests/test_1136*py  # the rotated loop honours snes_max_it (#920)
+  batch 3 tests/test_1141*py  # the constrained node in the rotated sigma_nn (#936)
   # The two-phase Stokes-Darcy band, taken whole so a file added beside its
   # siblings is not dark again (#721). Holds the mixed-field layout and
   # cross-Jacobian (#936), the residual and Jacobian checks against a prototype,
-  # the manufactured-solution orders, natural and pinned BCs, the constrained
-  # node in the rotated sigma_nn, the multi-pin label regression, the absolute
-  # hydrostatic column, and the buoyant segregation flux.
+  # the manufactured-solution orders, natural and pinned BCs, the multi-pin
+  # label regression, the absolute hydrostatic column, and the buoyant
+  # segregation flux.
   #
-  # The S&S solitary-wave benchmark (1152) and the melt-emplacement benchmarks
-  # that used to sit here are split. The wave benchmark verifies shipped code --
-  # the generic SNES_MixedField in one part, TwoPhaseStokesDarcy in the other --
-  # so it stays in the band. The emplacement benchmarks are model results rather
-  # than solver verification and now live in models/melt_paper/tests/; run those
-  # by hand, they are not a CI gate.
-  batch 3 tests/test_114[0-9]*py tests/test_115[0-9]*py
-  batch 3 tests/test_116[0-9]*py  # the total-mode gauge term and what it costs in mass balance
+  # The S&S solitary-wave benchmark (1206) verifies shipped code -- the generic
+  # SNES_MixedField in one part, TwoPhaseStokesDarcy in the other -- so it stays
+  # in the band.
+  #
+  # The two-phase files are 1201-1209: numbered there because 1142-1170 now
+  # belong to other tests on development, and a shared number makes a glob like
+  # test_1142*py run both files.
+  batch 3 tests/test_120[0-9]*py
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections

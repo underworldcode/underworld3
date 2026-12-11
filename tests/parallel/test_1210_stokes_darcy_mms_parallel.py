@@ -30,8 +30,8 @@ is 1.9e-5 relative at worst, inside the half-ulp those five-figure values can
 carry (5e-5 relative), so the tolerance below is tenfold the measurement and no
 tighter.
 
-    mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1170_stokes_darcy_mms_parallel.py
-    mpirun -n 4 python -m pytest --with-mpi tests/parallel/test_1170_stokes_darcy_mms_parallel.py
+    mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1210_stokes_darcy_mms_parallel.py
+    mpirun -n 4 python -m pytest --with-mpi tests/parallel/test_1210_stokes_darcy_mms_parallel.py
 """
 
 import sys
@@ -44,7 +44,7 @@ import underworld3 as uw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from test_1143_stokes_darcy_mms import (
+from test_1202_stokes_darcy_mms import (
     LINEAR_REFERENCE_ERRORS,
     _exact_solid_pressure,
     _mms_problem,

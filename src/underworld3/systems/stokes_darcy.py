@@ -60,7 +60,7 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
     a mass-conservation penalty, and it buys the gauge at the price of that
     residual. Choose :math:`\lambda^{-1}` so that :math:`\lambda^{-1}|p_t|` is
     small against the divergence you care about.
-    ``tests/test_1160_pressure_gauge_mass_balance.py`` measures the cost: with
+    ``tests/test_1209_pressure_gauge_mass_balance.py`` measures the cost: with
     :math:`\xi^{-1}=0` the gauge term is the only thing that can move the
     matrix, and the column's velocity is proportional to :math:`\lambda^{-1}`
     and zero when it is zero. A Dirichlet value on :math:`p_f` fixes the level

@@ -18,9 +18,9 @@ from the globally gathered candidates rather than computed per rank.
 Run:
 
     cd tests/parallel
-    mpirun -np 2 python ./ptest_1149_parallel_pin.py
-    mpirun -np 4 python ./ptest_1149_parallel_pin.py
-    mpirun -np 6 python ./ptest_1149_parallel_pin.py
+    mpirun -np 2 python ./ptest_1211_parallel_pin.py
+    mpirun -np 4 python ./ptest_1211_parallel_pin.py
+    mpirun -np 6 python ./ptest_1211_parallel_pin.py
 
 Asserts, rank-collectively:
   1. The gathered set of labelled coordinates contains exactly one vertex,

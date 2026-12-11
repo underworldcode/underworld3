@@ -328,7 +328,7 @@ print("\nAll checks passed: model setup is consistent in both pressure modes.")
 
 - **Convergence study**: solve at several resolutions and confirm the errors fall
   at the expected order (velocity degree 2 -> third order, scalars degree 1 ->
-  second order). `tests/test_1143_stokes_darcy_mms.py` does exactly this.
+  second order). `tests/test_1202_stokes_darcy_mms.py` does exactly this.
 - **Nonlinear rheology**: assign `solver.solid_model.Parameters.yield_stress` and
   switch to `ViscoPlasticFlowModel` for pressure-dependent strength. The solver
   uses the *constructed* viscosity, so yielding is accounted for consistently.
