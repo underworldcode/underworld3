@@ -1,5 +1,4 @@
-r"""A point less a temperature difference is a temperature, and is labelled so
-(row 128).
+r"""A point less a temperature difference is a temperature, and is labelled so.
 
 ``T - uw.quantity(5, "delta_degC")``, with T a named 20 degC, is 288.15 K but was
 labelled ``delta_degree_Celsius``; ``T - dT`` with dT a named difference was too.

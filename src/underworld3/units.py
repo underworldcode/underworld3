@@ -424,7 +424,7 @@ def _extract_units_from_sympy_expression(expr):
 
 
 def _temperature_sum_units(expr):
-    """The units of a sum of named temperatures (row 128): kelvin, the size of
+    """The units of a sum of named temperatures: kelvin, the size of
     the value unwrap gives, whether the sum is a temperature (its absolute terms,
     points on an offset scale and kelvin temperatures, have coefficients summing
     to 1: T - dT) or a difference (they sum to 0: T2 - T1). None if a term is not

@@ -1725,7 +1725,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
             if isinstance(self._sym, UWQuantity) and getattr(self._sym, "_offset_unit", None) \
                     is not None and _a_delta_or_a_point(other):
                 # a point less a difference or a point: the quantity arithmetic,
-                # as for +, so the result is labelled as what it is (row 128)
+                # as for +, so the result is labelled as what it is
                 return UWexpression(f"({self.name}-qty)", self._sym - other,
                                     _unique_name_generation=True)
             return Symbol.__sub__(self, _quantity_as_expression(other))
