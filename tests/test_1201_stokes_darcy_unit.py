@@ -878,3 +878,95 @@ def test_preset_prefixes_follow_dm_field_names(preset, expected):
         for options_prefix, ksp_type, pc_type in _fieldsplit_subsolvers(outer_ksp)
     }
     assert subsolvers == expected
+
+
+def _settle_with_solid_model(model_class=None, **parameters):
+    """Hydrostatic column with a chosen solid model; return the solver and max |u_y|.
+
+    One solve, no time stepping. The fluid weight is left in ``darcy_source`` so
+    the solid carries the column alone, which makes the vertical velocity a
+    direct readout of the solid response: stiffer means slower.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(8, 8), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("u_s_model", mesh, mesh.dim, degree=2, continuous=True)
+    p_t = variable("p_t_model", mesh, 1, degree=1, continuous=True)
+    p_f = variable("p_f_model", mesh, 1, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+    )
+    if model_class is not None:
+        solver.solid_model = model_class
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    for parameter, value in parameters.items():
+        setattr(solver.solid_model.Parameters, parameter, value)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    for boundary in ("Bottom", "Top"):
+        solver.add_dirichlet_bc((0.0, 0.0), boundary, field_id=0)
+    for boundary in ("Left", "Right"):
+        solver.add_dirichlet_bc((0.0, None), boundary, field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    vertical = np.asarray(solver.u_s.array)[:, 0, 1]
+    return solver, float(np.abs(vertical).max())
+
+
+@pytest.mark.tier_a
+def test_viscoplastic_solid_model_yields_and_speeds_the_flow():
+    """A yield stress above the stress reproduces the viscous solve; below it, it speeds it up.
+
+    The Stokes--Darcy rows pass the constitutive model's effective viscosity
+    through unchanged, so the yield reaches the solution rather than being
+    carried as a parameter. Measured: unyielded 9.338408e-04, the same value as
+    the viscous solve to six figures; yielded 9.352177e-04, 0.15% faster, in
+    three Newton iterations against one.
+    """
+    _, viscous = _settle_with_solid_model()
+    _, unyielded = _settle_with_solid_model(
+        uw.constitutive_models.ViscoPlasticFlowModel,
+        yield_stress=sympy.Integer(10**9),
+    )
+    assert unyielded == pytest.approx(viscous, rel=1.0e-9)
+
+    solver, yielded = _settle_with_solid_model(
+        uw.constitutive_models.ViscoPlasticFlowModel,
+        yield_stress=sympy.Integer(1),
+    )
+    assert yielded > 1.001 * viscous
+    assert int(solver.snes.getIterationNumber()) > 1
+
+
+@pytest.mark.tier_a
+def test_viscoelastic_solid_model_approaches_viscous_as_the_modulus_grows():
+    """The elastic term vanishes as mu grows; at mu = eta/dt it halves eta_eff.
+
+    The Maxwell response is ``eta_eff = dt*eta*mu / (dt*mu + eta*c0)``, so a
+    large modulus leaves ``eta`` and a modulus equal to ``eta/dt`` gives ``eta/2``
+    -- twice the flow. Measured against the viscous solve: 9.338408e-04 at
+    mu = 1e12, and 1.860420e-03 at mu = 100 with dt = 1, a ratio of 1.99 (the
+    compaction term is why it is not exactly 2).
+    """
+    _, viscous = _settle_with_solid_model()
+    _, stiff = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(10**12),
+        dt_elastic=sympy.Integer(1),
+    )
+    assert stiff == pytest.approx(viscous, rel=1.0e-9)
+
+    _, soft = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(100),
+        dt_elastic=sympy.Integer(1),
+    )
+    assert 1.9 < soft / viscous < 2.1
