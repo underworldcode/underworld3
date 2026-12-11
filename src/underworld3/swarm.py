@@ -422,7 +422,11 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         how the mesh is split. The exchange is meant for a sparse swarm: each
         rank receives the particles within twice the radius of its part of
         the mesh, a share that grows as the parts shrink, so a dense swarm
-        pays for it on every refresh.
+        pays for it on every refresh. A node near an isolated particle, whose
+        next nearest particles lie beyond twice the radius, can still be
+        fitted from different particles at different rank counts; for a very
+        sparse swarm, ``proxy_sampling="project"`` gives the same values
+        however the mesh is split, by construction.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
