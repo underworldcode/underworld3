@@ -6,6 +6,36 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Offset temperatures: arithmetic refused where the answer would depend on the scale (December 2026, #1376)
+
+A temperature given in degC or degF is a point on that scale (stored in kelvin).
+Arithmetic on it follows pint where pint's answer does not depend on the scale the
+temperature was written on and is what the expression means, and is refused
+otherwise: 20 degC and 68 degF are the same temperature, so any result must be the
+same for both, and `q - 5 K` means a step down, where pint reads 5 K as an absolute
+temperature. Each refusal names a fix: convert to an absolute temperature first,
+`q.to("K")`, or give a temperature difference, `uw.quantity(..., "delta_degC")`.
+A temperature shown with `q.to("degC")` or `q.to("degF")` is the same point, so
+the refusals below apply to it too (`q.to("degF") * 2` is refused, as `q * 2` is);
+`q.to("K")` is its absolute temperature. Newly refused:
+
+- scaling or multiplying a point: `q * 2`, `2 * q`, `q / 2`, `q ** 2`, a product
+  with another quantity such as `alpha * q`, and a ratio of two points `q / q2` (it
+  doubled the absolute temperature);
+- negating a point: `-q`, and `0 - q`, which is `-q` (pint gives -20 degC, but
+  -20 degC and -20 degF differ);
+- adding two points: `q + q` (it gave 586.3 K);
+- a point plus an absolute temperature, `q + 5 K` and `5 K + q` (pint refuses these
+  too), and a point less one, `q - 5 K` (pint gives the point's distance from 5 K,
+  not the step down that is meant);
+- a difference less a point: `5 delta_degC - q` (pint gives -15 degC).
+
+A point plus or minus a plain zero is the same point. A point less a point is now a `delta_` difference (it was a kelvin quantity), which
+scales and adds back to a point; an absolute temperature less a point is a `delta_`
+difference too. A raw
+pint temperature (`5 * uw.units.delta_degC`) takes the same path as a `uw.quantity`.
+
+
 ### Reference quantities need non-dimensional scaling on (December 2026)
 
 A behaviour change that removes a mode which gave wrong answers. Switching
