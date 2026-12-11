@@ -1,0 +1,983 @@
+"""Monolithic three-field Stokes--Darcy solver using stock rheologies."""
+
+import re
+from enum import Enum
+from types import SimpleNamespace
+
+import numpy
+import sympy
+
+import underworld3 as uw
+from underworld3.cython.generic_solvers import SNES_MixedField
+from underworld3.utilities import multigrid_options
+
+
+def _symbolic_value(value):
+    """Convert a supported coefficient input to its symbolic representation."""
+    if hasattr(value, "_sympify_"):
+        value = value._sympify_()
+    return sympy.sympify(value)
+
+
+#: Characters that stop a ``MeshVariable`` name working as a PETSc option
+#: prefix. The name reaches the options database as ``fieldsplit_<name>_...``,
+#: so whitespace, a comma or ``=`` would split or truncate the option.
+_INVALID_FIELD_NAME = re.compile(r"[\s,=]")
+
+
+class TwoPhaseStokesDarcy(SNES_MixedField):
+    r"""Monolithic three-field Stokes--Darcy system on caller-supplied fields.
+
+    The weak rows use UW3's ``F0*w + F1:grad(w)`` convention. The solid
+    constitutive model supplies the viscous stress, and the solver adds the
+    divergence correction :math:`-c\eta\nabla\cdot\mathbf{u}_s\,\mathbf{I}`
+    to momentum.
+
+    ``p_t`` is the **total pressure** when ``pressure_mode="total"`` and the
+    **compaction pressure** :math:`p_c` when ``pressure_mode="compaction"``.
+    These modes use the same field slot but assign it different meanings.
+    Compaction mode is the Keller, May & Kaus (2013) / Lu, May & Huysmans
+    (2024) three-field form, with :math:`p_c=-\zeta\nabla\cdot\mathbf{u}_s`.
+    The modes are algebraically equivalent at
+    :math:`\lambda^{-1}=0`, :math:`e=0`, with :math:`p_t=p_c+p_f`.
+
+    In compaction mode the Darcy row has no algebraic :math:`p_f` term. It is
+    therefore a pure Poisson problem: a Dirichlet boundary condition on
+    :math:`p_f` (or an equivalent volume constraint) is required for
+    well-posedness. This differs from total mode, where the algebraic
+    :math:`\xi_e^{-1}p_f` term supplies a pressure level.
+
+    In **total mode** the two scalar rows anchor the pressure level rather than
+    conserve the mixture exactly. Writing :math:`p_t=p_c+p_f`, the sum of the
+    mass and Darcy rows is
+
+        div(u_s) + div(q) = -(xi_e^-1 - xi^-1) p_f - lambda^-1 p_t,
+
+    so the mixture is divergence-free only in the limit
+    :math:`\lambda^{-1}\to0`, :math:`e\to0`. The :math:`\lambda^{-1}p_t` term is
+    what removes the common-mode null space
+    :math:`(p_t,p_f)\to(p_t+C,p_f+C)`; it is a pressure-level (gauge) term, not
+    a mass-conservation penalty, and it buys the gauge at the price of that
+    residual. Choose :math:`\lambda^{-1}` so that :math:`\lambda^{-1}|p_t|` is
+    small against the divergence you care about.
+    ``tests/test_1209_pressure_gauge_mass_balance.py`` measures the cost: with
+    :math:`\xi^{-1}=0` the gauge term is the only thing that can move the
+    matrix, and the column's velocity is proportional to :math:`\lambda^{-1}`
+    and zero when it is zero. A Dirichlet value on :math:`p_f` fixes the level
+    too, and can be used instead.
+
+    **Buoyancy enters both phases and both are required.** Put the *mixture*
+    weight in ``bodyforce``, :math:`f=(\phi\rho_f+(1-\phi)\rho_s)g`, and the
+    *fluid* weight in ``fluid_model.Parameters.s``, :math:`s=\rho_f g`. The
+    momentum row then carries the whole column and the Darcy row only the
+    fluid's own weight, so the segregation drive is their difference,
+    :math:`(1-\phi)(\rho_s-\rho_f)g`. Setting ``bodyforce`` alone leaves no
+    drive at all; setting both to the fluid weight solves a single-phase
+    column that looks plausible and segregates nothing.
+
+    For **absolute** rather than deviation pressures, the static overburden
+    :math:`S=(\rho_{\rm bulk}-\rho_f)g\,d` must be removed inside both scalar
+    rows, with opposite signs in ``continuity_source`` and ``darcy_source`` so
+    that the mixture balance above is preserved. ``tests/test_1151`` shows the
+    corrected state and what the uncorrected one does.
+
+    For pressure-dependent viscoplastic (Drucker--Prager / Terzaghi) solid
+    rheologies, ``pressure_mode="compaction"`` is strongly preferred whenever a
+    Dirichlet or volume constraint on :math:`p_f` is available. Because the
+    carried variable in compaction mode is directly the effective (compaction)
+    pressure :math:`p_c = p_t - p_f`, supplying :math:`p_c` to ``yield_stress``
+    avoids coupling the nonlinear yield viscosity and its consistent Newton
+    tangent to :math:`p_f`. In ``total`` mode, expressing effective pressure as
+    :math:`p_t - p_f` introduces a nonlinear cross-block derivative
+    :math:`\partial \eta_{\mathrm{eff}} / \partial p_f` in the momentum--Darcy
+    Jacobian that can stall Newton convergence under high fluid overpressure
+    (:math:`p_f \gtrsim p_t`). When modelling wet faults or lenses inside dry or
+    very low-porosity rock, include a small host permeability floor (e.g.
+    :math:`k_{\mathrm{floor}} > 0`) if the wet region is isolated from drained
+    :math:`p_f` boundaries so spurious boundary-layer :math:`p_f` oscillations do
+    not feed back into the yield criterion.
+
+    The coupling :math:`\xi^{-1}` is mandatory and chosen by the user.
+    ``DarcyFlowModel`` expects ``Unknowns.u`` to be the scalar pressure; this
+    solver gives it a scalar Unknowns view pointing to the supplied ``p_f``.
+
+    The three unknowns take their ``MeshVariable`` names as the DM field names,
+    and those names are what the PETSc option prefixes address (a one-field
+    split is ``fieldsplit_<name>_``). Renaming a variable therefore moves the
+    preset options with it; two variables sharing a name are rejected by the
+    base class.
+
+    Parameters
+    ----------
+    mesh : underworld3.discretisation.Mesh
+        Shared mesh.
+    u_s, p_t, p_f : MeshVariable
+        Caller-supplied solid velocity, solid-pressure field, and fluid
+        pressure. ``p_t`` is total pressure or compaction pressure according
+        to ``pressure_mode``. Their degree and continuity flags define the
+        finite-element spaces.
+    xi_inv : scalar, SymPy expression, or MeshVariable
+        Inverse compaction-viscosity coupling coefficient. No default is
+        provided so the user must select the compaction law.
+    lambda_inv : scalar, SymPy expression, or None, optional
+        Pressure-level (gauge) term used only in total mode. It removes the
+        common-mode null space of the two pressure rows at the cost of a
+        mixture-divergence residual :math:`\lambda^{-1}p_t`; see the class
+        docstring. Required in total mode and ignored in compaction mode.
+    v_Field : MeshVariable, optional
+        Target field for the projected physical Darcy velocity. If omitted,
+        a vector field is created at degree ``p_f.degree - 1``.
+    e : scalar, default=1e-10
+        Regularisation in :math:`\xi_e^{-1}=\sqrt{(\xi^{-1})^2+e^2}`. It also
+        perturbs the mixture balance, by
+        :math:`(\xi_e^{-1}-\xi^{-1})p_f`, and is ignored in compaction mode.
+    c : scalar or SymPy expression, default=2/3
+        Divergence correction in the momentum stress.
+    pressure_mode : {"total", "compaction"}, default="total"
+        Meaning of the solid-pressure field and choice of pressure residuals.
+    verbose : bool, default=False
+        Enable solver setup and solve messages.
+    smoothing : float, default=1e-6
+        Smoothing length squared for the projection of the physical Darcy
+        velocity onto ``v_Field``. It is in mesh units, so it has to be scaled
+        with the model: the default suits a domain of order one.
+    solver_preset : {"mumps", "phys_schur_mumps", "phys_mult_a11", "vel_schur_a11_mumps", "vel_schur_a11", "gmres_ilu"}, default="mumps"
+        Named linear solver / fieldsplit preconditioner configuration applied
+        at construction (see :attr:`solver_preset` for benchmark-derived
+        selection notes across linear MMS and Drucker--Prager plasticity).
+    """
+
+    SOLVER_PRESETS = (
+        "mumps",
+        "gmres_ilu",
+        "phys_schur_mumps",
+        "phys_mult_a11",
+        "vel_schur_a11_mumps",
+        "vel_schur_a11",
+    )
+    _A11_FIELDSPLIT_PRESETS = (
+        "phys_schur_mumps",
+        "phys_mult_a11",
+        "vel_schur_a11_mumps",
+        "vel_schur_a11",
+    )
+
+    def __init__(
+        self,
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv,
+        lambda_inv=None,
+        v_Field=None,
+        e=sympy.Float("1e-10"),
+        c=sympy.Rational(2, 3),
+        verbose=False,
+        pressure_mode="total",
+        smoothing=1.0e-6,
+        solver_preset="mumps",
+    ):
+        if pressure_mode not in ("total", "compaction"):
+            raise ValueError("pressure_mode must be 'total' or 'compaction'")
+        for argument_name, field in (("u_s", u_s), ("p_t", p_t), ("p_f", p_f)):
+            if not isinstance(field, uw.discretisation.MeshVariable):
+                raise TypeError(
+                    f"{argument_name} must be a MeshVariable; "
+                    f"got {type(field).__name__}"
+                )
+            if _INVALID_FIELD_NAME.search(field.name):
+                raise ValueError(
+                    f"{argument_name} is named {field.name!r}. This solver uses "
+                    "the MeshVariable name as the DM field name and as a PETSc "
+                    "option prefix (fieldsplit_<name>_...), so it cannot contain "
+                    "whitespace, a comma or '='. Rename the variable."
+                )
+        if xi_inv is None:
+            raise ValueError("xi_inv is required; choose and pass the compaction law")
+        if lambda_inv is None and pressure_mode == "total":
+            raise ValueError(
+                "lambda_inv is required in total pressure mode; pass the "
+                "pressure-level (gauge) term, or use pressure_mode='compaction'"
+            )
+        if any(field.mesh is not mesh for field in (u_s, p_t, p_f)):
+            raise ValueError("u_s, p_t, and p_f must be MeshVariables on the solver mesh")
+        if u_s.num_components != mesh.dim:
+            raise ValueError("u_s must have one component per mesh dimension")
+        if p_t.num_components != 1 or p_f.num_components != 1:
+            raise ValueError("p_t and p_f must be scalar MeshVariables")
+        if v_Field is not None and not isinstance(
+            v_Field, uw.discretisation.MeshVariable
+        ):
+            raise TypeError(f"v_Field must be a MeshVariable; got {type(v_Field).__name__}")
+        if v_Field is not None and (
+            v_Field.mesh is not mesh or v_Field.num_components != mesh.dim
+        ):
+            raise ValueError("v_Field must be a vector MeshVariable on the solver mesh")
+
+        self.u_s = u_s
+        self.p_t = p_t
+        self.p_f = p_f
+        self._pressure_mode = pressure_mode
+        self._xi_inv = _symbolic_value(xi_inv)
+        self._lambda_inv = (
+            None if lambda_inv is None else _symbolic_value(lambda_inv)
+        )
+        self._e = _symbolic_value(e)
+        self._divergence_coefficient = _symbolic_value(c)
+        self._fluid_unknowns = SimpleNamespace(u=p_f, DuDt=None, DFDt=None)
+        self._solid_model = None
+        self._fluid_model = None
+        self._bodyforce = sympy.zeros(mesh.dim, 1)
+        self._continuity_source = sympy.Integer(0)
+        self._darcy_source = sympy.Integer(0)
+        self._residual_forms = None
+        self._saddle_preconditioner = None
+        self._saddle_preconditioner_explicit = False
+        self._preset_managed_keys = set()
+        self._solver_preset = None
+
+        zero_momentum = sympy.zeros(mesh.dim, 1)
+        zero_stress = sympy.zeros(mesh.dim, mesh.dim)
+        zero_scalar = sympy.zeros(1, 1)
+        zero_flux = sympy.zeros(1, mesh.dim)
+        field_names = tuple(field.name for field in (u_s, p_t, p_f))
+        super().__init__(
+            mesh,
+            fields=(u_s, p_t, p_f),
+            residuals=(
+                (zero_momentum, zero_stress),
+                (zero_scalar, zero_flux),
+                (zero_scalar, zero_flux),
+            ),
+            field_names=field_names,
+            verbose=verbose,
+        )
+        self.solid_model = uw.constitutive_models.ViscousFlowModel
+        self.fluid_model = uw.constitutive_models.DarcyFlowModel
+        self._v_projector = uw.systems.solvers.SNES_Vector_Projection(
+            mesh,
+            v_Field,
+            degree=self.p_f.degree - 1,
+        )
+        self._v = self._v_projector.Unknowns.u
+        self._v_projector.smoothing = smoothing
+        self.solver_preset = solver_preset
+
+    @property
+    def solid_model(self):
+        """The stock viscous constitutive model for the solid phase."""
+        return self._solid_model
+
+    @solid_model.setter
+    def solid_model(self, model_or_class):
+        constitutive_base = uw.constitutive_models.Constitutive_Model
+        if isinstance(model_or_class, type) and issubclass(
+            model_or_class, constitutive_base
+        ):
+            constitutive_model = model_or_class(self.Unknowns)
+        elif isinstance(model_or_class, constitutive_base):
+            constitutive_model = model_or_class
+            constitutive_model.Unknowns = self.Unknowns
+        else:
+            raise TypeError("solid_model must be a constitutive model instance or class")
+        constitutive_model.Parameters._solver = self
+        constitutive_model._solver_is_setup = False
+        self._solid_model = constitutive_model
+        self.is_setup = False
+
+    @property
+    def fluid_model(self):
+        """The stock Darcy constitutive model for the fluid phase."""
+        return self._fluid_model
+
+    @fluid_model.setter
+    def fluid_model(self, model_or_class):
+        constitutive_base = uw.constitutive_models.Constitutive_Model
+        if isinstance(model_or_class, type) and issubclass(
+            model_or_class, constitutive_base
+        ):
+            constitutive_model = model_or_class(self._fluid_unknowns)
+        elif isinstance(model_or_class, constitutive_base):
+            constitutive_model = model_or_class
+            constitutive_model.Unknowns = self._fluid_unknowns
+        else:
+            raise TypeError("fluid_model must be a constitutive model instance or class")
+        constitutive_model.Parameters._solver = self
+        constitutive_model._solver_is_setup = False
+        self._fluid_model = constitutive_model
+        self.is_setup = False
+
+    @property
+    def xi_inv(self):
+        """User-selected inverse compaction viscosity."""
+        return self._xi_inv
+
+    @xi_inv.setter
+    def xi_inv(self, value):
+        if value is None:
+            raise ValueError("xi_inv is required; choose and pass the compaction law")
+        self._xi_inv = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def pressure_mode(self):
+        """Pressure interpretation used by the mixed residual rows."""
+        return self._pressure_mode
+
+    @pressure_mode.setter
+    def pressure_mode(self, value):
+        if value not in ("total", "compaction"):
+            raise ValueError("pressure_mode must be 'total' or 'compaction'")
+        if value == "total" and self.lambda_inv is None:
+            raise ValueError("lambda_inv is required in total pressure mode")
+        self._pressure_mode = value
+        self.is_setup = False
+
+    @property
+    def lambda_inv(self):
+        """User-supplied mass-conservation penalty."""
+        return self._lambda_inv
+
+    @lambda_inv.setter
+    def lambda_inv(self, value):
+        if value is None and self.pressure_mode == "total":
+            raise ValueError("lambda_inv is required when no intrinsic eta is supplied")
+        self._lambda_inv = None if value is None else _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def e(self):
+        """Regularisation root used in the fluid-pressure diagonal."""
+        return self._e
+
+    @e.setter
+    def e(self, value):
+        self._e = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def c(self):
+        """Divergence coefficient applied to the momentum stress."""
+        return self._divergence_coefficient
+
+    @c.setter
+    def c(self, value):
+        self._divergence_coefficient = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def xi_e_inv(self):
+        r"""Regularised inverse compaction coefficient :math:`\xi_e^{-1}`."""
+        return sympy.sqrt(self.xi_inv**2 + self.e**2)
+
+    @property
+    def darcy_flux(self):
+        r"""Stock Darcy assembly flux :math:`F=\kappa(\nabla p_f-s)`."""
+        return self.fluid_model.flux.T
+
+    @property
+    def v(self):
+        """Projected physical Darcy velocity :math:`q=-F`."""
+        return self._v
+
+    @v.setter
+    def v(self, value):
+        self._v_projector.is_setup = False
+        self._v = sympy.sympify(value)
+
+    @property
+    def bodyforce(self):
+        """Additional momentum source, following the Stokes solver convention."""
+        return self._bodyforce
+
+    @bodyforce.setter
+    def bodyforce(self, value):
+        self._bodyforce = sympy.Matrix(value).reshape(self.mesh.dim, 1)
+        self.is_setup = False
+
+    @property
+    def continuity_source(self):
+        """Source added to the UW3-native total-pressure row."""
+        return self._continuity_source
+
+    @continuity_source.setter
+    def continuity_source(self, value):
+        self._continuity_source = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def darcy_source(self):
+        """Source in the fluid-pressure row."""
+        return self._darcy_source
+
+    @darcy_source.setter
+    def darcy_source(self, value):
+        self._darcy_source = _symbolic_value(value)
+        self.is_setup = False
+
+    @property
+    def residuals(self):
+        """Current pointwise residual pairs, refreshed from stock models."""
+        self._update_residuals()
+        return self._residual_forms
+
+    def pin_field_at_point(self, field_id=1, value=0.0, at=None, label_name=None,
+                           tolerance=None):
+        r"""Pin a single scalar dof at the mesh vertex nearest ``at``.
+
+        A field that enters the equations only through its gradient is determined
+        only up to an additive constant. Pinning one vertex fixes that level
+        without over-constraining the field. Which field carries the null space
+        depends on the mode. In ``total`` mode the two pressures appear only as
+        ``grad(p_t + p_f)``, so a common shift of both is free and a pin on
+        either field fixes it; the default ``field_id=1`` pins the solid
+        pressure. In ``compaction`` mode the mass row ties the solid pressure to
+        ``div(u_s)`` and the free mode is a shift of the fluid pressure alone, so
+        the pin belongs on ``field_id=2`` -- on the default the system stays
+        singular and the solve fails. The pin fixes the level, not the
+        factorisation's rank: a direct solve may still want a small
+        ``pc_factor_shift_type`` (``test_1148`` uses one).
+
+        This method is collective: it gathers candidate vertices from every rank,
+        so it must be called by all of them. Calling it under ``if rank == 0``
+        deadlocks.
+
+        A field may be pinned at several vertices: each pin gets its own boundary
+        label and its own label value (``1200 + field_id`` for the first pin on
+        the field, widening by 1000 for each further pin), so the pins coexist
+        instead of overwriting one another.
+
+        Parameters
+        ----------
+        field_id : int, default=1
+            Index into the solver's ordered ``fields``. Must be a scalar field.
+        value : float or SymPy expression, default=0.0
+            Value imposed at the pinned vertex.
+        at : sequence of float
+            Coordinates of the vertex to pin. The nearest vertex is used, so the
+            point does not have to coincide exactly with a node. If several
+            distinct vertices share those coordinates -- a split-node fault, a
+            periodic seam -- the call raises instead of pinning all of them,
+            because one pin is one vertex and the alternative is a silently
+            over-constrained solve.
+        label_name : str, optional
+            Boundary label to create. Defaults to ``f"pin_field_{field_id}"``; pass
+            a distinct name for every further vertex of the same field.
+        tolerance : float, optional
+            Maximum distance between ``at`` and a mesh vertex, defaulting to
+            ``1e-8`` times the mesh extent. The search is global: the nearest
+            vertex is identified collectively and labelled on every rank that
+            holds it, so the pin is identical in serial and parallel.
+
+        Returns
+        -------
+        str
+            The boundary label name, so the pin can be removed or inspected later.
+        """
+        if at is None:
+            raise ValueError("pin_field_at_point requires at=(x, y, ...) coordinates")
+
+        field_id = int(field_id)
+        if field_id < 0 or field_id >= self.n_fields:
+            raise ValueError(f"field_id {field_id} is outside 0..{self.n_fields - 1}")
+        field = self.mixed_fields[field_id]
+        if field.num_components != 1:
+            raise ValueError("pin_field_at_point applies to scalar fields only")
+
+        # Pin labels occupy a namespace above the mesh's own boundary values.
+        # The first pin on a field keeps 1200 + field_id; further pins on that
+        # field step by _PIN_STRIDE, giving 2200 + field_id, 3200 + field_id and
+        # so on. The stride exceeds any field_id (checked below), so the slots
+        # of different fields never collide, and the first pin's value is
+        # unchanged. Free slots are found by scanning the labels already
+        # present, not by counting calls, so a pin added through another solver
+        # on the same mesh still gets a distinct value.
+        _PIN_STRIDE = 1000
+        _PIN_BASE = 1200
+        if field_id >= _PIN_STRIDE:
+            raise ValueError(
+                f"field_id {field_id} is outside the pin-label namespace "
+                f"(0..{_PIN_STRIDE - 1})"
+            )
+        name = label_name or f"pin_field_{field_id}"
+        # __members__, not iteration: iterating an Enum skips aliases, and a
+        # name that shares another member's value would vanish from the enum on
+        # the next pin, failing the name lookup used during BC setup
+        # (mesh.boundaries[bc.boundary]).
+        labels = {
+            member_name: member.value
+            for member_name, member in self.mesh.boundaries.__members__.items()
+        }
+        used_values = set(labels.values())
+        pin_index = 0
+        label_value = _PIN_BASE + field_id
+        while label_value in used_values and labels.get(name) != label_value:
+            pin_index += 1
+            label_value = _PIN_BASE + field_id + _PIN_STRIDE * pin_index
+        if name in labels and labels[name] != label_value:
+            raise ValueError(f"boundary label {name!r} already exists")
+        labels[name] = label_value
+        self.mesh.boundaries = Enum("Boundaries", labels)
+        self.mesh.dm.createLabel(name)
+
+        section = self.mesh.dm.getCoordinateSection()
+        coordinates = self.mesh.dm.getCoordinatesLocal()
+        target = numpy.asarray(at, dtype=float).reshape(-1)
+        if target.shape != (self.mesh.dim,):
+            raise ValueError(
+                f"at must have {self.mesh.dim} components; got {target.shape}"
+            )
+
+        # Vertex coordinates are distributed: each rank sees only its own points
+        # (owned and ghost). Find the nearest vertex globally, broadcast its
+        # coordinates, then label it on EVERY rank that holds it. Labelling on a
+        # single rank would miss the residual/Jacobian assembly performed by the
+        # rank that owns the adjacent cells.
+        from mpi4py import MPI
+
+        comm = uw.mpi.comm
+        flat = numpy.asarray(coordinates.array).reshape(-1)
+        n_local = flat.size // self.mesh.dim
+
+        # Mesh extent sets the tolerances. Gathered rather than reduced: mpi4py's
+        # predefined operators call the Python operator on the objects, and
+        # comparing numpy arrays that way raises "truth value is ambiguous".
+        if n_local > 0:
+            xyz_all = flat[: n_local * self.mesh.dim].reshape(n_local, self.mesh.dim)
+            local_low = tuple(float(v) for v in xyz_all.min(axis=0))
+            local_high = tuple(float(v) for v in xyz_all.max(axis=0))
+        else:
+            local_low = tuple(numpy.inf for _ in range(self.mesh.dim))
+            local_high = tuple(-numpy.inf for _ in range(self.mesh.dim))
+        boxes = comm.allgather((local_low, local_high))
+        lows = numpy.array([box[0] for box in boxes], dtype=float)
+        highs = numpy.array([box[1] for box in boxes], dtype=float)
+        extent = float(numpy.max(highs.max(axis=0) - lows.min(axis=0)))
+        if not numpy.isfinite(extent) or extent <= 0.0:
+            raise RuntimeError("mesh has zero or undefined extent")
+        snap_tolerance = 1.0e-8 * extent if tolerance is None else float(tolerance)
+
+        # Local nearest vertex, then a deterministic global choice. Gathered
+        # rather than reduced with MINLOC so that every rank agrees even when a
+        # vertex is ghosted on several ranks, where identical distances would
+        # make the owning rank ambiguous.
+        local_distance = numpy.inf
+        local_coordinate = tuple(0.0 for _ in range(self.mesh.dim))
+        for point in range(*section.getChart()):
+            dof = section.getDof(point)
+            offset = section.getOffset(point)
+            if dof != self.mesh.dim:
+                continue
+            xyz = coordinates.array[offset : offset + dof]
+            distance = float(numpy.sum((xyz - target) ** 2))
+            if distance < local_distance:
+                local_distance = distance
+                local_coordinate = tuple(float(v) for v in xyz)
+
+        candidates = comm.allgather((float(local_distance), local_coordinate))
+        global_distance, target_coordinate = min(
+            candidates, key=lambda candidate: (candidate[0], candidate[1])
+        )
+        if not numpy.isfinite(global_distance):
+            raise RuntimeError("no mesh vertex found on any rank")
+        if numpy.sqrt(global_distance) > snap_tolerance:
+            raise ValueError(
+                f"no mesh vertex within {snap_tolerance:g} of at={tuple(target)}; "
+                f"nearest vertex is {numpy.sqrt(global_distance):g} away"
+            )
+
+        # One pin means one vertex. A split-node fault or a periodic seam leaves
+        # two distinct vertices at the same coordinates, and labelling by
+        # coordinate alone constrained both of them -- more dofs than the caller
+        # asked for, with nothing in the answer to show it. Every rank holds any
+        # given vertex at most once, so more than one local candidate is already
+        # proof of a coincidence.
+        match_tolerance = 1.0e-10 * extent
+        local_matches = 0
+        for point in range(*section.getChart()):
+            dof = section.getDof(point)
+            offset = section.getOffset(point)
+            if dof != self.mesh.dim:
+                continue
+            xyz = coordinates.array[offset : offset + dof]
+            if numpy.allclose(xyz, target_coordinate, rtol=0.0, atol=match_tolerance):
+                local_matches += 1
+        most_matches = comm.allreduce(int(local_matches), op=MPI.MAX)
+        if most_matches > 1:
+            raise ValueError(
+                f"at={tuple(target)} coincides with {most_matches} distinct vertices "
+                f"(a split-node fault or a periodic seam); a point pin cannot choose "
+                f"between them. Pin a vertex away from the seam, or constrain the "
+                f"field with a Dirichlet boundary instead."
+            )
+
+        # Label the vertex on every rank that holds it, owned or ghost: assembly
+        # runs on the rank owning the adjacent cells, which need not own the point.
+        labelled = False
+        for point in range(*section.getChart()):
+            dof = section.getDof(point)
+            offset = section.getOffset(point)
+            if dof != self.mesh.dim:
+                continue
+            xyz = coordinates.array[offset : offset + dof]
+            if numpy.allclose(xyz, target_coordinate, rtol=0.0, atol=match_tolerance):
+                self.mesh.dm.setLabelValue(name, point, label_value)
+                labelled = True
+        if comm.allreduce(int(labelled), op=MPI.SUM) < 1:
+            raise RuntimeError("failed to label the target vertex on any rank")
+        self.add_dirichlet_bc(sympy.Matrix([value]), name, field_id=field_id)
+        self.is_setup = False
+        return name
+
+    @property
+    def solver_preset(self):
+        """Named linear-solver and fieldsplit preconditioner preset.
+
+        Unlike an opaque ``"default"`` alias, this attribute always returns the
+        explicit active preset name (defaulting to ``"mumps"``). Supported values:
+
+        - ``"mumps"`` *(initial default)*: Monolithic direct LU via MUMPS
+          (``preonly`` + ``lu``). The only tested preset that converges reliably
+          across every regime: manufactured solutions down to
+          :math:`\\phi \\ge 10^{-14}`, wet--dry compaction columns, and nonlinear
+          Drucker--Prager viscoplastic yielding at both :math:`\\phi = 10^{-2}`
+          and :math:`10^{-4}` in both ``total`` and ``compaction`` modes.
+        - ``"phys_schur_mumps"``: Physics-split 1
+          (``[(u_s, p_solid) | p_f]``, upper Schur ``"a11"``, MUMPS blocks).
+          Preferred semi-direct scalable choice for ``total`` mode at low
+          porosity (:math:`\\phi \\ge 10^{-13}` MMS) and low-porosity
+          plasticity (:math:`\\phi = 10^{-4}`), though outer ``a11`` Schur
+          iterations degrade in ``compaction`` mode at moderate/low porosity.
+        - ``"phys_mult_a11"``: Physics-split 1 multiplicative with nested Stokes
+          Schur (``"a11"``, GAMG on ``u_s``/``p_f``, ``bjacobi``/ILU on
+          ``p_solid``). Recommended **fully iterative** preset for
+          viscoplastic flow (the only fully iterative preset tested to converge
+          the Drucker--Prager notch at :math:`\\phi = 10^{-2}` in both
+          modes) and ``total``-mode problems down to :math:`\\phi = 10^{-14}`,
+          failing below :math:`\\phi = 10^{-4}` in ``compaction`` mode.
+        - ``"vel_schur_a11_mumps"``: Velocity-Schur Split 2
+          (``[u_s | (p_solid, p_f)]``, upper Schur ``"a11"``, MUMPS blocks plus
+          automatic ``(1, 2)`` cross-block preconditioning in ``compaction``
+          mode). Fastest semi-direct solver across both pressure modes on
+          moderate-:math:`\\phi` plasticity (:math:`\\phi = 10^{-2}`) and
+          smooth low-:math:`\\phi` compaction flows (:math:`\\phi \\ge 10^{-13}`),
+          stalling at :math:`\\phi = 10^{-4}` plasticity.
+        - ``"vel_schur_a11"``: Velocity-Schur Split 2 fully iterative (GAMG on
+          ``u_s`` and ``p_f``, nested ``selfp`` Schur + ILU on
+          ``(p_solid, p_f)``). Recommended **fully iterative** preset for
+          low-:math:`\\phi` linear/viscous ``compaction`` flows (reaches
+          :math:`\\phi = 10^{-12}` in both modes), but unsuitable for sharp
+          viscoplastic viscosity contrasts.
+        - ``"gmres_ilu"``: Unsplit monolithic ``gmres`` + per-block ``ilu``; plain
+          ``pc_type=ilu`` is serial-only, so the block form runs at any rank.
+
+        Three of these factorise through MUMPS, and MUMPS can only solve a
+        distributed matrix when it was built with MPI. A PETSc configured with
+        ``--download-mumps`` can still produce a sequential MUMPS while
+        reporting ``PETSC_HAVE_MUMPS``; against a distributed matrix that build
+        corrupts memory inside the solver instead of raising. Above one rank,
+        either confirm the build or choose ``phys_mult_a11`` or
+        ``vel_schur_a11``, the two presets with no third-party direct solver
+        inside.
+
+        Unless :attr:`saddle_preconditioner` is explicitly set by the user, the
+        four ``fieldsplit`` ``"a11"`` presets automatically supply
+        ``1 / self.solid_model.viscosity`` for the Schur preconditioner blocks.
+
+        These six were measured on this coupling -- the 2-D manufactured
+        solution and the Drucker--Prager notch, in both pressure modes. They are
+        not a mixed-field recipe: another set of rows needs its own benchmark
+        before a preset is recommended for it, and the saddle term is there
+        because this system's pressure block is a mass matrix, not because every
+        mixed system wants one.
+        """
+        return self._solver_preset
+
+    def _set_preset_option(self, key, value):
+        self.petsc_options[key] = value
+        self._preset_managed_keys.add(key)
+
+    def _apply_gamg_preset(self, prefix, threshold=0.01):
+        bundle = multigrid_options.gamg_bundle(block_size=1)
+        # ``apply`` writes the settings and also clears the keys a sibling
+        # bundle owns, which would otherwise survive the switch and be read
+        # back by setFromOptions (#468). The preset owns every key under its
+        # own split prefixes, so the user-ownership check is not consulted.
+        bundle.apply(self.petsc_options, prefix)
+        self._preset_managed_keys.update(
+            f"{prefix}{key}" for key in (*bundle.settings, *bundle.stale)
+        )
+        if threshold is not None:
+            self._set_preset_option(f"{prefix}pc_gamg_threshold", float(threshold))
+
+    def _set_mumps_block(self, prefix):
+        self._set_preset_option(f"{prefix}ksp_type", "preonly")
+        self._set_preset_option(f"{prefix}pc_type", "lu")
+        self._set_preset_option(f"{prefix}pc_factor_mat_solver_type", "mumps")
+
+    def _split_prefix(self, fields, position):
+        """PETSc option prefix for one field split.
+
+        PETSc names a split after its only field's DM name, or after its
+        position when the split holds more than one field.
+        """
+        name = self._field_names[fields[0]] if len(fields) == 1 else str(position)
+        return f"fieldsplit_{name}_"
+
+    @solver_preset.setter
+    def solver_preset(self, value):
+        if value not in self.SOLVER_PRESETS:
+            raise ValueError(
+                f"solver_preset must be one of {self.SOLVER_PRESETS}; got {value!r}"
+            )
+        opts = self.petsc_options
+        for old_key in self._preset_managed_keys:
+            opts.delValue(old_key)
+        self._preset_managed_keys.clear()
+        self._solver_preset = value
+
+        if value == "mumps":
+            self._set_mumps_block("")
+            self.is_setup = False
+            return
+
+        ksp_rtol = 1.0e-6
+        ksp_max_it = 1200
+        self._set_preset_option("ksp_rtol", ksp_rtol)
+        self._set_preset_option("ksp_atol", ksp_rtol * 1.0e-3)
+        self._set_preset_option("ksp_max_it", ksp_max_it)
+        self._set_preset_option("ksp_gmres_restart", min(ksp_max_it, 200))
+        self._set_preset_option("ksp_norm_type", "unpreconditioned")
+
+        if value == "gmres_ilu":
+            self._set_preset_option("ksp_type", "gmres")
+            self._set_preset_option("pc_type", "bjacobi")
+            self._set_preset_option("sub_pc_type", "ilu")
+            self.is_setup = False
+            return
+
+        self._set_preset_option("ksp_type", "fgmres")
+        self._set_preset_option("pc_type", "fieldsplit")
+        self._set_preset_option("pc_fieldsplit_diag_use_amat", None)
+        self._set_preset_option("pc_fieldsplit_off_diag_use_amat", None)
+
+        if value in ("phys_schur_mumps", "phys_mult_a11"):
+            self._set_preset_option("pc_fieldsplit_0_fields", "0,1")
+            self._set_preset_option("pc_fieldsplit_1_fields", "2")
+            physics = self._split_prefix((0, 1), 0)
+            fluid = self._split_prefix((2,), 1)
+            if value == "phys_schur_mumps":
+                self._set_preset_option("pc_fieldsplit_type", "schur")
+                self._set_preset_option("pc_fieldsplit_schur_fact_type", "upper")
+                self._set_preset_option("pc_fieldsplit_schur_precondition", "a11")
+                self._set_mumps_block(physics)
+                self._set_mumps_block(fluid)
+            else:
+                self._set_preset_option("pc_fieldsplit_type", "multiplicative")
+                self._set_preset_option(f"{physics}ksp_type", "fgmres")
+                self._set_preset_option(f"{physics}ksp_rtol", 1.0e-1)
+                self._set_preset_option(f"{physics}ksp_max_it", 10)
+                self._set_preset_option(f"{physics}pc_type", "fieldsplit")
+                self._set_preset_option(f"{physics}pc_fieldsplit_type", "schur")
+                self._set_preset_option(f"{physics}pc_fieldsplit_schur_fact_type", "upper")
+                self._set_preset_option(f"{physics}pc_fieldsplit_schur_precondition", "a11")
+                self._set_preset_option(f"{physics}pc_fieldsplit_diag_use_amat", None)
+                self._set_preset_option(f"{physics}pc_fieldsplit_off_diag_use_amat", None)
+                self._set_preset_option(f"{physics}pc_fieldsplit_0_fields", "0")
+                self._set_preset_option(f"{physics}pc_fieldsplit_1_fields", "1")
+                # The nested splits inside the physics block are single-field,
+                # so their prefixes come from the DM field names.
+                physics_velocity = physics + self._split_prefix((0,), 0)
+                physics_solid_pressure = physics + self._split_prefix((1,), 1)
+                self._apply_gamg_preset(physics_velocity)
+                self._set_preset_option(f"{physics_velocity}ksp_type", "preonly")
+                self._set_preset_option(f"{physics_solid_pressure}ksp_type", "preonly")
+                self._set_preset_option(f"{physics_solid_pressure}pc_type", "bjacobi")
+                self._set_preset_option(f"{physics_solid_pressure}sub_pc_type", "ilu")
+                self._apply_gamg_preset(fluid)
+                self._set_preset_option(f"{fluid}ksp_type", "preonly")
+        else:
+            self._set_preset_option("pc_fieldsplit_0_fields", "0")
+            self._set_preset_option("pc_fieldsplit_1_fields", "1,2")
+            velocity = self._split_prefix((0,), 0)
+            pressure_pair = self._split_prefix((1, 2), 1)
+            self._set_preset_option("pc_fieldsplit_type", "schur")
+            self._set_preset_option("pc_fieldsplit_schur_fact_type", "upper")
+            self._set_preset_option("pc_fieldsplit_schur_precondition", "a11")
+            if value == "vel_schur_a11_mumps":
+                self._set_mumps_block(velocity)
+                self._set_mumps_block(pressure_pair)
+            else:
+                self._apply_gamg_preset(velocity)
+                self._set_preset_option(f"{velocity}ksp_type", "preonly")
+                nested = pressure_pair + self._split_prefix((1,), 1)
+                nested_fluid = pressure_pair + self._split_prefix((2,), 2)
+                self._set_preset_option(f"{pressure_pair}ksp_type", "preonly")
+                self._set_preset_option(f"{pressure_pair}pc_type", "fieldsplit")
+                self._set_preset_option(f"{pressure_pair}pc_fieldsplit_type", "schur")
+                self._set_preset_option(f"{pressure_pair}pc_fieldsplit_schur_fact_type", "upper")
+                self._set_preset_option(f"{pressure_pair}pc_fieldsplit_schur_precondition", "selfp")
+                self._set_preset_option(f"{pressure_pair}pc_fieldsplit_0_fields", "0")
+                self._set_preset_option(f"{pressure_pair}pc_fieldsplit_1_fields", "1")
+                self._set_preset_option(f"{nested}ksp_type", "preonly")
+                self._set_preset_option(f"{nested}pc_type", "bjacobi")
+                self._set_preset_option(f"{nested}sub_pc_type", "ilu")
+                self._apply_gamg_preset(nested_fluid)
+                self._set_preset_option(f"{nested_fluid}ksp_type", "preonly")
+        self.is_setup = False
+
+    def _effective_saddle_preconditioner(self):
+        if self._saddle_preconditioner_explicit:
+            return self._saddle_preconditioner
+        if self._solver_preset in self._A11_FIELDSPLIT_PRESETS and self.solid_model is not None:
+            return sympy.Integer(1) / self.solid_model.viscosity
+        return None
+
+    @property
+    def saddle_preconditioner(self):
+        """Symbolic approximation added to the solid pressure ``(1, 1)`` preconditioner block.
+
+        When set (for example ``1 / visc_eff``), ``Pmat`` adds this term to
+        block ``(1, 1)`` while keeping ``Amat`` unchanged (and also adds it to
+        block ``(1, 2)`` in ``compaction`` mode under Split 2). Monolithic
+        ``lu`` and ``cholesky`` solves ignore this override so direct solvers
+        always factorize the exact Jacobian. With ``fieldsplit`` Schur
+        preconditioning (``pc_fieldsplit_schur_precondition = "a11"``), enable
+        ``pc_fieldsplit_diag_use_amat`` and ``pc_fieldsplit_off_diag_use_amat``
+        on every split enclosing field ``1``. When using one of the ``fieldsplit``
+        entries of :attr:`solver_preset` without setting this property
+        explicitly, ``1 / self.solid_model.viscosity`` is supplied
+        automatically.
+
+        This getter returns the value in force, so the automatically supplied
+        ``1 / self.solid_model.viscosity`` is visible here rather than ``None``.
+        Assigning ``None`` disables the term for the life of the solver: the
+        attribute stays explicit, so getting it back means assigning an
+        expression, and ``self.solid_model.viscosity**-1`` restores what the
+        preset supplied.
+        """
+        return self._effective_saddle_preconditioner()
+
+    @saddle_preconditioner.setter
+    def saddle_preconditioner(self, value):
+        self._saddle_preconditioner_explicit = True
+        self._saddle_preconditioner = None if value is None else sympy.sympify(value)
+        self.is_setup = False
+
+    def _preconditioner_mode_active(self):
+        if self._effective_saddle_preconditioner() is None:
+            return False
+        pc_type = self.petsc_options.getAll().get("pc_type")
+        return pc_type not in ("lu", "cholesky")
+
+    def _saddle_cross_active(self):
+        if not self._preconditioner_mode_active() or self.pressure_mode != "compaction":
+            return False
+        opts = self.petsc_options.getAll()
+        return (
+            opts.get("pc_type") == "fieldsplit"
+            and opts.get("pc_fieldsplit_1_fields", "").replace(" ", "") == "1,2"
+        )
+
+    def _update_preconditioner_blocks(self):
+        saddle = self._effective_saddle_preconditioner()
+        if not self._preconditioner_mode_active() or self._residual_forms is None:
+            self._preconditioner_overrides = {}
+            return
+        g0, g1, g2, g3 = self._jacobian_block(1, 1)
+        pc_g0 = sympy.Matrix([[g0[0, 0] + saddle]])
+        overrides = {(1, 1): (pc_g0, g1, g2, g3)}
+        if self._saddle_cross_active():
+            c0, c1, c2, c3 = self._jacobian_block(1, 2)
+            pc_c0 = sympy.Matrix([[c0[0, 0] + saddle]])
+            overrides[(1, 2)] = (pc_c0, c1, c2, c3)
+        self._preconditioner_overrides = overrides
+
+    def _update_residuals(self):
+        if self.solid_model is None or self.fluid_model is None:
+            self._residual_forms = None
+            self._preconditioner_overrides = {}
+            return
+
+        dim = self.mesh.dim
+        p_t = self.p_t.sym[0]
+        p_f = self.p_f.sym[0]
+        grad_u_s = sympy.Matrix(self.Unknowns.L)
+        div_u_s = sympy.trace(grad_u_s)
+
+        momentum_f0 = -sympy.Matrix(self.bodyforce).reshape(dim, 1)
+        # `Parameters.viscosity` / `Parameters.shear_viscosity_0` is the
+        # *undeformed* parameter. For a yielding (ViscoPlastic) solid the
+        # constructed value is the effective viscosity, which only the model
+        # property returns; the two coincide for ViscousFlowModel.
+        eta_eff = self.solid_model.viscosity
+        if self.pressure_mode == "total":
+            momentum_f1 = (
+                self.solid_model.flux.T
+                - p_t * sympy.eye(dim)
+                - self.c * eta_eff * div_u_s * sympy.eye(dim)
+            )
+            continuity_f0 = (
+                div_u_s
+                + (self.xi_inv + self.lambda_inv) * p_t
+                - self.xi_inv * p_f
+                + self.continuity_source
+            )
+            darcy_f0 = (
+                -self.xi_inv * p_t
+                + self.xi_e_inv * p_f
+                + self.darcy_source
+            )
+        else:
+            momentum_f1 = (
+                self.solid_model.flux.T
+                - self.c * eta_eff * div_u_s * sympy.eye(dim)
+                - (p_t + p_f) * sympy.eye(dim)
+            )
+            continuity_f0 = (
+                div_u_s + self.xi_inv * p_t + self.continuity_source
+            )
+            darcy_f0 = -self.xi_inv * p_t + self.darcy_source
+        darcy_f1 = self.fluid_model.flux.T
+        self._residual_forms = (
+            (momentum_f0, momentum_f1),
+            (sympy.Matrix([continuity_f0]), sympy.zeros(1, dim)),
+            (sympy.Matrix([darcy_f0]), sympy.Matrix(darcy_f1)),
+        )
+        self._row_residuals = tuple(
+            self._normalise_residual_pair(row, residual)
+            for row, residual in enumerate(self._residual_forms)
+        )
+        self._update_preconditioner_blocks()
+
+    def _setup_pointwise_functions(self, verbose=False, debug=False, debug_name=None):
+        self._update_residuals()
+        self.is_setup = False
+        super()._setup_pointwise_functions(
+            verbose=verbose, debug=debug, debug_name=debug_name
+        )
+
+    def solve(
+        self,
+        zero_init_guess=None,
+        verbose=False,
+        debug=False,
+        debug_name=None,
+        divergence_retries=0,
+    ):
+        """Solve the coupled fields, then project the physical Darcy velocity."""
+        if (
+            self._preconditioner_mode_active() != ((1, 1) in self._preconditioner_overrides)
+            or self._saddle_cross_active() != ((1, 2) in self._preconditioner_overrides)
+        ):
+            self.is_setup = False
+        super().solve(
+            zero_init_guess=zero_init_guess,
+            verbose=verbose,
+            debug=debug,
+            debug_name=debug_name,
+            divergence_retries=divergence_retries,
+        )
+        self._v_projector.uw_function = -self.darcy_flux
+        self._v_projector.solve(zero_init_guess)

@@ -1,0 +1,972 @@
+"""Fast residual and Jacobian tests for TwoPhaseStokesDarcy."""
+
+import numpy as np
+import pytest
+import sympy
+
+import underworld3 as uw
+
+
+pytestmark = pytest.mark.level_1
+
+# Maximum field difference allowed between the auto-wired fieldsplit presets
+# and the mumps reference solve below. Measured at np=1 over both pressure
+# modes and all four presets, the worst case was 1.14e-9 (mode="total",
+# preset="phys_schur_mumps"); the other seven were <= 1.11e-10. The tolerance
+# leaves about tenfold headroom over that worst value.
+PRESET_EQUIVALENCE_TOLERANCE = 1.0e-8
+
+
+def _solver(mesh, compaction_law, nonlinear=True):
+    u_s = uw.discretisation.MeshVariable(
+        f"u_s_{compaction_law}", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        f"p_t_{compaction_law}", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        f"p_f_{compaction_law}", mesh, 1, degree=1, continuous=True
+    )
+    eta0 = sympy.Integer(1)
+    phi = sympy.Rational(1, 10)
+    pressure_scale = sympy.Integer(1000)
+    a = sympy.Rational(1, 2) if nonlinear else sympy.Integer(0)
+    b = sympy.Integer(1) if nonlinear else sympy.Integer(0)
+    eta = eta0 * sympy.exp(a * p_t.sym[0] / pressure_scale)
+    eta_phi = (1 - phi) * eta
+    if compaction_law == "reference":
+        xi_inv = phi / eta
+    else:
+        xi_inv = phi / eta_phi
+    lambda_inv = 1 / (eta0 * sympy.Integer(10**8))
+
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=xi_inv,
+        lambda_inv=lambda_inv,
+        e=sympy.Float("1e-10"),
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_phi
+    solver.fluid_model.Parameters.permeability = (
+        sympy.Integer(5000)
+        * phi**3
+        * (1 + b * (p_f.sym[0] / pressure_scale) ** 2)
+    )
+    return solver
+
+
+def _expand_stock_parameters(expressions, solver):
+    parameters = (
+        solver.solid_model.Parameters.shear_viscosity_0,
+        solver.fluid_model.Parameters.permeability,
+    )
+    replacements = {
+        sympy.sympify(parameter): sympy.sympify(parameter.sym)
+        for parameter in parameters
+    }
+    expanded = [sympy.sympify(expression) for expression in expressions]
+    for _ in range(len(replacements) + 1):
+        expanded = [expression.xreplace(replacements) for expression in expanded]
+    return expanded
+
+
+def _random_state_values(expressions, solver, seed=20261106):
+    rng = np.random.default_rng(seed)
+    expressions = _expand_stock_parameters(expressions, solver)
+    symbols = set()
+    field_values = set()
+    for expression in expressions:
+        symbols.update(expression.free_symbols)
+        field_values.update(
+            atom
+            for atom in expression.atoms(sympy.Function)
+            if isinstance(atom, sympy.core.function.AppliedUndef)
+        )
+    coordinates = {symbol for symbol in symbols if str(symbol).startswith("N.")}
+    unknown_symbols = symbols - coordinates
+    assert not unknown_symbols, f"Unexpanded symbols in residual forms: {unknown_symbols}"
+    replacements = {
+        coordinate: sympy.Float(rng.uniform(0.0, 1.0))
+        for coordinate in sorted(coordinates, key=str)
+    }
+    replacements.update(
+        {
+            field_value: sympy.Float(rng.uniform(-0.9, 1.1))
+            for field_value in sorted(field_values, key=str)
+        }
+    )
+    return np.asarray(
+        [float(sympy.N(expression.xreplace(replacements))) for expression in expressions],
+        dtype=float,
+    )
+
+
+@pytest.mark.parametrize("compaction_law", ("reference", "paper"))
+@pytest.mark.tier_a
+def test_random_state_residual_matches_prototype(compaction_law):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=5
+    )
+    solver = _solver(mesh, compaction_law)
+    solver.bodyforce = sympy.Matrix([sympy.Rational(1, 7), -sympy.Rational(2, 9)])
+    solver.continuity_source = sympy.Rational(3, 11)
+    solver.darcy_source = -sympy.Rational(4, 13)
+
+    velocity = solver.u_s.sym
+    p_t = solver.p_t.sym[0]
+    p_f = solver.p_f.sym[0]
+    gradient = velocity.jacobian(mesh.CoordinateSystem.N)
+    divergence = sympy.trace(gradient)
+    eta_phi = solver.solid_model.Parameters.shear_viscosity_0
+    c = solver.c
+    xi_inv = solver.xi_inv
+    lambda_inv = solver.lambda_inv
+    xi_e_inv = solver.xi_e_inv
+    permeability = solver.fluid_model.Parameters.permeability
+    grad_p_f = solver.p_f.sym.jacobian(mesh.CoordinateSystem.N)
+    prototype_stress = (
+        eta_phi * (gradient + gradient.T)
+        - c * eta_phi * divergence * sympy.eye(mesh.dim)
+    )
+    prototype_rows = (
+        (
+            -sympy.Matrix(solver.bodyforce),
+            prototype_stress - p_t * sympy.eye(mesh.dim),
+        ),
+        (
+            sympy.Matrix(
+                [
+                    divergence
+                    + (xi_inv + lambda_inv) * p_t
+                    - xi_inv * p_f
+                    + solver.continuity_source
+                ]
+            ),
+            sympy.zeros(1, mesh.dim),
+        ),
+        (
+            sympy.Matrix([-xi_inv * p_t + xi_e_inv * p_f + solver.darcy_source]),
+            permeability * grad_p_f,
+        ),
+    )
+
+    actual_entries = [
+        entry
+        for row in solver.residuals
+        for block in row
+        for entry in sympy.Matrix(block)
+    ]
+    expected_entries = [
+        entry
+        for row in prototype_rows
+        for block in row
+        for entry in sympy.Matrix(block)
+    ]
+    combined_values = _random_state_values(actual_entries + expected_entries, solver)
+    actual_values = combined_values[: len(actual_entries)]
+    expected_values = combined_values[len(actual_entries) :]
+    relative_difference = np.linalg.norm(actual_values - expected_values) / max(
+        np.linalg.norm(expected_values), np.finfo(float).tiny
+    )
+    assert relative_difference < 1.0e-12
+    assert isinstance(solver.solid_model, uw.constitutive_models.ViscousFlowModel)
+    assert isinstance(solver.fluid_model, uw.constitutive_models.DarcyFlowModel)
+    assert solver.fluid_model.Unknowns.u is solver.p_f
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value"),
+    (
+        ("u_s", None),
+        ("u_s", 1.0),
+        ("p_t", None),
+        ("p_t", 1.0),
+        ("p_f", None),
+        ("p_f", 1.0),
+    ),
+)
+@pytest.mark.tier_a
+def test_unknown_fields_must_be_meshvariables(argument_name, invalid_value):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(1, 1), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    fields = {
+        "u_s": uw.discretisation.MeshVariable("validation_u_s", mesh, 2, degree=2),
+        "p_t": uw.discretisation.MeshVariable("validation_p_t", mesh, 1, degree=1),
+        "p_f": uw.discretisation.MeshVariable("validation_p_f", mesh, 1, degree=1),
+    }
+    fields[argument_name] = invalid_value
+    with pytest.raises(TypeError, match=argument_name):
+        uw.systems.TwoPhaseStokesDarcy(
+            mesh,
+            fields["u_s"],
+            fields["p_t"],
+            fields["p_f"],
+            xi_inv=sympy.Rational(1, 10),
+            lambda_inv=sympy.Float("1e-8"),
+        )
+
+
+@pytest.mark.tier_a
+def test_field_names_must_work_as_petsc_option_prefixes():
+    """A name that breaks the option prefix is refused at construction.
+
+    The DM field name becomes ``fieldsplit_<name>_...`` in the options
+    database, so whitespace, a comma or ``=`` would split or truncate the
+    option and the presets would silently stop applying. The guard is the
+    alternative to discovering that through a solver that quietly falls back
+    to PETSc's defaults.
+    """
+    for bad_name in ("fluid p", "fluid,p", "fluid=p"):
+        uw.reset_default_model()
+        mesh = uw.meshing.StructuredQuadBox(
+            elementRes=(1, 1), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+        )
+        u_s = uw.discretisation.MeshVariable("guard_u_s", mesh, 2, degree=2)
+        p_t = uw.discretisation.MeshVariable("guard_p_t", mesh, 1, degree=1)
+        p_f = uw.discretisation.MeshVariable(bad_name, mesh, 1, degree=1)
+        with pytest.raises(ValueError, match="option prefix"):
+            uw.systems.TwoPhaseStokesDarcy(
+                mesh,
+                u_s,
+                p_t,
+                p_f,
+                xi_inv=sympy.Rational(1, 10),
+                lambda_inv=sympy.Float("1e-8"),
+            )
+
+
+@pytest.mark.parametrize("compaction_law", ("reference", "paper"))
+@pytest.mark.tier_a
+def test_nonlinear_manufactured_strong_residuals_are_zero(compaction_law):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=5
+    )
+    x, y = mesh.X
+    eta0 = sympy.Integer(1)
+    phi = sympy.Rational(1, 10)
+    pressure_scale = sympy.Integer(1000)
+    kD0 = sympy.Integer(5000)
+    a = sympy.Rational(1, 2)
+    b = sympy.Integer(1)
+    c = sympy.Rational(2, 3)
+    e = sympy.Float("1e-10")
+    lambda_inv = 1 / (eta0 * sympy.Integer(10**8))
+
+    exact_pt = pressure_scale * sympy.exp(
+        sympy.Rational(1, 10) * x**3 - sympy.Rational(2, 5) * y**2
+    )
+    exact_pf = 20 * phi * pressure_scale * sympy.exp(
+        sympy.Rational(11, 100) * x + sympy.Rational(17, 100) * y
+    )
+    exact_velocity = sympy.Matrix(
+        [
+            sympy.sin(10 * x + 9 * y),
+            sympy.cos(9 * x + 6 * y**2),
+        ]
+    )
+    exact_gradient = exact_velocity.jacobian(mesh.CoordinateSystem.N)
+    exact_divergence = sympy.trace(exact_gradient)
+    exact_eta = eta0 * sympy.exp(a * exact_pt / pressure_scale)
+    exact_eta_phi = (1 - phi) * exact_eta
+    exact_permeability = kD0 * phi**3 * (
+        1 + b * (exact_pf / pressure_scale) ** 2
+    )
+    if compaction_law == "reference":
+        exact_xi_inv = phi / exact_eta
+    else:
+        exact_xi_inv = phi / exact_eta_phi
+    exact_xi_lambda_inv = exact_xi_inv + lambda_inv
+    exact_xi_e_inv = sympy.sqrt(exact_xi_inv**2 + e**2)
+    exact_stress = exact_eta_phi * (exact_gradient + exact_gradient.T) - (
+        c * exact_eta_phi * exact_divergence * sympy.eye(mesh.dim)
+    )
+    momentum_source = sympy.Matrix(
+        [
+            sum(
+                sympy.diff(
+                    exact_pt * sympy.eye(mesh.dim)[row, column]
+                    - exact_stress[row, column],
+                    mesh.CoordinateSystem.N[column],
+                )
+                for column in range(mesh.dim)
+            )
+            for row in range(mesh.dim)
+        ]
+    )
+    continuity_source = (
+        -exact_divergence
+        - exact_xi_lambda_inv * exact_pt
+        + exact_xi_inv * exact_pf
+    )
+    darcy_source = (
+        sympy.diff(exact_permeability * sympy.diff(exact_pf, x), x)
+        + sympy.diff(exact_permeability * sympy.diff(exact_pf, y), y)
+        + exact_xi_inv * exact_pt
+        - exact_xi_e_inv * exact_pf
+    )
+
+    solver = _solver(mesh, compaction_law)
+    solver.bodyforce = momentum_source
+    solver.continuity_source = continuity_source
+    solver.darcy_source = darcy_source
+    rows = solver.residuals
+    entries = [entry for row in rows for block in row for entry in sympy.Matrix(block)]
+    expanded = _expand_stock_parameters(entries, solver)
+
+    field_substitutions = {
+        solver.u_s.sym[0, 0]: exact_velocity[0],
+        solver.u_s.sym[0, 1]: exact_velocity[1],
+        solver.p_t.sym[0]: exact_pt,
+        solver.p_f.sym[0]: exact_pf,
+    }
+    for field, exact_field in (
+        (solver.u_s, exact_velocity),
+        (solver.p_f, sympy.Matrix([exact_pf])),
+    ):
+        field_gradient = field.sym.jacobian(mesh.CoordinateSystem.N)
+        exact_field_gradient = exact_field.jacobian(mesh.CoordinateSystem.N)
+        for row in range(field_gradient.rows):
+            for column in range(field_gradient.cols):
+                field_substitutions[field_gradient[row, column]] = exact_field_gradient[
+                    row, column
+                ]
+    substituted = [expression.xreplace(field_substitutions) for expression in expanded]
+
+    cursor = 0
+    f0_u = sympy.Matrix(substituted[cursor : cursor + mesh.dim])
+    cursor += mesh.dim
+    f1_u = sympy.Matrix(mesh.dim, mesh.dim, substituted[cursor : cursor + mesh.dim**2])
+    cursor += mesh.dim**2
+    f0_pt = substituted[cursor]
+    cursor += 1 + mesh.dim
+    f0_pf = substituted[cursor]
+    cursor += 1
+    f1_pf = sympy.Matrix(1, mesh.dim, substituted[cursor : cursor + mesh.dim])
+
+    strong_residuals = [
+        f0_u[row]
+        - sum(
+            sympy.diff(f1_u[row, column], mesh.CoordinateSystem.N[column])
+            for column in range(mesh.dim)
+        )
+        for row in range(mesh.dim)
+    ]
+    strong_residuals.append(f0_pt)
+    strong_residuals.append(
+        f0_pf
+        - sum(
+            sympy.diff(f1_pf[0, column], mesh.CoordinateSystem.N[column])
+            for column in range(mesh.dim)
+        )
+    )
+    simplified = [sympy.simplify(sympy.expand(item)) for item in strong_residuals]
+    assert simplified == [0] * len(simplified), simplified
+
+
+@pytest.mark.parametrize("compaction_law", ("reference", "paper"))
+@pytest.mark.tier_a
+def test_nonlinear_jacobian_matches_central_difference(compaction_law):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=5
+    )
+    solver = _solver(mesh, compaction_law)
+    solver.bodyforce = sympy.Matrix([0, -sympy.Integer(29500)])
+    solver.fluid_model.Parameters.s = sympy.Matrix(
+        [[0, -sympy.Integer(25000)]]
+    )
+    solver._build(verbose=False)
+    mesh.update_lvec()
+    solver.dm.setAuxiliaryVec(mesh.lvec, None)
+    solver._update_constants()
+    solver.snes.setUp()
+
+    state = solver.dm.createGlobalVec()
+    direction = state.duplicate()
+    residual_plus = state.duplicate()
+    residual_minus = state.duplicate()
+    perturbed = state.duplicate()
+    finite_difference = state.duplicate()
+    jacobian_action = state.duplicate()
+    mismatch = state.duplicate()
+    try:
+        _names, field_index_sets, _field_dms = solver.dm.createFieldDecomposition()
+        rng = np.random.default_rng(20261106)
+        for field_is, scale in zip(field_index_sets, (1.0, 1000.0, 1000.0)):
+            state_subvector = state.getSubVector(field_is)
+            state_subvector.array[:] = scale * rng.standard_normal(
+                state_subvector.getSize()
+            )
+            state.restoreSubVector(field_is, state_subvector)
+            direction_subvector = direction.getSubVector(field_is)
+            direction_subvector.array[:] = scale * rng.standard_normal(
+                direction_subvector.getSize()
+            )
+            direction.restoreSubVector(field_is, direction_subvector)
+
+        solver.snes.setSolution(state)
+        jacobian, preconditioner, _jacobian_callback = solver.snes.getJacobian()
+        solver.snes.computeJacobian(state, jacobian, preconditioner)
+        jacobian.mult(direction, jacobian_action)
+
+        relative_mismatches = []
+        for step in (1.0e-2, 3.0e-3, 1.0e-3, 3.0e-4, 1.0e-4):
+            state.copy(perturbed)
+            perturbed.axpy(step, direction)
+            solver.snes.computeFunction(perturbed, residual_plus)
+            state.copy(perturbed)
+            perturbed.axpy(-step, direction)
+            solver.snes.computeFunction(perturbed, residual_minus)
+            residual_plus.copy(finite_difference)
+            finite_difference.axpy(-1.0, residual_minus)
+            finite_difference.scale(0.5 / step)
+            finite_difference.copy(mismatch)
+            mismatch.axpy(-1.0, jacobian_action)
+            relative_mismatches.append(
+                mismatch.norm() / max(jacobian_action.norm(), 1.0e-30)
+            )
+
+        best_relative_mismatch = min(relative_mismatches)
+        assert best_relative_mismatch <= 1.0e-7, relative_mismatches
+    finally:
+        for vector in (
+            state,
+            direction,
+            residual_plus,
+            residual_minus,
+            perturbed,
+            finite_difference,
+            jacobian_action,
+            mismatch,
+        ):
+            vector.destroy()
+
+
+@pytest.mark.tier_a
+def test_hydrostatic_momentum_sign_matches_mixture_density_gravity():
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=4
+    )
+    solver = _solver(mesh, "reference", nonlinear=False)
+    rho_s = sympy.Integer(3000)
+    rho_f = sympy.Integer(2500)
+    phi = sympy.Rational(1, 10)
+    gravity = sympy.Matrix([0, -10])
+    mixture_force = (phi * rho_f + (1 - phi) * rho_s) * gravity
+    solver.bodyforce = mixture_force
+    x, y = mesh.X
+    exact_pressure = mixture_force[1] * y
+
+    momentum_f0, momentum_f1 = solver.residuals[0]
+    substitutions = {
+        solver.u_s.sym[0, 0]: sympy.Integer(0),
+        solver.u_s.sym[0, 1]: sympy.Integer(0),
+        solver.p_t.sym[0]: exact_pressure,
+    }
+    velocity_gradient = solver.u_s.sym.jacobian(mesh.CoordinateSystem.N)
+    for row in range(mesh.dim):
+        for column in range(mesh.dim):
+            substitutions[velocity_gradient[row, column]] = sympy.Integer(0)
+    expanded = _expand_stock_parameters(
+        list(sympy.Matrix(momentum_f0)) + list(sympy.Matrix(momentum_f1)), solver
+    )
+    substituted = [expression.xreplace(substitutions) for expression in expanded]
+    f0 = sympy.Matrix(substituted[: mesh.dim])
+    f1 = sympy.Matrix(mesh.dim, mesh.dim, substituted[mesh.dim :])
+    strong_residual = [
+        sympy.simplify(
+            f0[row]
+            - sum(
+                sympy.diff(f1[row, column], mesh.CoordinateSystem.N[column])
+                for column in range(mesh.dim)
+            )
+        )
+        for row in range(mesh.dim)
+    ]
+    pressure_gradient = sympy.Matrix(
+        [sympy.diff(exact_pressure, coordinate) for coordinate in mesh.CoordinateSystem.N]
+    )
+    assert pressure_gradient == mixture_force
+    assert strong_residual == [0] * mesh.dim
+
+
+def _build_saddle_test_solver(mesh, mode, eta_value):
+    u_s = uw.discretisation.MeshVariable(
+        f"u_s_spc_{mode}", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        f"p_t_spc_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        f"p_f_spc_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        pressure_mode=mode,
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_value
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.add_dirichlet_bc((0.0, 0.0), "Bottom", field_id=0)
+    solver.add_dirichlet_bc((0.0, 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Left", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Right", field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+    solver.saddle_preconditioner = sympy.Integer(1) / eta_value
+    return solver
+
+
+def _reset_options(solver):
+    """Remove every option currently set on the solver's prefixed options.
+
+    ``PETSc.Options.clear()`` is a no-op on a prefixed viewer in petsc4py
+    3.25: keys written through ``__setitem__`` survive it, so a configuration
+    used to inherit the constructor's ``mumps`` preset and whatever the
+    previous configuration had set. Deleting the keys one by one is a real
+    reset.
+    """
+    opts = solver.petsc_options
+    for key in list(opts.getAll()):
+        opts.delValue(key)
+
+
+def _configure_a11_split1(solver):
+    """Physics split ``[(u_s, p_t) | p_f]``, multiplicative, inner Schur on a11.
+
+    The prefixes come from ``_split_prefix`` rather than written out, because
+    PETSc names a one-field split after the DM field and a multi-field split
+    after its position. Literals here would go inert the moment the field
+    names differ, which is what happened to the presets themselves.
+    """
+    opts = solver.petsc_options
+    _reset_options(solver)
+    physics = solver._split_prefix((0, 1), 0)
+    fluid = solver._split_prefix((2,), 1)
+    velocity = physics + solver._split_prefix((0,), 0)
+    solid_pressure = physics + solver._split_prefix((1,), 1)
+    opts["snes_rtol"] = 1.0e-9
+    opts["ksp_type"] = "fgmres"
+    opts["ksp_rtol"] = 1.0e-9
+    opts["pc_type"] = "fieldsplit"
+    opts["pc_fieldsplit_type"] = "multiplicative"
+    opts["pc_fieldsplit_0_fields"] = "0,1"
+    opts["pc_fieldsplit_1_fields"] = "2"
+    opts["pc_fieldsplit_diag_use_amat"] = None
+    opts["pc_fieldsplit_off_diag_use_amat"] = None
+    opts[f"{physics}ksp_type"] = "fgmres"
+    opts[f"{physics}ksp_rtol"] = 1.0e-6
+    opts[f"{physics}pc_type"] = "fieldsplit"
+    opts[f"{physics}pc_fieldsplit_type"] = "schur"
+    opts[f"{physics}pc_fieldsplit_schur_fact_type"] = "lower"
+    opts[f"{physics}pc_fieldsplit_schur_precondition"] = "a11"
+    opts[f"{physics}pc_fieldsplit_diag_use_amat"] = None
+    opts[f"{physics}pc_fieldsplit_off_diag_use_amat"] = None
+    opts[f"{velocity}ksp_type"] = "preonly"
+    opts[f"{velocity}pc_type"] = "gamg"
+    opts[f"{solid_pressure}ksp_type"] = "preonly"
+    opts[f"{solid_pressure}pc_type"] = "bjacobi"
+    opts[f"{fluid}ksp_type"] = "preonly"
+    opts[f"{fluid}pc_type"] = "gamg"
+
+
+def _configure_a11_split2(solver):
+    """Velocity split ``[u_s | (p_t, p_f)]``, Schur on a11, BJacobi/ILU inner."""
+    opts = solver.petsc_options
+    _reset_options(solver)
+    velocity = solver._split_prefix((0,), 0)
+    pressure_pair = solver._split_prefix((1, 2), 1)
+    opts["snes_rtol"] = 1.0e-9
+    opts["ksp_type"] = "fgmres"
+    opts["ksp_rtol"] = 1.0e-9
+    opts["pc_type"] = "fieldsplit"
+    opts["pc_fieldsplit_type"] = "schur"
+    opts["pc_fieldsplit_schur_fact_type"] = "lower"
+    opts["pc_fieldsplit_schur_precondition"] = "a11"
+    opts["pc_fieldsplit_diag_use_amat"] = None
+    opts["pc_fieldsplit_off_diag_use_amat"] = None
+    opts["pc_fieldsplit_0_fields"] = "0"
+    opts["pc_fieldsplit_1_fields"] = "1,2"
+    opts[f"{velocity}ksp_type"] = "preonly"
+    opts[f"{velocity}pc_type"] = "gamg"
+    opts[f"{pressure_pair}ksp_type"] = "fgmres"
+    opts[f"{pressure_pair}ksp_rtol"] = 1.0e-6
+    opts[f"{pressure_pair}pc_type"] = "bjacobi"
+    opts[f"{pressure_pair}sub_pc_type"] = "ilu"
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+def test_saddle_preconditioner_separates_pmat_from_amat(mode):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    solver = _build_saddle_test_solver(mesh, mode, sympy.Integer(100))
+
+    _configure_a11_split1(solver)
+    solver.solve(zero_init_guess=True)
+    jac, pmat = solver.snes.getJacobian()[:2]
+    diff = pmat - jac
+    is_pt = solver._subdict[solver.p_t.name][0]
+    d_pt = diff.createSubMatrix(is_pt, is_pt)
+    assert diff.norm() > 0.0
+    assert abs(d_pt.norm() - diff.norm()) <= 1.0e-12 * diff.norm()
+    assert d_pt.getDiagonal().min()[1] > 0.0
+    d_pt.destroy()
+    diff.destroy()
+
+    _configure_a11_split2(solver)
+    solver.solve(zero_init_guess=True)
+    jac2, pmat2 = solver.snes.getJacobian()[:2]
+    diff2 = pmat2 - jac2
+    is_pt2 = solver._subdict[solver.p_t.name][0]
+    is_pf2 = solver._subdict[solver.p_f.name][0]
+    d2_11 = diff2.createSubMatrix(is_pt2, is_pt2)
+    d2_12 = diff2.createSubMatrix(is_pt2, is_pf2)
+    if mode == "compaction":
+        assert d2_12.norm() > 0.0
+        assert d2_12.getSize() == (is_pt2.getSize(), is_pf2.getSize())
+        assert abs(np.hypot(d2_11.norm(), d2_12.norm()) - diff2.norm()) <= 1.0e-12 * diff2.norm()
+    else:
+        assert d2_12.norm() == 0.0
+        assert abs(d2_11.norm() - diff2.norm()) <= 1.0e-12 * diff2.norm()
+    d2_11.destroy()
+    d2_12.destroy()
+    diff2.destroy()
+
+    _reset_options(solver)
+    solver.petsc_options["pc_type"] = "lu"
+    solver.solve(zero_init_guess=True)
+    jac_lu, pmat_lu = solver.snes.getJacobian()[:2]
+    assert (pmat_lu - jac_lu).norm() == 0.0
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+def test_saddle_preconditioner_fieldsplit_a11_matches_lu(mode):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    solver = _build_saddle_test_solver(mesh, mode, sympy.Integer(100))
+    edot = solver.Unknowns.E
+    inv2 = sympy.Integer(0)
+    for row in range(mesh.dim):
+        for col in range(mesh.dim):
+            inv2 += edot[row, col] ** 2
+    eta_nl = sympy.Integer(100) / (
+        sympy.Integer(1) + sympy.Integer(10) * sympy.sqrt(sympy.Rational(1, 2) * inv2 + sympy.Float("1e-6"))
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_nl
+    solver.saddle_preconditioner = sympy.Integer(1) / eta_nl
+
+    solver.petsc_options["pc_type"] = "lu"
+    solver.solve(zero_init_guess=True)
+    u_ref = np.array(solver.u_s.array, copy=True)
+    pt_ref = np.array(solver.p_t.array, copy=True)
+    pf_ref = np.array(solver.p_f.array, copy=True)
+
+    for configure_fn in (_configure_a11_split1, _configure_a11_split2):
+        configure_fn(solver)
+        solver.solve(zero_init_guess=True)
+        err = max(
+            np.max(np.abs(np.asarray(solver.u_s.array) - u_ref)),
+            np.max(np.abs(np.asarray(solver.p_t.array) - pt_ref)),
+            np.max(np.abs(np.asarray(solver.p_f.array) - pf_ref)),
+        )
+        assert err <= 1.0e-7, f"{mode} {configure_fn.__name__} err={err}"
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+def test_solver_preset_defaults_cleanup_and_nonlinear_equivalence(mode):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    u_s = uw.discretisation.MeshVariable(
+        f"u_s_pre_{mode}", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        f"p_t_pre_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        f"p_f_pre_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        pressure_mode=mode,
+    )
+    assert solver.solver_preset == "mumps"
+    assert solver.petsc_options.getAll()["pc_type"] == "lu"
+    assert solver.petsc_options.getAll()["pc_factor_mat_solver_type"] == "mumps"
+
+    with pytest.raises(ValueError):
+        solver.solver_preset = "not_a_preset"
+
+    edot = solver.Unknowns.E
+    inv2 = sympy.Integer(0)
+    for row in range(mesh.dim):
+        for col in range(mesh.dim):
+            inv2 += edot[row, col] ** 2
+    eta_nl = sympy.Integer(100) / (
+        sympy.Integer(1)
+        + sympy.Integer(10) * sympy.sqrt(sympy.Rational(1, 2) * inv2 + sympy.Float("1e-6"))
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_nl
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.add_dirichlet_bc((0.0, 0.0), "Bottom", field_id=0)
+    solver.add_dirichlet_bc((0.0, 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Left", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Right", field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0, "mumps reference solve did not converge"
+    u_ref = np.array(solver.u_s.array, copy=True)
+    pt_ref = np.array(solver.p_t.array, copy=True)
+    pf_ref = np.array(solver.p_f.array, copy=True)
+
+    # Without manually setting saddle_preconditioner, fieldsplit presets auto-wire 1 / solid_model.viscosity
+    for preset in ("phys_schur_mumps", "phys_mult_a11", "vel_schur_a11_mumps", "vel_schur_a11"):
+        solver.solver_preset = preset
+        solver.solve(zero_init_guess=True)
+        assert int(solver.snes.getConvergedReason()) > 0
+        if preset == "phys_mult_a11":
+            # The auto-wire is real: the getter reports the viscosity the Pmat
+            # carries, and the assembled Pmat is not the Amat.
+            assert solver._effective_saddle_preconditioner() is not None
+            amat, pmat = solver.snes.getJacobian()[:2]
+            difference = pmat - amat
+            try:
+                assert difference.norm() > 0.0
+            finally:
+                difference.destroy()
+        err = max(
+            np.max(np.abs(np.asarray(solver.u_s.array) - u_ref)),
+            np.max(np.abs(np.asarray(solver.p_t.array) - pt_ref)),
+            np.max(np.abs(np.asarray(solver.p_f.array) - pf_ref)),
+        )
+        assert err <= PRESET_EQUIVALENCE_TOLERANCE, f"{mode} {preset} err={err}"
+
+    # Switching back to mumps cleans out all fieldsplit_* keys
+    solver.solver_preset = "mumps"
+    remaining = solver.petsc_options.getAll()
+    assert not any(k.startswith(("pc_fieldsplit", "fieldsplit_")) for k in remaining)
+    assert remaining["pc_type"] == "lu"
+
+
+def _fieldsplit_subsolvers(ksp):
+    """``(options prefix, ksp type, pc type)`` for a KSP and its sub-KSPs.
+
+    PETSc gives each field split's sub-KSP an options prefix built from the
+    split's name, so the prefix recorded here is the one the preset's options
+    must match for them to apply at all.
+    """
+    rows = [(ksp.getOptionsPrefix() or "", ksp.getType(), ksp.getPC().getType())]
+    pc = ksp.getPC()
+    if pc.getType() != "fieldsplit":
+        return rows
+    for sub_ksp in pc.getFieldSplitSubKSP():
+        rows.extend(_fieldsplit_subsolvers(sub_ksp))
+    return rows
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize(
+    ("preset", "expected"),
+    (
+        (
+            "phys_mult_a11",
+            {
+                "": ("fgmres", "fieldsplit"),
+                "fieldsplit_0_": ("fgmres", "fieldsplit"),
+                "fieldsplit_0_fieldsplit_velocity_": ("preonly", "gamg"),
+                "fieldsplit_0_fieldsplit_solid_pressure_": ("preonly", "bjacobi"),
+                "fieldsplit_fluid_pressure_": ("preonly", "gamg"),
+            },
+        ),
+        (
+            "vel_schur_a11",
+            {
+                "": ("fgmres", "fieldsplit"),
+                "fieldsplit_velocity_": ("preonly", "gamg"),
+                "fieldsplit_1_": ("preonly", "fieldsplit"),
+                "fieldsplit_1_fieldsplit_solid_pressure_": ("preonly", "bjacobi"),
+                "fieldsplit_1_fieldsplit_fluid_pressure_": ("preonly", "gamg"),
+            },
+        ),
+    ),
+)
+def test_preset_prefixes_follow_dm_field_names(preset, expected):
+    r"""A preset reaches its sub-solvers under whatever the variables are called.
+
+    A fieldsplit preset applies only where the option prefixes match the names
+    PETSc gives the sub-solvers, and PETSc takes a single-field split's name
+    from the DM field rather than from the split's position. The setter once
+    wrote those names as literals (``fieldsplit_u_s_``, ``fieldsplit_p_t_``,
+    ``fieldsplit_p_f_``), so every option stopped applying the moment the field
+    names changed and the sub-solvers silently fell back to PETSc's defaults,
+    ``gmres`` with ``ilu``. The DM field names are now taken from the
+    ``MeshVariable`` names, so naming these ``velocity``,
+    ``solid_pressure`` and ``fluid_pressure`` is the whole test: the prefixes
+    must follow them and the live KSP tree must still show GAMG on the velocity
+    and fluid-pressure splits and ``preonly``/``bjacobi`` on the solid-pressure
+    split.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    u_s = uw.discretisation.MeshVariable(
+        "velocity", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        "solid_pressure", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        "fluid_pressure", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        pressure_mode="total",
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.add_dirichlet_bc((0.0, 0.0), "Bottom", field_id=0)
+    solver.add_dirichlet_bc((0.0, 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Left", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Right", field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+
+    # The preset is chosen after the variables exist, so its prefixes are
+    # written from the names they carry into the DM.
+    solver.solver_preset = preset
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+    outer_ksp = solver.snes.getKSP()
+    outer_ksp.setUp()
+    prefix = solver.petsc_options_prefix
+    subsolvers = {
+        options_prefix.removeprefix(prefix): (ksp_type, pc_type)
+        for options_prefix, ksp_type, pc_type in _fieldsplit_subsolvers(outer_ksp)
+    }
+    assert subsolvers == expected
+
+
+def _settle_with_solid_model(model_class=None, **parameters):
+    """Hydrostatic column with a chosen solid model; return the solver and max |u_y|.
+
+    One solve, no time stepping. The fluid weight is left in ``darcy_source`` so
+    the solid carries the column alone, which makes the vertical velocity a
+    direct readout of the solid response: stiffer means slower.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(8, 8), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("u_s_model", mesh, mesh.dim, degree=2, continuous=True)
+    p_t = variable("p_t_model", mesh, 1, degree=1, continuous=True)
+    p_f = variable("p_f_model", mesh, 1, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+    )
+    if model_class is not None:
+        solver.solid_model = model_class
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    for parameter, value in parameters.items():
+        setattr(solver.solid_model.Parameters, parameter, value)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    for boundary in ("Bottom", "Top"):
+        solver.add_dirichlet_bc((0.0, 0.0), boundary, field_id=0)
+    for boundary in ("Left", "Right"):
+        solver.add_dirichlet_bc((0.0, None), boundary, field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    vertical = np.asarray(solver.u_s.array)[:, 0, 1]
+    return solver, float(np.abs(vertical).max())
+
+
+@pytest.mark.tier_a
+def test_viscoplastic_solid_model_yields_and_speeds_the_flow():
+    """A yield stress above the stress reproduces the viscous solve; below it, it speeds it up.
+
+    The Stokes--Darcy rows pass the constitutive model's effective viscosity
+    through unchanged, so the yield reaches the solution rather than being
+    carried as a parameter. Measured: unyielded 9.338408e-04, the same value as
+    the viscous solve to six figures; yielded 9.352177e-04, 0.15% faster, in
+    three Newton iterations against one.
+    """
+    _, viscous = _settle_with_solid_model()
+    _, unyielded = _settle_with_solid_model(
+        uw.constitutive_models.ViscoPlasticFlowModel,
+        yield_stress=sympy.Integer(10**9),
+    )
+    assert unyielded == pytest.approx(viscous, rel=1.0e-9)
+
+    solver, yielded = _settle_with_solid_model(
+        uw.constitutive_models.ViscoPlasticFlowModel,
+        yield_stress=sympy.Integer(1),
+    )
+    assert yielded > 1.001 * viscous
+    assert int(solver.snes.getIterationNumber()) > 1
+
+
+@pytest.mark.tier_a
+def test_viscoelastic_solid_model_approaches_viscous_as_the_modulus_grows():
+    """The elastic term vanishes as mu grows; at mu = eta/dt it halves eta_eff.
+
+    The Maxwell response is ``eta_eff = dt*eta*mu / (dt*mu + eta*c0)``, so a
+    large modulus leaves ``eta`` and a modulus equal to ``eta/dt`` gives ``eta/2``
+    -- twice the flow. Measured against the viscous solve: 9.338408e-04 at
+    mu = 1e12, and 1.860420e-03 at mu = 100 with dt = 1, a ratio of 1.99 (the
+    compaction term is why it is not exactly 2).
+    """
+    _, viscous = _settle_with_solid_model()
+    _, stiff = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(10**12),
+        dt_elastic=sympy.Integer(1),
+    )
+    assert stiff == pytest.approx(viscous, rel=1.0e-9)
+
+    _, soft = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(100),
+        dt_elastic=sympy.Integer(1),
+    )
+    assert 1.9 < soft / viscous < 2.1

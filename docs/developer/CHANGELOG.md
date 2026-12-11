@@ -35,6 +35,45 @@ scales and adds back to a point; an absolute temperature less a point is a `delt
 difference too. A raw
 pint temperature (`5 * uw.units.delta_degC`) takes the same path as a `uw.quantity`.
 
+### A monolithic two-phase Stokes--Darcy solver, and named linear presets (December 2026, #1402)
+
+`uw.systems.TwoPhaseStokesDarcy` solves coupled solid deformation and fluid flow
+monolithically on three fields the caller supplies: solid velocity, a pressure
+carried either as the total pressure `p_t` or as the compaction pressure
+`p_c = p_t - p_f`, and the fluid pressure. Stress comes from the stock viscous
+model and flux from the stock Darcy model, so a viscosity that depends on
+pressure and strain rate is configured the way every other solver configures
+it; the viscoplastic and viscoelastic subclasses drive it unchanged, and
+`tests/test_1201` pins both, including the yield speed-up and the Maxwell
+effective viscosity. Compaction mode is the one to reach for under Drucker--Prager yield: the
+carried variable is then the effective pressure the yield function wants, which
+keeps the derivative of viscosity with respect to fluid pressure out of the
+momentum--Darcy Jacobian.
+
+The system is built on `SNES_MixedField`, a generic solver added here for
+several independently discretised fields in one DM: natural (Neumann)
+conditions that contribute a surface term to one row, point pins that fix a
+gradient-only field's level without over-constraining it, and a preconditioner
+Jacobian that may differ from the true one. The last exists because the
+pressure block of the exact Jacobian is a mass matrix, so a Schur preconditioner
+needs one over the solid viscosity on that block to approximate the real Schur
+complement.
+
+Six named configurations are addressable as `solver_preset`. The default is
+monolithic MUMPS LU, the only one that converged in every regime measured;
+these were benchmarked on this coupling, not on mixed systems in general. The
+four fieldsplit presets supply the viscosity term automatically, and in
+compaction mode under the velocity split they add it to the (1,2) block as well,
+because momentum there carries the sum of both pressures. A MUMPS built without
+MPI cannot solve a distributed matrix and corrupts memory rather than refusing,
+so the two fully iterative presets are the safe choice above one rank on such a
+build.
+
+Verification covers a manufactured solution with published error orders, the
+Simpson & Spiegelman solitary wave against Table 4's amplitude, an absolute
+hydrostatic column, the compaction column's gauge term and what it costs in
+mass balance, and the buoyant segregation flux against McKenzie's C. The pin
+and the natural condition each carry a parallel check.
 
 ### Reference quantities need non-dimensional scaling on (December 2026)
 

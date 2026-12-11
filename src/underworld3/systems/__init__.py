@@ -51,6 +51,7 @@ from underworld3.cython.generic_solvers import (
     SNES_Vector,
     SNES_Stokes_SaddlePt,
     SNES_MultiComponent,
+    SNES_MixedField,
 )
 
 from .solvers import SNES_Poisson as Poisson
@@ -114,3 +115,13 @@ from .solve_report import SolveReport
 # last, after the names it needs are bound.
 from .. import level_set
 from ..level_set import LevelSetSolver
+
+
+def __getattr__(name):
+    """Load the stock-model Stokes--Darcy wrapper after package setup."""
+    if name == "TwoPhaseStokesDarcy":
+        from .stokes_darcy import TwoPhaseStokesDarcy
+
+        globals()[name] = TwoPhaseStokesDarcy
+        return TwoPhaseStokesDarcy
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
