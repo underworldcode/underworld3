@@ -362,8 +362,9 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
           mean of the particles in the cells around it, bounded by their
           values and independent of the partition up to round-off. On a mesh
           split along a fault, a particle reaches only its own cell's nodes,
-          so each side keeps its own value at the split. Needs
-          ``proxy_degree=1``: the bound rests on a non-negative basis. The
+          so each side keeps its own value at the split. Continuous P1
+          only (``proxy_degree=1``, ``proxy_continuous=True``): the bound
+          rests on a non-negative basis. The
           proxy's own field carries no constrained (Dirichlet) dofs; one that
           did would keep its rank's partial sum there, since the assembly
           sums only the free dofs.
@@ -386,7 +387,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         only; ``"share"`` needs the cell-major integration-point layout. An
         unavailable combination raises rather than being quietly ignored.
     proxy_empty : float, optional
-        ``proxy_location="cells"`` or ``"nodes"``. For cells: the value of a
+        ``proxy_location="cells"`` or ``"nodes"``: the default value the
+        proxy takes where there are no particles (any value: zero for a
+        damage that is absent there, a background value otherwise). For
+        cells: the value of a
         cell that holds no particles (and of every cell on a rank that holds
         none). For nodes (with ``proxy_empty_radius``): the value of a node
         with no particle within that distance (and of every node on a rank
@@ -696,9 +700,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                              "(reconstruct); a projection's support is the particles' cells")
         if proxy_min_weight is not None and proxy_sampling != "project":
             raise ValueError("proxy_min_weight goes with proxy_sampling='project'")
-        if proxy_sampling == "project" and proxy_degree != 1:
+        if proxy_sampling == "project" and (proxy_degree != 1 or not proxy_continuous):
             raise ValueError(
-                f"proxy_sampling='project' needs proxy_degree=1 (not {proxy_degree!r}): the "
+                "proxy_sampling='project' needs a continuous P1 proxy (proxy_degree=1, "
+                f"proxy_continuous=True; not {proxy_degree!r}, {proxy_continuous!r}): the "
                 "projection is a ratio of basis-weighted sums, bounded only where the basis "
                 "is non-negative, as the P1 basis is; a higher-order basis goes negative and "
                 "the ratio can take any value")

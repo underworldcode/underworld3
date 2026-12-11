@@ -301,6 +301,9 @@ def test_project_options_are_refused_where_they_do_not_apply(mesh):
     with pytest.raises(ValueError, match="proxy_degree=1"):
         uw.swarm.SwarmVariable("p2", swarm, 1, proxy_location="nodes", proxy_degree=2,
                                proxy_sampling="project")
+    with pytest.raises(ValueError, match="continuous P1"):
+        uw.swarm.SwarmVariable("pd", swarm, 1, proxy_location="nodes", proxy_degree=1,
+                               proxy_continuous=False, proxy_sampling="project")
     with pytest.raises(ValueError, match="proxy_min_weight"):
         uw.swarm.SwarmVariable("pm", swarm, 1, proxy_location="nodes", proxy_min_weight=0.1)
     with pytest.raises(ValueError, match="proxy_empty_radius"):
