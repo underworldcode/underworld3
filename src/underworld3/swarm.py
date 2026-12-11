@@ -390,14 +390,19 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         extrapolate past the neighbouring values where the field steps
         sharply. ``0``, bounded Shepard weights, keeps every node within its
         neighbours' range: what a history field (damage, accumulated strain)
-        wants, as ``Swarm.repopulate`` uses for new particles.
+        wants, as ``Swarm.repopulate`` uses for new particles. Any other
+        ``proxy_location`` refuses ``proxy_order=0``.
     proxy_empty_radius : float, optional
         ``proxy_location="nodes"`` with ``proxy_empty``: the distance (model
         units) beyond which a node counts as having no particles. About one
         cell keeps the field's edge where the particles end. The reconstruction
         then also uses the shadow particles, those of neighbour ranks within
         twice this distance of the rank's nodes, so a node at a rank seam sees
-        the particles on both sides of it.
+        the particles on both sides of it, and the proxy does not depend on
+        how the mesh is split. The exchange is meant for a sparse swarm: each
+        rank receives the particles within twice the radius of its part of
+        the mesh, a share that grows as the parts shrink, so a dense swarm
+        pays for it on every refresh.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
@@ -665,6 +670,11 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._proxy_empty_radius = proxy_empty_radius
         if proxy_order not in (0, 1):
             raise ValueError(f"proxy_order must be 0 or 1, not {proxy_order!r}")
+        if proxy_order != 1 and proxy_location != "nodes":
+            raise ValueError(
+                f"proxy_order={proxy_order!r} applies to proxy_location='nodes' only "
+                f"(not {proxy_location!r}): it is the order of the nodal reconstruction"
+            )
         self._proxy_order = proxy_order
         self._create_proxy_variable()
 
