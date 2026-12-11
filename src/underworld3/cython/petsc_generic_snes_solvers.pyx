@@ -12638,9 +12638,12 @@ class SNES_MixedField(SolverBaseClass):
 
     The full ``G0``--``G3`` Jacobian is differentiated from the residuals by
     default. Explicit ``jacobian_blocks`` may override selected row/column
-    pairs. Essential boundary conditions are registered against the selected
-    field ID, and ``add_natural_bc`` adds a flux (or traction) term to the weak
-    form of one row rather than constraining a value.
+    pairs, and ``preconditioner_blocks`` may override the same pairs in the
+    pointwise Jacobian used for the preconditioner matrix while the true
+    Jacobian keeps the differentiated form. Essential boundary conditions are
+    registered against the selected field ID, and ``add_natural_bc`` adds a flux
+    (or traction) term to the weak form of one row rather than constraining a
+    value.
 
     Fields that enter their equations only through a gradient -- a pressure in a
     Stokes system, say -- carry a constant null space. This class does not attach
@@ -12669,6 +12672,13 @@ class SNES_MixedField(SolverBaseClass):
     jacobian_blocks : mapping, optional
         Optional ``(row, column) -> (G0, G1, G2, G3)`` expressions. Unspecified
         blocks are obtained by symbolic differentiation.
+    preconditioner_blocks : mapping, optional
+        Optional ``(row, column) -> (G0, G1, G2, G3)`` expressions for the
+        pointwise Jacobian used to assemble the preconditioner matrix
+        (``PetscDSSetJacobianPreconditioner``). Unspecified blocks, and every
+        block of the true Jacobian, keep the differentiated form, so this
+        changes what the preconditioner sees and not the residual or its
+        derivative.
     field_names : sequence of str, optional
         Names used in the PetscDS/field decomposition. Defaults to
         ``field_0``, ``field_1``, ... .
@@ -12677,7 +12687,7 @@ class SNES_MixedField(SolverBaseClass):
     """
 
     def __init__(self, mesh, fields, residuals, jacobian_blocks=None,
-                 field_names=None, verbose=False):
+                 field_names=None, verbose=False, preconditioner_blocks=None):
         super().__init__(mesh)
         fields = tuple(fields)
         if not fields:
@@ -12705,8 +12715,10 @@ class SNES_MixedField(SolverBaseClass):
             for field_id, pair in enumerate(residuals)
         )
         self._jacobian_overrides = dict(jacobian_blocks or {})
+        self._preconditioner_overrides = dict(preconditioner_blocks or {})
         self._mixed_residual_indices = []
         self._mixed_jacobian_indices = {}
+        self._mixed_preconditioner_indices = {}
         self._mixed_bc_functions = []
         self.essential_bcs = []
         self.natural_bcs = []
@@ -12796,31 +12808,46 @@ class SNES_MixedField(SolverBaseClass):
             sympy.ImmutableDenseMatrix(f1_matrix),
         )
 
-    def _jacobian_block(self, row, column):
-        key = (row, column)
+    def _jacobian_block_shapes(self, row, column):
         row_components = self._field_components[row]
         column_components = self._field_components[column]
         dim = self.mesh.dim
-        shapes = (
+        return (
             (row_components, column_components),
             (row_components * column_components, dim),
             (row_components * column_components, dim),
             (row_components * column_components, dim * dim),
         )
+
+    def _normalise_block_override(self, key, supplied, shapes, label="Jacobian"):
+        if len(supplied) != 4:
+            raise ValueError(f"{label} block {key} must contain G0, G1, G2, G3")
+        blocks = []
+        for value, shape in zip(supplied, shapes):
+            if value is None:
+                block = sympy.zeros(*shape)
+            elif shape == (1, 1) and not isinstance(value, (sympy.MatrixBase, list, tuple)):
+                block = sympy.Matrix([[sympy.sympify(value)]])
+            else:
+                block = sympy.Matrix(value)
+            if block.shape != shape:
+                raise ValueError(
+                    f"{label} block {key} has a component with shape {block.shape}; "
+                    f"expected {shape}"
+                )
+            blocks.append(sympy.ImmutableDenseMatrix(block))
+        return tuple(blocks)
+
+    def _jacobian_block(self, row, column):
+        key = (row, column)
+        shapes = self._jacobian_block_shapes(row, column)
         if key in self._jacobian_overrides:
-            supplied = self._jacobian_overrides[key]
-            if len(supplied) != 4:
-                raise ValueError(f"Jacobian block {key} must contain G0, G1, G2, G3")
-            blocks = []
-            for value, shape in zip(supplied, shapes):
-                block = sympy.zeros(*shape) if value is None else sympy.Matrix(value)
-                if block.shape != shape:
-                    raise ValueError(
-                        f"Jacobian block {key} has a component with shape {block.shape}; "
-                        f"expected {shape}"
-                    )
-                blocks.append(sympy.ImmutableDenseMatrix(block))
-            return tuple(blocks)
+            return self._normalise_block_override(
+                key, self._jacobian_overrides[key], shapes, label="Jacobian"
+            )
+        row_components = self._field_components[row]
+        column_components = self._field_components[column]
+        dim = self.mesh.dim
 
         f0, f1 = self._row_residuals[row]
         f0_jac = sympy.Array(self._jacobian_source(sympy.Array(f0))).reshape(row_components)
@@ -12866,6 +12893,15 @@ class SNES_MixedField(SolverBaseClass):
                     for fc in range(row_components):
                         G3[fc * column_components + gc, df * dim + dg] = dF1_dL[fc]
         return tuple(sympy.ImmutableDenseMatrix(block) for block in (G0, G1, G2, G3))
+
+    def _preconditioner_block(self, row, column, jacobian_blocks):
+        key = (row, column)
+        if key not in self._preconditioner_overrides:
+            return jacobian_blocks
+        shapes = self._jacobian_block_shapes(row, column)
+        return self._normalise_block_override(
+            key, self._preconditioner_overrides[key], shapes, label="Preconditioner"
+        )
 
     def _check_expression_meshes(self):
         """Reject any solver expression built from another mesh.
@@ -12924,11 +12960,17 @@ class SNES_MixedField(SolverBaseClass):
 
         jacobian_functions = []
         self._mixed_jacobian_indices = {}
+        self._mixed_preconditioner_indices = {}
         for row in range(self.n_fields):
             for column in range(self.n_fields):
+                key = (row, column)
                 blocks = self._jacobian_block(row, column)
-                self._mixed_jacobian_indices[(row, column)] = blocks
+                self._mixed_jacobian_indices[key] = blocks
                 jacobian_functions.extend(blocks)
+                pc_blocks = self._preconditioner_block(row, column, blocks)
+                self._mixed_preconditioner_indices[key] = pc_blocks
+                if pc_blocks is not blocks:
+                    jacobian_functions.extend(pc_blocks)
 
         self._mixed_bc_functions = [
             sympy.Matrix([[bc.fn]]).as_immutable() for bc in self.essential_bcs
@@ -13132,6 +13174,12 @@ class SNES_MixedField(SolverBaseClass):
                 PetscDSSetJacobian(
                     ds.ds, row, column, g0, g1, g2, g3
                 )
+                pc_block = self._mixed_preconditioner_indices.get((row, column), block)
+                if pc_block is not block:
+                    g0 = ext.fns_jacobian[jacobian_indices[pc_block[0]]]
+                    g1 = ext.fns_jacobian[jacobian_indices[pc_block[1]]]
+                    g2 = ext.fns_jacobian[jacobian_indices[pc_block[2]]]
+                    g3 = ext.fns_jacobian[jacobian_indices[pc_block[3]]]
                 PetscDSSetJacobianPreconditioner(
                     ds.ds, row, column, g0, g1, g2, g3
                 )

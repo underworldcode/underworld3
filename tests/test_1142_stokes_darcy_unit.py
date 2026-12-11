@@ -9,6 +9,13 @@ import underworld3 as uw
 
 pytestmark = pytest.mark.level_1
 
+# Maximum field difference allowed between the auto-wired fieldsplit presets
+# and the mumps reference solve below. Measured at np=1 over both pressure
+# modes and all four presets, the worst case was 1.14e-9 (mode="total",
+# preset="phys_schur_mumps"); the other seven were <= 1.11e-10. The tolerance
+# leaves about tenfold headroom over that worst value.
+PRESET_EQUIVALENCE_TOLERANCE = 1.0e-8
+
 
 def _solver(mesh, compaction_law, nonlinear=True):
     u_s = uw.discretisation.MeshVariable(
@@ -203,6 +210,35 @@ def test_unknown_fields_must_be_meshvariables(argument_name, invalid_value):
             xi_inv=sympy.Rational(1, 10),
             lambda_inv=sympy.Float("1e-8"),
         )
+
+
+@pytest.mark.tier_a
+def test_field_names_must_work_as_petsc_option_prefixes():
+    """A name that breaks the option prefix is refused at construction.
+
+    The DM field name becomes ``fieldsplit_<name>_...`` in the options
+    database, so whitespace, a comma or ``=`` would split or truncate the
+    option and the presets would silently stop applying. The guard is the
+    alternative to discovering that through a solver that quietly falls back
+    to PETSc's defaults.
+    """
+    for bad_name in ("fluid p", "fluid,p", "fluid=p"):
+        uw.reset_default_model()
+        mesh = uw.meshing.StructuredQuadBox(
+            elementRes=(1, 1), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+        )
+        u_s = uw.discretisation.MeshVariable("guard_u_s", mesh, 2, degree=2)
+        p_t = uw.discretisation.MeshVariable("guard_p_t", mesh, 1, degree=1)
+        p_f = uw.discretisation.MeshVariable(bad_name, mesh, 1, degree=1)
+        with pytest.raises(ValueError, match="option prefix"):
+            uw.systems.TwoPhaseStokesDarcy(
+                mesh,
+                u_s,
+                p_t,
+                p_f,
+                xi_inv=sympy.Rational(1, 10),
+                lambda_inv=sympy.Float("1e-8"),
+            )
 
 
 @pytest.mark.parametrize("compaction_law", ("reference", "paper"))
@@ -460,3 +496,385 @@ def test_hydrostatic_momentum_sign_matches_mixture_density_gravity():
     )
     assert pressure_gradient == mixture_force
     assert strong_residual == [0] * mesh.dim
+
+
+def _build_saddle_test_solver(mesh, mode, eta_value):
+    u_s = uw.discretisation.MeshVariable(
+        f"u_s_spc_{mode}", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        f"p_t_spc_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        f"p_f_spc_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        pressure_mode=mode,
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_value
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.add_dirichlet_bc((0.0, 0.0), "Bottom", field_id=0)
+    solver.add_dirichlet_bc((0.0, 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Left", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Right", field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+    solver.saddle_preconditioner = sympy.Integer(1) / eta_value
+    return solver
+
+
+def _reset_options(solver):
+    """Remove every option currently set on the solver's prefixed options.
+
+    ``PETSc.Options.clear()`` is a no-op on a prefixed viewer in petsc4py
+    3.25: keys written through ``__setitem__`` survive it, so a configuration
+    used to inherit the constructor's ``mumps`` preset and whatever the
+    previous configuration had set. Deleting the keys one by one is a real
+    reset.
+    """
+    opts = solver.petsc_options
+    for key in list(opts.getAll()):
+        opts.delValue(key)
+
+
+def _configure_a11_split1(solver):
+    """Physics split ``[(u_s, p_t) | p_f]``, multiplicative, inner Schur on a11.
+
+    The prefixes come from ``_split_prefix`` rather than written out, because
+    PETSc names a one-field split after the DM field and a multi-field split
+    after its position. Literals here would go inert the moment the field
+    names differ, which is what happened to the presets themselves.
+    """
+    opts = solver.petsc_options
+    _reset_options(solver)
+    physics = solver._split_prefix((0, 1), 0)
+    fluid = solver._split_prefix((2,), 1)
+    velocity = physics + solver._split_prefix((0,), 0)
+    solid_pressure = physics + solver._split_prefix((1,), 1)
+    opts["snes_rtol"] = 1.0e-9
+    opts["ksp_type"] = "fgmres"
+    opts["ksp_rtol"] = 1.0e-9
+    opts["pc_type"] = "fieldsplit"
+    opts["pc_fieldsplit_type"] = "multiplicative"
+    opts["pc_fieldsplit_0_fields"] = "0,1"
+    opts["pc_fieldsplit_1_fields"] = "2"
+    opts["pc_fieldsplit_diag_use_amat"] = None
+    opts["pc_fieldsplit_off_diag_use_amat"] = None
+    opts[f"{physics}ksp_type"] = "fgmres"
+    opts[f"{physics}ksp_rtol"] = 1.0e-6
+    opts[f"{physics}pc_type"] = "fieldsplit"
+    opts[f"{physics}pc_fieldsplit_type"] = "schur"
+    opts[f"{physics}pc_fieldsplit_schur_fact_type"] = "lower"
+    opts[f"{physics}pc_fieldsplit_schur_precondition"] = "a11"
+    opts[f"{physics}pc_fieldsplit_diag_use_amat"] = None
+    opts[f"{physics}pc_fieldsplit_off_diag_use_amat"] = None
+    opts[f"{velocity}ksp_type"] = "preonly"
+    opts[f"{velocity}pc_type"] = "gamg"
+    opts[f"{solid_pressure}ksp_type"] = "preonly"
+    opts[f"{solid_pressure}pc_type"] = "bjacobi"
+    opts[f"{fluid}ksp_type"] = "preonly"
+    opts[f"{fluid}pc_type"] = "gamg"
+
+
+def _configure_a11_split2(solver):
+    """Velocity split ``[u_s | (p_t, p_f)]``, Schur on a11, BJacobi/ILU inner."""
+    opts = solver.petsc_options
+    _reset_options(solver)
+    velocity = solver._split_prefix((0,), 0)
+    pressure_pair = solver._split_prefix((1, 2), 1)
+    opts["snes_rtol"] = 1.0e-9
+    opts["ksp_type"] = "fgmres"
+    opts["ksp_rtol"] = 1.0e-9
+    opts["pc_type"] = "fieldsplit"
+    opts["pc_fieldsplit_type"] = "schur"
+    opts["pc_fieldsplit_schur_fact_type"] = "lower"
+    opts["pc_fieldsplit_schur_precondition"] = "a11"
+    opts["pc_fieldsplit_diag_use_amat"] = None
+    opts["pc_fieldsplit_off_diag_use_amat"] = None
+    opts["pc_fieldsplit_0_fields"] = "0"
+    opts["pc_fieldsplit_1_fields"] = "1,2"
+    opts[f"{velocity}ksp_type"] = "preonly"
+    opts[f"{velocity}pc_type"] = "gamg"
+    opts[f"{pressure_pair}ksp_type"] = "fgmres"
+    opts[f"{pressure_pair}ksp_rtol"] = 1.0e-6
+    opts[f"{pressure_pair}pc_type"] = "bjacobi"
+    opts[f"{pressure_pair}sub_pc_type"] = "ilu"
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+def test_saddle_preconditioner_separates_pmat_from_amat(mode):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    solver = _build_saddle_test_solver(mesh, mode, sympy.Integer(100))
+
+    _configure_a11_split1(solver)
+    solver.solve(zero_init_guess=True)
+    jac, pmat = solver.snes.getJacobian()[:2]
+    diff = pmat - jac
+    is_pt = solver._subdict[solver.p_t.name][0]
+    d_pt = diff.createSubMatrix(is_pt, is_pt)
+    assert diff.norm() > 0.0
+    assert abs(d_pt.norm() - diff.norm()) <= 1.0e-12 * diff.norm()
+    assert d_pt.getDiagonal().min()[1] > 0.0
+    d_pt.destroy()
+    diff.destroy()
+
+    _configure_a11_split2(solver)
+    solver.solve(zero_init_guess=True)
+    jac2, pmat2 = solver.snes.getJacobian()[:2]
+    diff2 = pmat2 - jac2
+    is_pt2 = solver._subdict[solver.p_t.name][0]
+    is_pf2 = solver._subdict[solver.p_f.name][0]
+    d2_11 = diff2.createSubMatrix(is_pt2, is_pt2)
+    d2_12 = diff2.createSubMatrix(is_pt2, is_pf2)
+    if mode == "compaction":
+        assert d2_12.norm() > 0.0
+        assert d2_12.getSize() == (is_pt2.getSize(), is_pf2.getSize())
+        assert abs(np.hypot(d2_11.norm(), d2_12.norm()) - diff2.norm()) <= 1.0e-12 * diff2.norm()
+    else:
+        assert d2_12.norm() == 0.0
+        assert abs(d2_11.norm() - diff2.norm()) <= 1.0e-12 * diff2.norm()
+    d2_11.destroy()
+    d2_12.destroy()
+    diff2.destroy()
+
+    _reset_options(solver)
+    solver.petsc_options["pc_type"] = "lu"
+    solver.solve(zero_init_guess=True)
+    jac_lu, pmat_lu = solver.snes.getJacobian()[:2]
+    assert (pmat_lu - jac_lu).norm() == 0.0
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+def test_saddle_preconditioner_fieldsplit_a11_matches_lu(mode):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    solver = _build_saddle_test_solver(mesh, mode, sympy.Integer(100))
+    edot = solver.Unknowns.E
+    inv2 = sympy.Integer(0)
+    for row in range(mesh.dim):
+        for col in range(mesh.dim):
+            inv2 += edot[row, col] ** 2
+    eta_nl = sympy.Integer(100) / (
+        sympy.Integer(1) + sympy.Integer(10) * sympy.sqrt(sympy.Rational(1, 2) * inv2 + sympy.Float("1e-6"))
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_nl
+    solver.saddle_preconditioner = sympy.Integer(1) / eta_nl
+
+    solver.petsc_options["pc_type"] = "lu"
+    solver.solve(zero_init_guess=True)
+    u_ref = np.array(solver.u_s.array, copy=True)
+    pt_ref = np.array(solver.p_t.array, copy=True)
+    pf_ref = np.array(solver.p_f.array, copy=True)
+
+    for configure_fn in (_configure_a11_split1, _configure_a11_split2):
+        configure_fn(solver)
+        solver.solve(zero_init_guess=True)
+        err = max(
+            np.max(np.abs(np.asarray(solver.u_s.array) - u_ref)),
+            np.max(np.abs(np.asarray(solver.p_t.array) - pt_ref)),
+            np.max(np.abs(np.asarray(solver.p_f.array) - pf_ref)),
+        )
+        assert err <= 1.0e-7, f"{mode} {configure_fn.__name__} err={err}"
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+def test_solver_preset_defaults_cleanup_and_nonlinear_equivalence(mode):
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    u_s = uw.discretisation.MeshVariable(
+        f"u_s_pre_{mode}", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        f"p_t_pre_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        f"p_f_pre_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        pressure_mode=mode,
+    )
+    assert solver.solver_preset == "mumps"
+    assert solver.petsc_options.getAll()["pc_type"] == "lu"
+    assert solver.petsc_options.getAll()["pc_factor_mat_solver_type"] == "mumps"
+
+    with pytest.raises(ValueError):
+        solver.solver_preset = "not_a_preset"
+
+    edot = solver.Unknowns.E
+    inv2 = sympy.Integer(0)
+    for row in range(mesh.dim):
+        for col in range(mesh.dim):
+            inv2 += edot[row, col] ** 2
+    eta_nl = sympy.Integer(100) / (
+        sympy.Integer(1)
+        + sympy.Integer(10) * sympy.sqrt(sympy.Rational(1, 2) * inv2 + sympy.Float("1e-6"))
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = eta_nl
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.add_dirichlet_bc((0.0, 0.0), "Bottom", field_id=0)
+    solver.add_dirichlet_bc((0.0, 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Left", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Right", field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0, "mumps reference solve did not converge"
+    u_ref = np.array(solver.u_s.array, copy=True)
+    pt_ref = np.array(solver.p_t.array, copy=True)
+    pf_ref = np.array(solver.p_f.array, copy=True)
+
+    # Without manually setting saddle_preconditioner, fieldsplit presets auto-wire 1 / solid_model.viscosity
+    for preset in ("phys_schur_mumps", "phys_mult_a11", "vel_schur_a11_mumps", "vel_schur_a11"):
+        solver.solver_preset = preset
+        solver.solve(zero_init_guess=True)
+        assert int(solver.snes.getConvergedReason()) > 0
+        if preset == "phys_mult_a11":
+            # The auto-wire is real: the getter reports the viscosity the Pmat
+            # carries, and the assembled Pmat is not the Amat.
+            assert solver._effective_saddle_preconditioner() is not None
+            amat, pmat = solver.snes.getJacobian()[:2]
+            difference = pmat - amat
+            try:
+                assert difference.norm() > 0.0
+            finally:
+                difference.destroy()
+        err = max(
+            np.max(np.abs(np.asarray(solver.u_s.array) - u_ref)),
+            np.max(np.abs(np.asarray(solver.p_t.array) - pt_ref)),
+            np.max(np.abs(np.asarray(solver.p_f.array) - pf_ref)),
+        )
+        assert err <= PRESET_EQUIVALENCE_TOLERANCE, f"{mode} {preset} err={err}"
+
+    # Switching back to mumps cleans out all fieldsplit_* keys
+    solver.solver_preset = "mumps"
+    remaining = solver.petsc_options.getAll()
+    assert not any(k.startswith(("pc_fieldsplit", "fieldsplit_")) for k in remaining)
+    assert remaining["pc_type"] == "lu"
+
+
+def _fieldsplit_subsolvers(ksp):
+    """``(options prefix, ksp type, pc type)`` for a KSP and its sub-KSPs.
+
+    PETSc gives each field split's sub-KSP an options prefix built from the
+    split's name, so the prefix recorded here is the one the preset's options
+    must match for them to apply at all.
+    """
+    rows = [(ksp.getOptionsPrefix() or "", ksp.getType(), ksp.getPC().getType())]
+    pc = ksp.getPC()
+    if pc.getType() != "fieldsplit":
+        return rows
+    for sub_ksp in pc.getFieldSplitSubKSP():
+        rows.extend(_fieldsplit_subsolvers(sub_ksp))
+    return rows
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize(
+    ("preset", "expected"),
+    (
+        (
+            "phys_mult_a11",
+            {
+                "": ("fgmres", "fieldsplit"),
+                "fieldsplit_0_": ("fgmres", "fieldsplit"),
+                "fieldsplit_0_fieldsplit_velocity_": ("preonly", "gamg"),
+                "fieldsplit_0_fieldsplit_solid_pressure_": ("preonly", "bjacobi"),
+                "fieldsplit_fluid_pressure_": ("preonly", "gamg"),
+            },
+        ),
+        (
+            "vel_schur_a11",
+            {
+                "": ("fgmres", "fieldsplit"),
+                "fieldsplit_velocity_": ("preonly", "gamg"),
+                "fieldsplit_1_": ("preonly", "fieldsplit"),
+                "fieldsplit_1_fieldsplit_solid_pressure_": ("preonly", "bjacobi"),
+                "fieldsplit_1_fieldsplit_fluid_pressure_": ("preonly", "gamg"),
+            },
+        ),
+    ),
+)
+def test_preset_prefixes_follow_dm_field_names(preset, expected):
+    r"""A preset reaches its sub-solvers under whatever the variables are called.
+
+    A fieldsplit preset applies only where the option prefixes match the names
+    PETSc gives the sub-solvers, and PETSc takes a single-field split's name
+    from the DM field rather than from the split's position. The setter once
+    wrote those names as literals (``fieldsplit_u_s_``, ``fieldsplit_p_t_``,
+    ``fieldsplit_p_f_``), so every option stopped applying the moment the field
+    names changed and the sub-solvers silently fell back to PETSc's defaults,
+    ``gmres`` with ``ilu``. The DM field names are now taken from the
+    ``MeshVariable`` names, so naming these ``velocity``,
+    ``solid_pressure`` and ``fluid_pressure`` is the whole test: the prefixes
+    must follow them and the live KSP tree must still show GAMG on the velocity
+    and fluid-pressure splits and ``preonly``/``bjacobi`` on the solid-pressure
+    split.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    u_s = uw.discretisation.MeshVariable(
+        "velocity", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        "solid_pressure", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        "fluid_pressure", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        pressure_mode="total",
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.add_dirichlet_bc((0.0, 0.0), "Bottom", field_id=0)
+    solver.add_dirichlet_bc((0.0, 0.0), "Top", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Left", field_id=0)
+    solver.add_dirichlet_bc((0.0, None), "Right", field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+
+    # The preset is chosen after the variables exist, so its prefixes are
+    # written from the names they carry into the DM.
+    solver.solver_preset = preset
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+    outer_ksp = solver.snes.getKSP()
+    outer_ksp.setUp()
+    prefix = solver.petsc_options_prefix
+    subsolvers = {
+        options_prefix.removeprefix(prefix): (ksp_type, pc_type)
+        for options_prefix, ksp_type, pc_type in _fieldsplit_subsolvers(outer_ksp)
+    }
+    assert subsolvers == expected

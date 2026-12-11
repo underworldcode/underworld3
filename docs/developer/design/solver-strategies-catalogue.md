@@ -414,3 +414,38 @@ AMG diverges on adapted mesh      pc_gamg_aggressive_     gamg-thr; gamg-sor
 - `scripts/_cellquality.py`, `_dial_quality_compare.py`,
   `_pctl_parallel_check.py`, `_equidist_probe.py` — focused
   validation / sweep scripts kept for reproducibility.
+
+## Two-phase Stokes--Darcy (`TwoPhaseStokesDarcy.solver_preset`)
+
+**Scope:** unified `"a11"` solver and `fieldsplit` presets on
+`uw.systems.TwoPhaseStokesDarcy` (removing outer `"selfp"` and wiring the
+compaction-mode Split-2 `(1, 2)` `saddle_preconditioner` rule), benchmarked
+with uniform tolerances (`snes_rtol=1e-8`, `snes_atol=1e-10`,
+`snes_max_it=50`, `ksp_rtol=1e-6`, `ksp_max_it=1200`) across both the 2D
+manufactured solution (`phi=0.1` to `0`) and the Spiegelman et al. (2016)
+harmonic (`p=-1`) viscoplastic notch (`phi=1e-2` and `1e-4`).
+
+**Mechanism:** `TwoPhaseStokesDarcy` exposes `solver.solver_preset` with explicit
+preset names (`"mumps"` initial default; no hidden `"default"` alias). All
+four `"a11"` fieldsplit presets automatically supply
+`1 / self.solid_model.viscosity` as `saddle_preconditioner` (adding `+1/eta_eff`
+to `(1, 1)`, and also to `(1, 2)` in `compaction` mode when
+`pc_fieldsplit_1_fields == "1,2"`), while `"mumps"` and `"gmres_ilu"` solve the
+unmodified exact Jacobian.
+
+| Preset | Block split & inner solver | MMS ($\phi=0.1$, $N=64$) | MMS $\phi \to 0$ ($p_{\mathrm{t}}$ / $p_{\mathrm{c}}$) | Notch DP ($\phi=10^{-2}$) | Notch DP ($\phi=10^{-4}$) | When to use |
+|---|---|---|---|---|---|---|
+| `mumps` *(default)* | Monolithic LU (MUMPS) | 1 KSP (`9.6 s`) | $\ge 10^{-14}$ / $\ge 10^{-14}$ | 29 SNES (`42.9 s`) / 29 SNES (`42.9 s`) | 50 SNES (`77.5 s`) / 50 SNES (`76.9 s`) | Baseline across all linear/nonlinear regimes |
+| `phys_schur_mumps` | Split 1 `[(u_s,p_s)\|p_f]` upper `"a11"` MUMPS | 14 KSP ($O(1)$) | $\ge 10^{-13}$ / $\ge 10^{-4}$ | 23 SNES (`37.8 s`) / fails (`50` SNES) | 35 SNES (`53.2 s`) / 40 SNES (`71.3 s`) | Semi-direct scalable option in `total` mode (incl. low-$\phi$ plasticity) |
+| `phys_mult_a11` | Split 1 mult. + nested `"a11"` GAMG + BJacobi/ILU | 11 KSP ($O(1)$) | $\ge 10^{-14}$ (`4.4 s`) / $\ge 10^{-4}$ | 26 SNES (`202 s`) / 31 SNES (`291 s`) | fails (`50` / `1` SNES) | Best fully iterative solver for plasticity (`phi~1e-2`) and `total` mode |
+| `vel_schur_a11_mumps` | Split 2 `[u_s\|(p_s,p_f)]` upper `"a11"` MUMPS + `(1,2)` | 16–17 KSP ($O(1)$) | $\ge 10^{-13}$ / $\ge 10^{-13}$ | 22 SNES (`36.9 s`) / 22 SNES (`36.7 s`) | fails (`50` SNES) / fails (`50` SNES) | Fastest semi-direct solver for moderate-$\phi$ plasticity and low-$\phi$ `compaction` |
+| `vel_schur_a11` | Split 2 GAMG on `u_s` + nested `selfp` ILU/GAMG | 35–36 KSP ($O(1)$) | $\ge 10^{-12}$ / $\ge 10^{-12}$ | fails (`1` SNES) | fails (`0` SNES) | Fully iterative option for low-$\phi$ viscous/linear `compaction` flows |
+| `gmres_ilu` | Monolithic GMRES + block-Jacobi ILU | 267 KSP ($O(N)$) | $\ge 10^{-5}$ / $\ge 10^{-4}$ | fails (`0` SNES) | — | Reference unsplit iterative baseline |
+
+The `gmres_ilu` row's preconditioner is block Jacobi with an ILU solve per block (`pc_type=bjacobi`, `sub_pc_type=ilu`). A plain `pc_type=ilu` has no parallel implementation, so the split form is the parallel-safe spelling of the same preconditioner; it is the same operator at `np=1`, and the timings above are single-rank and unchanged there.
+
+**Key rules learned:**
+1. Replacing outer `"selfp"` with `"a11"` + `1 / eta_eff` eliminates the old >4 min `phys_mult` `total`-mode stall down to $\phi = 10^{-14}$ (`~4.4 s`), and keeps Split 1 & Split 2 strictly consistent across benchmarks.
+2. In `compaction` mode, Split 2 requires adding `+1/eta_eff` to `(1, 2)` as well as `(1, 1)` (because $\nabla p_{\mathrm{c}}$ and $\nabla p_{\mathrm{f}}$ both enter momentum); `TwoPhaseStokesDarcy` activates this automatically when `pc_fieldsplit_1_fields == "1,2"`.
+3. For sharp-contrast Drucker--Prager plasticity (`1e4x` yield contrast), nested velocity Krylov inside Split 1 (`phys_mult_a11`) is needed when running fully iterative without MUMPS inner blocks, whereas single-V-cycle `preonly` GAMG in `vel_schur_a11` stagnates at step 1. Consistent Newton tangent + linear warm start are also required (`cold` and `picard` both stall at `|F| ~ 5-6e-2`).
+4. Never pass `mat_block_size = 2` on `u_s` when component-wise free-slip BCs are present (use `block_size=1` via `multigrid_options.gamg_bundle(block_size=1)`).
