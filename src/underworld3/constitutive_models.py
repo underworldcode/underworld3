@@ -3829,19 +3829,27 @@ class TransverseIsotropicFlowModel(ViscousFlowModel):
 
     .. math::
 
-        \tau_{ij} = \eta_{ijkl} \cdot \frac{1}{2} \left[ \frac{\partial u_k}{\partial x_l}
+        \tau_{ij} = 2 \eta_{ijkl} \dot{\varepsilon}_{kl}, \qquad
+        \dot{\varepsilon}_{kl} = \frac{1}{2} \left[ \frac{\partial u_k}{\partial x_l}
         + \frac{\partial u_l}{\partial x_k} \right]
 
-    where :math:`\eta` is the viscosity tensor defined as:
+    where :math:`\eta` is the viscosity tensor (Moresi & Mühlhaus, 2006):
 
     .. math::
 
-        \eta_{ijkl} = \eta_0 \cdot I_{ijkl} + (\eta_0-\eta_1) \left[ \frac{1}{2} \left[
-        n_i n_l \delta_{jk} + n_j n_k \delta_{il} + n_i n_l \delta_{jk}
-        + n_j n_l \delta_{ik} \right] - 2 n_i n_j n_k n_l \right]
+        \eta_{ijkl} = \eta_0 I_{ijkl} - (\eta_0-\eta_1) \Lambda_{ijkl},
 
-    and :math:`\hat{\mathbf{n}} \equiv \{n_i\}` is the unit vector defining
-    the local orientation of the weak plane (a.k.a. the director).
+        \Lambda_{ijkl} = \frac{1}{2} \left( n_i n_k \delta_{jl} + n_j n_k \delta_{il}
+        + n_i n_l \delta_{jk} + n_j n_l \delta_{ik} \right) - 2 n_i n_j n_k n_l
+
+    :math:`I_{ijkl} = \frac{1}{2}(\delta_{ik}\delta_{jl} + \delta_{il}\delta_{jk})`
+    is the symmetric rank-4 identity and :math:`\hat{\mathbf{n}} \equiv \{n_i\}` is
+    the unit normal to the weak plane (the director). :math:`\Lambda` projects a
+    strain rate onto its shear on the weak plane, so shear along the plane sees
+    :math:`\eta_1` and every other component sees :math:`\eta_0`: for a unit
+    tangent :math:`\hat{\mathbf{t}}` in the plane,
+    :math:`\tau_{nt} = 2 \eta_1 \dot{\varepsilon}_{nt}`.
+    The model's tensor ``viscous_model.c`` is :math:`2\eta_{ijkl}`.
 
     The Mandel constitutive matrix is available in ``viscous_model.C`` and the
     rank-4 tensor form is in ``viscous_model.c``.
@@ -5033,8 +5041,13 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         if self._integrator != "etd":
             return super()._update_history_coefficients()
         params = self.Parameters
+        # built at order 1 (there is no strain-rate history for the
+        # (phi - alpha) E* term): the ETD-1 reduction phi = alpha, as the parallel
+        # branch in stress(); the second-order coefficients without that term
+        # loaded at half the elastic rate
         self._update_exp_coefficients(
-            _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus))
+            _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus),
+            first_order=True)
 
     def _eta_par_eff(self):
         """Yield-clipped ``η_∥_eff`` — same softmin/min/harmonic as parent.
@@ -5237,14 +5250,20 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         # Equivalent to capping τ_∥ ≥ c·Δt (recommendation #4).
         if self._tau_par_cap_factor > 0.0:
             c = sympy.Float(self._tau_par_cap_factor)
-            x_par = (1 - sympy.exp(-c * x_par_natural)) / c
+            # (1 - e^-cx)/c with expm1: as 1 - exp it lost its digits as x -> 0
+            # and was zero below x ~ 1e-16, with the branch's elastic increment
+            from sympy.codegen.cfunctions import expm1
+            x_par = -expm1(-c * x_par_natural) / c
         else:
             x_par = x_par_natural
         alpha_par = sympy.exp(-x_par)
         # 1-φ_∥ and φ_∥-α_∥ formed without the cancellation of the differences
         # as x_∥ -> 0 (the elastic limit)
-        one_minus_phi_par = _etd_one_minus_phi(x_par)
-        phi_minus_alpha_par = _etd_phi_minus_alpha(x_par)
+        # the model is built at order 1 (no strain-rate history): the ETD-1
+        # step phi = alpha, as the matrix branch
+        from sympy.codegen.cfunctions import expm1
+        one_minus_phi_par = -expm1(-x_par)
+        phi_minus_alpha_par = sympy.Integer(0)
 
         # C_∥ uses the natural lagged η (no cap) — preserves the
         # σ_∥ ≈ τ_y enforcement on the yield surface. The cap only

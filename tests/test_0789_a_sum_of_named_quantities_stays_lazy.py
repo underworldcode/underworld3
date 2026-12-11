@@ -203,10 +203,6 @@ def test_a_matrix_plus_a_lazy_sum_is_a_type_error(make):
         make(sympy.Matrix([[1]]), L1 + L2)
 
 
-@pytest.mark.xfail(strict=True, reason="a substitution that makes the terms equal "
-                   "collapses the sum to a product (2*L1), which is not a sum, so a term "
-                   "added afterwards is not checked when it is built; the evaluate-time "
-                   "check that #1377 asks for refuses it, and flips this")
 def test_a_collapsed_lazy_sum_plus_another_dimension_is_refused_when_evaluated():
     uw.meshing.StructuredQuadBox(elementRes=(2, 2))
     L1, L2 = _expr("L1_coll", q(1, "km")), _expr("L2_coll", q(1, "m"))
@@ -216,9 +212,6 @@ def test_a_collapsed_lazy_sum_plus_another_dimension_is_refused_when_evaluated()
         uw.function.evaluate(S, np.array([[0.5, 0.5]]))
 
 
-@pytest.mark.xfail(strict=True, reason="simplify rebuilds the sum as a plain Add, so "
-                   "a term added afterwards is not checked when it is built; the "
-                   "evaluate-time check that #1377 asks for refuses it, and flips this")
 def test_a_simplified_lazy_sum_plus_another_dimension_is_refused_when_evaluated():
     uw.meshing.StructuredQuadBox(elementRes=(2, 2))
     L1, L2 = _expr("L1_simp", q(1, "km")), _expr("L2_simp", q(1, "m"))
@@ -246,9 +239,6 @@ def test_a_term_of_one_dimension_extends_a_lazy_sum(make, value):
     assert _reduce(S) == pytest.approx(value + 1000.0)
 
 
-@pytest.mark.xfail(strict=True, reason="a term reassigned to another dimension after "
-                   "the sum is built is refused when the sum is evaluated; that is the "
-                   "evaluate-time check that #1377 asks for, which flips this")
 def test_a_term_reassigned_to_another_dimension_is_refused_when_evaluated():
     mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
     L1, L2 = _expr("L1_re", q(1, "km")), _expr("L2_re", q(1, "m"))

@@ -105,6 +105,9 @@ def _owning_meshvar(symbol):
     return ref() if callable(ref) else ref
 
 
+from underworld3.function.unit_conversion import MismatchedSumError  # noqa: E402
+
+
 def _extract_units_info(obj):
     """
     Extract units information from various object types.
@@ -196,6 +199,8 @@ def _extract_units_info(obj):
                 sym_units_info = _extract_units_info(obj.sym)
                 if sym_units_info[0]:  # If .sym has units, return them
                     return sym_units_info
+        except MismatchedSumError:
+            raise                   # a mismatched sum inside is refused, not unread
         except Exception:
             pass
         return False, None, None
@@ -321,6 +326,12 @@ def _extract_units_info(obj):
                 backend = _get_pint_helper()
                 # compute_expression_units returns pint.Unit objects - keep as Pint object
                 return True, units_result, backend
+            if isinstance(obj, (sympy.Add, sympy.Piecewise)) or type(obj).__name__ in ("Min", "Max"):
+                # A sum (or Min, Max, Piecewise) has the units its terms give
+                # it, worked out above; when they give none it has none. It does
+                # not take the units of the first field in it (T/T0 + k, or
+                # Max(T, x*U) with U a field without units, read as kelvin).
+                return False, None, None
 
             # Third try: extract unit-aware variables from the expression
             units_from_variables = _extract_units_from_sympy_expression(obj)
@@ -1021,6 +1032,18 @@ def non_dimensionalise(expression, model=None) -> Any:
                 raise ValueError(f"Cannot non-dimensionalise Pint quantity: {e}")
     except ImportError:
         pass
+
+    # An expression built from fields, coordinates and quantities, or a Matrix
+    # of them (temperature / velocity[0]): its model-unit form, every constant
+    # as its model value and every field as the model-unit value it stores.
+    # A named expression holding a quantity or a number goes to
+    # its .data below.
+    import sympy
+    from underworld3.function.expressions import UWexpression, unwrap
+    holds_a_value = isinstance(expression, UWexpression) and not isinstance(
+        getattr(expression, "_sym", None), sympy.Basic)
+    if isinstance(expression, (sympy.Basic, sympy.MatrixBase)) and not holds_a_value:
+        return unwrap(expression, keep_constants=False)
 
     # Protocol 6: Check for .non_dimensional_value() method (backward compatibility for Variables)
     # This comes last because UWQuantity also has this method but it doesn't work correctly for plain quantities

@@ -1865,18 +1865,27 @@ class SolverBaseClass(uw_object):
                 )
             opts[gkey] = "both"
 
-    def _check_expression_meshes(self):
-        """Check that all MeshVariable symbols in solver expressions
-        belong to this solver's mesh.
+    def _refresh_nitsche_terms(self):
+        """Rebuild each Nitsche condition's boundary terms from the model as it is now.
 
-        Raises a clear error if variables from a different mesh are
-        found, rather than letting the JIT fail with a cryptic message.
+        ``add_nitsche_bc`` builds the terms when it is called and keeps the
+        builder; the solver calls this when it builds its pointwise functions,
+        so the boundary traction and penalty read the flux and ``K`` the volume
+        reads. A viscoelastic model is elastic only once its step is set, which
+        a solve does after the condition was added (#1391). A model whose flux
+        has not changed gives the same expressions, so the same kernels. The
+        traction is the model's flux only: a grad-div penalty or a DEVSS term
+        in the volume flux is not in it.
         """
-        from underworld3.function.expressions import extract_meshes
+        for index, bc in enumerate(self.natural_bcs):
+            if bc.type != "nitsche":
+                continue
+            fn_f, fn_F, fn_p = bc.fns["nitsche_terms"]()
+            self.natural_bcs[index] = bc._replace(fn_f=fn_f, fn_F=fn_F, fn_p=fn_p)
 
-        solver_mesh = self.mesh
-
-        # Collect all sympy expressions from the solver
+    def _input_expressions(self):
+        """The solver's own inputs as sympy expressions: the body force, the
+        natural boundary values and the constitutive parameters."""
         exprs = []
 
         if hasattr(self, 'bodyforce') and self.bodyforce is not None:
@@ -1904,6 +1913,41 @@ class SolverBaseClass(uw_object):
                             exprs.append(val)
                     except (AttributeError, TypeError):
                         pass
+        return exprs
+
+    def _refuse_dimensional_function_arguments(self):
+        """In a model with reference quantities, refuse a function of a
+        dimensional argument (``sin(pi*x)``, ``exp(eta1)``) anywhere in the
+        solver's inputs: the body force, the source term, the boundary values
+        and the constitutive parameters. Run at every solve, so a named
+        expression reassigned after it was set is checked too. The same on
+        every rank: the inputs are."""
+        from underworld3.function import functions_unit_system as _fus
+
+        if _fus._internal_resampling_depth or not uw.get_default_model().has_units():
+            return
+        exprs = self._input_expressions()
+        f = getattr(self, "f", None) if hasattr(type(self), "f") else None
+        if hasattr(f, "atoms"):
+            exprs.append(f)
+        for bc in getattr(self, "essential_bcs", []):
+            fn = getattr(bc, "fn", None)
+            if hasattr(fn, "atoms"):
+                exprs.append(fn)
+        for expr in exprs:
+            _fus._refuse_dimensional_function_argument(expr, where=f"{type(self).__name__}.solve")
+
+    def _check_expression_meshes(self):
+        """Check that all MeshVariable symbols in solver expressions
+        belong to this solver's mesh.
+
+        Raises a clear error if variables from a different mesh are
+        found, rather than letting the JIT fail with a cryptic message.
+        """
+        from underworld3.function.expressions import extract_meshes
+
+        solver_mesh = self.mesh
+        exprs = self._input_expressions()
 
         # Extract all meshes from all expressions
         foreign_meshes = set()
@@ -5366,6 +5410,7 @@ class SolverBaseClass(uw_object):
                     ):
 
         self._check_expression_meshes()
+        self._refuse_dimensional_function_arguments()
         if self._materials is not None:
             self._materials.check()
 
@@ -8687,41 +8732,49 @@ class SNES_Vector(SolverBaseClass):
                 "Nitsche mesh size parameter (global)",
             ).sym
 
-        # Penalty scale from the constitutive model: use K (the stiffness /
-        # preconditioner scale) rather than .viscosity — for the transverse-
-        # isotropic models .viscosity now reports the yield-limited WEAK-PLANE
-        # eta_1 (issue #463), which would under-scale the penalty; K is the
-        # bulk eta_0 there and identical to .viscosity for isotropic models.
-        mu = self.constitutive_model.K
+        def _nitsche_terms():
+            # Penalty scale from the constitutive model: use K (the stiffness /
+            # preconditioner scale) rather than .viscosity — for the transverse-
+            # isotropic models .viscosity reports the yield-limited WEAK-PLANE
+            # eta_1 (issue #463), which would under-scale the penalty; K is the
+            # bulk eta_0 there and identical to .viscosity for isotropic models.
+            # Both are read when the terms are built, which the solver repeats
+            # when it builds its pointwise functions (_refresh_nitsche_terms):
+            # the boundary then reads the model the volume reads, e.g. a
+            # viscoelastic one made elastic by the step a solve sets (#1391).
+            mu = self.constitutive_model.K
+            flux = self._constitutive_model.flux
 
-        # Constitutive flux
-        flux = self._constitutive_model.flux
+            # Traction projected onto constraint direction: (σ·n)·d
+            t_d = sum(
+                flux[i, j] * n[j] * d[i]
+                for i in range(cdim) for j in range(cdim)
+            )
 
-        # Traction projected onto constraint direction: (σ·n)·d
-        t_d = sum(
-            flux[i, j] * n[j] * d[i]
-            for i in range(cdim) for j in range(cdim)
-        )
-
-        # f0_bd: velocity boundary residual (value term)
-        f0_components = []
-        for c in range(cdim):
-            f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
-            f0_c -= t_d * d[c]                                   # consistency
-            f0_components.append(f0_c)
-
-        fn_f = sympy.Matrix(f0_components).as_immutable()
-
-        # f1_bd: symmetry term
-        fn_F = None
-        if theta != 0:
-            f1_components = sympy.zeros(cdim, cdim)
+            # f0_bd: velocity boundary residual (value term)
+            f0_components = []
             for c in range(cdim):
-                for dd in range(cdim):
-                    f1_components[c, dd] = -theta * mu * (
-                        n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
-                    )
-            fn_F = sympy.Matrix(f1_components).as_immutable()
+                f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
+                f0_c -= t_d * d[c]                                   # consistency
+                f0_components.append(f0_c)
+
+            fn_f = sympy.Matrix(f0_components).as_immutable()
+
+            # f1_bd: symmetry term
+            fn_F = None
+            if theta != 0:
+                f1_components = sympy.zeros(cdim, cdim)
+                for c in range(cdim):
+                    for dd in range(cdim):
+                        f1_components[c, dd] = -theta * mu * (
+                            n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
+                        )
+                fn_F = sympy.Matrix(f1_components).as_immutable()
+
+            # No pressure field in vector solver
+            return fn_f, fn_F, None
+
+        fn_f, fn_F, _ = _nitsche_terms()
 
         # No pressure field in vector solver
         BC = namedtuple('NaturalBC', [
@@ -8734,7 +8787,7 @@ class SNES_Vector(SolverBaseClass):
 
         self.natural_bcs.append(BC(
             0, components, fn_f, fn_F, None,
-            boundary, -1, "nitsche", -1, {},
+            boundary, -1, "nitsche", -1, {"nitsche_terms": _nitsche_terms},
         ))
 
 
@@ -8923,6 +8976,9 @@ class SNES_Vector(SolverBaseClass):
         cdim = self.mesh.cdim
 
         sympy.core.cache.clear_cache()
+
+        # Nitsche terms read the model as it is now (#1391).
+        self._refresh_nitsche_terms()
 
         ## The jacobians are determined from the above (assuming we
         ## do not concern ourselves with the zeros)
@@ -11031,64 +11087,75 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 "Nitsche mesh size parameter (global)",
             ).sym
 
-        # Penalty scale from the constitutive model: use K (the stiffness /
-        # preconditioner scale) rather than .viscosity — for the transverse-
-        # isotropic models .viscosity now reports the yield-limited WEAK-PLANE
-        # eta_1 (issue #463), which would under-scale the penalty; K is the
-        # bulk eta_0 there and identical to .viscosity for isotropic models.
-        mu = self.constitutive_model.K
+        def _nitsche_terms():
+            # Penalty scale from the constitutive model: use K (the stiffness /
+            # preconditioner scale) rather than .viscosity — for the transverse-
+            # isotropic models .viscosity reports the yield-limited WEAK-PLANE
+            # eta_1 (issue #463), which would under-scale the penalty; K is the
+            # bulk eta_0 there and identical to .viscosity for isotropic models.
+            mu = self.constitutive_model.K
 
-        # Constitutive flux (stress tensor) — includes VE history if active
-        flux = self._constitutive_model.flux  # dim x dim Matrix
+            # Constitutive flux (stress tensor), with the VE history when the
+            # model is elastic. K and the flux are read when the terms are
+            # built, which the solver repeats when it builds its pointwise
+            # functions (_refresh_nitsche_terms): the boundary then reads the
+            # model the volume reads (not a grad-div penalty or DEVSS term). A
+            # viscoelastic model is elastic only once its step is set, which a
+            # solve does after this call (#1391).
+            flux = self._constitutive_model.flux  # dim x dim Matrix
 
-        # Traction projected onto constraint direction:
-        # t_d = (σ·n)·d = sum_{ij} flux[i,j] * n[j] * d[i]
-        t_d = sum(
-            flux[i, j] * n[j] * d[i]
-            for i in range(dim) for j in range(dim)
-        )
+            # Traction projected onto constraint direction:
+            # t_d = (σ·n)·d = sum_{ij} flux[i,j] * n[j] * d[i]
+            t_d = sum(
+                flux[i, j] * n[j] * d[i]
+                for i in range(dim) for j in range(dim)
+            )
 
-        # f0_bd: velocity boundary residual (value term)
-        # = penalty + consistency + pressure flux
-        f0_components = []
-        for c in range(dim):
-            f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
-            f0_c -= t_d * d[c]                                   # consistency
-            f0_c += p_sym * n_dot_d * d[c]                       # pressure flux
-            f0_components.append(f0_c)
-
-        fn_f = sympy.Matrix(f0_components).as_immutable()
-
-        # f1_bd: velocity boundary residual (gradient term) — symmetry
-        fn_F = None
-        if theta != 0:
-            f1_components = sympy.zeros(dim, dim)
+            # f0_bd: velocity boundary residual (value term)
+            # = penalty + consistency + pressure flux
+            f0_components = []
             for c in range(dim):
-                for dd in range(dim):
-                    f1_components[c, dd] = -theta * mu * (
-                        n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
-                    )
-            fn_F = sympy.Matrix(f1_components).as_immutable()
+                f0_c = (gamma * mu / h_sym) * constraint * d[c]    # penalty
+                f0_c -= t_d * d[c]                                   # consistency
+                f0_c += p_sym * n_dot_d * d[c]                       # pressure flux
+                f0_components.append(f0_c)
 
-        # fn_p: continuity-row boundary residual, -(n.d)(u.d - g).
-        # Its sign pairs it with the pressure flux in f0 as the volume terms are
-        # paired (-p div(v) in the momentum rows, +q div(u) in the continuity
-        # rows). For free slip (d = n, g = 0) the continuity residual summed
-        # over the pressure unknowns is then the flux through the other walls,
-        # whatever the velocity.
-        # Vanishes when constraint direction is purely tangential
-        fn_p = sympy.Matrix([-n_dot_d * constraint]).as_immutable()
+            fn_f = sympy.Matrix(f0_components).as_immutable()
 
-        # Apply mask for one-sided internal boundary application
-        if mask is not None:
-            if hasattr(mask, 'sym'):
-                mask_expr = mask.sym[0, 0]
-            else:
-                mask_expr = mask
-            fn_f = (fn_f * mask_expr).as_immutable()
-            if fn_F is not None:
-                fn_F = (fn_F * mask_expr).as_immutable()
-            fn_p = (fn_p * mask_expr).as_immutable()
+            # f1_bd: velocity boundary residual (gradient term) — symmetry
+            fn_F = None
+            if theta != 0:
+                f1_components = sympy.zeros(dim, dim)
+                for c in range(dim):
+                    for dd in range(dim):
+                        f1_components[c, dd] = -theta * mu * (
+                            n[dd] * constraint * d[c] + d[c] * constraint * n[dd]
+                        )
+                fn_F = sympy.Matrix(f1_components).as_immutable()
+
+            # fn_p: continuity-row boundary residual, -(n.d)(u.d - g).
+            # Its sign pairs it with the pressure flux in f0 as the volume terms are
+            # paired (-p div(v) in the momentum rows, +q div(u) in the continuity
+            # rows). For free slip (d = n, g = 0) the continuity residual summed
+            # over the pressure unknowns is then the flux through the other walls,
+            # whatever the velocity.
+            # Vanishes when constraint direction is purely tangential
+            fn_p = sympy.Matrix([-n_dot_d * constraint]).as_immutable()
+
+            # Apply mask for one-sided internal boundary application
+            if mask is not None:
+                if hasattr(mask, 'sym'):
+                    mask_expr = mask.sym[0, 0]
+                else:
+                    mask_expr = mask
+                fn_f = (fn_f * mask_expr).as_immutable()
+                if fn_F is not None:
+                    fn_F = (fn_F * mask_expr).as_immutable()
+                fn_p = (fn_p * mask_expr).as_immutable()
+
+            return fn_f, fn_F, fn_p
+
+        fn_f, fn_F, fn_p = _nitsche_terms()
 
         # Create the NaturalBC with all terms populated
         BC = namedtuple('NaturalBC', [
@@ -11101,7 +11168,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         self.natural_bcs.append(BC(
             0, components, fn_f, fn_F, fn_p,
-            boundary, -1, "nitsche", -1, {},
+            boundary, -1, "nitsche", -1, {"nitsche_terms": _nitsche_terms},
         ))
 
     # TODO(DESIGN): _setup_history_terms is solver-specific (vector unknowns,
@@ -12230,6 +12297,9 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         sympy.core.cache.clear_cache()
 
+        # Nitsche terms read the model as it is now (#1391).
+        self._refresh_nitsche_terms()
+
         # RESIDUAL: don't unwrap here — getext() lowers it onto the graph of
         # named quantities (constant UWexpressions stay constants[] slots). The
         # JACOBIAN sources are unwrapped separately below (see _jac_source) so
@@ -12416,7 +12486,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._pu_G1 = sympy.ImmutableMatrix(G1.reshape(dim*dim))  # non-zero
         fns_jacobian += [self._pu_G0, self._pu_G1]
 
-        ## PP block is a preconditioner term, not auto-constructed
+        ## PP block. The preconditioner's term approximates the pressure Schur
+        ## complement (1/mu); it is not part of the Jacobian.
 
         if self.saddle_preconditioner is not None:
             self._pp_G0 = self.saddle_preconditioner
@@ -12424,6 +12495,42 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             self._pp_G0 = 1 / self.constitutive_model.K
 
         fns_jacobian.append(self._pp_G0)
+
+        # The Jacobian's own (1,1) block is the constraint's dependence on the
+        # pressure, dh0/dp (g0), and on its gradient, dh0/d(grad p) (g1). Both are
+        # zero for the incompressible constraint, which then assembles exactly
+        # what it did before. A compressible constraint, div u + p/kappa = 0
+        # (kappa a bulk modulus), has dh0/dp = 1/kappa: without it Newton's step
+        # is wrong in the pressure and the iteration degrades to a fixed point
+        # (84 iterations on a linear problem with the cap raised, DIVERGED_MAX_IT
+        # at the default cap; test_1393). The same term is the Schur complement's
+        # extra part, so the pressure's preconditioner gains its magnitude (a row
+        # written with the opposite sign must not cancel the 1/mu term);
+        # _pp_G0 itself is kept for the multiplier rows that reuse it.
+        PF0_flat = sympy.Array(PF0_jac).reshape(1)
+        dPF0_dp = diff_wrt_field(PF0_flat, p_scalar)[0]
+        dPF0_dGp = [diff_wrt_field(PF0_flat, Gp[0, dg])[0] for dg in range(dim)]
+        self._pp_J_G0 = None
+        self._pp_J_G1 = None
+        self._pp_P_G0 = self._pp_G0
+        if dPF0_dp != 0 or any(term != 0 for term in dPF0_dGp):
+            self._pp_J_G0 = dPF0_dp
+            fns_jacobian.append(self._pp_J_G0)
+            if any(term != 0 for term in dPF0_dGp):
+                self._pp_J_G1 = sympy.ImmutableMatrix(1, dim, dPF0_dGp)
+                fns_jacobian.append(self._pp_J_G1)
+            if dPF0_dp != 0:
+                # a saddle_preconditioner given as a 1x1 matrix is its element
+                if isinstance(self._pp_G0, sympy.MatrixBase):
+                    if self._pp_G0.shape != (1, 1):
+                        raise ValueError(
+                            f"saddle_preconditioner is a {self._pp_G0.shape} matrix; the "
+                            "pressure is a scalar, so it is a scalar or a 1x1 matrix.")
+                    pp_base = self._pp_G0[0, 0]
+                else:
+                    pp_base = self._pp_G0
+                self._pp_P_G0 = pp_base + sympy.Abs(dPF0_dp)
+                fns_jacobian.append(self._pp_P_G0)
 
         self._forward_kernels = (self._uu_G0, self._uu_G1, self._uu_G2, self._uu_G3,
                                  self._up_G0, self._up_G1, self._up_G2, self._up_G3,
@@ -13165,7 +13272,17 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]], ext.fns_jacobian[i_jac[self._pu_G2]], ext.fns_jacobian[i_jac[self._pu_G3]])
         else:
             PetscDSSetJacobianPreconditioner(ds.ds, 1, 0, ext.fns_jacobian[i_jac[self._pu_G0]], ext.fns_jacobian[i_jac[self._pu_G1]],                                 NULL,                                 NULL)
-        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_G0]],                                 NULL,                                 NULL,                                 NULL)
+        PetscDSSetJacobianPreconditioner(ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_P_G0]],                                 NULL,                                 NULL,                                 NULL)
+        if self._pp_J_G0 is not None:
+            # a constraint that depends on the pressure: its (1,1) tangent. The
+            # gradient term is g1 (value test, gradient trial); in the adjoint's
+            # transposed operator it is g2, the same scalar block's other slot.
+            if self._pp_J_G1 is None:
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL,                                 NULL,                                 NULL)
+            elif getattr(self, "_adjoint_kernels", False):
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]],                                 NULL, ext.fns_jacobian[i_jac[self._pp_J_G1]],           NULL)
+            else:
+                PetscDSSetJacobian(      ds.ds, 1, 1, ext.fns_jacobian[i_jac[self._pp_J_G0]], ext.fns_jacobian[i_jac[self._pp_J_G1]],           NULL,                                 NULL)
 
         # Lagrange-multiplier rows (block-constrained Stokes). Guarded: no-op
         # for ordinary Stokes. Register the interior screening residual and the

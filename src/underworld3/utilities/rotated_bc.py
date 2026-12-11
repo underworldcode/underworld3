@@ -14,8 +14,9 @@ hierarchy — registered by ``set_custom_fmg`` or owned by an ``adapt()`` child 
 which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
 in ``underworld3.utilities.multigrid_options``, so the rotated velocity block is
 configured identically to the native and standard custom-P routes.
-The Schur complement is preconditioned by the native 1/mu pressure mass
-(the Pmat p-p block, exactly the standard path's ``schur_precondition=a11``), with a
+The Schur complement is preconditioned by the native 1/mu pressure mass (plus the
+constraint's own pressure term, when it has one: the Pmat p-p block, exactly the
+standard path's ``schur_precondition=a11``), with a
 constant-pressure nullspace on the inner Schur solve for enclosed domains; direct
 MUMPS LU is opt-in via ``solver._rotated_use_lu``.
 σ_nn / dynamic topography reuse the shared Consistent-Boundary-Flux de-smear in
@@ -3009,7 +3010,9 @@ def _pressure_mass_schur_pmat(solver):
     """The native 1/mu pressure-mass Schur preconditioner block, extracted from the
     solver's assembled Pmat — the SAME p-p block the standard path uses via
     ``pc_fieldsplit_schur_precondition=a11`` (the DS JacobianPreconditioner term
-    ``_pp_G0``). Q is identity on pressure, so the block needs no rotation.
+    ``_pp_P_G0``: ``_pp_G0``, plus :math:`|\partial h_0/\partial p|` when the
+    constraint depends on the pressure). Q is identity on pressure, so the block
+    needs no rotation.
     Returns None (→ selfp fallback) when the Pmat is not distinct from the operator
     or the block was not assembled. The CALLER must have assembled the Pmat
     (``snes.computeJacobian(x, J, Jp)``) and owns the returned Mat."""
