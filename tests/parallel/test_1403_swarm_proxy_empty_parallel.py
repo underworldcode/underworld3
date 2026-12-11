@@ -300,3 +300,52 @@ def test_one_particle_on_rank_zero_reaches_nodes_on_other_ranks(mesh):
     assert np.all(values[~near] == 0.0)
     reached = uw.mpi.comm.allgather(int(near.sum()))
     assert sum(reached[1:]) > 0, reached     # the particle's value reached another rank's nodes
+
+
+# --- proxy_sampling="project" ------------------------------------------------------
+
+
+def assembled_by_hand(swarm, var):
+    """The lumped projection assembled independently of the library's DMPlex path:
+    each rank's particles give barycentric weights at their cell's three vertices
+    (by coordinate); every rank's contributions are gathered and summed per vertex."""
+    mesh = swarm.mesh
+    X = np.asarray(swarm._particle_coordinates.data).reshape(-1, 2)
+    D = np.asarray(var.array).reshape(-1)
+    v0, invJ, _ = cell_affine_maps(mesh.dm)
+    contrib = []
+    if len(X):
+        cells = np.asarray(mesh._robust_owning_cells(X))
+        ok = cells >= 0
+        c = cells[ok]
+        J = np.linalg.inv(invJ[c])
+        s = np.einsum("cij,cj->ci", invJ[c], X[ok] - v0[c]) / 2.0          # in [0, 1] simplex coordinates
+        N = np.c_[1 - s[:, 0] - s[:, 1], s[:, 0], s[:, 1]]
+        corners = np.array([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]])
+        for k in range(3):
+            V = v0[c] + np.einsum("cij,j->ci", J, corners[k])
+            contrib.append(np.c_[V, N[:, k] * D[ok], N[:, k]])
+    contrib = np.concatenate(contrib) if contrib else np.zeros((0, 4))
+    allc = np.concatenate(uw.mpi.comm.allgather(contrib))
+    keys = [tuple(k) for k in np.round(allc[:, :2], 9)]
+    num, wt = {}, {}
+    for k, a, w in zip(keys, allc[:, 2], allc[:, 3]):
+        num[k] = num.get(k, 0.0) + a
+        wt[k] = wt.get(k, 0.0) + w
+    return num, wt
+
+
+def test_project_equals_the_assembly_of_every_ranks_particles(mesh):
+    """Every node, on every rank, is sum(N d) / sum(N) over all the particles of the
+    cells around it, whichever rank holds them: assembled here by hand from the
+    gathered contributions, to round-off."""
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("proj_p", swarm, 1, proxy_location="nodes", proxy_degree=1,
+                                 proxy_sampling="project", proxy_empty=EMPTY)
+    swarm.add_particles_with_coordinates(np.ascontiguousarray(lattice_band(0.06)))
+    var.array[:, 0, 0] = wavy(np.asarray(swarm._particle_coordinates.data).reshape(-1, 2))
+    nodes, values = local_nodes(var)
+    num, wt = assembled_by_hand(swarm, var)
+    expect = np.array([num[k] / wt[k] if wt.get(k, 0.0) > 0 else EMPTY
+                       for k in [tuple(r) for r in np.round(nodes, 9)]])
+    assert worst_everywhere(values - expect) < 1e-12

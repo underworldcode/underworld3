@@ -240,3 +240,69 @@ def test_proxy_order_is_zero_or_one(mesh):
     for location in ("cells", "integration_points"):
         with pytest.raises(ValueError, match="proxy_order"):
             uw.swarm.SwarmVariable(f"o0_{location}", swarm, 1, proxy_location=location, proxy_order=0)
+
+
+# --- proxy_sampling="project": the lumped projection --------------------------------
+
+
+def projected(mesh, points, values_of, **kw):
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("proj", swarm, 1, proxy_location="nodes", proxy_degree=1,
+                                 proxy_sampling="project", **kw)
+    swarm.add_particles_with_coordinates(np.ascontiguousarray(points, dtype=float))
+    var.array[:, 0, 0] = values_of(np.asarray(swarm._particle_coordinates.data).reshape(-1, 2))
+    nodes, values = proxy_by_node(var)
+    return swarm, var, nodes, values
+
+
+def test_project_is_exact_for_a_constant_and_bounded_across_a_step(mesh):
+    rng = np.random.default_rng(5)
+    P = rng.uniform(0, 1, (3000, 2))
+    swarm_c, var_c, nodes, values = projected(mesh, P, lambda xy: np.full(len(xy), 3.25), proxy_empty=0.0)
+    assert np.allclose(values[values != 0.0], 3.25, atol=1e-12)
+    band = P[np.abs(P[:, 1] - P[:, 0]) < 0.1]
+    swarm_s, var_s, nodes, values = projected(mesh, band, lambda xy: np.where(xy[:, 1] > xy[:, 0], 10.0, 1.0),
+                                              proxy_empty=0.0)
+    fitted = values[values != 0.0]
+    assert fitted.min() >= 1.0 - 1e-12 and fitted.max() <= 10.0 + 1e-12, (fitted.min(), fitted.max())
+
+
+def test_project_keeps_each_side_of_a_split_fault():
+    """A particle reaches only its own cell's nodes, so the two copies of a node split
+    by a fault read their own side's value; the nearest-particle fit mixes them."""
+    uw.reset_default_model()
+    box = uw.meshing.UnstructuredSimplexBox(minCoords=(0, 0), maxCoords=(1, 1), cellSize=1 / 12, regular=False)
+    faulted = box.add_fault(("F", np.array([[0.5, 0.2], [0.5, 0.8]])))
+    rng = np.random.default_rng(7)
+    P = rng.uniform(0, 1, (4000, 2))
+    P = P[(np.abs(P[:, 0] - 0.5) < 0.12) & (np.abs(P[:, 0] - 0.5) > 1e-3) & (P[:, 1] > 0.15) & (P[:, 1] < 0.85)]
+    swarm, var, nodes, values = projected(faulted, P, lambda xy: np.where(xy[:, 0] < 0.5, 1.0, 10.0),
+                                          proxy_empty=0.0)
+    on = (np.abs(nodes[:, 0] - 0.5) < 1e-9) & (nodes[:, 1] > 0.25) & (nodes[:, 1] < 0.75)
+    keys = np.round(nodes[on], 9)
+    split = [np.sort(values[on][np.all(keys == k, axis=1)]) for k in np.unique(keys, axis=0)]
+    assert split and all(len(v) == 2 and np.allclose(v, [1.0, 10.0]) for v in split), split
+
+
+def test_a_node_below_the_minimum_weight_takes_the_stated_value(mesh):
+    """One particle near a cell's vertex: the far vertices get tiny basis weights and,
+    under proxy_min_weight, the stated value."""
+    from underworld3.utilities.cell_polynomial_projection import cell_affine_maps
+    v0, invJ, _ = cell_affine_maps(mesh.dm)
+    J = np.linalg.inv(invJ[0])
+    p = (v0[0] + J @ np.array([0.02, 0.02]))[None, :]      # near the cell's first vertex
+    swarm, var, nodes, values = projected(mesh, p, lambda xy: np.full(len(xy), 7.0),
+                                          proxy_empty=0.0, proxy_min_weight=0.05)
+    assert np.sum(values == 7.0) == 1, np.unique(values)
+
+
+def test_project_options_are_refused_where_they_do_not_apply(mesh):
+    swarm = uw.swarm.Swarm(mesh)
+    with pytest.raises(ValueError, match="proxy_degree=1"):
+        uw.swarm.SwarmVariable("p2", swarm, 1, proxy_location="nodes", proxy_degree=2,
+                               proxy_sampling="project")
+    with pytest.raises(ValueError, match="proxy_min_weight"):
+        uw.swarm.SwarmVariable("pm", swarm, 1, proxy_location="nodes", proxy_min_weight=0.1)
+    with pytest.raises(ValueError, match="proxy_empty_radius"):
+        uw.swarm.SwarmVariable("pr", swarm, 1, proxy_location="nodes", proxy_sampling="project",
+                               proxy_empty=0.0, proxy_empty_radius=0.08)
