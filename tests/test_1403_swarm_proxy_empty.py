@@ -1,4 +1,4 @@
-"""A sparse swarm's "cells" proxy reads a stated value where there are no particles.
+"""A sparse swarm's proxy reads a stated value where there are no particles.
 
 ``SwarmVariable(..., proxy_location="cells", proxy_empty=value)``: a cell that
 holds no particles, and every cell of a rank that holds none, takes ``value``.
@@ -7,6 +7,11 @@ absence to mean the field's background value. Without ``proxy_empty`` an empty
 cell keeps its previous fit, and on the first fit takes a linear fit to the
 nearest particles anywhere, so a sparse field never reads its background away
 from its particles.
+
+The nodal proxy (``proxy_location="nodes"``) takes ``proxy_empty`` with
+``proxy_empty_radius``: a node with no particle within that distance takes the
+stated value; the others reconstruct from their nearest particles as before,
+including those of neighbouring ranks (the shadow particles).
 
 Serial cases here; the parallel ones (a rank with no particles, a rank with one,
 cells beside an empty rank) are in
@@ -100,10 +105,17 @@ def test_one_particle_alone_gives_its_cell_its_value(mesh):
     assert values[nonzero[0]] == pytest.approx(7.0, abs=1e-9)
 
 
-def test_proxy_empty_needs_the_cells_proxy(mesh):
+def test_proxy_empty_and_its_radius_are_refused_where_they_do_not_apply(mesh):
     swarm = uw.swarm.Swarm(mesh)
-    with pytest.raises(ValueError, match="proxy_empty"):
-        uw.swarm.SwarmVariable("d", swarm, 1, proxy_location="nodes", proxy_empty=0.0)
+    # the nodal proxy needs the radius that says what "no particle" means
+    with pytest.raises(ValueError, match="proxy_empty_radius"):
+        uw.swarm.SwarmVariable("d1", swarm, 1, proxy_location="nodes", proxy_empty=0.0)
+    # a radius without proxy_empty, or on the cells proxy, means nothing
+    with pytest.raises(ValueError, match="proxy_empty_radius"):
+        uw.swarm.SwarmVariable("d2", swarm, 1, proxy_location="nodes", proxy_empty_radius=0.08)
+    with pytest.raises(ValueError, match="proxy_empty_radius"):
+        uw.swarm.SwarmVariable("d3", swarm, 1, proxy_location="cells", proxy_empty=0.0,
+                               proxy_empty_radius=0.08)
 
 
 def test_the_default_leaves_the_cells_proxy_unchanged(mesh):
@@ -120,3 +132,111 @@ def test_the_default_leaves_the_cells_proxy_unchanged(mesh):
     assert np.allclose(a[band], field(centroids[band]), atol=1e-8)
     # and without proxy_empty an empty cell is NOT set to a stated value: it carries a patch fit
     assert not np.any(a[~band] == EMPTY)
+
+
+# --- the nodal proxy ---------------------------------------------------------------
+
+RADIUS = 0.08
+
+
+def nodal_swarm(mesh, points, **kw):
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("damage_n", swarm, 1, proxy_location="nodes", proxy_degree=1, **kw)
+    swarm.add_particles_with_coordinates(np.ascontiguousarray(points, dtype=float))
+    var.array[:, 0, 0] = field(np.asarray(swarm._particle_coordinates.data).reshape(-1, 2))
+    return swarm, var
+
+
+def proxy_by_node(var):
+    """The refreshed nodal proxy: (node coordinates, values)."""
+    uw.function.global_evaluate(var.sym[0], np.array([[0.5, 0.5]]))   # agreed refresh
+    proxy = var._meshVar
+    return np.asarray(proxy.coords).reshape(-1, 2), np.asarray(proxy.data).reshape(-1)
+
+
+def nearest_particle(nodes, particles):
+    return np.sqrt(((nodes[:, None, :] - particles[None, :, :]) ** 2).sum(-1)).min(axis=1)
+
+
+def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
+    points, _ = band_points(mesh, diagonal_band)
+    swarm, var = nodal_swarm(mesh, points, proxy_empty=EMPTY, proxy_empty_radius=RADIUS)
+    nodes, values = proxy_by_node(var)
+    near = nearest_particle(nodes, points) <= RADIUS
+    assert near.any() and (~near).any()
+    # nodes with a particle within the radius reproduce the linear field
+    assert np.allclose(values[near], field(nodes[near]), atol=1e-8), \
+        np.abs(values[near] - field(nodes[near])).max()
+    # every other node reads the stated value, not the field carried out from the band
+    assert np.all(values[~near] == EMPTY), np.unique(values[~near])[:5]
+
+
+def test_one_particle_gives_the_nodes_within_the_radius_its_value(mesh):
+    target = np.array([[0.37, 0.61]])
+    swarm, var = nodal_swarm(mesh, target, proxy_empty=0.0, proxy_empty_radius=RADIUS)
+    var.array[:, 0, 0] = 7.0
+    nodes, values = proxy_by_node(var)
+    near = nearest_particle(nodes, target) <= RADIUS
+    assert near.any()
+    assert np.allclose(values[near], 7.0, atol=1e-12)
+    assert np.all(values[~near] == 0.0)
+
+
+def test_the_default_leaves_the_nodal_proxy_unchanged(mesh):
+    """proxy_empty=None is the nodal fit without it, bit for bit (both swarms alive)."""
+    points, _ = band_points(mesh, diagonal_band)
+    swarm_plain, plain = nodal_swarm(mesh, points)
+    swarm_explicit, explicit = nodal_swarm(mesh, points, proxy_empty=None)
+    nodes, a = proxy_by_node(plain)
+    _, b = proxy_by_node(explicit)
+    assert np.array_equal(a, b)
+    # without proxy_empty the band's field reaches every node, however far from it
+    far = nearest_particle(nodes, points) > RADIUS
+    assert far.any() and not np.any(a[far] == EMPTY)
+
+
+# --- proxy_order: a bounded nodal reconstruction for a field with a step ------------
+
+
+def step_band(mesh):
+    """Points in the diagonal band carrying 10 on one side of its centre line and 1 on the other."""
+    points, _ = band_points(mesh, diagonal_band)
+    values = np.where(points[:, 1] > points[:, 0], 10.0, 1.0)
+    return points, values
+
+
+def _step_proxy(mesh, **kw):
+    points, values = step_band(mesh)
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("step", swarm, 1, proxy_location="nodes", proxy_degree=1,
+                                 proxy_empty=0.0, proxy_empty_radius=RADIUS, **kw)
+    swarm.add_particles_with_coordinates(np.ascontiguousarray(points))
+    xy = np.asarray(swarm._particle_coordinates.data).reshape(-1, 2)
+    var.array[:, 0, 0] = np.where(xy[:, 1] > xy[:, 0], 10.0, 1.0)
+    nodes, values_n = proxy_by_node(var)
+    near = nearest_particle(nodes, points) <= RADIUS
+    return swarm, var, values_n[near]
+
+
+def test_order_zero_keeps_every_node_within_the_step(mesh):
+    swarm, var, fitted = _step_proxy(mesh, proxy_order=0)
+    assert fitted.min() >= 1.0 - 1e-12 and fitted.max() <= 10.0 + 1e-12, (fitted.min(), fitted.max())
+
+
+def test_order_one_is_the_default_and_overshoots_a_step(mesh):
+    """The default (order 1, linear-exact) is unchanged; across a step its affine
+    tail carries nodes past the neighbouring values, which is why order 0 exists."""
+    swarm_d, var_d, default = _step_proxy(mesh)
+    swarm_1, var_1, one = _step_proxy(mesh, proxy_order=1)
+    assert np.array_equal(default, one)
+    assert default.min() < 1.0 or default.max() > 10.0
+
+
+def test_proxy_order_is_zero_or_one(mesh):
+    swarm = uw.swarm.Swarm(mesh)
+    with pytest.raises(ValueError, match="proxy_order"):
+        uw.swarm.SwarmVariable("o2", swarm, 1, proxy_location="nodes", proxy_order=2)
+    # order 0 is a nodal reconstruction: refused where there is none, not ignored
+    for location in ("cells", "integration_points"):
+        with pytest.raises(ValueError, match="proxy_order"):
+            uw.swarm.SwarmVariable(f"o0_{location}", swarm, 1, proxy_location=location, proxy_order=0)

@@ -1,5 +1,10 @@
-"""A sparse swarm's "cells" proxy at np > 1: empty ranks, one-particle ranks, and
-cells beside them read the stated value or their fit, the same from every rank.
+"""A sparse swarm's proxy at np > 1: empty ranks, one-particle ranks, and cells or
+nodes beside them read the stated value or their fit, the same from every rank.
+
+The nodal proxy fits each node from this rank's particles and the shadow
+particles (other ranks' particles near this rank's nodes), so its values do not
+depend on how the mesh is split: they equal the fit to all the particles, which
+is what one rank computes.
 
 ``proxy_empty`` sets the cells of a rank that holds no particles to the stated
 value. That rank skips the fit but makes the same collective calls as the rest
@@ -141,3 +146,157 @@ def test_cells_beside_an_empty_rank_read_the_same_everywhere(mesh):
     # the same values on every rank
     agree = uw.mpi.comm.allgather(np.round(v0, 12).tobytes())
     assert all(a == agree[0] for a in agree)
+
+
+# --- the nodal proxy -------------------------------------------------------------
+
+RADIUS = 0.08
+
+
+def wavy(xy):
+    """Not reproduced by a linear fit, so a node fitted from other particles shows."""
+    return 2.0 + np.sin(6 * xy[:, 0]) * np.cos(5 * xy[:, 1])
+
+
+def lattice_band(half_width, per_edge=27, offset=0.0):
+    """The same global points on every rank: a jittered lattice kept in a diagonal band."""
+    g = (np.arange(per_edge) + 0.5) / per_edge
+    P = np.array(np.meshgrid(g, g)).reshape(2, -1).T
+    rng = np.random.default_rng(1403)
+    P = np.clip(P + rng.uniform(-0.3, 0.3, P.shape) / per_edge, 1e-6, 1 - 1e-6)
+    return P[np.abs(P[:, 1] - P[:, 0] - offset) < half_width]
+
+
+def _nodal(mesh, points, values_of, empty=EMPTY, name="damage_n", **kw):
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable(name, swarm, 1, proxy_location="nodes", proxy_degree=1,
+                                 proxy_empty=empty, proxy_empty_radius=RADIUS, **kw)
+    swarm.add_particles_with_coordinates(np.ascontiguousarray(points, dtype=float))
+    var.array[:, 0, 0] = values_of(np.asarray(swarm._particle_coordinates.data).reshape(-1, 2))
+    return swarm, var
+
+
+def local_nodes(var):
+    """Refresh (collective), then this rank's proxy nodes and values."""
+    uw.function.global_evaluate(var.sym[0], np.array([[0.5, 0.5]]))
+    mv = var._meshVar
+    return np.asarray(mv.coords).reshape(-1, 2), np.asarray(mv.data).reshape(-1)
+
+
+def one_rank_fit(var, nodes, empty, order=1):
+    """What one rank computes: the fit of ALL the particles (gathered) at these nodes."""
+    X = np.asarray(var.swarm._particle_coordinates.data).reshape(-1, 2)
+    D = np.asarray(var.array).reshape(-1, 1)
+    X = np.concatenate(uw.mpi.comm.allgather(X))
+    D = np.concatenate(uw.mpi.comm.allgather(D))
+    out = np.full(len(nodes), float(empty))
+    if len(X) == 0 or len(nodes) == 0:
+        return out
+    nnn, order = var._resolve_stencil(None, order, len(X))
+    kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
+    fit = np.asarray(kdt.rbf_interpolator_local(np.ascontiguousarray(nodes), np.ascontiguousarray(D),
+                                                nnn, order=order, monotone=False)).reshape(-1)
+    dist, _ = kdt.query(np.ascontiguousarray(nodes), k=1, sqr_dists=False)
+    near = np.asarray(dist).reshape(-1) <= RADIUS
+    out[near] = fit[near]
+    return out
+
+
+def worst_everywhere(x):
+    """The largest |x| over every rank (the same number on every rank)."""
+    return max(uw.mpi.comm.allgather(float(np.max(np.abs(x))) if len(x) else 0.0))
+
+
+@pytest.mark.parametrize("order", [1, 0])
+def test_the_nodal_proxy_does_not_depend_on_the_split(mesh, order):
+    """A thin band crossing the rank seams, carrying a field a linear fit does not
+    reproduce: every node, on every rank, equals the fit to all the particles (one
+    rank's answer), for either proxy_order. Fitting from a rank's own particles alone
+    leaves nodes at a seam reading the stated value, or a fit to the far side's
+    particles only."""
+    swarm, var = _nodal(mesh, lattice_band(0.06), wavy, proxy_order=order)
+    nodes, values = local_nodes(var)
+    expect = one_rank_fit(var, nodes, EMPTY, order=order)
+    worst = worst_everywhere(values - expect)
+    assert worst < 1e-10, worst
+
+
+def test_a_band_move_that_empties_ranks_reads_the_stated_value_there(mesh):
+    """The band on every rank, then every particle off rank 0 moved into rank 0's
+    part of the mesh: the other ranks hold none. Every node beyond the radius of all
+    the particles reads the stated value, on every rank; every node within it is
+    fitted. (Whether a fitted node equals one rank's fit is the isolated-particle
+    case below.)"""
+    swarm, var = _nodal(mesh, lattice_band(0.06), field)
+    local_nodes(var)
+    total = uw.mpi.comm.allreduce(swarm.local_size)
+    # distinct points inside rank 0's cells, one per moved particle (coincident
+    # particles would make even one rank's fit depend on their order)
+    pool = uw.mpi.comm.bcast(points_in(mesh, lambda c: np.ones(len(c), dtype=bool))
+                             if uw.mpi.rank == 0 else None, root=0)
+    counts = uw.mpi.comm.allgather(swarm.local_size)
+    start = sum(counts[1:uw.mpi.rank]) if uw.mpi.rank else 0
+    with swarm.migration_control():
+        if uw.mpi.rank != 0 and counts[uw.mpi.rank]:
+            mine = pool[(start + np.arange(counts[uw.mpi.rank])) % len(pool)]
+            swarm._particle_coordinates.data[...] = mine
+    held = uw.mpi.comm.allgather(swarm.local_size)
+    assert sum(held) == total and all(h == 0 for h in held[1:]), held   # moved, none lost
+    var.array[:, 0, 0] = field(np.asarray(swarm._particle_coordinates.data).reshape(-1, 2))
+    nodes, values = local_nodes(var)
+    X = np.concatenate(uw.mpi.comm.allgather(np.asarray(swarm._particle_coordinates.data).reshape(-1, 2)))
+    near = np.sqrt(((nodes[:, None, :] - X[None, :, :]) ** 2).sum(-1)).min(axis=1) <= RADIUS \
+        if len(nodes) else np.zeros(0, dtype=bool)
+    wrong_far = uw.mpi.comm.allgather(int(np.sum(values[~near] != EMPTY)))
+    unfitted_near = uw.mpi.comm.allgather(int(np.sum(values[near] == EMPTY)))
+    assert sum(wrong_far) == 0 and sum(unfitted_near) == 0, (wrong_far, unfitted_near)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "The shadow exchange reaches 2 x proxy_empty_radius, but a node's stencil (its 6 "
+    "nearest particles) can reach further, so a node near an isolated particle is "
+    "fitted from different particles at different np. Expected to pass once the "
+    "sparse fit uses only particles within the halo."))
+def test_an_isolated_particle_reads_the_same_at_every_np(mesh):
+    """One particle deep inside rank 1's part of the mesh, five more in rank 0's
+    part beyond rank 1's halo. One rank fits rank 1's nodes near the lone particle
+    from all six; rank 1 sees only the lone one. Every node must equal one rank's fit."""
+    cells = uw.mpi.comm.allgather(local_cells(mesh)[2])
+    nodes1 = uw.mpi.comm.allgather(np.asarray(mesh.X.coords).reshape(-1, 2))[1]
+    lo, hi = nodes1.min(axis=0) - 2 * RADIUS, nodes1.max(axis=0) + 2 * RADIUS
+    others = np.concatenate([c for r, c in enumerate(cells) if r != 1])
+    # the lone particle: the rank-1 centroid farthest from every other rank's cells
+    gap = np.sqrt(((cells[1][:, None, :] - others[None, :, :]) ** 2).sum(-1)).min(axis=1)
+    lone = cells[1][np.argmax(gap)][None, :]
+    # five rank-0 centroids outside rank 1's widened box
+    outside = cells[0][~np.all((cells[0] >= lo) & (cells[0] <= hi), axis=1)]
+    if len(outside) < 5:
+        pytest.skip("this partition leaves no rank-0 cells beyond rank 1's halo")
+    far = outside[:5]
+    mine = lone if uw.mpi.rank == 1 else (far if uw.mpi.rank == 0 else np.zeros((0, 2)))
+    swarm, var = _nodal(mesh, mine, field)
+    held = uw.mpi.comm.allgather(swarm.local_size)
+    assert held[0] == 5 and held[1] == 1, held
+    nodes, values = local_nodes(var)
+    expect = one_rank_fit(var, nodes, EMPTY)
+    assert worst_everywhere(values - expect) < 1e-10
+
+
+def test_one_particle_on_rank_zero_reaches_nodes_on_other_ranks(mesh):
+    """Per-rank counts [1, 0, ...], value 7, the particle at the centroid of the
+    rank-0 cell nearest another rank's cells: every node within the radius reads 7
+    on whichever rank holds it, and every other node reads 0."""
+    by_rank = uw.mpi.comm.allgather(local_cells(mesh)[2])
+    c0, rest = by_rank[0], np.concatenate(by_rank[1:])
+    gap = np.sqrt(((c0[:, None, :] - rest[None, :, :]) ** 2).sum(-1)).min(axis=1)
+    p = c0[np.argmin(gap)][None, :]
+    swarm, var = _nodal(mesh, p if uw.mpi.rank == 0 else np.zeros((0, 2)), lambda xy: np.full(len(xy), 7.0),
+                        empty=0.0)
+    held = uw.mpi.comm.allgather(swarm.local_size)
+    assert held[0] == 1 and sum(held) == 1, held
+    nodes, values = local_nodes(var)
+    near = np.sqrt(((nodes - p) ** 2).sum(-1)) <= RADIUS
+    assert np.allclose(values[near], 7.0, atol=1e-12)
+    assert np.all(values[~near] == 0.0)
+    reached = uw.mpi.comm.allgather(int(near.sum()))
+    assert sum(reached[1:]) > 0, reached     # the particle's value reached another rank's nodes
