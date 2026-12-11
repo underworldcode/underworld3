@@ -56,9 +56,19 @@ def _mms_problem(
     pressure_mode="total",
     lambda_inv=None,
     e=None,
+    pin="label",
 ):
+    """Build the manufactured problem at ``element_res``.
+
+    ``pin`` selects how the reference pressure level is fixed: ``"label"`` labels
+    the origin vertex from each rank's own points (correct in serial only),
+    ``"api"`` calls :meth:`TwoPhaseStokesDarcy.pin_field_at_point`, which is
+    collective, and ``None`` applies no pin.
+    """
     if pressure_mode not in ("total", "compaction"):
         raise ValueError("pressure_mode must be 'total' or 'compaction'")
+    if pin not in ("label", "api", None):
+        raise ValueError("pin must be 'label', 'api' or None")
     uw.reset_default_model()
     mesh = uw.meshing.StructuredQuadBox(
         elementRes=(element_res, element_res),
@@ -221,8 +231,19 @@ def _mms_problem(
     solver.bodyforce = momentum_source
     solver.continuity_source = continuity_source
     solver.darcy_source = darcy_source
+    # ``pin`` chooses the mechanism, not whether a pin is applied. The "label"
+    # path scans each rank's own vertices, so it fixes the level only where the
+    # scan happens to find the origin; "api" goes through the solver method, which
+    # identifies the vertex collectively and labels it on every rank holding it.
     if pressure_mode == "total" and not (lambda_inv == 0 and e == 0):
-        _pin_total_pressure_at_origin(mesh, solver, exact_pt)
+        if pin == "label":
+            _pin_total_pressure_at_origin(mesh, solver, exact_pt)
+        elif pin == "api":
+            solver.pin_field_at_point(
+                field_id=1,
+                value=float(exact_pt.subs({x: 0.0, y: 0.0})),
+                at=(0.0, 0.0),
+            )
     for boundary in ("Bottom", "Top", "Left", "Right"):
         solver.add_dirichlet_bc(
             sympy.Matrix([exact_velocity[0], exact_velocity[1]]),
