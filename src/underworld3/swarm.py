@@ -1384,6 +1384,39 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             else:
                 return i + j * self.shape[0]
 
+    @property
+    def _proxy_stale(self):
+        """Whether the proxy mesh variable is behind the particles."""
+        return getattr(self, "_proxy_stale_flag", False)
+
+    @_proxy_stale.setter
+    def _proxy_stale(self, value):
+        """Set staleness; each proxy mesh variable keeps a copy, with a weak
+        reference to the swarm and to this variable, so an evaluation that
+        reads it can tell a proxy that can never be refreshed (its swarm or
+        this variable gone) and is behind the particles (#1398), without
+        holding either."""
+        self._proxy_stale_flag = bool(value)
+        owner = weakref.ref(self)
+        for proxy in self._proxy_mesh_variables():
+            proxy._proxy_stale_mirror = bool(value)
+            proxy._proxy_swarm_ref = getattr(self, "_swarm_ref", None)
+            proxy._proxy_owner_ref = owner
+
+    def _proxy_mesh_variables(self):
+        """The proxy mesh variables this variable refreshes (and their base
+        variables, which is what an expression's symbols name)."""
+        found = []
+        for proxy in [getattr(self, "_meshVar", None)] + list(
+                getattr(self, "_meshLevelSetVars", None) or []):
+            if proxy is None:
+                continue
+            found.append(proxy)
+            base = getattr(proxy, "_base_var", None)
+            if base is not None:
+                found.append(base)
+        return found
+
     def _create_proxy_variable(self):
         # release if defined
         old_meshVar = getattr(self, "_meshVar", None)
@@ -1464,6 +1497,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             base = getattr(self._meshVar, "_base_var", None)
             if base is not None:
                 base._remesh_reinit_callback = _mark_proxy_stale
+            self._proxy_stale = True     # not yet projected; marks the new proxy (#1398)
 
     def _update(self):
         """
@@ -1502,10 +1536,13 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         warnings.warn(
             f"{type(self).__name__} '{self.clean_name}': the parent swarm no longer "
             "exists; the proxy mesh variable retains its last projection and "
-            "cannot be refreshed.",
+            "cannot be refreshed. It is behind the particles, so evaluating it is "
+            "refused (#1398).",
             stacklevel=3,
         )
-        self._proxy_stale = False  # nothing can ever refresh it again
+        # Never try to refresh it again, but leave the proxies marked stale:
+        # the symbol may still be taken, and evaluation refuses it (#1398).
+        self._proxy_stale_flag = False
         return True
 
     @uw.collective_operation

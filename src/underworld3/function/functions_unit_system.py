@@ -1294,6 +1294,48 @@ def _refuse_points_far_outside(expr, coords_nd, collective):
         "mask instead of this error (#786)."
     )
 
+
+def _refuse_orphaned_stale_proxies(expr, collective=False):
+    """Refuse an expression that reads a swarm variable's proxy whose swarm,
+    or the swarm variable itself, has been garbage-collected while the proxy
+    was behind the particles (#1398): it can never be refreshed, and its
+    numbers do not match the particles. A proxy that was up to date when its
+    swarm went keeps that projection and is read as it is.
+
+    ``evaluate`` may be called on one rank alone, so it checks the local
+    proxy only. ``global_evaluate`` is collective: there the staleness,
+    which can differ by rank, is gathered so every rank refuses together."""
+    import underworld3 as uw
+    try:
+        _mesh, varfns, derivfns = uw.function.fn_mesh_vars_in_expression(expr)
+    except Exception:
+        return                          # not an expression with mesh variables
+    variables = []
+    for fn in list(varfns or []):
+        meshvar = getattr(fn, "meshvar", None)
+        if callable(meshvar):
+            variables.append(meshvar())
+    variables.extend(list((derivfns or {}).keys()) if isinstance(derivfns, dict) else [])
+    orphaned = []
+    for var in variables:
+        if not getattr(var, "_proxy_stale_mirror", False):
+            continue
+        swarm_ref = getattr(var, "_proxy_swarm_ref", None)
+        owner_ref = getattr(var, "_proxy_owner_ref", None)
+        if (swarm_ref is not None and swarm_ref() is None) or (
+                owner_ref is not None and owner_ref() is None):
+            orphaned.append(getattr(var, "clean_name", getattr(var, "name", "?")))
+    if collective and uw.mpi.size > 1:
+        orphaned = sorted({n for names in uw.mpi.comm.allgather(orphaned) for n in names})
+    if orphaned:
+        raise RuntimeError(
+            f"the expression reads the proxy {', '.join(orphaned)} of a swarm variable "
+            "that, or whose swarm, has been garbage collected while the proxy was not "
+            "up to date: "
+            "it can never be refreshed, and its values do not match the particles. "
+            "Variables cannot outlive their parent swarm: keep the swarm and the "
+            "variable while an expression that reads it is used.")
+
 def evaluate(
     expr,
     coords,
@@ -1423,6 +1465,8 @@ def evaluate(
     >>> if hasattr(result, 'to'):
     ...     result_K = result.to('K')  # unit conversion
     """
+    # A proxy that can never be refreshed and is behind its particles (#1398)
+    _refuse_orphaned_stale_proxies(expr)
     # Validate up front so an unknown option fails fast (no wasted eval).
     monotone_mode = _normalize_monotone(monotone)
     # The clamp is applied inside the evaluator, by the cell each value was
@@ -1499,6 +1543,8 @@ def global_evaluate(
         result matches serial ``evaluate``. Default True. See
         :func:`_global_evaluate_impl`.
     """
+    # A proxy that can never be refreshed and is behind its particles (#1398)
+    _refuse_orphaned_stale_proxies(expr, collective=True)
     # Validate up front so an unknown option or the unsupported
     # monotone + check_extrapolated combination fails fast (no wasted eval).
     monotone_mode = _normalize_monotone(monotone)
