@@ -880,12 +880,13 @@ def test_preset_prefixes_follow_dm_field_names(preset, expected):
     assert subsolvers == expected
 
 
-def _settle_with_solid_model(model_class=None, **parameters):
-    """Hydrostatic column with a chosen solid model; return the solver and max |u_y|.
+def _hydrostatic_column(model_class=None, stress_transport=None, **parameters):
+    """Hydrostatic column with a chosen solid model; return the solver.
 
-    One solve, no time stepping. The fluid weight is left in ``darcy_source`` so
-    the solid carries the column alone, which makes the vertical velocity a
-    direct readout of the solid response: stiffer means slower.
+    The fluid weight is left in ``darcy_source`` so the solid carries the column
+    alone, which makes the vertical velocity a direct readout of the solid
+    response: stiffer means slower. ``stress_transport`` is set before the model
+    because assigning the model is what creates the history.
     """
     uw.reset_default_model()
     mesh = uw.meshing.StructuredQuadBox(
@@ -903,6 +904,8 @@ def _settle_with_solid_model(model_class=None, **parameters):
         xi_inv=sympy.Integer(1),
         lambda_inv=sympy.Integer(1),
     )
+    if stress_transport is not None:
+        solver.stress_transport = stress_transport
     if model_class is not None:
         solver.solid_model = model_class
     solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
@@ -915,8 +918,20 @@ def _settle_with_solid_model(model_class=None, **parameters):
     for boundary in ("Left", "Right"):
         solver.add_dirichlet_bc((0.0, None), boundary, field_id=0)
     solver.add_dirichlet_bc(0.0, "Top", field_id=2)
-    solver.solve(zero_init_guess=True)
-    assert int(solver.snes.getConvergedReason()) > 0
+    return solver
+
+
+def _settle_with_solid_model(model_class=None, timestep=None, steps=1, **parameters):
+    """Solve the hydrostatic column ``steps`` times; return the solver and max |u_y|.
+
+    ``timestep`` is given to every solve, so a solid model that carries a stress
+    history advances it across the steps and the last velocity read out is the
+    one the final step settled on.
+    """
+    solver = _hydrostatic_column(model_class, **parameters)
+    for _ in range(steps):
+        solver.solve(zero_init_guess=True, timestep=timestep)
+        assert int(solver.snes.getConvergedReason()) > 0
     vertical = np.asarray(solver.u_s.array)[:, 0, 1]
     return solver, float(np.abs(vertical).max())
 
@@ -946,6 +961,237 @@ def test_viscoplastic_solid_model_yields_and_speeds_the_flow():
     assert int(solver.snes.getIterationNumber()) > 1
 
 
+@pytest.mark.tier_b
+def test_a_viscoelastic_model_requires_a_timestep():
+    """A solid model that declares a stress history makes ``timestep`` mandatory.
+
+    Before the solver carried the history itself, the viscoelastic model solved
+    happily without a timestep and silently dropped the Maxwell term. The raise
+    is the fix: the message names ``timestep`` and what it is for.
+    """
+    solver = _hydrostatic_column(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(100),
+    )
+    assert solver.Unknowns.DFDt is not None
+    with pytest.raises(ValueError, match="timestep"):
+        solver.solve(zero_init_guess=True)
+
+
+@pytest.mark.tier_b
+def test_maxwell_stress_history_is_carried_between_steps():
+    """The solver keeps the solid's stress between steps, so step two is not step one.
+
+    ``eta = 100`` and ``dt = 1``, so a modulus of 100 is one relaxation time per
+    step and the elastic memory matters; ``1e12`` relaxes within a step and the
+    history cannot matter. Measured at mu = 100: a fresh column's first step
+    gives 1.860420e-03 (twice the viscous 9.338408e-04, as the first step starts
+    from zero history), the same column's second step gives 4.759160e-04, a
+    relative difference of 7.44e-01. At mu = 1e12 the two steps agree to 1.49e-10.
+    The comparison assumes the BDF coefficients are step-invariant:
+    ``ViscoElasticPlasticFlowModel`` defaults to order 1, so they are, and the
+    stiff-modulus pair is a genuine control rather than a second moving part.
+    """
+    solver, first = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        shear_modulus=sympy.Integer(100),
+    )
+    history = solver.Unknowns.DFDt
+    assert history is not None
+    stored = max(float(np.abs(np.asarray(level.array)).max()) for level in history.psi_star)
+    assert stored > 0.0
+    print(f"stored stress after one step: {stored:.6e}, first-step velocity: {first:.6e}")
+
+    # Same parameters, same one-step solve: reproduced exactly, so the
+    # difference below is the history and not the solver being restless.
+    _, fresh = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        shear_modulus=sympy.Integer(100),
+    )
+    assert fresh == pytest.approx(first, rel=1.0e-9)
+
+    _, second = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        steps=2,
+        shear_modulus=sympy.Integer(100),
+    )
+    relative_change = abs(second - first) / abs(first)
+    print(f"second-step velocity: {second:.6e}, relative change: {relative_change:.6e}")
+    assert relative_change > 0.3
+
+    # A modulus far above eta/dt relaxes inside one step: two identical steps
+    # then agree, which is the check that the history is not merely noise.
+    _, stiff_one = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        shear_modulus=sympy.Integer(10**12),
+    )
+    _, stiff_two = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        steps=2,
+        shear_modulus=sympy.Integer(10**12),
+    )
+    print(f"stiff one step: {stiff_one:.6e}, two steps: {stiff_two:.6e}")
+    assert stiff_two == pytest.approx(stiff_one, rel=1.0e-8)
+
+
+def _field_dofs(mesh, field_id):
+    """The mesh local-vector slots one field occupies, from its local section."""
+    section = mesh.dm.getLocalSection()
+    start, end = section.getChart()
+    slots = []
+    for point in range(start, end):
+        dof = section.getFieldDof(point, field_id)
+        offset = section.getFieldOffset(point, field_id)
+        slots.extend(range(offset, offset + dof))
+    return np.asarray(slots)
+
+
+@pytest.mark.tier_b
+def test_the_assembled_auxiliary_vector_carries_the_advanced_stress():
+    r"""The stress the hook writes is the stress the SNES assembles from.
+
+    ``_before_snes_solve`` advances the history after the mesh local vector has
+    been packed and attached as the DM's auxiliary vector, so the first residual
+    of the step is assembled from whatever that vector holds. The Eulerian
+    transport is what makes the lag observable: it rewrites the stored stress in
+    place and runs no nested solve that would repack the vector on its way (the
+    semi-Lagrangian and integration-point histories run a projection that does,
+    which hides the lag behind a coincidence).
+
+    Measured on the column at eta = mu = 100, dt = 1, on the second step: the
+    transport moves the stored stress by up to 2.802e-03, and the auxiliary
+    vector the DM holds carries the moved value exactly, dof for dof.
+    """
+    solver = _hydrostatic_column(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        stress_transport="eulerian",
+        shear_modulus=sympy.Integer(100),
+    )
+    history = solver.Unknowns.DFDt.psi_star[0]
+    solver.solve(zero_init_guess=True, timestep=sympy.Integer(1))
+    assert int(solver.snes.getConvergedReason()) > 0
+    # The stress the packed vector holds going into the step below; the hook
+    # is what changes it.
+    carried_before = np.array(history.vec.array).copy()
+
+    observed = {}
+
+    def capture(global_vector, divergence_retries, verbose):
+        # The mesh local vector is the one SNES_MixedField.solve attaches as the
+        # DM's auxiliary vector, so what it holds is what the residual sees.
+        observed["stale"] = solver.mesh._stale_lvec
+        observed["carried"] = np.array(solver.mesh._lvec.array)[slots]
+        observed["advanced"] = np.array(history.vec.array).copy()
+        return original(global_vector, divergence_retries, verbose)
+
+    slots = _field_dofs(solver.mesh, history.field_id)
+    original = solver._snes_solve_with_retries
+    solver._snes_solve_with_retries = capture
+    solver.solve(zero_init_guess=True, timestep=sympy.Integer(1))
+
+    # The hook wrote something: without this the comparison below is vacuous.
+    assert not np.array_equal(carried_before, observed["advanced"])
+    assert np.array_equal(observed["carried"], observed["advanced"]), (
+        "the local vector the step is assembled from does not hold the stress "
+        "the hook advanced it to"
+    )
+    assert observed["stale"] is False, (
+        "the mesh local vector is marked stale when the SNES starts, so the "
+        "step is assembled from pre-advance fields"
+    )
+
+
+@pytest.mark.tier_b
+def test_swapping_to_a_model_without_a_history_warns_that_it_stops():
+    """A viscous model given to a solver that has a history warns, and stops it.
+
+    The swap is legitimate -- a model can lose its memory -- but the history on
+    ``Unknowns.DFDt`` stays where it was, so ``tau`` would keep reporting the
+    frozen stress while the solve no longer advances it. The warning names that;
+    the observable below is that the next solve needs no timestep at all.
+    """
+    solver, _ = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        shear_modulus=sympy.Integer(100),
+    )
+    assert solver.Unknowns.DFDt is not None
+    with pytest.warns(RuntimeWarning, match="no longer advanced"):
+        solver.solid_model = uw.constitutive_models.ViscousFlowModel
+    assert solver.Unknowns.DFDt is not None
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+
+@pytest.mark.tier_b
+def test_an_order_2_model_replaces_an_unused_order_1_history():
+    """An order-2 model gets an order-2 history while nothing is stored in it.
+
+    The history is created when a model is assigned, so replacing an order-1
+    model with an order-2 one would otherwise leave the order-1 history in
+    place and run the model at order 1 without saying so.
+    """
+    solver = _hydrostatic_column(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(100),
+    )
+    assert solver.Unknowns.DFDt.order == 1
+    solver.solid_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
+        solver.Unknowns, order=2
+    )
+    assert solver.Unknowns.DFDt.order == 2
+    assert solver.solid_model.order == 2
+
+
+@pytest.mark.tier_b
+def test_an_order_2_model_after_a_solve_is_refused():
+    """A used order-1 history cannot be swapped for an order-2 model.
+
+    The stored levels and the BDF coefficients are built for one order, and a
+    used history holds state at that order, so the swap is refused by name
+    rather than run at the wrong order.
+    """
+    solver, _ = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        shear_modulus=sympy.Integer(100),
+    )
+    assert solver.Unknowns.DFDt.order == 1
+    with pytest.raises(ValueError, match="order 2"):
+        solver.solid_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
+            solver.Unknowns, order=2
+        )
+    # The refused swap left the solver as it was.
+    assert solver.Unknowns.DFDt.order == 1
+    assert solver.solid_model.order == 1
+
+
+@pytest.mark.tier_b
+def test_constitutive_model_is_a_settable_alias_for_solid_model():
+    """Assigning through ``constitutive_model`` behaves exactly as ``solid_model``.
+
+    The read-only alias added for ``_StressHistoryMixin`` shadowed the base
+    class's settable property, so ``solver.constitutive_model = model`` raised
+    ``AttributeError`` and could not create the stress history either.
+    """
+    solver = _hydrostatic_column()
+    solver.constitutive_model = uw.constitutive_models.ViscoElasticPlasticFlowModel
+    assert isinstance(
+        solver.solid_model, uw.constitutive_models.ViscoElasticPlasticFlowModel
+    )
+    assert solver.solid_model is solver.constitutive_model
+    assert solver.Unknowns.DFDt is not None
+    with pytest.warns(RuntimeWarning, match="no longer advanced"):
+        solver.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    assert isinstance(solver.solid_model, uw.constitutive_models.ViscousFlowModel)
+    assert solver.solid_model is solver.constitutive_model
+
+
 @pytest.mark.tier_a
 def test_viscoelastic_solid_model_approaches_viscous_as_the_modulus_grows():
     """The elastic term vanishes as mu grows; at mu = eta/dt it halves eta_eff.
@@ -954,19 +1200,22 @@ def test_viscoelastic_solid_model_approaches_viscous_as_the_modulus_grows():
     large modulus leaves ``eta`` and a modulus equal to ``eta/dt`` gives ``eta/2``
     -- twice the flow. Measured against the viscous solve: 9.338408e-04 at
     mu = 1e12, and 1.860420e-03 at mu = 100 with dt = 1, a ratio of 1.99 (the
-    compaction term is why it is not exactly 2).
+    compaction term is why it is not exactly 2). The first step starts from zero
+    stress history, so these are the effective viscosities the Maxwell law gives
+    before any memory is carried.
     """
     _, viscous = _settle_with_solid_model()
     _, stiff = _settle_with_solid_model(
         uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
         shear_modulus=sympy.Integer(10**12),
-        dt_elastic=sympy.Integer(1),
     )
     assert stiff == pytest.approx(viscous, rel=1.0e-9)
 
     _, soft = _settle_with_solid_model(
         uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
         shear_modulus=sympy.Integer(100),
-        dt_elastic=sympy.Integer(1),
     )
     assert 1.9 < soft / viscous < 2.1
+

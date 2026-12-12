@@ -1,6 +1,7 @@
 """Monolithic three-field Stokes--Darcy solver using stock rheologies."""
 
 import re
+import warnings
 from enum import Enum
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ import sympy
 
 import underworld3 as uw
 from underworld3.cython.generic_solvers import SNES_MixedField
+from underworld3.systems.solvers import _StressHistoryMixin
 from underworld3.utilities import multigrid_options
 
 
@@ -25,7 +27,7 @@ def _symbolic_value(value):
 _INVALID_FIELD_NAME = re.compile(r"[\s,=]")
 
 
-class TwoPhaseStokesDarcy(SNES_MixedField):
+class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     r"""Monolithic three-field Stokes--Darcy system on caller-supplied fields.
 
     The weak rows use UW3's ``F0*w + F1:grad(w)`` convention. The solid
@@ -100,6 +102,16 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
     The coupling :math:`\xi^{-1}` is mandatory and chosen by the user.
     ``DarcyFlowModel`` expects ``Unknowns.u`` to be the scalar pressure; this
     solver gives it a scalar Unknowns view pointing to the supplied ``p_f``.
+
+    **Viscoelasticity is carried by the solver.** Assigning a solid model that
+    declares ``requires_stress_history`` (``ViscoElasticPlasticFlowModel``,
+    ``MaxwellExponentialFlowModel``) creates its stress history, on
+    ``Unknowns.DFDt``, at the moment of assignment. ``solve`` then requires
+    ``timestep`` and carries the Maxwell evolution across each step: the
+    history is transported before the momentum solve and committed after it,
+    so the stress a step ends with is the stress the next step starts from.
+    Without a history-bearing model no history is created and the solid
+    response is the effective-viscosity (quasi-static) limit of the model.
 
     The three unknowns take their ``MeshVariable`` names as the DM field names,
     and those names are what the PETSc option prefixes address (a one-field
@@ -228,6 +240,14 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         self._fluid_unknowns = SimpleNamespace(u=p_f, DuDt=None, DFDt=None)
         self._solid_model = None
         self._fluid_model = None
+        # Last-seen effective order of the stress history: it ramps over the
+        # opening steps, and a change rewires the pointwise functions.
+        self._prev_effective_order = None
+        # The step the history is advanced with, read by _before_snes_solve,
+        # which runs inside SNES_MixedField.solve and cannot take it as an
+        # argument.
+        self._stress_history_timestep = None
+        self._stress_history_evalf = False
         self._bodyforce = sympy.zeros(mesh.dim, 1)
         self._continuity_source = sympy.Integer(0)
         self._darcy_source = sympy.Integer(0)
@@ -269,6 +289,16 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         """The stock viscous constitutive model for the solid phase."""
         return self._solid_model
 
+    @property
+    def constitutive_model(self):
+        """The solid model, under the name ``_StressHistoryMixin`` reads."""
+        return self.solid_model
+
+    @constitutive_model.setter
+    def constitutive_model(self, model_or_class):
+        """Assign through :attr:`solid_model`, so the history is created too."""
+        self.solid_model = model_or_class
+
     @solid_model.setter
     def solid_model(self, model_or_class):
         constitutive_base = uw.constitutive_models.Constitutive_Model
@@ -281,9 +311,47 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
             constitutive_model.Unknowns = self.Unknowns
         else:
             raise TypeError("solid_model must be a constitutive model instance or class")
+        # A model that carries a memory of the stress needs somewhere to keep
+        # it, and the history is built at the order the model asks for: its
+        # stored levels and BDF coefficients are for one order only, so an
+        # order-1 history left in place would silently run an order-2 model at
+        # order 1. Decided before anything is replaced, so a refused swap
+        # leaves the solver as it was.
+        wants = (
+            int(getattr(constitutive_model, "order", 1))
+            if getattr(constitutive_model, "requires_stress_history", False)
+            else None
+        )
+        existing = self.Unknowns.DFDt
+        if wants is None and existing is not None:
+            # Losing the memory is a legitimate change of rheology, so this
+            # warns rather than refusing: the history stops where it is.
+            warnings.warn(
+                "TwoPhaseStokesDarcy: this solid model carries no stress history, "
+                "but the solver has one, and it is no longer advanced: the solid "
+                "response reverts to the quasi-static effective-viscosity limit "
+                "while tau keeps reporting the frozen stress it was left holding.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if wants is not None and existing is not None and existing.order != wants:
+            if getattr(existing, "_history_initialised", False):
+                raise ValueError(
+                    f"TwoPhaseStokesDarcy: the stress history is order "
+                    f"{existing.order} and has been used, so a solid model of "
+                    f"order {wants} cannot be given to this solver now; assign "
+                    f"the model before the first solve, or build the solver with "
+                    f"it in place."
+                )
+            # An unused history holds nothing worth keeping; drop it so the
+            # rebuild makes one at the wanted order.
+            self.Unknowns.DFDt = None
         constitutive_model.Parameters._solver = self
         constitutive_model._solver_is_setup = False
         self._solid_model = constitutive_model
+        if wants is not None:
+            self._create_stress_history_ddt(order=wants)
+            self._needs_function_rewire = True
         self.is_setup = False
 
     @property
@@ -958,20 +1026,69 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
             verbose=verbose, debug=debug, debug_name=debug_name
         )
 
+    def _stress_history_active(self):
+        """Whether a stress history is carried on this solve."""
+        return self.Unknowns.DFDt is not None and getattr(
+            self.solid_model, "requires_stress_history", False
+        )
+
+    def _before_snes_solve(self, verbose=False):
+        """Advance the stress history to the state the momentum solve reads."""
+        if not self._stress_history_active():
+            return
+        self._stress_history_advance(
+            self._stress_history_timestep,
+            verbose=verbose,
+            evalf=self._stress_history_evalf,
+        )
+        # The advance refreshes the model's BDF coefficients, and the solve
+        # pushed the constants to the DS before this hook ran, so they are
+        # pushed again here rather than arriving a step late at order 2 or
+        # with a varying timestep.
+        self._update_constants(record=False)
+
     def solve(
         self,
         zero_init_guess=None,
+        timestep=None,
         verbose=False,
         debug=False,
         debug_name=None,
         divergence_retries=0,
+        evalf=False,
     ):
-        """Solve the coupled fields, then project the physical Darcy velocity."""
+        """Solve the coupled fields, then project the physical Darcy velocity.
+
+        Parameters
+        ----------
+        zero_init_guess : bool, optional
+            Start the SNES iterate from zero instead of the current fields.
+            Defaults to the solver's own setting; see
+            :meth:`SNES_MixedField.solve`.
+        timestep : float, optional
+            The Maxwell timestep, and the interval the stress history is
+            transported over. Required when the solid model carries a stress
+            history; accepted and ignored otherwise.
+        verbose, debug, debug_name, divergence_retries
+            As for :meth:`SNES_MixedField.solve`.
+        evalf : bool, default=False
+            Force numerical evaluation during the history update.
+        """
         if (
             self._preconditioner_mode_active() != ((1, 1) in self._preconditioner_overrides)
             or self._saddle_cross_active() != ((1, 2) in self._preconditioner_overrides)
         ):
             self.is_setup = False
+        has_history = self._stress_history_active()
+        if has_history:
+            if timestep is None:
+                raise ValueError(
+                    "pass timestep=... : the solid model carries a viscoelastic "
+                    "stress history, so the solve has to know the step it advances by."
+                )
+            self._stress_history_timestep = timestep
+            self._stress_history_evalf = evalf
+            self._stress_history_prepare(timestep)
         super().solve(
             zero_init_guess=zero_init_guess,
             verbose=verbose,
@@ -981,3 +1098,7 @@ class TwoPhaseStokesDarcy(SNES_MixedField):
         )
         self._v_projector.uw_function = -self.darcy_flux
         self._v_projector.solve(zero_init_guess)
+        if has_history:
+            self._stress_history_post_solve(
+                timestep, verbose=verbose, evalf=self._stress_history_evalf
+            )

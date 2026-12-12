@@ -15322,6 +15322,13 @@ class SNES_MixedField(SolverBaseClass):
         dm.restoreLocalVec(local_vector)
         self.mesh._stale_lvec = True
 
+    def _before_snes_solve(self, verbose=False):
+        """Hook run after the solver is built and before the SNES solve.
+
+        The two-phase solver overrides it to advance the stress history.
+        """
+        return
+
     def solve(self, zero_init_guess=None, verbose=False, debug=False, debug_name=None,
               divergence_retries=0):
         """Solve all mixed fields in one PETSc SNES system."""
@@ -15335,6 +15342,13 @@ class SNES_MixedField(SolverBaseClass):
         if not zero_init_guess:
             self._gather_fields_to_global(global_vector)
         self.snes.setFromOptions()
+        self._before_snes_solve(verbose=verbose)
+        # The hook may write fields -- the two-phase solver advances the stress
+        # history there -- and those writes land after the local vector was
+        # packed and attached above. Repack and re-attach, as the SNES update
+        # dispatcher does after a callback, so the first residual is assembled
+        # from the values the hook left behind.
+        self._refresh_auxiliary_vec()
         self._snes_solve_with_retries(global_vector, divergence_retries, verbose)
         self._scatter_solution_to_fields(global_vector)
         self.dm.restoreGlobalVec(global_vector)

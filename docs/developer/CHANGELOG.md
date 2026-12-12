@@ -40,13 +40,18 @@ pint temperature (`5 * uw.units.delta_degC`) takes the same path as a `uw.quanti
 `uw.systems.TwoPhaseStokesDarcy` solves coupled solid deformation and fluid flow
 monolithically on three fields the caller supplies: solid velocity, a pressure
 carried either as the total pressure `p_t` or as the compaction pressure
-`p_c = p_t - p_f`, and the fluid pressure. Stress comes from the stock viscous
+`p_c = p_t - p_f`, and the fluid pressure. Stress comes from the stock solid
 model and flux from the stock Darcy model, so a viscosity that depends on
 pressure and strain rate is configured the way every other solver configures
-it; the viscoplastic and viscoelastic subclasses drive it unchanged, and
-`tests/test_1201` pins both, including the yield speed-up and the Maxwell
-effective viscosity. Compaction mode is the one to reach for under Drucker--Prager yield: the
-carried variable is then the effective pressure the yield function wants, which
+it. A solid model that declares a stress history gets one from the solver,
+created when the model is assigned; `solve(timestep=...)` then carries the
+Maxwell evolution across each step, and without such a model the solid
+response is the quasi-static effective-viscosity limit. `tests/test_1201` pins
+the yield speed-up and the Maxwell effective viscosity, and
+`test_maxwell_stress_history_is_carried_between_steps` pins that the history is
+created, non-zero after a step and changes the next step's flow. Compaction
+mode is the one to reach for under Drucker--Prager yield: the carried variable
+is then the effective pressure the yield function wants, which
 keeps the derivative of viscosity with respect to fluid pressure out of the
 momentum--Darcy Jacobian.
 
