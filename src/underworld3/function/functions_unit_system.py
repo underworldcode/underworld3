@@ -1525,6 +1525,7 @@ def _refuse_points_far_outside(expr, coords_nd, collective):
         "mask instead of this error (#786)."
     )
 
+
 def evaluate(
     expr,
     coords,
@@ -1556,6 +1557,9 @@ def evaluate(
        included) when it reads a swarm variable. A swarm variable's proxy is
        refreshed here, agreed over the ranks, and a migration that was
        pending runs first (see ``docs/developer/subsystems/data-access.md``).
+       A proxy that can never be refreshed and is behind its particles (its
+       swarm, or its swarm variable, garbage collected) is refused here, on
+       every rank together (#1398).
 
     .. warning::
        **This is RANK-LOCAL.** It answers from this rank's portion of the
