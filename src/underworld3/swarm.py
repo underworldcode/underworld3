@@ -271,6 +271,35 @@ def _read_failure(err, *paths):
     return message, error
 
 
+def _proxy_scalar_in_model_units(value, target_units, what, meaning):
+    """A proxy option (``proxy_empty``, ``proxy_empty_radius``) in the model
+    units the proxy is compared in. A plain number is taken as already in
+    model units. A quantity must carry the dimension of ``target_units`` (the
+    variable's units, or a length); it is converted to them and
+    non-dimensionalised. A quantity of another dimension, or one given where
+    the target has no units, is refused."""
+    if value is None:
+        return None
+    q = getattr(value, "_pint_qty", None)
+    if q is None and hasattr(value, "magnitude") and hasattr(value, "dimensionality"):
+        q = value
+    if q is None:
+        return float(value)
+    from underworld3.scaling import units as ureg
+    if target_units is None:
+        raise ValueError(
+            f"{what} is given with units ({q.units}), but the variable has none: give "
+            f"{what} as a plain number in model units, or give the variable units")
+    target = ureg.Quantity(1.0, str(target_units))
+    if q.dimensionality != target.dimensionality:
+        raise ValueError(
+            f"{what} must be in {meaning} ({target.units}, dimension {target.dimensionality}), "
+            f"not {q.units} (dimension {q.dimensionality})")
+    nd = uw.non_dimensionalise(q.to(target.units))
+    nd = getattr(nd, "magnitude", getattr(nd, "value", nd))
+    return float(nd)
+
+
 def _coordinates_problem(points, cdim):
     """(message, class) when ``points`` is not an ``(n, cdim)`` numpy array,
     else ``(None, None)``: the add methods' input check, as a verdict that
@@ -666,6 +695,13 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             )
         if proxy_empty_radius is not None and (proxy_empty is None or proxy_location != "nodes"):
             raise ValueError("proxy_empty_radius goes with proxy_empty and proxy_location='nodes'")
+        proxy_empty = _proxy_scalar_in_model_units(
+            proxy_empty, getattr(self, "_units", None), "proxy_empty",
+            "the variable's units")
+        proxy_empty_radius = _proxy_scalar_in_model_units(
+            proxy_empty_radius, "meter", "proxy_empty_radius", "a length")
+        if proxy_empty_radius is not None and not proxy_empty_radius > 0:
+            raise ValueError(f"proxy_empty_radius must be positive, not {proxy_empty_radius!r}")
         self._proxy_empty = proxy_empty
         self._proxy_empty_radius = proxy_empty_radius
         if proxy_order not in (0, 1):

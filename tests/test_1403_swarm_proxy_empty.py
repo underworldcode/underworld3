@@ -240,3 +240,70 @@ def test_proxy_order_is_zero_or_one(mesh):
     for location in ("cells", "integration_points"):
         with pytest.raises(ValueError, match="proxy_order"):
             uw.swarm.SwarmVariable(f"o0_{location}", swarm, 1, proxy_location=location, proxy_order=0)
+
+
+# --- proxy_empty and proxy_empty_radius in a units model ----------------------------
+
+
+@pytest.fixture
+def units_box():
+    """A 10 km box, with reference quantities 10 km and 2 MPa (a stress of 2 MPa is 1 in model units)."""
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(10, "km"), velocity=uw.quantity(5, "mm/year"), pressure=uw.quantity(2, "MPa"))
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(uw.quantity(0, "km"),) * 2,
+                                             maxCoords=(uw.quantity(10, "km"),) * 2,
+                                             cellSize=uw.quantity(1, "km"))
+    yield mesh
+    uw.reset_default_model()
+
+
+def _one_particle_proxy(mesh, location, **kw):
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("stress", swarm, 1, units="MPa", proxy_location=location,
+                                 proxy_degree=1, **kw)
+    swarm.add_particles_with_coordinates(np.array([[0.5, 0.5]]))        # model units
+    var.array[:, 0, 0] = uw.quantity(6, "MPa")                            # 3 in model units
+    uw.function.global_evaluate(var.sym[0], np.array([[0.5, 0.5]]))
+    nodes = np.asarray(var._meshVar.coords_nd).reshape(-1, 2)              # model units, as the radius is
+    return swarm, var, np.asarray(var._meshVar.data).reshape(-1), nodes
+
+
+@pytest.mark.parametrize("location", ["cells", "nodes"])
+@pytest.mark.parametrize("empty", [uw.quantity(2, "MPa"), uw.quantity(2e6, "Pa")], ids=["MPa", "Pa"])
+def test_a_stated_value_with_units_is_read_in_the_variables_units(units_box, location, empty):
+    """2 MPa or 2e6 Pa is 1 in model units, wherever there are no particles."""
+    kw = dict(proxy_empty_radius=uw.quantity(1, "km")) if location == "nodes" else {}
+    swarm, var, values, _ = _one_particle_proxy(units_box, location, proxy_empty=empty, **kw)
+    assert np.isclose(values, 1.0).sum() > 0.5 * len(values)
+    assert not np.any(np.isclose(values, 4.0))              # the number 2 read as 2 x 2 MPa
+
+
+@pytest.mark.parametrize("radius", [uw.quantity(1, "km"), uw.quantity(1000, "m")], ids=["km", "m"])
+def test_a_radius_with_units_is_a_length_in_model_units(units_box, radius):
+    """1 km (or 1000 m) is 0.1 in model units: only nodes within it of the particle are fitted."""
+    swarm, var, values, nodes = _one_particle_proxy(units_box, "nodes", proxy_empty=0.0,
+                                                    proxy_empty_radius=radius)
+    near = np.sqrt(((nodes - 0.5) ** 2).sum(axis=1)) <= 0.1
+    assert near.any() and (~near).any()
+    assert np.allclose(values[near], 3.0) and np.all(values[~near] == 0.0)
+
+
+def test_a_stated_value_or_radius_of_the_wrong_dimension_is_refused(units_box):
+    swarm = uw.swarm.Swarm(units_box)
+    with pytest.raises(ValueError, match="proxy_empty must be in the variable's units"):
+        uw.swarm.SwarmVariable("w1", swarm, 1, units="MPa", proxy_location="cells",
+                               proxy_empty=uw.quantity(2, "km"))
+    with pytest.raises(ValueError, match="proxy_empty_radius must be in a length"):
+        uw.swarm.SwarmVariable("w2", swarm, 1, units="MPa", proxy_location="nodes", proxy_empty=0.0,
+                               proxy_empty_radius=uw.quantity(1, "s"))
+    with pytest.raises(ValueError, match="the variable has none"):
+        uw.swarm.SwarmVariable("w3", swarm, 1, proxy_location="cells", proxy_empty=uw.quantity(2, "MPa"))
+
+
+@pytest.mark.parametrize("radius", [0.0, -0.1])
+def test_a_radius_that_is_not_positive_is_refused(mesh, radius):
+    swarm = uw.swarm.Swarm(mesh)
+    with pytest.raises(ValueError, match="must be positive"):
+        uw.swarm.SwarmVariable("r", swarm, 1, proxy_location="nodes", proxy_empty=0.0,
+                               proxy_empty_radius=radius)
