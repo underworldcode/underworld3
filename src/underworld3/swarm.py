@@ -1395,13 +1395,21 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         reference to the swarm and to this variable, so an evaluation that
         reads it can tell a proxy that can never be refreshed (its swarm or
         this variable gone) and is behind the particles (#1398), without
-        holding either."""
+        holding either. A fresh proxy also records the swarm's population
+        generation it was fitted at."""
         self._proxy_stale_flag = bool(value)
         owner = weakref.ref(self)
+        swarm_ref = getattr(self, "_swarm_ref", None)
+        swarm = swarm_ref() if swarm_ref is not None else None
         for proxy in self._proxy_mesh_variables():
             proxy._proxy_stale_mirror = bool(value)
-            proxy._proxy_swarm_ref = getattr(self, "_swarm_ref", None)
+            proxy._proxy_swarm_ref = swarm_ref
             proxy._proxy_owner_ref = owner
+            if not value and swarm is not None:
+                # the particles it was fitted from: once this variable is gone,
+                # a later population (a migration, an add) is what says the
+                # proxy is behind, as nothing is left to mark it (#1398)
+                proxy._proxy_fitted_generation = swarm._population_generation
 
     def _proxy_mesh_variables(self):
         """The proxy mesh variables this variable refreshes (and their base
@@ -6706,6 +6714,9 @@ def _refuse_proxies_never_refreshed(meshvars):
     numbers never match the particles again. Each rank says, per proxy read,
     whether its swarm or variable is gone there and whether it is behind
     there; a proxy that is gone on any rank and behind on any rank is refused.
+    Where only the variable is gone, the proxy is behind once the live
+    swarm's population generation has moved on since the fit (a migration
+    bumps it, whether or not a particle moved: refused on the safe side).
     The decision is agreed before any refresh: a refresh is collective, and a
     rank whose swarm is gone takes no part in it.
 
@@ -6720,8 +6731,15 @@ def _refuse_proxies_never_refreshed(meshvars):
     for mv in proxies:
         swarm_ref = getattr(mv, "_proxy_swarm_ref", None)
         owner_ref = mv._proxy_owner_ref
-        gone = (swarm_ref is not None and swarm_ref() is None) or owner_ref() is None
+        swarm = swarm_ref() if swarm_ref is not None else None
+        variable_gone = owner_ref() is None
+        gone = (swarm_ref is not None and swarm is None) or variable_gone
         behind = bool(getattr(mv, "_proxy_stale_mirror", False))
+        if variable_gone and swarm is not None:
+            # nothing marks it behind once its variable is gone; the live
+            # swarm's population moving on since the fit does
+            fitted = getattr(mv, "_proxy_fitted_generation", None)
+            behind = behind or fitted is None or swarm._population_generation > fitted
         name = getattr(mv, "clean_name", getattr(mv, "name", "?"))
         was_gone, was_behind = state.get(name, (False, False))
         state[name] = (was_gone or gone, was_behind or behind)

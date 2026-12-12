@@ -148,3 +148,44 @@ def test_a_solve_reading_a_fresh_proxy_whose_swarm_is_gone_solves():
         warnings.simplefilter("ignore")
         stokes.solve()
     assert np.abs(np.asarray(v.data)).max() == pytest.approx(speed, rel=1.0e-6)
+
+
+def _symbol_of_a_variable_made_here(swarm, location):
+    """A variable made, filled with x and read here; only its symbol leaves,
+    so the variable is collected while its proxy is fresh."""
+    var = uw.swarm.SwarmVariable("w1398", swarm, 1, proxy_location=location, proxy_degree=1)
+    swarm.populate(fill_param=2)
+    var.data[:, 0] = np.asarray(swarm._particle_coordinates.data)[:, 0]
+    expression = var.sym[0]
+    uw.function.evaluate(expression, _POINT)
+    return expression
+
+
+def _mirror_in_x(swarm):
+    coords = swarm._particle_coordinates.data
+    with swarm.migration_control():
+        coords[:, 0] = 1.0 - coords[:, 0]
+
+
+@pytest.mark.parametrize("location", ["cells", "nodes"])
+def test_a_fresh_proxy_whose_variable_is_gone_is_refused_once_the_particles_move(location):
+    """The swarm lives; the particles move after the variable went, so the
+    proxy is behind, and nothing is left that could mark it so."""
+    mesh = _mesh()
+    swarm = uw.swarm.Swarm(mesh)
+    expression = _symbol_of_a_variable_made_here(swarm, location)
+    gc.collect()
+    _mirror_in_x(swarm)
+    with pytest.raises(RuntimeError, match="outlive"):
+        uw.function.evaluate(expression, _POINT)
+
+
+@pytest.mark.parametrize("location", ["cells", "nodes"])
+def test_a_fresh_proxy_whose_variable_is_gone_keeps_its_projection_while_the_particles_stay(location):
+    mesh = _mesh()
+    swarm = uw.swarm.Swarm(mesh)
+    expression = _symbol_of_a_variable_made_here(swarm, location)
+    gc.collect()
+    value = float(np.asarray(uw.function.evaluate(expression, _POINT)).ravel()[0])
+    assert value == pytest.approx(0.5, abs=0.05)
+    assert swarm.local_size > 0
