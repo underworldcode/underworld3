@@ -104,3 +104,29 @@ def test_a_fresh_proxy_whose_variable_is_gone_is_refused_once_the_particles_move
         coords[:, 0] = 1.0 - coords[:, 0]
     refused = _refused(_EVALUATORS[evaluator], expression)
     assert all(uw.mpi.comm.allgather(refused))
+
+
+@pytest.mark.parametrize("evaluator", list(_EVALUATORS))
+def test_a_fresh_proxy_whose_variable_is_gone_is_refused_after_a_coordinate_write(evaluator):
+    """As above, through the public setter: the write leaves the migration
+    for later, and the swarm's population is not yet moved on."""
+    uw.reset_default_model()
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=1.0 / 8, regular=False)
+    swarm = uw.swarm.Swarm(mesh)
+
+    def symbol_only():
+        var = uw.swarm.SwarmVariable("w1398", swarm, 1, proxy_degree=1)
+        swarm.populate(fill_param=2)
+        var.data[:, 0] = np.asarray(swarm._particle_coordinates.data)[:, 0]
+        expression = var.sym[0]
+        uw.function.global_evaluate(expression, _POINTS)
+        return expression
+
+    expression = symbol_only()
+    gc.collect()
+    X = np.asarray(swarm._particle_coordinates.data).copy()
+    X[:, 0] = 1.0 - X[:, 0]
+    swarm.coords = X
+    refused = _refused(_EVALUATORS[evaluator], expression)
+    assert all(uw.mpi.comm.allgather(refused))

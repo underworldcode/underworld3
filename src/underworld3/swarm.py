@@ -6716,7 +6716,8 @@ def _refuse_proxies_never_refreshed(meshvars):
     there; a proxy that is gone on any rank and behind on any rank is refused.
     Where only the variable is gone, the proxy is behind once the live
     swarm's population generation has moved on since the fit (a migration
-    bumps it, whether or not a particle moved: refused on the safe side).
+    bumps it, whether or not a particle moved: refused on the safe side), or
+    while a coordinate write waits for its migration.
     The decision is agreed before any refresh: a refresh is collective, and a
     rank whose swarm is gone takes no part in it.
 
@@ -6737,9 +6738,14 @@ def _refuse_proxies_never_refreshed(meshvars):
         behind = bool(getattr(mv, "_proxy_stale_mirror", False))
         if variable_gone and swarm is not None:
             # nothing marks it behind once its variable is gone; the live
-            # swarm's population moving on since the fit does
+            # swarm's population moving on since the fit does, and so does a
+            # coordinate write still waiting for its migration (swarm.coords =,
+            # a plain write, a write inside migration_disabled()), which has
+            # not moved the population on yet
             fitted = getattr(mv, "_proxy_fitted_generation", None)
-            behind = behind or fitted is None or swarm._population_generation > fitted
+            behind = (behind or fitted is None
+                      or swarm._population_generation > fitted
+                      or bool(getattr(swarm, "_needs_migration", False)))
         name = getattr(mv, "clean_name", getattr(mv, "name", "?"))
         was_gone, was_behind = state.get(name, (False, False))
         state[name] = (was_gone or gone, was_behind or behind)

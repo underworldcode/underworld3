@@ -189,3 +189,57 @@ def test_a_fresh_proxy_whose_variable_is_gone_keeps_its_projection_while_the_par
     value = float(np.asarray(uw.function.evaluate(expression, _POINT)).ravel()[0])
     assert value == pytest.approx(0.5, abs=0.05)
     assert swarm.local_size > 0
+
+
+def _mirror_by_setter(swarm):
+    X = np.asarray(swarm._particle_coordinates.data).copy()
+    X[:, 0] = 1.0 - X[:, 0]
+    swarm.coords = X
+
+
+def _mirror_by_plain_write(swarm):
+    coords = swarm._particle_coordinates.data
+    coords[:, 0] = 1.0 - coords[:, 0]
+
+
+def _mirror_inside_migration_disabled(swarm):
+    coords = swarm._particle_coordinates.data
+    with swarm.migration_disabled():
+        coords[:, 0] = 1.0 - coords[:, 0]
+
+
+_DEFERRED_MOVES = {"swarm.coords = X": _mirror_by_setter,
+                   "a plain coordinate write": _mirror_by_plain_write,
+                   "a write inside migration_disabled()": _mirror_inside_migration_disabled}
+
+
+@pytest.mark.parametrize("move", list(_DEFERRED_MOVES))
+@pytest.mark.parametrize("location", ["cells", "nodes"])
+def test_a_fresh_proxy_whose_variable_is_gone_is_refused_once_the_particles_move_unmigrated(location, move):
+    """These writes leave the migration for later (the swarm is marked as
+    needing one) and do not move the population on: the proxy is behind all
+    the same."""
+    mesh = _mesh()
+    swarm = uw.swarm.Swarm(mesh)
+    expression = _symbol_of_a_variable_made_here(swarm, location)
+    gc.collect()
+    _DEFERRED_MOVES[move](swarm)
+    with pytest.raises(RuntimeError, match="outlive"):
+        uw.function.evaluate(expression, _POINT)
+
+
+@pytest.mark.parametrize("live_variable_read_first", [False, True])
+def test_the_refusal_does_not_depend_on_what_was_read_before(live_variable_read_first):
+    """A live variable of the same swarm, read first, runs the deferred
+    migration; the orphan is refused either way."""
+    mesh = _mesh()
+    swarm = uw.swarm.Swarm(mesh)
+    live = uw.swarm.SwarmVariable("live1398", swarm, 1, proxy_degree=1)
+    expression = _symbol_of_a_variable_made_here(swarm, "nodes")
+    live.data[:, 0] = 1.0
+    gc.collect()
+    _mirror_by_setter(swarm)
+    if live_variable_read_first:
+        uw.function.evaluate(live.sym[0], _POINT)
+    with pytest.raises(RuntimeError, match="outlive"):
+        uw.function.evaluate(expression, _POINT)
