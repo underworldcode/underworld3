@@ -121,7 +121,7 @@ fi
 #   test_1110*,test_1120*       0:25
 #   parallel/test_1069          0:14
 #   test_0050*                  0:08
-#   test_1450*                  0:07
+#   test_14* (1403, 1450)       0:17
 #   the --p N mpirun phase       4:38
 #   ----------------------------------
 #   total                      91:19   (job wall-clock was 96 min with build)
@@ -529,7 +529,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_128*py
   batch 4 tests/test_129*py --deselect=test_1293_docs_examples_reach_their_first_solve.py
   batch 4 tests/test_13*py
-  batch 4 tests/test_1450*py
+  batch 4 tests/test_14*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
   batch 4 tests/test_docstring_utils.py tests/test_jit_cache.py \
