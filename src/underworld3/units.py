@@ -194,7 +194,12 @@ def _extract_units_info(obj):
         # where th1.has_units=False but th1.sym contains unit-aware atoms
         try:
             import sympy
-            if hasattr(obj, 'sym') and isinstance(obj.sym, sympy.Basic) and not isinstance(obj.sym, sympy.Number):
+            # a matrix value (2*v.sym, a mutable Matrix, is not a sympy Basic)
+            # is looked into as well: a named vector or tensor dropped its
+            # units, and evaluate gave its non-dimensional numbers (#1408)
+            held = getattr(obj, 'sym', None)
+            if ((isinstance(held, sympy.Basic) and not isinstance(held, sympy.Number))
+                    or isinstance(held, sympy.MatrixBase)):
                 # Recursively check the wrapped expression for units
                 sym_units_info = _extract_units_info(obj.sym)
                 if sym_units_info[0]:  # If .sym has units, return them
