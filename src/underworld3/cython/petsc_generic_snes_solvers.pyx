@@ -2126,7 +2126,8 @@ class SolverBaseClass(uw_object):
         """
         return self._has_solution
 
-    def _plan_picard_warmup(self, picard, zero_init_guess, own_loop=False, staged_loop=False):
+    def _plan_picard_warmup(self, picard, zero_init_guess, own_loop=False, staged_loop=False,
+                            own_loop_cold_step=False):
         """Decide this solve's Picard warm-up (Layer 1). Every solver class calls this
         from ``solve()`` before ``_build``.
 
@@ -2140,8 +2141,10 @@ class SolverBaseClass(uw_object):
           does not depend on the unknowns. ``picard < 0`` forbids it. The first
           warm-up compiles the Jacobian in the blended form
           ``J_p + alpha (J_n - J_p)`` (one rewire; sticky). A solver that runs its
-          own loop (``own_loop``: rotated free-slip, fault contact) gets the same
-          count in ``self._own_loop_picard`` and stages it itself.
+          own loop (``own_loop``: rotated free-slip, fault contact) gets the count
+          in ``self._own_loop_picard`` and stages it itself; the cold start's
+          automatic step is in that count only with ``own_loop_cold_step`` (the
+          Stokes saddle point), otherwise only an explicit ``picard`` is.
         * ``"continuation"``: ``picard`` holds alpha = 0 for the first ``picard``
           iterations of the ramp.
         * ``False``: every iteration already is a Picard step.
@@ -2170,13 +2173,22 @@ class SolverBaseClass(uw_object):
             return
         if mode is not True:
             return
+        if own_loop and not own_loop_cold_step:
+            # A loop that takes only an explicit count (the vector solvers' rotated
+            # path): no cold-start rule, and so no linearity test, whose probe reads
+            # attributes such as a sheet's lazily built diagnostic pressure
+            self._own_loop_picard = max(picard, 0)
+            if staged_loop and picard > 0 and not self._picard_blend:
+                self._picard_blend = True
+                self._needs_function_rewire = True
+            return
         # Cheapest test first: warm solves (every time step after the first) stop at
         # zero_init_guess / the norm and never reach the symbolic linearity test.
         if (picard == 0 and (zero_init_guess or self._solution_is_trivially_zero())
                 and not self._snes_is_linear() and not self._flux_is_linear_in_unknowns()):
             picard = 1
         if own_loop:
-            # The same cold-start rule; the loop takes the steps itself.
+            # The Stokes loop takes the cold-start rule's count and stages it itself
             self._own_loop_picard = max(picard, 0)
             if staged_loop and picard > 0 and not self._picard_blend:
                 self._picard_blend = True
@@ -3423,16 +3435,22 @@ class SolverBaseClass(uw_object):
         self._needs_function_rewire = True    # the next forward solve rewires
 
     def _newton_alpha_for_adjoint(self):
-        """Under ``"continuation"``, put the tangent at full Newton for the
-        adjoint's Jacobian assembly; return what alpha was so it can be put back.
+        """Wherever the Jacobian is compiled in the blended form, put the tangent at
+        full Newton for the adjoint's Jacobian assembly; return what alpha was so it
+        can be put back.
 
-        The forward solve ramps alpha from 0 towards 1 as the residual drops
-        and may converge before it arrives, leaving the SNES holding a blend.
-        The blend is a fine tangent to converge on and the wrong matrix to
-        transpose: the adjoint wants dR/du, which is alpha = 1. Returns None
-        when continuation is not in use, and nothing is touched.
+        Under ``"continuation"`` the forward solve ramps alpha from 0 towards 1 and
+        may converge before it arrives. Under ``True`` a Picard warm-up compiles the
+        blend, and the rotated loop resets alpha to 0 when it ends (ready for the
+        next solve's Picard phase). Either way the SNES can be left holding a
+        frozen or blended tangent: a fine one to converge on, and the wrong matrix
+        to transpose, since the adjoint wants dR/du, which is alpha = 1. Returns None
+        when no blend is compiled, and nothing is touched.
         """
-        if self.consistent_jacobian != "continuation":
+        blended = (self.consistent_jacobian == "continuation"
+                   or (self.consistent_jacobian is True
+                       and getattr(self, "_picard_blend", False)))
+        if not blended:
             return None
         import sympy
 
@@ -14933,7 +14951,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         own_loop = bool(getattr(self, "_rotated_freeslip_bcs", None)
                         or getattr(self, "_fault_contact_faults", None))
         self._plan_picard_warmup(picard, zero_init_guess,
-                                 own_loop=own_loop, staged_loop=own_loop)
+                                 own_loop=own_loop, staged_loop=own_loop,
+                                 own_loop_cold_step=True)
         picard = (self._own_loop_picard if own_loop
                   else max(int(picard or 0), 0))  # picard < 0 = "no warm-up" from here on
 

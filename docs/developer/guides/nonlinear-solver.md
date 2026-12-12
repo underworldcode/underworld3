@@ -109,8 +109,9 @@ leave the next solve cold.
 `consistent_jacobian=True` (the consistent Newton tangent) is the DEFAULT for every
 solver class since 2026-10-05. On a **cold** solve ONE Picard step is taken
 automatically (a real one — #791 replaced the former nrichardson sweep), in Stokes and
-in the Scalar, Vector and MultiComponent solvers alike, and in the rotated free-slip and
-fault-contact loops, which stage it themselves on the same blended Jacobian. No
+in the Scalar, Vector and MultiComponent solvers alike, and in the Stokes rotated
+free-slip and fault-contact loops, which stage it themselves on the same blended
+Jacobian (a manifold sheet's rotated path stages an explicit `picard=N` only). No
 automatic step is taken for a `ksponly` (linear) solve or for a flux whose coefficient
 does not depend on the unknowns (the two tangents coincide). An explicit `picard=N`
 means N Picard steps, then Newton, on every path (`consistent_jacobian="continuation"`

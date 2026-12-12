@@ -26,9 +26,11 @@ rank together; `.sym` does not refresh. Mark it stale (`swarmVar._update()`) whe
 positions change. Governing doc:
 [`subsystems/swarm-system.md`](../../docs/developer/subsystems/swarm-system.md).
 
-**The rotated free-slip constraint is transparent to the tangent**, and the rotated path
-takes the standard path's Picard warm-up (the cold start's one automatic step, or an
-explicit `picard=N`), staged by its own loop and counted against its iteration cap.
+**The rotated free-slip constraint is transparent to the tangent**, and the Stokes
+rotated loop takes the standard path's Picard warm-up (the cold start's one automatic
+step, or an explicit `picard=N`), staged by its own loop and counted against its
+iteration cap. The vector solvers' rotated path (a manifold sheet) stages an explicit
+`picard=N` only.
 Governing doc: [`subsystems/rotated-freeslip.md`](../../docs/developer/subsystems/rotated-freeslip.md).
 
 ## Key files
