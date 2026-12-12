@@ -191,7 +191,7 @@ mesh = uw.meshing.StructuredQuadBox(...)
 T = uw.discretisation.MeshVariable("T", mesh, 1, degree=2, units="kelvin")
 
 poisson = uw.systems.Poisson(mesh, u_Field=T)
-poisson.f = uw.quantity(2.0, "K")  # ✓ Units required
+poisson.f = uw.quantity(2.0, "K/s")  # ✓ Units required: a heating rate
 poisson.f = 2.0  # ✗ ERROR - plain number not allowed
 
 # Mode 2: Plain Numbers Everywhere
@@ -1055,7 +1055,7 @@ poisson.f = 2.0  # ERROR: Units required when reference quantities set
 
 # ✅ CORRECT - Consistent approach
 model.set_reference_quantities(domain_depth=uw.quantity(1000, "km"))
-poisson.f = uw.quantity(2.0, "kelvin")
+poisson.f = uw.quantity(2.0, "K/s")  # a heating rate, for a diffusivity in m**2/s
 ```
 
 ### ❌ Missing Reference Quantities for [M] Dimension

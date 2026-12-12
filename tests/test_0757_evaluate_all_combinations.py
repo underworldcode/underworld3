@@ -102,6 +102,7 @@ class TestEvaluateSimpleObjects:
 
         yield
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_evaluate_pure_sympy_number(self):
@@ -217,6 +218,7 @@ class TestEvaluateArithmeticCombinations:
 
         yield
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_evaluate_uwquantity_times_uwquantity(self):
@@ -415,6 +417,7 @@ class TestEvaluateCoordinateTypes:
 
         yield
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_evaluate_single_coordinate(self):
@@ -499,6 +502,7 @@ class TestEvaluateScalingModes:
     def test_evaluate_with_scaling_off(self):
         """Test: evaluate(5 m/s * 1 s) = 5 m with scaling OFF."""
         # No model, no scaling
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
         mesh = uw.meshing.UnstructuredSimplexBox(
@@ -560,6 +564,7 @@ class TestEvaluateScalingModes:
         assert np.allclose(value, expected, rtol=1e-6), \
             f"evaluate(5 m/s * 1 s) with scaling ON should return {expected} m, got {value} m"
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     def test_evaluate_consistency_across_scaling_modes(self):
@@ -569,6 +574,7 @@ class TestEvaluateScalingModes:
         product = velocity_phys * t_now
 
         # Test with scaling OFF
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
         mesh_off = uw.meshing.UnstructuredSimplexBox(
             minCoords=(0, 0), maxCoords=(1, 1),
@@ -601,6 +607,7 @@ class TestEvaluateScalingModes:
         assert np.allclose(value_off, value_on, rtol=1e-6), \
             f"Scaling OFF: {value_off} m != Scaling ON: {value_on} m"
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
 

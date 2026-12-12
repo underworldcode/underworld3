@@ -18,6 +18,9 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 ELL = 0.1
 
 
+RESIDUAL_STRENGTH = 0.1     # the stated floor of a yield stress that reads a field
+
+
 def _probe():
     g = np.linspace(0.05, 0.95, 7)
     return np.array([[2 * a, b] for a in g for b in g])
@@ -56,6 +59,9 @@ def test_option_reproduces_the_hand_built_formulation():
         chi, F0=H * (chi.sym[0] - e),
         F1=H * ELL ** 2 * chi.sym.jacobian(mesh.CoordinateSystem.N))
     cm.Parameters.yield_stress = tau0 + H * (e - chi.sym[0])
+    # a yield stress that reads a field states its residual strength (#759); the
+    # option below is given the same floor, so the two laws are the same
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     u_hand = _solve(stokes)
     its_hand = stokes.snes.getIterationNumber()
     chi_hand = np.asarray(uw.function.global_evaluate(chi.sym, _probe()))
@@ -66,6 +72,7 @@ def test_option_reproduces_the_hand_built_formulation():
     cm = stokes.constitutive_model
     cm.Parameters.shear_viscosity_0 = 1.0
     cm.Parameters.yield_stress = tau0
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     reg = Micromorphic(length=ELL)
     cm.Parameters.plastic_regularisation = reg
     u_opt = _solve(stokes)

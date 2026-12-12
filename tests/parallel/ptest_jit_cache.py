@@ -34,6 +34,7 @@ Validates four things that aren't checkable from the serial pytest suite:
 from __future__ import annotations
 
 import os
+import pytest
 import shutil
 import sys
 import tempfile
@@ -79,6 +80,23 @@ def _setup_isolated_cache():
     COMM.Barrier()
     os.environ["UW_JIT_CACHE_DIR"] = str(base)
     return base
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_cache_under_pytest():
+    """These tests delete the cache's files, so under pytest they must not see the
+    user's: only main() set the isolated directory up, and pytest never calls it."""
+    base = COMM.bcast(tempfile.mkdtemp(prefix="uw_jit_cache_ptest_") if RANK == 0 else None)
+    before = os.environ.get("UW_JIT_CACHE_DIR")
+    os.environ["UW_JIT_CACHE_DIR"] = base
+    yield
+    COMM.Barrier()
+    if before is None:
+        del os.environ["UW_JIT_CACHE_DIR"]
+    else:
+        os.environ["UW_JIT_CACHE_DIR"] = before
+    if RANK == 0:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def test_1_hash_agreement_and_csc_correctness():
@@ -356,6 +374,7 @@ def test_4_flock_serialises_disk_writes():
     # All ranks try to publish at roughly the same time
     _jc.store_module(bogus_hash, "fn_ptr_ext_flock", str(fake_dir), [(0, _FakeExpr())])
     COMM.Barrier()
+    shutil.rmtree(fake_dir, ignore_errors=True)      # the store copied it, or not
 
     if RANK == 0:
         so_path = cache_dir / f"{bogus_hash}.so"

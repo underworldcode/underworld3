@@ -156,6 +156,7 @@ Specialized for surface-based refinement:
 
 ```python
 fault = uw.meshing.Surface("fault", mesh, fault_points)
+fault.discretize()   # every rank: fills the distance the metric reads
 metric = fault.refinement_metric(
     h_near=0.005,   # Fine mesh near surface
     h_far=0.05,     # Coarse mesh far away

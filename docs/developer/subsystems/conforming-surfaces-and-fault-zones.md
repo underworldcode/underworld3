@@ -92,8 +92,7 @@ width becomes a **refinement parameter**, set locally by the metric and at
 bounded cost.
 
 ```python
-fault = uw.meshing.Surface("Fault", base, trace)
-fault.discretize()
+fault = uw.meshing.Surface("Fault", base, trace)   # geometry only: the metric
 child = base.adapt(fault.refinement_metric_function(h_near=0.015, h_far=0.09,
                                                     width=0.06), max_levels=3)
 cut = child.add_conforming_surface(uw.meshing.Surface("Fault", child, trace))
@@ -177,6 +176,103 @@ vertex: measured on a 1/12 box, tip error 0.0000 against 0.0306, and a better
 worst angle (8.79° against 5.29°). It costs mesh displacement rather than
 geometric accuracy — the same trade as `snap_frac` — and the tip is where the
 stress concentrates.
+
+A target inside the mesh never takes a vertex of the mesh boundary. A target
+on a boundary edge takes one of that edge's ends; a target inside the mesh
+takes an interior corner of the cell holding it, however close a boundary
+corner is, so the pull leaves a tip under a wall a tip and does not dent the
+wall. The boundary is every edge with one cell, so the two sides of a fault
+already split into the mesh are boundary as the walls of the domain are: a
+target beside an earlier fault takes an interior vertex and leaves the fault's
+vertices where they are, or is refused as it would be under a wall. A target
+within 1e-9 of a cell's height of an edge is read as on that edge.
+
+The mesh has to be distributed without overlap, as `mesh.dm` is. In an overlap
+a boundary edge is held by two ranks and cannot be told from an edge of a
+partition seam, so `pull_vertex_onto` raises `ValueError` on every rank for a
+mesh that has one.
+
+`pull_vertex_onto` raises `ValueError` on every rank when the cell holding an
+interior target has no interior corner, and when each interior corner it has
+would leave a cell below `min_quality` (0.1 by default). An interior corner
+that fails is passed over and the next nearest is tried.
+
+Any other target takes the nearest corner of its cell unless that would
+invert a cell or leave one flat by the measure the cut refuses (area below
+1e-9 of the longest edge squared, and below its present value). The next
+nearest corner is then tried, held to `min_quality` if a boundary corner of
+the cell is nearer than it, and the nearest is taken when every corner is
+passed over. At one sample per cell, three samples of a straight trace took
+the three corners of one cell and the cut refused the flat cell it left; on
+an arc the pull inverted a cell, on the finest level and on the coarse add-on
+levels' replay (#1352). `min_quality=None` turns off both tests.
+
+The test reads the mesh as the earlier targets of the call left it, and a
+later target can undo an inversion by moving another corner of the cell. Over
+3495 random straight and arc traces at 0.5 to 1.6 cells per sample, on
+a regular and an irregular 1/12 box: 3184 gave the same mesh as before, 307
+that the cut refused are now cut, 3 the cut accepted before gave a different
+mesh (each as good or better: smallest angle 4.1 against 16.5 degrees, 4.15
+against 4.15, 2.1 against 14.0), and none the cut accepted before is refused
+now. A sample that loses its corner can be left without a vertex (#559): in
+130 of 1556 traces one to three more samples were, and the warning that names
+them is expected at one sample per cell.
+
+- A cell with an edge on the boundary has one interior corner, and refuses a
+  target closer to that edge than a twentieth to a tenth of the cell's height.
+  Measured over every such cell: 0.043 to 0.068 on a regular 1/12 box, 0.045
+  to 0.083 on an irregular one, 0.047 to 0.087 on an annulus of cell size 0.1.
+- A cell that touches the boundary at one corner refuses a target only close
+  beside that corner (within 0.16 of the shorter edge from it).
+- A cell at a corner of the domain can have two boundary corners and no
+  boundary edge. The edge joining them is interior, and a target close to it
+  is refused wherever it is along that edge: at 0.014 from it on a unit cell
+  the one interior corner would leave a quality of 0.02.
+
+`min_quality` applies to an interior corner taken in place of a nearer boundary
+corner, and to nothing else. A target whose nearest corner is interior takes
+that corner unless it would invert a cell or leave one flat, so the floor is
+not a floor on the mesh returned. Of some 2800 accepted pulls of random
+targets in cells touching the boundary of a regular 1/12 box, 10 to 14 left a cell below 0.1, each by the
+nearest corner; the worst was at 0.02 in one sample and 0.047 in another. An
+irregular 1/12 box and an annulus of cell size 0.1 gave none.
+
+On a curved boundary the boundary is the mesh's own chords. A point of the true
+curve on a concave wall falls inside a cell, a sagitta from the chord, and is an
+interior target. On an inner radius of 0.5 every such point tried was refused at
+cell size 0.15 and finer; at 0.175 to 0.25 the point over the middle of each
+chord was placed and those over its quarter points refused; at 0.3 the quarter
+points were placed too. A target on the chord itself is placed, by the nearer
+end of the chord, and that end leaves the curve: at cell size 0.1 it goes from
+radius 0.5 to 0.498 and the domain gains 2.8e-4 of area. Every vertex of a
+curved wall is a corner in this sense, as a box corner is, which slides along
+one wall and off the other when it is the nearer end of the edge holding a
+target.
+
+Two targets of one call can choose the same vertex, and the later one then
+takes it from the earlier, which is left with no vertex and no error (issue
+#559). The boundary rule makes that easier to reach beside a boundary: two
+targets in neighbouring boundary cells that share their one interior corner
+collide at one cell spacing, and a target whose nearer interior corner is passed
+over takes the further one. With four to six random targets a call beside the
+boundary of an irregular 1/12 box, at one cell spacing, 14 to 25 of 150 calls
+left a target without a vertex; of 1375 calls whose targets were further apart
+than the longest edge of the cells they sat in, on the three meshes above, none
+did. Keep the targets of one call that far apart.
+
+`Mesh.add_fault` pulls a vertex onto every control point of a fault, so these
+refusals reach it. On a mesh with add-on levels the fault is also replayed onto
+each level of the multigrid tail, where the cells are larger and a tip is
+closer under the boundary in units of the cell. A level whose pull is refused
+is left welded, with the levels beneath it, and a warning says which and why;
+the finest level is still split.
+
+A split fault that has to end closer under the boundary than the pull allows
+can be a welded fault zone with a transverse-isotropic rheology there, which
+needs no vertex at the tip.
+
+This is the pull only. The cut's own snap (`snap_frac`) can still move a
+boundary vertex onto the line (issue #1089).
 
 Y (branching), T (abutting) and X (crossing) networks all work, in serial and at
 np=2/3/4. The union-of-cells zone **bulges** where branches meet, because the fan
@@ -281,6 +377,15 @@ Flipping (`reconnect.flip_to_reduce_max_angle`) and deleting refuse to touch
 a labelled edge, so a placed surface comes through any later repair with the
 facets it was placed with. The fill itself rarely needs repair (see above),
 but the composition remains sound.
+
+```{note}
+Since October 2026 the Mesh API (`add_conforming_sheet`, `add_fault`) and the band
+routes (`FaultNetwork.build`, `place_fault_ribbon_2d` in gather mode) partition the
+add-on for the surface before placing it, so the gather below finds the region
+rank-interior and moves nothing (`info["n_gathered"]` is then zero). The gather is
+what a direct call to `place_sheet` or `place_thin_volume` still does. See
+[parallel-addon-distribution-2026-10](../design/parallel-addon-distribution-2026-10.md).
+```
 
 The 3-D forms are **parallel** by gather-first: the surface's region is
 redistributed onto one rank, the serial carve-and-fill runs there, and every
@@ -436,6 +541,27 @@ deforming surface; precision matters only at (re)placement.
 Refusals, stated: one flat wall per object (box-edge outcrops and
 multi-wall contact refuse); curved or deformed tops refuse (the cap's
 manifold-prep slot); removal of an outcropping object is not yet wired.
+
+### The ladder through the wall
+
+The structured ladder (`mesher="ladder"`: rungs on the spine's samples, one element
+either side, nothing snapped) used to be refused wherever it protruded past the
+domain, in either realisation. It now outcrops: the ladder runs on the sample rows
+inside the domain to one rung short of the wall, and a small unstructured cap,
+clipped against the domain polygon exactly as the default band is, closes it to
+the outcrop (`_ladder_outcrop_assembly_2d`). The spine keeps its rung vertices up
+to the last rung, so a split walks them; the cap's cells are where a weak layer
+bridges a split that must stop blind of the surface. On the ribbon placer give the
+polyline that reaches past the wall as the `spines` entry and the samples at least
+three spacings inside as the trace (a trace nearer the wall meets a wall vertex in
+the end-vertex pull). Two defects on curved walls were fixed with it: the domain
+tool now winds every boundary loop counter-clockwise (a hole loop wound against the
+exterior was added as area, so an annulus at some cell sizes met nothing), and the
+2-D outcrop frame groups the wall's chords into smooth walls as the 3-D rule does,
+keeping the curve's own vertices through the splice (a dipping band's clearance
+cavity spans a few chords beside the one it crosses, and chording across the kept
+vertices lost the sagitta the area guard refuses).
+`tests/test_1091_place_outcrop_curved_wall.py`.
 
 ## Limitations
 * **An essential boundary condition on the surface is not sound** under the

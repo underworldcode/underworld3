@@ -95,6 +95,8 @@ def test_getext_simple():
     assert os.path.exists(
         os.path.join(module_path, "cy_ext.h")
     ), f"Header file not found in {module_path}"
+    # debug=True keeps the build directory for reading; the test has read it
+    shutil.rmtree(module_path, ignore_errors=True)
     assert r"Processing JIT    5 / Matrix([[1], [2]])" in captured_setup_solver
 
 
@@ -142,6 +144,8 @@ def test_getext_sympy_fns():
     assert os.path.exists(
         os.path.join(module_path, "cy_ext.h")
     ), f"Header file not found in {module_path}"
+    # debug=True keeps the build directory for reading; the test has read it
+    shutil.rmtree(module_path, ignore_errors=True)
     # Check for JIT 5 with exp term - allow either N.x*N.y or N.y*N.x (mathematically equivalent)
     jit5_found = any(
         "Processing JIT    5" in line and "1/N.x" in line and "exp(" in line
@@ -204,6 +208,8 @@ def test_getext_meshVar():
     assert os.path.exists(
         os.path.join(module_path, "cy_ext.h")
     ), f"Header file not found in {module_path}"
+    # debug=True keeps the build directory for reading; the test has read it
+    shutil.rmtree(module_path, ignore_errors=True)
 
     # Check that JIT processing happened for function 5
     # We verify the essential mathematical content while ignoring LaTeX spacing which varies

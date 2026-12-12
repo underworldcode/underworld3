@@ -74,6 +74,7 @@ Practical habits:
 - Never encode data in red-vs-green alone; magenta/green or blue/orange are the standard safe pairs.
 - For continuous fields, use perceptually uniform colormaps (Crameri's scientific colour maps), which keep ordering under grayscale conversion ([Scientific Figure](https://scientificfigure.com/blog/how-to-make-scientific-figures)).
 - In a line *diagram* (as opposed to a data plot), restrained flat tints for fluid/solid regions plus black linework age best — this is the classic textbook look.
+- Web pages with a dark mode get a second version of each figure from the same source, in a blueprint theme: a washed-out blue ground (`#2d5277`), near-white ink, and the physical colours kept in hue but paled (velocity `#8fe6e0`, force `#f6b98f`, energy `#d4b5f5`). Only colours change, so line roles still read in grayscale. A blue ground rather than black keeps the contrast of near-white lines comfortable and lets the figure sit on a matching page without a frame. The palettes are in `uwfig.typ` (`--input theme=dark`) and `uwfig.py` (`UWFIG_THEME=dark`).
 
 ## 5. Toolchain: LaTeX/TikZ and Typst/CeTZ
 

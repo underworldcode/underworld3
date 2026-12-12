@@ -1,9 +1,11 @@
-r"""Interface conditions on a split-node fault: the frictionless contact.
+r"""Interface conditions on a split-node fault: contact, slip and friction.
 
 A split fault (:mod:`underworld3.utilities.fault_split`) carries two
 geometrically coincident boundaries, ``<name>Plus`` / ``<name>Minus``, whose
 degrees of freedom pair exactly through the split's clone map. This module
-imposes the **frictionless (perfectly slippery) contact** on those pairs:
+imposes the contact condition on those pairs and, on top of it, a law for the
+shear traction. The base case is the **frictionless (perfectly slippery)
+contact**:
 
 .. math::
 
@@ -22,22 +24,35 @@ orthogonal :math:`2\,\mathrm{dim}\times 2\,\mathrm{dim}` block that transforms
 :math:`(\hat n,\hat t)`. The jump-normal row is strongly constrained to zero;
 every other row — the two mean rows and the slip row — is left free, and a
 free slip row IS the zero-shear-traction condition (its conjugate reaction is
-the shear traction, and an unconstrained row carries none). Friction, later,
-is a nonlinear relation placed on that same slip row; prescribed jump-only
-slip is a datum on it.
+the shear traction, and an unconstrained row carries none). An interface law
+is a relation placed on that same slip row,
+
+.. math::
+
+    \hat t\cdot\sigma\cdot\hat n = \tau(V, \sigma_n, \theta),
+
+with :math:`\sigma_n` the effective normal stress and :math:`\theta` a
+state variable. The laws provided are viscous (:func:`add_viscous_fault_bc`,
+:math:`\tau = \eta_f V`), regularised Coulomb
+(:func:`add_coulomb_fault_bc`) and regularised rate-and-state
+(:func:`add_rate_state_fault_bc`); :class:`SymbolicFaultLaw` takes any other.
+:math:`\sigma_n` is either prescribed or taken per node from the no-opening
+constraint's reaction. Prescribed jump-only slip is a datum on the slip row.
 
 Both points of a pair are rank-local (a seam-touching fault is
 redistributed onto one rank before the split; a direct low-level split of
 one is refused), so every pair block sits inside one rank's diagonal
 portion of ``Q``, exactly like the single-node wall blocks.
 
-Until the interface lands in the solver API proper, the entry points are
-module functions::
+The frictionless and viscous cases are the solver method
+``stokes.add_fault_bc(conds, boundary)`` (``conds = 0`` frictionless,
+``conds > 0`` the interface viscosity :math:`\eta_f`). The frictional laws
+are, for now, module functions::
 
     child = split_fault(cut_mesh, "Fault")
     stokes = uw.systems.Stokes(child, ...)
     ... wall BCs ...
-    add_frictionless_fault_bc(stokes, "Fault")
+    add_coulomb_fault_bc(stokes, 0.6, "Fault", sigma_n="reaction", V0=1e-5)
     info = solve_with_fault(stokes)
     s, V, leak = fault_slip(stokes, "Fault", info)
 """
@@ -58,23 +73,144 @@ from underworld3.utilities.facet_normals import facet_measure_and_normal
 _VELOCITY_FIELD = 0
 
 
-def _collective_raise(problem):
-    """One synchronisation point for rank-local failures in collective paths.
+# One synchronisation point for rank-local failures in collective paths; it
+# lives in underworld3.mpi (it is not specific to faults). The private name is
+# kept for the callers that import it from here.
+from underworld3.mpi import collective_raise as _collective_raise  # noqa: E402
 
-    ``problem`` is ``None`` or an error message string. The verdicts are
-    allgathered and, if any rank failed, the SAME error is raised on EVERY
-    rank — the same contract as fault_split's refusals. Without this, a
-    rank-local raise inside the rotation build or the interface assembler
-    leaves the other ranks blocked in the next collective (Q assembly, the
-    trace-mass exchange, the Newton loop) instead of aborting: a deadlock
-    where an error was meant. COLLECTIVE — every rank must reach it.
+
+def _constrains_a_component(bc):
+    """True when an essential condition fixes at least one component; one
+    written ``(None, None)`` leaves every component free."""
+    comps = getattr(bc, "components", None)
+    return comps is None or len(comps) > 0
+
+
+def refuse_essential_conditions_on_law_faults(solver):
+    """Refuse an essential condition on a fault that also carries a law (#940).
+
+    The interface law (``add_fault_bc``) reads the slip and the normal
+    traction at the fault's pair nodes from pooled local vectors filled by
+    ``globalToLocal``, which does not write a DOF an essential condition
+    constrains. A condition on ``<name>Plus``, ``<name>Minus`` or the fault's
+    own label left those reads to whatever the pool last held (sigma_nn 1e-10
+    or 2.1e4 at one node, for pool contents 0 or 1e3), and the solve then
+    crashed. A law and conditions on the sides are the two ways to drive a
+    split fault, and they are exclusive on one fault. The check reads the
+    solver's registrations only, the same on every rank, so every rank refuses
+    together. Natural conditions are not refused: they constrain no DOF; nor
+    is an essential condition on another field (pressure) or one that leaves
+    every component free. A frictionless law reads nothing there, but is lost:
+    the solve equals the one with no law and that side pinned.
     """
-    if mpi.size > 1:
-        gathered = mpi.comm.allgather(problem)
-        problems = [p for p in gathered if p is not None]
-        problem = problems[0] if problems else None
-    if problem is not None:
-        raise RuntimeError(problem)
+    split = getattr(solver.mesh, "_fault_point_pairs", None) or {}
+    if not split:
+        return
+    mechanisms = dict(solver._constraint_mechanisms())
+    with_law = set(mechanisms.get("fault_contact") or [])
+    # only a condition that constrains a velocity component reaches the read:
+    # the law reads the velocity slip and the velocity reaction, so a pressure
+    # condition, or one with every component left free ((None, None)), does not
+    essential = {bc.boundary for bc in mechanisms.get("essential") or []
+                 if getattr(bc, "f_id", _VELOCITY_FIELD) == _VELOCITY_FIELD
+                 and _constrains_a_component(bc)}
+    clashes = [(name, where) for name in sorted(with_law & set(split))
+               for where in (name, f"{name}Plus", f"{name}Minus") if where in essential]
+    if not clashes:
+        return
+    name, where = clashes[0]
+    others = "" if len(clashes) == 1 else f" ({len(clashes) - 1} more: " + ", ".join(
+        f"{w!r} on {n!r}" for n, w in clashes[1:]) + ")"
+    raise ValueError(
+        f"an essential condition on {where!r} constrains the pair nodes of fault {name!r}, "
+        f"which also carries a law (add_fault_bc){others}. A law with a coefficient reads "
+        f"the slip and the normal traction at those nodes, and a constrained node leaves "
+        f"them undefined; a frictionless law is lost there, the solve equal to one with no "
+        f"law (#940). Drive the fault one way: either keep the law and put the condition on "
+        f"the domain's walls, or remove add_fault_bc for {name!r} and put a condition on "
+        f"each of {name + 'Plus'!r} and {name + 'Minus'!r} (fault_split.split_fault).")
+
+
+def warn_unpaired_split_faults(solver):
+    """Warn, naming each one, about the split faults of the solver's mesh that
+    this solver neither ties with a law (``add_fault_bc``) nor constrains on
+    both sides.
+
+    A side with nothing on it is a free face: with no law the solve leaves the
+    fault a traction-free crack that opens under load, which is rarely what
+    was meant and looks like a fault that slips. It is a warning and not a
+    refusal because the sides may be meant free, and because conditions on
+    ``<name>Plus`` / ``<name>Minus`` are the other documented way to drive a
+    split fault (:func:`fault_split.split_fault`): a fault with a condition of
+    any kind on each side (essential, natural or a multiplier constraint), or
+    one on the fault's own label, is left alone. A natural condition counts
+    whatever its value: a traction stated on a side, zero included, is a
+    choice. Called at the start of the momentum solves (Stokes, thin sheet),
+    not of a projection, which has no crack to open. Said once per solver, and
+    again if the faults it names change. Rank 0 shows the warning and every
+    rank issues it, so a filter that raises it as an error stops every rank.
+    """
+    import os
+    import sys
+    import warnings
+
+    split = getattr(solver.mesh, "_fault_point_pairs", None) or {}
+    if not split:
+        return
+    # The solver's ONE enumeration of its constraints. It lists a multiplier
+    # constraint by its variable, so the boundary each sits on is read from
+    # the constraints themselves. A mechanism the enumeration gains later
+    # cannot be placed on a boundary here, and keeps this quiet rather than
+    # wrong.
+    mechanisms = dict(solver._constraint_mechanisms())
+    with_law = set(mechanisms.pop("fault_contact"))
+    conditioned = {bc.boundary for kind in ("essential", "natural")
+                   for bc in mechanisms.pop(kind)}
+    conditioned |= {entry if isinstance(entry, str) else entry[0]
+                    for entry in mechanisms.pop("rotated_freeslip")}
+    mechanisms.pop("multipliers")
+    conditioned |= {bc.boundary for bc in
+                    getattr(solver, "_block_constraint_bcs", None) or []}
+    if any(mechanisms.values()):
+        return
+    free_sides = {}
+    for name in sorted(split):
+        if name in with_law or name in conditioned:
+            continue
+        free = [side for side in (f"{name}Plus", f"{name}Minus")
+                if side not in conditioned]
+        if free:
+            free_sides[name] = free
+    said = tuple((name, tuple(free)) for name, free in free_sides.items())
+    if getattr(solver, "_unpaired_faults_warned", ()) == said:
+        return
+    if not free_sides:
+        solver._unpaired_faults_warned = said
+        return
+    listed = "; ".join(f"{name!r} (nothing on {', '.join(map(repr, free))})"
+                       for name, free in free_sides.items())
+    first = next(iter(free_sides))
+    # Reported at the caller's line, and outside Python's once-per-line
+    # registry: a second solver built by the same line is told as well.
+    package = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) \
+        + os.sep
+    frame = sys._getframe(1)
+    while frame.f_back is not None \
+            and os.path.abspath(frame.f_code.co_filename).startswith(package):
+        frame = frame.f_back
+    # Issued on every rank and shown by rank 0: raised as an error on rank 0
+    # alone, the other ranks would go on into the solve and wait there.
+    with warnings.catch_warnings(record=mpi.rank != 0):
+        warnings.warn_explicit(
+            f"split fault(s) with no fault law in this solver and a side left "
+            f"free: {listed}. Nothing ties the two sides of such a fault, and "
+            f"the solve leaves it a traction-free crack that can open. Give "
+            f"the fault a law, solver.add_fault_bc(0, {first!r}) for a "
+            f"frictionless one, or set a condition on each side.",
+            UserWarning, frame.f_code.co_filename, frame.f_lineno)
+    # recorded once the warning is out: raised as an error (-W error), it is
+    # raised again by the next solve, not said once and then dropped
+    solver._unpaired_faults_warned = said
 
 
 def add_frictionless_fault_bc(solver, boundary, normal=None):
@@ -156,7 +292,7 @@ def _compile_normal_spec(spec, mesh, boundary):
     result need not be unit length — the caller normalises — but must be
     nonzero at every fault node.
     """
-    dim = mesh.dim
+    dim = mesh.cdim
     if isinstance(spec, str):
         if spec == "trace":
             if dim != 2:
@@ -257,12 +393,18 @@ def add_viscous_fault_bc(solver, conds, boundary, normal=None):
     .. math::  \hat t\cdot\sigma\cdot\hat n = \eta_f\, V,
                \qquad V = [\mathbf v]\cdot\hat t,
 
-    with ``conds`` = :math:`\eta_f`, the interface viscosity (viscosity per
-    unit length: the zero-thickness limit of a shear band is
-    :math:`\eta_f = \eta_{band}/w` with :math:`\eta_{band}` the band's OWN
-    — weak-zone — viscosity and :math:`w` its width. Not the background
-    viscosity: matching a layer means :math:`V = \tau w/\eta_{band}`, and
-    with the background value the layer would not be weak). The
+    with ``conds`` = :math:`\eta_f`, the interface viscosity. :math:`V` is
+    the slip rate, a velocity jump (m/s), not a strain rate, so
+    :math:`\eta_f` is a viscosity per unit length (Pa s/m). It is the
+    zero-thickness limit of a shear band of width :math:`w`: across the band
+    the slip is a shear rate :math:`\dot\gamma = V/w`, so
+    :math:`\tau = \eta_{band}\dot\gamma` gives
+
+    .. math::  \eta_f = \frac{\eta_{band}}{w},
+
+    with :math:`\eta_{band}` the band's own weak-zone viscosity, not the
+    background viscosity (with the background value the layer would not be
+    weak). The
     no-opening constraint rides along as always. Limits: ``conds = 0`` is the
     frictionless contact; ``conds`` large welds the fault. The natural scale
     is :math:`\eta/a` (bulk viscosity over fault half-length), at which the
@@ -271,8 +413,8 @@ def add_viscous_fault_bc(solver, conds, boundary, normal=None):
     This is the linear member of the interface-law family: the term enters
     the rotated system as :math:`2\eta_f M` on the slip rows (:math:`M` the
     1-D trace mass), which is exactly the tangent structure a friction law
-    occupies with :math:`2\,(\partial\tau/\partial V)\,M` — so everything
-    downstream of this hook is what friction will reuse.
+    occupies with :math:`2\,(\partial\tau/\partial V)\,M`; the frictional
+    laws use the same path.
     """
     add_frictionless_fault_bc(solver, boundary, normal=normal)
     eta_f = float(conds)
@@ -315,8 +457,9 @@ state_variable = sympy.Symbol(r"\theta_{state}", real=True, positive=True)
 
 
 class SymbolicFaultLaw:
-    r"""An interface law :math:`\tau(V)` given as a sympy expression in
-    :data:`slip_rate`.
+    r"""An interface law :math:`\tau(V, \sigma_n, \theta)` given as a sympy
+    expression in :data:`slip_rate` and, optionally, :data:`normal_stress`
+    and :data:`state_variable`.
 
     The consistent tangent :math:`d\tau/dV` is derived symbolically and
     both are lambdified ONCE at registration into fast numpy callables —
@@ -354,40 +497,61 @@ class SymbolicFaultLaw:
 
 
 def ViscousFaultLaw(eta_f):
-    r"""The linear member, :math:`\tau = \eta_f V`, as a symbolic law."""
+    r"""The linear member, :math:`\tau = \eta_f V`, as a symbolic law.
+
+    :math:`V` is the slip rate (m/s), so :math:`\eta_f` is a viscosity per
+    unit length (Pa s/m); see :func:`add_viscous_fault_bc`.
+    """
     return SymbolicFaultLaw(float(eta_f) * slip_rate)
 
 
-def CoulombFaultLaw(mu, sigma_n, V0):
+def CoulombFaultLaw(mu, sigma_n, V0, background=0.0):
     r"""Regularised Coulomb friction,
     :math:`\tau = \mu\sigma_n\,\tfrac{2}{\pi}\arctan(V/V_0)`.
+
+    ``background`` adds a constant effective normal stress (compression
+    positive) to the reaction-fed one: the overburden less the pore pressure
+    of a fault that stays clamped while a tide modulates its strength
+    (Berne et al. 2024 on the tiger stripes: an overburden of about 50 kPa
+    against tidal normal tractions of about 25 kPa).
 
     Smooth, bounded by the strength :math:`\mu\sigma_n`, monotone. Below
     the regularisation velocity :math:`V_0` the fault sticks (residual
     creep :math:`\sim V_0`); above it the shear traction saturates and the
-    fault slides at constant stress drop. ``sigma_n`` is PRESCRIBED here;
-    feeding it from the no-opening constraint's reaction (Picard-lagged) is
-    the follow-up increment. The tangent comes from ``sympy.diff``, not a
-    hand-coded derivative.
+    fault slides at constant stress drop.
+
+    ``sigma_n`` is either a prescribed effective normal stress (positive in
+    compression) or ``"reaction"``. With ``"reaction"`` it is taken per node
+    from the no-opening constraint's reaction, updated once per Newton
+    iteration, and the strength is clamped at zero,
+    :math:`\mu\max(\sigma_n + \sigma_b, 0)`, so a cohesionless fault loses
+    its strength when the normal stress turns tensile. ``background`` is
+    :math:`\sigma_b` in either case. The tangent comes from ``sympy.diff``,
+    not a hand-coded derivative.
     """
     if sigma_n == "reaction":
         # the strength clamp is the law's own: bare friction loses all
-        # strength the moment the normal stress turns tensile
-        strength = float(mu) * sympy.Max(normal_stress, 0)
+        # strength the moment the (effective) normal stress turns tensile
+        strength = float(mu) * sympy.Max(normal_stress + float(background), 0)
     else:
-        strength = float(mu) * float(sigma_n)
+        strength = float(mu) * (float(sigma_n) + float(background))
     return SymbolicFaultLaw(
         strength * (2 / sympy.pi) * sympy.atan(slip_rate / float(V0)))
 
 
 def add_coulomb_fault_bc(solver, conds, boundary, sigma_n=None, V0=1.0e-5,
-                         normal=None):
+                         normal=None, background=0.0):
     """Regularised Coulomb friction on the split fault ``boundary``
     (value-first: ``conds`` is the friction coefficient mu).
 
-    ``sigma_n`` is the effective normal stress, prescribed and required in
-    this version (reaction-fed sigma_n is the next increment). ``V0`` is the
-    regularisation velocity — choose it well below the slip rates the flow
+    ``sigma_n`` is required: either a prescribed effective normal stress
+    (positive in compression) or ``"reaction"``, which takes it per node from
+    the no-opening constraint's reaction, updated once per Newton iteration
+    (see :data:`normal_stress`). ``background`` adds a constant effective
+    normal stress, compression positive, to either. Where the reaction-fed
+    value is tensile and the strength has fallen to zero, the constraint holds
+    the fault shut with a tensile reaction; check the sign of
+    :func:`fault_normal_traction`. ``V0`` is the regularisation velocity — choose it well below the slip rates the flow
     produces; below it the fault sticks (creep ~ V0), above it the shear
     traction saturates at mu*sigma_n and the fault slides at constant
     stress drop.
@@ -401,8 +565,10 @@ def add_coulomb_fault_bc(solver, conds, boundary, sigma_n=None, V0=1.0e-5,
     if mu <= 0.0 or float(V0) <= 0.0 or (
             sigma_n != "reaction" and float(sigma_n) <= 0.0):
         raise ValueError("mu, sigma_n and V0 must all be positive.")
+    if float(background) < 0.0:
+        raise ValueError("background (the constant effective normal stress, compression positive) must be >= 0.")
     add_frictionless_fault_bc(solver, boundary, normal=normal)
-    _register_law(solver, boundary, CoulombFaultLaw(mu, sigma_n, V0))
+    _register_law(solver, boundary, CoulombFaultLaw(mu, sigma_n, V0, background))
 
 
 def RateStateFaultLaw(a, b, V0, f0, Dc, sigma_n="reaction"):
@@ -499,6 +665,11 @@ def solve_with_fault(solver, verbose=False, zero_init_guess=True, picard=0):
     rotated wall free-slip and the fault contact compose. The result is also
     stashed on ``solver._rotated_freeslip_info`` so the reaction-based
     recoveries can find it.
+
+    Raises ``RuntimeError`` when the first linear solve of a cold start (the
+    default ``zero_init_guess=True``) fails, after stashing the result; the
+    fields are then not written (#907). ``solver.tolerate_linear_failure =
+    True`` warns and returns instead.
     """
     from underworld3.utilities.rotated_bc import solve_rotated_freeslip
 
@@ -506,14 +677,111 @@ def solve_with_fault(solver, verbose=False, zero_init_guess=True, picard=0):
         raise RuntimeError(
             "no fault contact registered on this solver; call "
             "add_frictionless_fault_bc first.")
+    refuse_essential_conditions_on_law_faults(solver)
+    warn_unpaired_split_faults(solver)
     info = solve_rotated_freeslip(
         solver, list(getattr(solver, "_rotated_freeslip_bcs", [])),
-        verbose=verbose, zero_init_guess=zero_init_guess, picard=picard)
+        verbose=verbose, zero_init_guess=zero_init_guess, picard=picard,
+        max_it=solver._rotated_max_it())
     solver._rotated_freeslip_info = info
+    if info["linear_failure"]:      # a cold first step that failed (#907)
+        raise RuntimeError(info["linear_failure"])
     return info
 
 
+def _manifold_edge_conormal(dm, f):
+    """Length and unit conormal of a fault edge of a surface mesh: in the
+    tangent plane of the edge's single support cell, perpendicular to the
+    edge, pointing away from that cell (the Plus side's cell after the
+    split, so Plus -> Minus like the volume-mesh facet normal). PETSc's FVM
+    facet normal is not defined for an edge in three dimensions."""
+    cdim = dm.getCoordinateDim()
+    csec = dm.getCoordinateSection()
+    cvec = np.asarray(dm.getCoordinatesLocal().array).reshape(-1, cdim)
+    v0, v1 = dm.getDepthStratum(0)
+    P, Q = (cvec[csec.getOffset(int(v)) // cdim] for v in dm.getCone(f))
+    cell = int(dm.getSupport(f)[0])
+    verts = [int(p) for p in dm.getTransitiveClosure(cell)[0] if v0 <= p < v1]
+    Xc = np.array([cvec[csec.getOffset(v) // cdim] for v in verts])
+    n_cell = np.cross(Xc[1] - Xc[0], Xc[2] - Xc[0])
+    nu = np.cross(n_cell, Q - P)
+    nu = nu / (np.linalg.norm(nu) + 1e-30)
+    if (Xc.mean(axis=0) - 0.5 * (P + Q)) @ nu > 0.0:
+        nu = -nu
+    return float(np.linalg.norm(Q - P)), nu
+
+
+def _radial_fn(mesh):
+    """A numpy callable of the mesh coordinates giving the surface normal of a
+    manifold mesh — its radial unit vector ``unit_e_0``, unwrapped to mesh
+    coordinates exactly as ``rotated_bc._normal_source`` does for an analytic
+    normal. Build it once per mesh, not per pair."""
+    from underworld3.function.expressions import unwrap
+    normal = mesh.CoordinateSystem.unit_e_0
+    comps = [sympy.sympify(unwrap(normal[0, k], keep_constants=False,
+                                  return_self=False))
+             for k in range(mesh.cdim)]
+    return sympy.lambdify(list(mesh.X), comps, "numpy")
+
+
+def _pair_frame(solver, q, nrm, radial=None):
+    """The rotation frame of a coincident pair at point ``q`` of the SOLVER's
+    mesh — see :func:`_pair_frame_on`, the mesh-level form a coarse level of
+    the split-level multigrid uses too."""
+    mesh = solver.mesh
+    if mesh.dim < mesh.cdim and radial is None:
+        radial = _radial_fn(mesh)
+    return _pair_frame_on(mesh, solver.dm, q, nrm, radial)
+
+
+def _pair_frame_on(mesh, dm, q, nrm, radial=None):
+    """The rotation frame of a coincident pair at point ``q``: the fault
+    normal first, then the slip direction(s). On a volume mesh that is
+    ``[n] + _tangent_frame(n)``; on a surface mesh the fault normal is the
+    in-surface conormal, the slip direction is the trace tangent and the
+    third vector is the surface normal, whose jump AND mean rows the
+    tangency constraint pins (see ``rotated_bc.build_rotation``). The SINGLE
+    authority for the pair frame: the rotated pair blocks, the interface
+    assembler's slip rows and the coarse levels' pair blocks must agree row
+    for row. ``radial`` is :func:`_radial_fn` of the mesh (surface meshes)."""
+    if mesh.dim == mesh.cdim:
+        return [np.asarray(nrm, dtype=float)] + _tangent_frame(nrm)
+    from underworld3.utilities.rotated_bc import _point_coord
+    cdim = mesh.cdim
+    csec = dm.getCoordinateSection()
+    cvec = np.asarray(dm.getCoordinatesLocal().array).reshape(-1, cdim)
+    v0, v1 = dm.getDepthStratum(0)
+    if radial is None:
+        radial = _radial_fn(mesh)
+    X = _point_coord(dm, cdim, cvec, csec, v0, v1, int(q))
+    r = np.asarray(radial(*X), dtype=float).ravel()
+    r = r / (np.linalg.norm(r) + 1e-30)
+    # The conormal is perpendicular to the FACET normal, the surface normal is
+    # the analytic one at the node: they differ by O(h), and a frame that is
+    # not orthonormal makes the pair rotation non-orthogonal — the pinned row
+    # along r then leaks into the free row along nu and releases a normal
+    # mode the sheet has no stiffness against (measured: a Killing field
+    # returned 5e-2 off near the fault, the same from LU). Orthogonalise.
+    nu = np.asarray(nrm, dtype=float)
+    nu = nu - (nu @ r) * r
+    nu = nu / (np.linalg.norm(nu) + 1e-30)
+    t = np.cross(r, nu)
+    t = t / (np.linalg.norm(t) + 1e-30)
+    return [nu, t, r]
+
+
 def _fault_pair_nodes(solver, boundary):
+    """The velocity-carrying coincident pairs of a split fault of the
+    SOLVER's mesh, with normals — :func:`_fault_pair_nodes_on` with the
+    solver's analytic-normal override for this fault, if one is registered."""
+    return _fault_pair_nodes_on(solver.mesh, solver.dm,
+                                solver.dm.getLocalSection(), boundary,
+                                field=_VELOCITY_FIELD,
+                                override=_compiled_normal_override(solver, boundary))
+
+
+def _fault_pair_nodes_on(mesh, dm, lsec, boundary, field=_VELOCITY_FIELD,
+                         override=None):
     """The velocity-carrying coincident pairs of a split fault, with normals.
 
     Returns ``[(q_plus, q_minus, n_hat), ...]`` over this rank's pairs, where
@@ -533,11 +801,13 @@ def _fault_pair_nodes(solver, boundary):
     rotated pair blocks, the interface-law rows, and every diagnostic
     (slip, leak, normal traction) all read the frame from here, so the
     override is consistent everywhere by construction.
+
+    ``mesh`` is any mesh carrying the pairing (the solver's, or a coarse
+    level of the split-level multigrid), ``dm`` a DM over it that carries the
+    velocity field ``field`` in its local section ``lsec``, and ``override``
+    the compiled analytic normal (``None`` for the facet-derived one).
     """
-    mesh = solver.mesh
-    dm = solver.dm
-    dim = mesh.dim
-    lsec = dm.getLocalSection()
+    dim = mesh.cdim
     fS, fE = dm.getHeightStratum(1)
 
     pairs = mesh._fault_point_pairs[boundary]
@@ -573,10 +843,14 @@ def _fault_pair_nodes(solver, boundary):
     # verbatim copy of those six lines, and copies of them drifting apart is what
     # produced #560 and then #564.
     nacc = {}
+    manifold = mesh.dim < mesh.cdim
     for f in facets:
-        vol, ne, _exterior = facet_measure_and_normal(dm, f, orient="support0")
+        if manifold:
+            vol, ne = _manifold_edge_conormal(dm, f)
+        else:
+            vol, ne, _exterior = facet_measure_and_normal(dm, f, orient="support0")
         for q in (int(c) for c in dm.getTransitiveClosure(f)[0]):
-            if lsec.getFieldDof(q, _VELOCITY_FIELD) > 0:
+            if lsec.getFieldDof(q, field) > 0:
                 nacc[q] = nacc.get(q, np.zeros(dim)) + float(vol) * ne
     # A pair node ON the partition seam (the split through the seam,
     # fault_split.split_fault(across_seams=True)) has one of its two
@@ -588,7 +862,6 @@ def _fault_pair_nodes(solver, boundary):
         if int(q) in nacc:
             nacc[int(q)] = np.asarray(whole, dtype=float)
 
-    override = _compiled_normal_override(solver, boundary)
     if override is not None:
         from underworld3.utilities.rotated_bc import _point_coord
         csec = dm.getCoordinateSection()
@@ -597,7 +870,7 @@ def _fault_pair_nodes(solver, boundary):
 
     out = []
     for q_minus, q_plus in pairs.items():
-        if lsec.getFieldDof(int(q_plus), _VELOCITY_FIELD) <= 0:
+        if lsec.getFieldDof(int(q_plus), field) <= 0:
             continue
         acc = nacc.get(int(q_plus))
         if acc is None:
@@ -670,6 +943,91 @@ _NQ3 = np.column_stack(
        for i, j in ((0, 1), (1, 2), (2, 0))])
 
 
+def _linear_trace_fit(facets, facet_verts, n_rows):
+    r"""Operators that recover a traction on a P2-triangle fault trace as a
+    linear field on the facet vertices.
+
+    For a traction :math:`\sigma = \sum_v \sigma_v \lambda_v` linear on a
+    facet of area :math:`A`, the consistent P2 load is exact and closed-form:
+
+    .. math::
+
+        \int \phi_{v_i} \sigma = \tfrac{A}{30}\sigma_i
+            - \tfrac{A}{60}(\sigma_j + \sigma_k), \qquad
+        \int \phi_{e_{ij}} \sigma = \tfrac{A}{15}(2\sigma_i + 2\sigma_j
+            + \sigma_k).
+
+    Assembled over the facets this gives ``G``, pair-node load from vertex
+    values: about three times as many rows as columns, so the vertex values
+    are a least-squares fit. Rim vertices are ordinary columns — they have
+    no pair row of their own, but the midpoints beside them pin them.
+
+    Returns ``(G, ends)``: ``G`` a rank-local AIJ Mat ``(n_rows, n_vertices)``
+    and ``ends`` an ``(n_rows, 2)`` array of the vertex columns whose mean
+    is each pair node's value (a vertex node lists its own column twice).
+    """
+    column = {}
+    entries = {}
+    ends = np.full((n_rows, 2), -1, dtype=np.int64)
+    for (idx, area, _law_id), verts in zip(facets, facet_verts):
+        cols = [column.setdefault(v, len(column)) for v in verts]
+        for i in range(3):
+            k = idx[i]
+            if k < 0:
+                continue
+            ends[k] = (cols[i], cols[i])
+            for j in range(3):
+                w = area / 30.0 if i == j else -area / 60.0
+                entries[(k, cols[j])] = entries.get((k, cols[j]), 0.0) + w
+        for e, (i, j) in enumerate(((0, 1), (1, 2), (2, 0))):
+            k = idx[3 + e]
+            if k < 0:
+                continue
+            ends[k] = (cols[i], cols[j])
+            for m in range(3):
+                w = (2.0 if m in (i, j) else 1.0) * area / 15.0
+                entries[(k, cols[m])] = entries.get((k, cols[m]), 0.0) + w
+
+    G = PETSc.Mat().createAIJ(size=(n_rows, max(len(column), 1)),
+                              comm=PETSc.COMM_SELF)
+    G.setPreallocationNNZ(9)
+    for (k, c), w in entries.items():
+        G.setValue(int(k), int(c), w, addv=True)
+    G.assemble()
+    return G, ends
+
+
+def _fitted_normal_traction(fit, load):
+    """Pair-node traction from the nodal load through the linear trace fit.
+
+    Solved by LSQR on this rank: the fault is rank-interior after the
+    redistribution every parallel split performs. A failed fit is reported
+    to every rank, since the callers run collectively.
+    """
+    G, ends = fit
+    if not len(ends):
+        _collective_raise(None)
+        return np.zeros(0)
+    n_rows, n_cols = G.getSize()
+    rhs = PETSc.Vec().createSeq(n_rows)
+    rhs.setArray(np.asarray(load, dtype=float))
+    vertex_values = PETSc.Vec().createSeq(n_cols)
+    ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+    ksp.setOperators(G)
+    ksp.setType("lsqr")
+    ksp.getPC().setType("none")
+    ksp.setTolerances(rtol=1e-12, atol=0.0, max_it=20 * n_cols)
+    ksp.solve(rhs, vertex_values)
+    reason = ksp.getConvergedReason()
+    values = vertex_values.getArray().copy()
+    for obj in (ksp, rhs, vertex_values):
+        obj.destroy()
+    _collective_raise(None if reason > 0 else
+                      f"the linear trace fit of the fault normal traction "
+                      f"did not converge (KSP reason {reason}).")
+    return 0.5 * (values[ends[:, 0]] + values[ends[:, 1]])
+
+
 class _InterfaceAssembler:
     r"""Residual and consistent tangent of the interface laws, per iterate.
 
@@ -691,8 +1049,11 @@ class _InterfaceAssembler:
 
     def __init__(self, solver, include=()):
         dm = solver.dm
-        dim = solver.mesh.dim
-        ncomp = dim - 1                       # slip components per node
+        dim = solver.mesh.cdim
+        # slip components per node: one along the trace on a surface mesh
+        # (the third frame vector is the pinned surface normal), dim - 1 on
+        # a volume mesh
+        ncomp = 1 if solver.mesh.dim < dim else dim - 1
         lsec = dm.getLocalSection()
         l2g = dm.getLGMap()
         csec = dm.getCoordinateSection()
@@ -701,6 +1062,9 @@ class _InterfaceAssembler:
 
         rows, lo_p, lo_m, tans, nrms, laws_of, facets = \
             [], [], [], [], [], [], []
+        # 3-D only: each facet's vertex points (rim vertices included),
+        # for the linear fit that recovers the normal traction
+        facet_verts = []
         index_of = {}
         fault_of = []
         current = [None]                      # the fault being walked
@@ -749,7 +1113,7 @@ class _InterfaceAssembler:
                              for a in range(ncomp)])
                 lo_p.append(lsec.getFieldOffset(q, _VELOCITY_FIELD))
                 lo_m.append(lo)
-                tans.append(_tangent_frame(nrm))
+                tans.append(_pair_frame(solver, q, nrm)[1:1 + ncomp])
                 nrms.append(nrm)
                 return index_of[q]
 
@@ -765,7 +1129,7 @@ class _InterfaceAssembler:
                       .getStratumIS(value).getIndices()):
                 if not (fS <= f < fE):
                     continue
-                if dim == 2:
+                if solver.mesh.dim == 2:
                     va, vb = (int(q) for q in dm.getCone(f))
                     L = float(np.linalg.norm(
                         cvec[csec.getOffset(va) // dim]
@@ -790,6 +1154,7 @@ class _InterfaceAssembler:
                             (verts[i], verts[j]))])
                         for i, j in ((0, 1), (1, 2), (2, 0)))
                     facets.append((idx, area, law_id))
+                    facet_verts.append(verts)
         _collective_raise(problem)
 
         # petsc4py refuses to narrow index arrays — Vec/Mat setValues need
@@ -800,34 +1165,48 @@ class _InterfaceAssembler:
         self._lo_m = np.asarray(lo_m, dtype=np.int64)
         self._tan = np.asarray(tans, dtype=float).reshape(-1, ncomp, dim)
         self._nrm = np.asarray(nrms, dtype=float).reshape(-1, dim)
-        self._NQ = _NQ if dim == 2 else _NQ3
-        self._WQ = _WQ if dim == 2 else _WQ3
+        # the trace quadrature follows the facet TOPOLOGY (an edge on a 2-D
+        # or surface mesh, a triangle in 3-D); the strides above follow the
+        # component count
+        self._NQ = _NQ if solver.mesh.dim == 2 else _NQ3
+        self._WQ = _WQ if solver.mesh.dim == 2 else _WQ3
         self._laws = laws_of
         self._facets = facets
         self._dim = dim
         self._points = {q: k for q, k in index_of.items()}
 
-        # Positive trace mass per pair node, for de-smearing the constraint
-        # reaction into a pointwise normal traction. On the P2 LINE the
-        # lumped (row-sum) mass is positive (L/6, 2L/3, L/6) and is used
-        # directly. On the P2 TRIANGLE the lumped VERTEX rows vanish (the
-        # known trap: row sums are 0, 0, 0, A/3, A/3, A/3), so the triangle
-        # uses the P1 SUB-LUMPING instead — each straight P2 triangle is
-        # four P1 sub-triangles of area A/4, whose lumped masses give every
-        # node a positive weight (A/12 per vertex, A/4 per midpoint).
+        # Recovering a pointwise normal traction from the constraint
+        # reaction. On the P2 LINE the lumped (row-sum) trace mass is
+        # positive (L/6, 2L/3, L/6) and dividing the nodal load by it is
+        # exact for a uniform traction. On the P2 TRIANGLE the consistent
+        # load of ANY traction vanishes at the vertex nodes (row sums 0, 0,
+        # 0, A/3, A/3, A/3), so no nodal division can be pointwise right —
+        # the former P1 sub-lumping read 0 at every vertex and 4/3 of the
+        # traction at every midpoint. A consistent-mass solve does not
+        # rescue it either: the unsplit rim nodes carry no load, and leaving
+        # them out polluted the whole patch (measured error ~50%). The
+        # triangle instead fits the traction as a LINEAR field on the facet
+        # vertices, rim vertices included, whose consistent load matches the
+        # nodal load in least squares — exact for uniform and linear
+        # traction (see _linear_trace_fit).
         # The star-forest completion below is defensive: after the
         # redistribution that precedes every parallel split the fault is
         # rank-interior and the exchange is a no-op on the fault rows.
+        self._traction_fit = (_linear_trace_fit(facets, facet_verts, len(rows))
+                              if solver.mesh.dim == 3 else None)
         mass = np.zeros(len(rows))
-        for idx, measure, _law_id in facets:
-            if dim == 2:
-                weights = (measure / 6.0, 2.0 * measure / 3.0,
-                           measure / 6.0)
-            else:
-                weights = (measure / 12.0,) * 3 + (measure / 4.0,) * 3
-            for k, w in zip(idx, weights):
-                if k >= 0:
-                    mass[k] += w
+        # the branch follows the facet TOPOLOGY (mesh.dim), as the quadrature
+        # above does, not the component count: a fault on a surface mesh is an
+        # edge carried by a 3-vector, and the triangle weights gave its mid-edge
+        # nodes an eighth of their mass (measured: the breathing sphere's fault
+        # read 5 to 8 times its membrane resultant). The triangle (mesh.dim 3)
+        # takes no lumped mass at all: its recovery is the linear fit above.
+        if solver.mesh.dim == 2:
+            for idx, measure, _law_id in facets:
+                weights = (measure / 6.0, 2.0 * measure / 3.0, measure / 6.0)
+                for k, w in zip(idx, weights):
+                    if k >= 0:
+                        mass[k] += w
         if mpi.size > 1:
             pStart, pEnd = dm.getChart()
             chart_mass = np.zeros(pEnd - pStart, dtype=np.float64)
@@ -931,20 +1310,24 @@ class _InterfaceAssembler:
         reaction (negative in compression): the jump-normal constraint's
         nodal load l_i = (n.r+ - n.r-)/2, de-smeared by the lumped trace
         mass. The reaction must be the PURE bulk residual — the loop
-        stashes it before the interface force is added."""
+        stashes it before the interface force is added. On a thin sheet the
+        residual carries the thickness, so this is the membrane RESULTANT
+        (L sigma_nn): the interface laws' effective normal stress and any
+        background they add are in the same units."""
         dm = solver.dm
         dim = self._nrm.shape[1]
         lvec = dm.getLocalVec()
         dm.globalToLocal(reaction, lvec)
         a = np.asarray(lvec.getArray())
-        sig = np.zeros(len(self._rows))
+        load = np.zeros(len(self._rows))
         for k in range(len(self._rows)):
             rp = a[self._lo_p[k]:self._lo_p[k] + dim]
             rm = a[self._lo_m[k]:self._lo_m[k] + dim]
-            load = 0.5 * float(self._nrm[k] @ (rp - rm))
-            sig[k] = load / max(self._mass[k], 1e-300)
+            load[k] = 0.5 * float(self._nrm[k] @ (rp - rm))
         dm.restoreLocalVec(lvec)
-        return sig
+        if self._traction_fit is not None:
+            return _fitted_normal_traction(self._traction_fit, load)
+        return load / np.maximum(self._mass, 1e-300)
 
     def update_normal_stress(self, solver, reaction):
         """Picard-lag the SIGNED effective normal stress into the laws:
@@ -1048,7 +1431,7 @@ def fault_normal_traction(solver, boundary, solve_result):
     sig = assembler.nodal_normal_traction(solver, solve_result["reaction"])
 
     dm = solver.dm
-    dim = solver.mesh.dim
+    dim = solver.mesh.cdim
     csec = dm.getCoordinateSection()
     cvec = np.asarray(dm.getCoordinatesLocal().array).reshape(-1, dim)
     v0, v1 = dm.getDepthStratum(0)
@@ -1092,7 +1475,7 @@ def fault_pair_jumps(solver, boundary, solve_result, gather=False):
     comm = solver.mesh.dm.comm.tompi4py()
     if comm.size == 1:
         return coords, jumps, normals
-    dim = solver.mesh.dim
+    dim = solver.mesh.cdim
     parts = comm.allgather((np.asarray(coords, dtype=float).reshape(-1, dim),
                             np.asarray(jumps, dtype=float).reshape(-1, dim),
                             np.asarray(normals, dtype=float).reshape(-1, dim)))
@@ -1102,7 +1485,7 @@ def fault_pair_jumps(solver, boundary, solve_result, gather=False):
 def _fault_pair_jumps_local(solver, boundary, solve_result):
     """The rank-local half of :func:`fault_pair_jumps`."""
     dm = solver.dm
-    dim = solver.mesh.dim
+    dim = solver.mesh.cdim
     lsec = dm.getLocalSection()
     l2g = dm.getLGMap()
     U = solve_result["U"]
@@ -1153,7 +1536,14 @@ def fault_slip(solver, boundary, solve_result):
         raise NotImplementedError(
             "fault_slip's arc-length profile is 2-D; use fault_pair_jumps "
             "for a 3-D patch.")
-    tangents = np.column_stack([-normals[:, 1], normals[:, 0]])
+    if coords.shape[1] == 3:
+        # a surface mesh: the trace tangent is the surface normal (radial on
+        # the sphere) crossed with the in-surface conormal
+        rhat = coords / np.linalg.norm(coords, axis=1)[:, None]
+        tangents = np.cross(rhat, normals)
+        tangents /= np.linalg.norm(tangents, axis=1)[:, None]
+    else:
+        tangents = np.column_stack([-normals[:, 1], normals[:, 0]])
     # Along-fault coordinate from the mean tangent, origin at the trailing end.
     tbar = tangents.mean(axis=0)
     tbar /= np.linalg.norm(tbar) + 1e-30

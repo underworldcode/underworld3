@@ -67,6 +67,30 @@ whose END reaches the domain wall carries the end-settling machinery
 refused with the reason; interior surfaces, the fault case, run at any
 rank count.
 
+TODO(BUG): the sheet's cavity shell fails to close at fine resolution in an
+orientation- and grading-dependent way, and raising ``clearance`` does not
+help. Measured 2026-09-17 (3-D disc, base 0.2, h_near 0.0125, three adapt
+levels): with the refinement band reaching 0.4 from the fault, a 60-orientation
+sweep placed 60/60; with the band tightened to 0.1, 20 of 24 shards died on
+their first sample with "the sheet's cavity shell did not close in 20 growth
+rounds; raise `clearance`". On one fixed orientation, band 0.1 SUCCEEDS at the
+default clearance 0.6 (and at 0.9 and 1.2) while band 0.2 FAILS at 0.6 — so it
+is not monotonic in either tightness or clearance, and the growth-round cap is
+being hit for reasons that depend on the particular adapted mesh. A wide band
+is the working configuration at this resolution.
+
+TODO(BUG): the gather is never undone, so placement leaves the mesh badly
+IMBALANCED and every solve on it is effectively serial. Measured 2026-09-17
+(3-D sheet on a box, base 0.2 / h_near 0.05 / one adapt level, np=4): cells
+per rank are [5177, 6137, 5191, 5254] (max/mean 1.13) after ``adapt``, and
+[1399, 17348, 1132, 1284] (max/mean 3.28) after ``add_conforming_sheet`` —
+82% of the mesh on the surgery rank. ``split_fault`` leaves that untouched
+(its own redistribute is bounded by the fault star, as documented), so the
+cost is here and not in the contact stream. Consequence: an MPI fault solve
+is SLOWER than serial — a 48k-cell 3-D sample solves in 202 s at np=1 and
+281 s at np=2. A rebalancing redistribute after the collective rebuild is
+what is missing.
+
 Both dimensions, one fill. The 2-D curve (:func:`place_along_lines`) and the
 3-D sheet (:func:`place_sheet`) both delegate their cavity fill to gmsh —
 constrained triangulation with Steiner insertion is exactly what a mesh
@@ -395,21 +419,31 @@ def _inside_polygon(P, q):
 
     Ray crossing, with the strictness the fill's precondition needs: a chain
     point exactly on the cavity boundary is as unplaceable as one beyond it.
+    On an edge means within 1e-12 of the polygon's diameter, the tolerance the
+    ring tests use, so the answer does not depend on the polygon's scale.
     """
-    x, y = float(q[0]), float(q[1])
-    inside = False
-    for (x0, y0), (x1, y1) in zip(P, np.vstack([P[1:], P[:1]])):
-        # On-edge: collinear and within the segment's span.
-        cross = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
-        if (abs(cross) < 1e-14 * max(abs(x1 - x0) + abs(y1 - y0), 1e-300)
-                and min(x0, x1) - 1e-14 <= x <= max(x0, x1) + 1e-14
-                and min(y0, y1) - 1e-14 <= y <= max(y0, y1) + 1e-14):
-            return False
-        if (y0 > y) != (y1 > y):
-            xi = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
-            if x < xi:
-                inside = not inside
-    return inside
+    return bool(_inside_polygon_many(P, np.asarray(q, dtype=float)[None, :2])[0])
+
+
+def _inside_polygon_many(P, Q):
+    """:func:`_inside_polygon` for every row of ``Q`` at once."""
+    P = np.asarray(P, dtype=float)
+    Q = np.asarray(Q, dtype=float).reshape(-1, 2)
+    tol = 1e-12 * float(np.linalg.norm(P.max(axis=0) - P.min(axis=0)))
+    x0, y0 = P[None, :, 0], P[None, :, 1]
+    R = np.roll(P, -1, axis=0)
+    x1, y1 = R[None, :, 0], R[None, :, 1]
+    x, y = Q[:, None, 0], Q[:, None, 1]
+    # on an edge: within tol of the edge's line and within its span
+    cross = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)
+    on = ((np.abs(cross) <= tol * np.hypot(x1 - x0, y1 - y0))
+          & (np.minimum(x0, x1) - tol <= x) & (x <= np.maximum(x0, x1) + tol)
+          & (np.minimum(y0, y1) - tol <= y) & (y <= np.maximum(y0, y1) + tol))
+    straddle = (y0 > y) != (y1 > y)
+    dy = np.where(straddle, y1 - y0, 1.0)
+    xi = x0 + (y - y0) * (x1 - x0) / dy
+    hits = (straddle & (x < xi)).sum(axis=1)
+    return (hits % 2 == 1) & ~on.any(axis=1)
 
 
 def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
@@ -444,15 +478,42 @@ def _gmsh_fill_2d(Xall, ring, chain, holes=(), size_of=None):
     """
     import gmsh
 
-    ring = [int(v) for v in ring]
+    # gmsh's fill depends on the order its input arrives in: where each loop
+    # starts, and the order and direction of the curves. The caller's order
+    # comes from the gathered rank's local numbering, which depends on the
+    # partition (a ring started 113 vertices further on moved seven fill
+    # points by up to 1.1 km at two ranks). So every loop starts at
+    # its lexicographically smallest (x, y), keeping its orientation; every
+    # chain runs from its lower end; and the chains and the holes are taken in
+    # the order of those points. Exact comparison is right here: the gathered
+    # coordinates are the same bits at every rank count, which is what makes
+    # the smallest one the same vertex. The node tags must follow the order the
+    # nodes are added in, because gmsh numbers its output nodes in that order.
+    def lowest_first(loop):
+        loop = [int(v) for v in loop]
+        if not loop:
+            return loop
+        k = int(np.lexsort((Xall[loop, 1], Xall[loop, 0]))[0])
+        return loop[k:] + loop[:k]
+
+    def from_lower_end(c):
+        c = [int(v) for v in c]
+        if len(c) > 1 and (tuple(Xall[c[-1], :2]) < tuple(Xall[c[0], :2])):
+            c = c[::-1]
+        return c
+
+    def start_key(c):
+        return tuple(Xall[c[:2], :2].ravel())
+
+    ring = lowest_first(ring)
     if chain is None or not len(chain):
         chains = []
     elif isinstance(chain[0], (list, tuple, np.ndarray)):
-        chains = [[int(v) for v in c] for c in chain]
+        chains = sorted((from_lower_end(c) for c in chain if len(c)), key=start_key)
     else:
-        chains = [[int(v) for v in chain]]
+        chains = [from_lower_end(chain)]
     flat_chain = [v for c in chains for v in c]
-    holes = [[int(v) for v in loop] for loop in holes]
+    holes = sorted((lowest_first(loop) for loop in holes if len(loop)), key=start_key)
     if len(set(flat_chain)) != len(flat_chain):
         raise RuntimeError("the surface's chain repeats a vertex")
     tag_of = {v: i + 1 for i, v in enumerate(ring)}
@@ -1061,6 +1122,7 @@ def _place_one_parallel(dm, pts, label, label_value, clearance, spacing):
                     f"{len(outside)} point(s) of the surface fall outside "
                     "the cavity cleared for it; raise `clearance`.")
 
+            _refuse_a_ring_touching_itself(Xall, ring)
             tris, extra = _gmsh_fill_2d(Xall, ring, chain)
             placed = np.vstack([pts_r, extra]) if len(extra) else pts_r
 
@@ -1306,11 +1368,10 @@ def place_along_lines(dm, lines, label=CUT_LABEL, label_value=1,
 
 def _tet_vertices(dm):
     """(n_cells, 4) local vertex indices of every tetrahedron."""
-    vS, vE = dm.getDepthStratum(0)
+    from underworld3.utilities._plex_topology import closure_points
+    vS, _vE = dm.getDepthStratum(0)
     cS, cE = dm.getHeightStratum(0)
-    return np.array([[int(p) - vS for p in dm.getTransitiveClosure(c)[0]
-                      if vS <= p < vE] for c in range(cS, cE)],
-                    dtype=np.int64).reshape(cE - cS, 4)
+    return (closure_points(dm, np.arange(cS, cE), 0) - vS).reshape(cE - cS, 4)
 
 
 def _face_vertex_triple(dm, f, vS):
@@ -1570,9 +1631,10 @@ def _vertex_h_3d(dm, cells, n_vertices):
     vS, _vE = dm.getDepthStratum(0)
     pStart, pEnd = dm.getChart()
     work = np.full(pEnd - pStart, np.inf)
-    for c, tet in enumerate(cells):
-        idx = tet + vS - pStart
-        work[idx] = np.minimum(work[idx], h_cell[c])
+    if len(cells):
+        cells = np.asarray(cells, dtype=np.int64)
+        np.minimum.at(work, cells + vS - pStart,
+                      np.broadcast_to(h_cell[:, None], cells.shape))
     work = _propagate_vertex(dm, work, MPI.MIN, np.minimum)
     return work[vS - pStart: vS - pStart + n_vertices], h_cell
 
@@ -1588,13 +1650,15 @@ def _true_wall_vertex_mask(dm, n_vertices):
     """
     vS, _vE = dm.getDepthStratum(0)
     pStart, pEnd = dm.getChart()
+    from underworld3.utilities._plex_topology import closure_points, supports
     shared = _shared_point_flags(dm)
     mark = np.zeros(pEnd - pStart, dtype=np.int32)
-    for f in range(*dm.getHeightStratum(1)):
-        if len(dm.getSupport(f)) == 1 and not shared[f - pStart]:
-            for q in dm.getTransitiveClosure(f)[0]:
-                if dm.getPointDepth(int(q)) == 0:
-                    mark[int(q) - pStart] = 1
+    fS, fE = dm.getHeightStratum(1)
+    faces = np.arange(fS, fE)
+    n_support = (supports(dm, faces) >= 0).sum(axis=1)
+    wall = faces[(n_support == 1) & (shared[faces - pStart] == 0)]
+    if wall.size:
+        mark[closure_points(dm, wall, 0).ravel() - pStart] = 1
     mark = _propagate_vertex(dm, mark, MPI.MAX, np.maximum)
     return mark[vS - pStart: vS - pStart + n_vertices] == 1
 
@@ -1632,8 +1696,9 @@ def _assembly_components(cells):
     return (comp + 1).astype(np.int32)
 
 
-def _gather_region(dm, vertex_mark_chart, verbose=False):
-    """Redistribute so every marked vertex's cell star (+1 layer) is one rank's.
+def _gather_region(dm, vertex_mark_chart, verbose=False, layers=1):
+    """Redistribute so every marked vertex's cell star (+ ``layers``) is one
+    rank's.
 
     The one-region form of :func:`_gather_regions` (a 0/1 mask is one
     region). Returns ``(new_dm, n_moved)``: the global count of cells
@@ -1642,9 +1707,94 @@ def _gather_region(dm, vertex_mark_chart, verbose=False):
     it. The input is untouched.
     """
     ids = (np.asarray(vertex_mark_chart) != 0).astype(np.int32)
-    work, n_region, _n_moved, _owner, _canon = _gather_regions(
-        dm, ids, verbose=verbose, layers=1)
-    return work, n_region
+    work, _n_region, n_moved, _owner, _canon = _gather_regions(
+        dm, ids, verbose=verbose, layers=layers)
+    return work, n_moved
+
+
+def _merge_regions(pairs, n_ids, comm):
+    """Union-find over the gathered set of touching region ``pairs`` —
+    identical on every rank. Returns ``canon`` mapping every region id in
+    ``1..n_ids`` to its merged id. Collective."""
+    parent = list(range(n_ids + 1))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for a, b in sorted(set().union(*comm.allgather(pairs))):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    return {k: find(k) for k in range(1, n_ids + 1)}
+
+
+def _region_cells(dm, vertex_region_chart, layers=1):
+    """The cells of each marked region: the marked vertices' cell star grown by
+    ``layers``, with touching regions merged (the marking rule of
+    :func:`_gather_regions`, which applies it; :func:`addon_partition.partition_addon`
+    lifts it to its units). Returns ``(cell_region, canon, regions)``: the
+    merged region id per local cell (``0`` outside every region), the id map
+    and the sorted list of merged ids. Collective; the dm is read, not changed."""
+    comm = dm.getComm().tompi4py()
+    ids_in = np.asarray(vertex_region_chart, dtype=np.int32)
+    n_ids = int(comm.allreduce(int(ids_in.max()) if ids_in.size else 0,
+                               op=MPI.MAX))
+    cS, cE = dm.getHeightStratum(0)
+    pStart, pEnd = dm.getChart()
+    pairs = set()          # (a, b): regions that touch, to be merged
+
+    def add_pairs(a, b):
+        if a.size:
+            for x, y in np.unique(np.column_stack([a, b]), axis=0).tolist():
+                pairs.add((int(x), int(y)))
+
+    def reconcile(chart):
+        # every rank agrees on every point it can see; where a rank's own
+        # id loses to a neighbour's under MAX the two regions touch
+        before = chart.copy()
+        after = _propagate_vertex(dm, chart, MPI.MAX, np.maximum)
+        touch = (before > 0) & (after != before)
+        add_pairs(before[touch], after[touch])
+        return after
+
+    from underworld3.utilities._plex_topology import closure_points
+    # each cell's vertices, as chart indices
+    CV = closure_points(dm, np.arange(cS, cE), 0) - pStart
+    cell_region = np.zeros(cE - cS, dtype=np.int32)
+
+    def note_touching(ids, best):
+        # every nonzero id that differs from its row's largest touches it
+        rows, cols = np.nonzero((ids > 0) & (ids != best[:, None]))
+        add_pairs(ids[rows, cols], best[rows])
+
+    def claim_cells(chart):
+        # a cell takes the largest id among its own and its vertices'; the
+        # ids that meet in one cell touch
+        ids = np.column_stack([cell_region, chart[CV]])
+        best = ids.max(axis=1)
+        note_touching(ids, best)
+        cell_region[:] = best
+
+    claim_cells(reconcile(ids_in.copy()))
+    # Growth layers: a point is unshared exactly when all its incident
+    # cells are co-resident, so each layer makes the previous cells'
+    # closures unshared.
+    for _grow in range(int(layers)):
+        layer = np.zeros(pEnd - pStart, dtype=np.int32)
+        held = np.broadcast_to(cell_region[:, None], CV.shape)
+        np.maximum.at(layer, CV, held)
+        # a vertex in cells of two ids: each cell's id touches the vertex's
+        note_touching(held.reshape(-1, 1), layer[CV].reshape(-1))
+        claim_cells(reconcile(layer))
+
+    canon = _merge_regions(pairs, n_ids, comm)
+    lookup = np.zeros(n_ids + 1, dtype=np.int32)
+    for k, v in canon.items():
+        lookup[k] = v
+    return lookup[cell_region], canon, sorted(set(canon.values()))
 
 
 def _gather_regions(dm, vertex_region_chart, verbose=False, layers=1):
@@ -1691,69 +1841,7 @@ def _gather_regions(dm, vertex_region_chart, verbose=False, layers=1):
 
     work = dm.clone()
     cS, cE = work.getHeightStratum(0)
-    vS, vE = work.getDepthStratum(0)
-    pStart, pEnd = work.getChart()
-    pairs = set()          # (a, b): regions that touch, to be merged
-
-    def reconcile(chart):
-        # every rank agrees on every point it can see; where a rank's own
-        # id loses to a neighbour's under MAX the two regions touch
-        before = chart.copy()
-        after = _propagate_vertex(work, chart, MPI.MAX, np.maximum)
-        touch = (before > 0) & (after != before)
-        for a, b in zip(before[touch], after[touch]):
-            pairs.add((int(a), int(b)))
-        return after
-
-    cell_region = np.zeros(cE - cS, dtype=np.int32)
-
-    def claim_cells(chart):
-        for v in range(vS, vE):
-            k = int(chart[v - pStart])
-            if k == 0:
-                continue
-            for q in work.getTransitiveClosure(v, useCone=False)[0]:
-                if cS <= int(q) < cE:
-                    c = int(q) - cS
-                    if cell_region[c] and cell_region[c] != k:
-                        pairs.add((int(cell_region[c]), k))
-                    cell_region[c] = max(cell_region[c], k)
-
-    claim_cells(reconcile(ids_in.copy()))
-    # Growth layers: a point is unshared exactly when all its incident
-    # cells are co-resident, so each layer makes the previous cells'
-    # closures unshared.
-    for _grow in range(int(layers)):
-        layer = np.zeros(pEnd - pStart, dtype=np.int32)
-        for c in np.flatnonzero(cell_region):
-            k = int(cell_region[c])
-            for q in work.getTransitiveClosure(int(c) + cS)[0]:
-                if vS <= int(q) < vE:
-                    i = int(q) - pStart
-                    if layer[i] and layer[i] != k:
-                        pairs.add((int(layer[i]), k))
-                    layer[i] = max(layer[i], k)
-        claim_cells(reconcile(layer))
-
-    # merge touching regions: union-find on the gathered pair set, the same
-    # on every rank
-    parent = list(range(n_ids + 1))
-
-    def find(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    for a, b in sorted(set().union(*comm.allgather(pairs))):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
-    canon = {k: find(k) for k in range(1, n_ids + 1)}
-    for c in np.flatnonzero(cell_region):
-        cell_region[c] = canon[int(cell_region[c])]
-
-    regions = sorted(set(canon.values()))
+    cell_region, canon, regions = _region_cells(work, ids_in, layers=layers)
     local = np.array([int((cell_region == k).sum()) for k in regions],
                      dtype=np.int64)
     counts = np.asarray(comm.allgather(local))          # (size, n_regions)
@@ -1793,9 +1881,54 @@ def _gather_regions(dm, vertex_region_chart, verbose=False, layers=1):
     return work, n_region, n_moved, owner, canon
 
 
+def _sheet_wall_refusal(err, X, cells, sheet_pts, sheet_tris, on_wall, on_open,
+                        h_vertex, h_cell, clearance):
+    """The sheet's wall refusal from :func:`_closed_shell_3d` (``err``, which
+    carries the wall face it reached, the cavity's cells then and the growth
+    rounds), with the numbers that decide it, in mesh units: how far the cavity
+    reaches from the sheet, how far the nearest wall vertex off the outcrop is
+    from it, the carve's two reaches at the wall vertex the cavity touched, and
+    the growth rounds. The suggestions are guides: the cavity is re-cut wherever
+    the sheet is moved. The text of ``err`` leads, unchanged, for callers that
+    match on it."""
+    face = np.asarray(err.wall_face, dtype=np.int64)
+    cav = np.unique(cells[err.drop].ravel())
+    reach = float(_sheet_distance(X[cav], sheet_pts, sheet_tris).max())
+    w = int(face[np.argmin(_sheet_distance(X[face], sheet_pts, sheet_tris))])
+    walls = np.flatnonzero(on_wall & ~on_open)
+    if walls.size:
+        # exact below 2 x reach; a vertex beyond it reads as the sentinel
+        d_wall = float(_sheet_distance_within(X[walls], sheet_pts, sheet_tris,
+                                              2.0 * reach).min())
+        wall_text = (f"the nearest wall vertex off the outcrop is {d_wall:.3g} "
+                     f"from it" if d_wall < 2.0 * reach else
+                     f"no wall vertex off the outcrop is within {2.0 * reach:.3g} "
+                     f"of it")
+    else:
+        d_wall, wall_text = float("nan"), "the mesh has no wall vertex off the outcrop"
+    by_h = float(clearance * h_vertex[w])
+    star = (cells == w).any(axis=1) & err.drop
+    d_cell = float(h_cell[star].max()) if star.any() else float(h_vertex[w])
+    by_c = 0.6 * d_cell
+    move = (f"move the sheet at least about {reach - d_wall:.3g} further from "
+            f"the wall (a guide: the cavity is re-cut at the new position), or "
+            if np.isfinite(d_wall) and d_wall < reach else "")
+    lever = ("reduce clearance or the cell size near it" if by_h >= by_c
+             else "refine the mesh near it, whose cells set the carve here")
+    grown = (f" The shell grew {err.rounds} round(s) to close, taking the "
+             f"cavity past the carve." if err.rounds else "")
+    return RuntimeError(
+        f"{err}. It touched the wall at ({X[w, 0]:.4g}, {X[w, 1]:.4g}, "
+        f"{X[w, 2]:.4g}). In mesh units: the cavity reaches {reach:.3g} from the "
+        f"sheet, and {wall_text}. At the touched vertex the carve takes the "
+        f"vertices within clearance x h = {by_h:.3g} of the sheet, every cell "
+        f"the sheet crosses, and every cell whose centre is within 0.6 x its "
+        f"diameter = {by_c:.3g} of it.{grown} To clear it, {move}{lever}")
+
+
 def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
                      held_cells, h_vertex, on_wall, shared_chart,
-                     open_deletable=None, open_near=None):
+                     open_deletable=None, open_near=None, extra_victims=None):
     """Victims, dropped tets and the closed cavity shell around the sheet.
 
     The same two-part rule as 2-D — vertices within the clearance go, and any
@@ -1829,6 +1962,9 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
             held_vertex[cells[c]] = True
     victim = ((d_sheet < clearance * h_vertex)
               & (~on_wall | on_open) & ~held_vertex)
+    if extra_victims is not None:
+        # vertices a previous fill of this cavity left flat cells on
+        victim |= extra_victims & ~on_wall & ~held_vertex
 
     drop = victim[cells].any(axis=1)
     cen = X[cells].mean(axis=1)
@@ -1886,9 +2022,15 @@ def _carve_cavity_3d(dm, X, cells, sheet_pts, sheet_tris, clearance,
     if not drop.any():
         raise ValueError("the sheet meets no cell of this mesh")
 
-    shell, cap_faces, drop = _closed_shell_3d(
-        dm, X, cells, drop, victim, held_cells, shared_chart, "sheet",
-        open_vertex=open_near)
+    try:
+        shell, cap_faces, drop = _closed_shell_3d(
+            dm, X, cells, drop, victim, held_cells, shared_chart, "sheet",
+            open_vertex=open_near)
+    except RuntimeError as err:
+        if not hasattr(err, "wall_face"):
+            raise
+        raise _sheet_wall_refusal(err, X, cells, sheet_pts, sheet_tris, on_wall,
+                                  on_open, h_vertex, h_cell, clearance) from None
 
     # The straddle rule — or the shell growth — can drop the whole star of
     # a vertex that is NOT a victim; such a vertex is on no shell face and
@@ -2468,6 +2610,15 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
     original mesh did not). Growing the drop at every non-manifold edge
     merges the wedges; dropping more cells only enlarges the fill.
 
+    An edge-manifold shell can still be one of two shapes gmsh fills wrongly,
+    both measured on newest-vertex-bisection children at the default
+    clearance: a KEPT cell wholly enclosed by the cavity, whose faces close a
+    separate shell component that gmsh fills too (the fill overlaps the kept
+    cell and the domain volume grows by exactly its volume); and a PINCHED
+    vertex, where the shell faces around the vertex form more than one fan
+    (gmsh returns zero-volume tets there). Both are grown out the same way:
+    the enclosed cells join the drop, and so does every pinched vertex's star.
+
     ``open_vertex`` (a vertex mask) lets the cavity OPEN onto the boundary
     near an outcrop — the bowl. A dropped cell's wall face whose vertices
     all carry the mask becomes a CAP face (returned separately; the caller
@@ -2518,9 +2669,12 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
                         open_vertex[v] for v in verts):
                     cap_faces.append((f, verts))
                     continue
-                raise RuntimeError(
+                err = RuntimeError(
                     f"the {noun}'s cavity reached the domain wall away from "
                     f"the outcrop; the {noun} must clear the other walls")
+                # for a caller that reports the numbers (_sheet_wall_refusal)
+                err.wall_face, err.drop, err.rounds = list(verts), drop.copy(), _round
+                raise err
             if n_in == 1:
                 shell.append((f, face_verts[f]))
         edge_count = Counter()
@@ -2529,16 +2683,22 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
             for e in ((a, b), (a, c), (b, c)):
                 edge_count[e] += 1
         bad = [e for e, k in edge_count.items() if k != 2]
-        if not bad:
-            break
-        for a, b in bad:
-            grow = (cells == a).any(axis=1) & (cells == b).any(axis=1)
-            if (grow & held).any():
-                raise RuntimeError(
-                    f"closing the {noun}'s cavity shell needs a cell held "
-                    "for a surface already embedded; move the object away "
-                    "or raise `clearance`.")
-            drop |= grow
+        grow = np.zeros(len(cells), dtype=bool)
+        if bad:
+            for a, b in bad:
+                grow |= (cells == a).any(axis=1) & (cells == b).any(axis=1)
+        else:
+            grow |= _enclosed_kept_cells(face_support, drop)
+            for v in _pinched_shell_vertices(shell + cap_faces):
+                grow |= (cells == v).any(axis=1)
+            if not grow.any():
+                break
+        if (grow & held).any():
+            raise RuntimeError(
+                f"closing the {noun}'s cavity shell needs a cell held "
+                "for a surface already embedded; move the object away "
+                "or raise `clearance`.")
+        drop |= grow
     else:
         raise RuntimeError(
             f"the {noun}'s cavity shell did not close in 20 growth rounds; "
@@ -2548,6 +2708,72 @@ def _closed_shell_3d(dm, X, cells, drop, victim, held_cells, shared_chart,
     if victim[shell_verts].any():
         raise RuntimeError("a deleted vertex is on the cavity shell")
     return shell, cap_faces, drop
+
+
+def _enclosed_kept_cells(face_support, drop):
+    """Kept cells that cannot reach an open face without crossing the cavity.
+
+    An open face has one cell on this rank: the domain wall, or a partition
+    seam on a distributed mesh. Kept cells are flooded from those faces
+    through faces shared with other kept cells; whatever the flood misses is
+    wholly enclosed by dropped cells. Returns a cell mask.
+    """
+    neighbours = [[] for _ in range(len(drop))]
+    reached = np.zeros(len(drop), dtype=bool)
+    stack = []
+    for support in face_support.values():
+        if len(support) == 1:
+            c = support[0]
+            if not drop[c] and not reached[c]:
+                reached[c] = True
+                stack.append(c)
+        elif not drop[support[0]] and not drop[support[1]]:
+            neighbours[support[0]].append(support[1])
+            neighbours[support[1]].append(support[0])
+    while stack:
+        c = stack.pop()
+        for j in neighbours[c]:
+            if not reached[j]:
+                reached[j] = True
+                stack.append(j)
+    return ~drop & ~reached
+
+
+def _pinched_shell_vertices(faces):
+    """Shell vertices whose incident faces form more than one fan.
+
+    ``faces`` is a list of ``(face, vertices)``. Around a manifold vertex the
+    incident faces are connected through the edges they share at that
+    vertex; a vertex where two parts of the shell merely touch has two or
+    more such fans.
+    """
+    from collections import defaultdict
+
+    around = defaultdict(list)
+    for k, (_f, verts) in enumerate(faces):
+        for v in verts:
+            around[v].append(k)
+    pinched = []
+    for v, incident in around.items():
+        through = defaultdict(list)
+        for k in incident:
+            for w in faces[k][1]:
+                if w != v:
+                    through[w].append(k)
+        fan = {incident[0]}
+        frontier = [incident[0]]
+        while frontier:
+            k = frontier.pop()
+            for w in faces[k][1]:
+                if w == v:
+                    continue
+                for j in through[w]:
+                    if j not in fan:
+                        fan.add(j)
+                        frontier.append(j)
+        if len(fan) != len(incident):
+            pinched.append(v)
+    return pinched
 
 
 def _gmsh_fill_3d(shell_xyz, shell_tris, sheet_pts, sheet_tris, h, cap=None):
@@ -2659,6 +2885,40 @@ def _gmsh_fill_3d(shell_xyz, shell_tris, sheet_pts, sheet_tris, h, cap=None):
         return points, tets, sheet_out, moved, n_shell, cap_out
     finally:
         gmsh.finalize()
+
+
+# Refills place_sheet will try before refusing. One is measured to clear
+# every flat cell seen; the rest are margin, each deleting a few more shell
+# vertices.
+_SHEET_FILL_ATTEMPTS = 5
+
+
+def _flat_fill_shell_nodes(fill_pts, fill_tets, n_shell, h, rel_tol=1e-8):
+    """Shell nodes of the fill's flat tets, as fill-local indices.
+
+    A tet is flat when its volume is below ``rel_tol * h**3``: the genuine
+    cells of a fill sit near ``1e-3 h**3`` at worst, the flat ones near
+    ``1e-17 h**3``, so the threshold separates them by orders of magnitude on
+    either side. Nodes ``< n_shell`` are shell vertices, which the carve can
+    delete; a flat tet with no shell vertex is built from sheet points alone
+    and no refill of the cavity can remove it, so that refuses.
+    """
+    tets = np.asarray(fill_tets)
+    P = fill_pts[tets]
+    volume = np.abs(np.einsum("ij,ij->i",
+                              np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]),
+                              P[:, 3] - P[:, 0])) / 6.0
+    flat = tets[volume < rel_tol * h**3]
+    if not len(flat):
+        return np.zeros(0, dtype=np.int64)
+    nodes = np.unique(flat.ravel())
+    nodes = nodes[nodes < n_shell]
+    if not len(nodes):
+        raise RuntimeError(
+            "the cavity fill made a flat cell from sheet points alone; the "
+            "sheet is finer than the mesh can take — re-triangulate it with "
+            "`size=`.")
+    return nodes
 
 
 def _attach_uninterp_vertex_sf(new, dm, v_old_to_compact, nc_new, nroots,
@@ -2984,7 +3244,8 @@ def _validity_and_orientation_gates(new, comm):
 
 
 def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
-                clearance=0.6, verbose=False, *, setback=0.0, size=None):
+                clearance=0.6, verbose=False, *, setback=0.0, size=None,
+                split_faults_are_interior=False):
     """Embed a triangulated sheet in a 3-D mesh by placing its points.
 
     The 3-D form of :func:`place_along_lines`: the sheet's points become mesh
@@ -3054,6 +3315,11 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
         Planar sheets only, and not with an outcropping sheet (the trace
         chain must stay on the boundary complex verbatim); the rim's
         corner geometry is preserved exactly.
+    split_faults_are_interior : bool, keyword-only
+        The mesh carries faults already split into it. Their two sides
+        are left out of the boundary the sheet is clipped against
+        (:func:`_leave_out_split_faults`); the carve still treats them
+        as walls. The same on every rank.
 
     Returns
     -------
@@ -3095,6 +3361,13 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
     # The boundary complex is gathered identically everywhere and the clip
     # is deterministic from it, so every rank computes the same sheet.
     dom_verts, dom_tris = _domain_boundary_facets(dm)
+    slit_verts = None
+    if split_faults_are_interior:
+        # The two sides of a fault already split into the mesh are not
+        # domain boundary: a clip that took the slit for a wall refused the
+        # next sheet wherever it was (#1099).
+        dom_verts, dom_tris, slit_verts = _leave_out_split_faults(
+            dom_verts, dom_tris)
     setback = float(setback)
     if setback < 0.0:
         raise ValueError("setback must be non-negative")
@@ -3139,6 +3412,16 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
     # so a wider mask here only moves cells the surgery never touches (#670:
     # a +2 margin gathered 91% of a fixture whose cavity was 6%). The carve
     # asserts nothing shared afterwards, so an under-reach is loud.
+    # The Mesh API (add_conforming_sheet, add_fault) partitions the add-on
+    # for the sheet BEFORE calling here, with this mask plus two growth
+    # layers on every add-on level (addon_partition.mark_sheets), so the
+    # gather below finds the region rank-interior and moves nothing. A dm
+    # handed in directly is gathered with the same two layers: the carve's
+    # growth rounds (_carve_cavity_3d's enclosed-cell and pinched-vertex
+    # rounds) take whole vertex stars at the shell, one more diameter out,
+    # and with one layer the grown cavity touched a shared point (measured
+    # 2026-10-17 on a partitioned adapt child at 2 and 8 ranks;
+    # tests/parallel/test_1097).
     mark = np.zeros(pEnd - pStart, dtype=np.int32)
     mark[np.flatnonzero(d_sheet < (clearance + 1.0) * h_vertex)
          + vS - pStart] = 1
@@ -3147,7 +3430,7 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
         [_owned_cell_volume(dm)], dtype=float)
     comm.Allreduce(MPI.IN_PLACE, volume_before, op=MPI.SUM)
 
-    dm_work, moved = _gather_region(dm, mark, verbose=verbose)
+    dm_work, moved = _gather_region(dm, mark, verbose=verbose, layers=2)
     if moved:
         vS, vE = dm_work.getDepthStratum(0)
         pStart, pEnd = dm_work.getChart()
@@ -3195,96 +3478,123 @@ def place_sheet(dm, points, triangles, label=CUT_LABEL, label_value=1,
                                                            dom_tris)
                 deletable, near, _regions = _outcrop_frame_3d(
                     X, on_wall, dom_verts, dom_tris, dom_region,
-                    sheet_pts, chain_edges)
-            victims, drop_ids, shell, cap_faces = _carve_cavity_3d(
-                dm_work, X, cells, sheet_pts, sheet_tris, clearance,
-                held_cells, h_vertex, on_wall, shared,
-                open_deletable=deletable, open_near=near)
-            # The gather's contract, asserted: nothing the surgery touches is
-            # shared. A violation is a marking defect and must be loud.
-            touched = set()
-            for c in drop_ids:
-                for q in dm_work.getTransitiveClosure(int(c) + cS)[0]:
-                    touched.add(int(q))
-            if any(shared[q - pStart] for q in touched):
-                raise RuntimeError(
-                    "place_sheet internal: the gathered region touches a "
-                    "shared point; the gather mask under-reached.")
-
-            shell_vert_ids = sorted(
-                {v for _f, verts in shell for v in verts}
-                | {v for _f, verts in cap_faces for v in verts})
-            local = {v: i for i, v in enumerate(shell_vert_ids)}
-            shell_xyz = X[shell_vert_ids]
-            shell_tris = np.array([[local[v] for v in verts]
-                                   for _f, verts in shell], dtype=np.int64)
-
-            cap_payload = None
-            removed_wall = []
-            if cap_faces:
-                # Labels each removed wall face carried, read PER FACE
-                # before the rebuild forgets them — the bowl can span
-                # several walls (a curved boundary's facets), so each new
-                # wall triangle takes the labels of the old face it lies
-                # on, not a set common to the whole bowl (the volume
-                # path's rule).
-                names = [dm_work.getLabelName(i)
-                         for i in range(dm_work.getNumLabels())
-                         if dm_work.getLabelName(i)
-                         not in reconnect._TOPOLOGY_LABELS]
-                for f, verts in cap_faces:
-                    pairs_f = []
-                    for name in names:
-                        val = dm_work.getLabel(name).getValue(int(f))
-                        if val >= 0:
-                            pairs_f.append((name, int(val)))
-                    removed_wall.append((X[np.asarray(verts)].copy(),
-                                         pairs_f))
-
-                cap_tris_mesh = np.array([verts for _f, verts in cap_faces],
-                                         dtype=np.int64)
-                d_cap, at_cap = _nearest_facet(
-                    X[cap_tris_mesh].mean(axis=1), dom_verts, dom_tris)
-                if (d_cap > 1e-9).any():
+                    sheet_pts, chain_edges, slit_verts=slit_verts)
+            extra_victims = np.zeros(len(X), dtype=bool)
+            for _attempt in range(_SHEET_FILL_ATTEMPTS):
+                victims, drop_ids, shell, cap_faces = _carve_cavity_3d(
+                    dm_work, X, cells, sheet_pts, sheet_tris, clearance,
+                    held_cells, h_vertex, on_wall, shared,
+                    open_deletable=deletable, open_near=near,
+                    extra_victims=extra_victims)
+                # The gather's contract, asserted: nothing the surgery
+                # touches is shared. A violation is a marking defect and
+                # must be loud.
+                touched = set()
+                for c in drop_ids:
+                    for q in dm_work.getTransitiveClosure(int(c) + cS)[0]:
+                        touched.add(int(q))
+                if any(shared[q - pStart] for q in touched):
                     raise RuntimeError(
-                        "an outcrop bowl wall face lies off the gathered "
-                        "boundary complex; the wall mask and the complex "
-                        "disagree")
-                alive = np.ones(len(X), dtype=bool)
-                alive[np.asarray(victims, dtype=np.int64)] = False
-                cap_nodes, chain_nodes, cap_extra, cap_tris = \
-                    _outcrop_collar_3d(
-                        X, alive, cap_tris_mesh, dom_region[at_cap],
-                        dom_planes, sheet_pts,
-                        np.zeros((0, 3), dtype=np.int64),
-                        np.zeros(0, dtype=np.int64), None, chain=chain)
-                cap_payload = {
-                    "rim_shell_local": [local[v] for v in cap_nodes],
-                    "chain_sheet_local": list(chain_nodes),
-                    "tris": cap_tris,
-                    "extra_xyz": cap_extra,
-                }
+                        "place_sheet internal: the gathered region touches a "
+                        "shared point; the gather mask under-reached.")
 
-            fill = _gmsh_fill_3d(shell_xyz, shell_tris, sheet_pts,
-                                 sheet_tris, h, cap=cap_payload)
-            (fill_pts, fill_tets, sheet_out, moved_nodes, n_shell,
-             cap_out) = fill
-            if moved_nodes:
+                shell_vert_ids = sorted(
+                    {v for _f, verts in shell for v in verts}
+                    | {v for _f, verts in cap_faces for v in verts})
+                local = {v: i for i, v in enumerate(shell_vert_ids)}
+                shell_xyz = X[shell_vert_ids]
+                shell_tris = np.array([[local[v] for v in verts]
+                                       for _f, verts in shell],
+                                      dtype=np.int64)
+
+                cap_payload = None
+                removed_wall = []
+                if cap_faces:
+                    # Labels each removed wall face carried, read PER FACE
+                    # before the rebuild forgets them — the bowl can span
+                    # several walls (a curved boundary's facets), so each
+                    # new wall triangle takes the labels of the old face it
+                    # lies on, not a set common to the whole bowl (the
+                    # volume path's rule).
+                    names = [dm_work.getLabelName(i)
+                             for i in range(dm_work.getNumLabels())
+                             if dm_work.getLabelName(i)
+                             not in reconnect._TOPOLOGY_LABELS]
+                    for f, verts in cap_faces:
+                        pairs_f = []
+                        for name in names:
+                            val = dm_work.getLabel(name).getValue(int(f))
+                            if val >= 0:
+                                pairs_f.append((name, int(val)))
+                        removed_wall.append((X[np.asarray(verts)].copy(),
+                                             pairs_f))
+
+                    cap_tris_mesh = np.array(
+                        [verts for _f, verts in cap_faces], dtype=np.int64)
+                    d_cap, at_cap = _nearest_facet(
+                        X[cap_tris_mesh].mean(axis=1), dom_verts, dom_tris)
+                    if (d_cap > 1e-9).any():
+                        raise RuntimeError(
+                            "an outcrop bowl wall face lies off the gathered "
+                            "boundary complex; the wall mask and the complex "
+                            "disagree")
+                    alive = np.ones(len(X), dtype=bool)
+                    alive[np.asarray(victims, dtype=np.int64)] = False
+                    cap_nodes, chain_nodes, cap_extra, cap_tris = \
+                        _outcrop_collar_3d(
+                            X, alive, cap_tris_mesh, dom_region[at_cap],
+                            dom_planes, sheet_pts,
+                            np.zeros((0, 3), dtype=np.int64),
+                            np.zeros(0, dtype=np.int64), None, chain=chain)
+                    cap_payload = {
+                        "rim_shell_local": [local[v] for v in cap_nodes],
+                        "chain_sheet_local": list(chain_nodes),
+                        "tris": cap_tris,
+                        "extra_xyz": cap_extra,
+                    }
+
+                fill = _gmsh_fill_3d(shell_xyz, shell_tris, sheet_pts,
+                                     sheet_tris, h, cap=cap_payload)
+                (fill_pts, fill_tets, sheet_out, moved_nodes, n_shell,
+                 cap_out) = fill
+                if moved_nodes:
+                    raise RuntimeError(
+                        f"the fill moved {moved_nodes} constrained node(s); "
+                        "the cavity cannot be sewn back. A defect, not a "
+                        "tolerance.")
+                if sheet_out is None or len(sheet_out) != len(sheet_tris):
+                    raise RuntimeError(
+                        "the fill remeshed the sheet "
+                        f"({0 if sheet_out is None else len(sheet_out)} "
+                        f"triangles for {len(sheet_tris)} given).")
+                if cap_payload is not None and (
+                        cap_out is None
+                        or len(cap_out) != len(cap_payload["tris"])):
+                    raise RuntimeError(
+                        "the fill remeshed the outcrop cap "
+                        f"({0 if cap_out is None else len(cap_out)} "
+                        f"triangles for {len(cap_payload['tris'])} given).")
+
+                # A fill can span nearly coplanar shell nodes with a flat
+                # cell (measured ~1e-20 on bisection children, from gmsh's
+                # Delaunay and HXT algorithms alike) that none of the gates
+                # sees. Deleting those shell vertices and refilling the
+                # larger cavity removes it, measured in one round.
+                flat_nodes = _flat_fill_shell_nodes(fill_pts, fill_tets,
+                                                    n_shell, h)
+                if not len(flat_nodes):
+                    break
+                grow = np.asarray(shell_vert_ids, dtype=np.int64)[flat_nodes]
+                if on_wall[grow].any():
+                    raise RuntimeError(
+                        "the cavity fill left a flat cell against the domain "
+                        "wall; move the sheet further from the wall or raise "
+                        "`clearance`.")
+                extra_victims[grow] = True
+            else:
                 raise RuntimeError(
-                    f"the fill moved {moved_nodes} constrained node(s); the "
-                    "cavity cannot be sewn back. A defect, not a tolerance.")
-            if sheet_out is None or len(sheet_out) != len(sheet_tris):
-                raise RuntimeError(
-                    "the fill remeshed the sheet "
-                    f"({0 if sheet_out is None else len(sheet_out)} "
-                    f"triangles for {len(sheet_tris)} given).")
-            if cap_payload is not None and (
-                    cap_out is None
-                    or len(cap_out) != len(cap_payload["tris"])):
-                raise RuntimeError(
-                    "the fill remeshed the outcrop cap "
-                    f"({0 if cap_out is None else len(cap_out)} triangles "
-                    f"for {len(cap_payload['tris'])} given).")
+                    f"the cavity fill still held flat cells after "
+                    f"{_SHEET_FILL_ATTEMPTS} refills; raise `clearance`.")
         # Exception, not just RuntimeError/ValueError: a raw gmsh error
         # (e.g. a PLC intersection) is a plain Exception, and an
         # uncaught raise on the surgery rank is a HANG for its peers —
@@ -3520,6 +3830,9 @@ def _domain_boundary_facets(dm):
     because a shared vertex's coordinates are copies of the same bytes on
     every rank. COLLECTIVE.
 
+    The two sides of a fault already split into the mesh have support 1 as
+    well, and are in the complex (:func:`_leave_out_split_faults`).
+
     Returns ``(verts, facets)``: coordinates ``(nv, dim)`` and vertex-index
     facets ``(nf, dim)`` — edges in 2-D, triangles in 3-D.
     """
@@ -3542,7 +3855,32 @@ def _domain_boundary_facets(dm):
     stack = np.concatenate(pieces)
     verts, inverse = np.unique(stack.reshape(-1, dim), axis=0,
                                return_inverse=True)
-    return verts, inverse.reshape(-1, dim).astype(np.int64)
+    facets = inverse.reshape(-1, dim).astype(np.int64)
+    return verts, facets
+
+
+def _leave_out_split_faults(verts, facets):
+    """The complex of :func:`_domain_boundary_facets` without the two sides
+    of the faults already split into the mesh: ``(verts, facets, slit_verts)``,
+    the last the coordinates of the vertices that were on those sides only.
+
+    The two sides of a split fault coincide, so the stitched complex holds each
+    of their facets twice, and a facet held twice is dropped. That needs the
+    two sides coincident to the last bit, as the split leaves them; sides that
+    have since moved apart are kept, and read as walls. It is for a mesh that
+    carries a split fault: any other pair of coincident boundary facets (a
+    crack made by the mesh generator) would be dropped the same way.
+    """
+    dim = facets.shape[1]
+    _keys, which, count = np.unique(np.sort(facets, axis=1), axis=0,
+                                    return_inverse=True, return_counts=True)
+    facets = facets[count[which.ravel()] == 1]
+    if not len(facets):
+        raise RuntimeError("the mesh has no domain boundary facet")
+    used, renumbered = np.unique(facets, return_inverse=True)
+    slit = np.setdiff1d(np.arange(len(verts)), used)
+    return (verts[used], renumbered.reshape(-1, dim).astype(np.int64),
+            verts[slit])
 
 
 def _domain_loops_2d(dm):
@@ -3596,7 +3934,16 @@ def _occ_domain_2d(occ, loops):
     order = sorted(range(len(loops)), key=lambda k: -abs(area(loops[k])))
     rings = []
     for k in order:
-        P = loops[k]
+        P = np.asarray(loops[k], dtype=float)
+        # Every loop counter-clockwise. The walk returns each loop in
+        # whichever direction it started, and OCC reads a hole loop wound
+        # against the exterior as ADDED area: on an annulus whose inner loop
+        # came out clockwise the tool had the area of the full disc plus the
+        # hole, and a boolean against it met nothing (measured: tool area
+        # 3.93 against 2.36 for cell sizes 0.04 and 0.08, correct for 0.05
+        # and 0.06, which happened to wind both loops the same way).
+        if area(P) < 0.0:
+            P = P[::-1]
         pts = [occ.addPoint(x, y, 0.0) for x, y in P]
         lines = [occ.addLine(pts[i], pts[(i + 1) % len(pts)])
                  for i in range(len(pts))]
@@ -4372,6 +4719,13 @@ def _refuse_multiple_bands(band_facets):
             "multiply-outcropping zone is not built.")
 
 
+# Adjacent boundary facets whose normals differ by less than this are the
+# same SMOOTH WALL: the faceting of a curved boundary (angle -> 0 under
+# refinement) groups into one wall, while a box-like corner (90 degrees)
+# separates two. The outcrop bowl may open anywhere on a band-touched wall.
+_WALL_DIHEDRAL_COS = np.cos(np.deg2rad(45.0))
+
+
 def _outcrop_frame_2d(comp_loops, asm_pts, band_pairs, X, on_wall):
     """Which mesh boundary vertices an outcrop may DELETE, and which ring
     vertices count as boundary contact AWAY from the outcrop.
@@ -4389,18 +4743,48 @@ def _outcrop_frame_2d(comp_loops, asm_pts, band_pairs, X, on_wall):
     """
     band_nodes = sorted({int(v) for pair in band_pairs for v in pair})
     B = asm_pts[band_nodes]
+    # A compressed loop's segments group into SMOOTH WALLS across
+    # low-angle turns (the 2-D reading of ``_boundary_walls``): the
+    # faceting of a curved boundary is one wall, a box corner separates
+    # two. A band-touched segment opens its whole wall, and only a sharp
+    # corner is the domain's shape. Before this, every chord of an annulus
+    # was its own wall, so the clearance cavity of a dipping band, which
+    # spans a few chords beside the one the band crosses, was refused as
+    # contact away from the outcrop.
     seg_pts, seg_edges, corners = [], [], []
     for L in comp_loops:
-        corners.append(L)
+        L = np.asarray(L, dtype=float)
         n = len(L)
+        e_in = L - np.roll(L, 1, axis=0)
+        e_out = np.roll(L, -1, axis=0) - L
+        e_in = e_in / np.linalg.norm(e_in, axis=1)[:, None]
+        e_out = e_out / np.linalg.norm(e_out, axis=1)[:, None]
+        sharp = np.einsum("ij,ij->i", e_in, e_out) < _WALL_DIHEDRAL_COS
+        corners.append(L)
+        # walls: runs of segments between sharp corners (segment i runs
+        # from vertex i to i+1; a wall break sits at a sharp vertex)
+        wall_of = np.zeros(n, dtype=np.int64)
+        w = 0
+        for i in range(n):
+            if i > 0 and sharp[i]:
+                w += 1
+            wall_of[i] = w
+        if not sharp.any():
+            wall_of[:] = 0
+        elif not sharp[0]:
+            wall_of[wall_of == w] = 0        # the run wraps around vertex 0
+        touched = set()
         for i in range(n):
             A, C = L[i], L[(i + 1) % n]
             e = C - A
             u = np.clip(((B - A) @ e) / float(e @ e), 0.0, 1.0)
             d = np.linalg.norm(B - (A + u[:, None] * e), axis=1)
             if (d < 1e-9).any():
+                touched.add(int(wall_of[i]))
+        for i in range(n):
+            if int(wall_of[i]) in touched:
                 seg_edges.append((len(seg_pts), len(seg_pts) + 1))
-                seg_pts += [A, C]
+                seg_pts += [L[i], L[(i + 1) % n]]
     if not seg_edges:
         raise RuntimeError(
             "the outcrop band lies on no boundary segment; the clip and "
@@ -4412,15 +4796,11 @@ def _outcrop_frame_2d(comp_loops, asm_pts, band_pairs, X, on_wall):
     for c in np.vstack(corners):
         is_corner |= np.linalg.norm(X - c, axis=1) < 1e-9
     near_touched = d_seg < 1e-9
+    # A compressed vertex off the band is never deleted: on a straight wall
+    # none exist, on a curved wall every vertex is one, and keeping them is
+    # what keeps the domain's area (the splice below carries them).
     deletable = on_wall & near_touched & (~is_corner | (d_band < 1e-9))
     return deletable, near_touched
-
-
-# Adjacent boundary facets whose normals differ by less than this are the
-# same SMOOTH WALL: the faceting of a curved boundary (angle -> 0 under
-# refinement) groups into one wall, while a box-like corner (90 degrees)
-# separates two. The outcrop bowl may open anywhere on a band-touched wall.
-_WALL_DIHEDRAL_COS = np.cos(np.deg2rad(45.0))
 
 
 def _boundary_walls(dom_verts, dom_tris, region):
@@ -4459,7 +4839,7 @@ def _boundary_walls(dom_verts, dom_tris, region):
 
 
 def _outcrop_frame_3d(X, on_wall, dom_verts, dom_tris, region,
-                      skin_xyz, band_facets, tol=1e-9):
+                      skin_xyz, band_facets, tol=1e-9, slit_verts=None):
     """Which mesh boundary vertices a 3-D outcrop may DELETE, and which
     count as boundary contact NEAR the outcrop.
 
@@ -4490,6 +4870,12 @@ def _outcrop_frame_3d(X, on_wall, dom_verts, dom_tris, region,
     mesh's own bytes, so a mesh vertex's regions are read off the facets
     incident to its coordinate, not off a distance.
 
+    ``slit_verts`` are the vertices the complex no longer holds because
+    they are on the two sides of a fault already split into the mesh
+    (:func:`_leave_out_split_faults`). They are still in ``on_wall``; they
+    are on no region, so they are neither deletable nor near the outcrop.
+    Any other wall vertex missing from the complex is an error.
+
     Returns ``(deletable, near_touched, touched)`` — masks over the mesh
     vertices, and the set of touched region ids.
     """
@@ -4505,6 +4891,8 @@ def _outcrop_frame_3d(X, on_wall, dom_verts, dom_tris, region,
     touched_walls = {wall_of[r] for r in touched}
 
     row_of = {tuple(v): i for i, v in enumerate(dom_verts)}
+    on_slit = (set() if slit_verts is None
+               else {tuple(v) for v in slit_verts})
     regions_at = {}
     crease_dirs = {}
     edge_first = {}
@@ -4530,6 +4918,8 @@ def _outcrop_frame_3d(X, on_wall, dom_verts, dom_tris, region,
     near_touched = np.zeros(len(X), dtype=bool)
     for i in np.flatnonzero(on_wall):
         dv = row_of.get(tuple(X[i]))
+        if dv is None and tuple(X[i]) in on_slit:
+            continue
         if dv is None:
             raise RuntimeError(
                 "a domain-wall vertex is missing from the gathered "
@@ -5386,19 +5776,197 @@ def _ladder_curved_assembly_2d(P, width, size, reach=None):
     return pts, tris, float(np.abs(twice).sum() / 2.0)
 
 
+def _inside_domain_2d(pts, domain):
+    """Which of ``pts`` lie inside the domain: in its largest-area loop and
+    in none of the others (the holes)."""
+    from matplotlib.path import Path
+
+    def area(P):
+        return 0.5 * float(P[:, 0] @ np.roll(P[:, 1], -1)
+                           - P[:, 1] @ np.roll(P[:, 0], -1))
+
+    loops = [np.asarray(L, dtype=float) for L in domain]
+    order = sorted(range(len(loops)), key=lambda k: -abs(area(loops[k])))
+    inside = Path(loops[order[0]]).contains_points(pts)
+    for k in order[1:]:
+        inside &= ~Path(loops[k]).contains_points(pts)
+    return inside
+
+
 def _ladder_domain_gate_2d(pts, domain):
-    """Refuse a structured band that protrudes past the domain bbox."""
+    """Refuse a structured band that protrudes past the domain."""
     if domain is None:
         return
-    lo = np.min([np.min(np.asarray(Lp, dtype=float), axis=0)
-                 for Lp in domain], axis=0)
-    hi = np.max([np.max(np.asarray(Lp, dtype=float), axis=0)
-                 for Lp in domain], axis=0)
-    if (pts < lo - 1e-12).any() or (pts > hi + 1e-12).any():
+    if not _inside_domain_2d(np.asarray(pts, dtype=float), domain).all():
         raise ValueError(
             "the ladder band protrudes past the domain; it is structured "
             "and cannot be clipped. Shorten the trace or use the default "
             "band (which clips).")
+
+
+# How far inside the domain a ladder row's points must be for the row to end the
+# structured band before the outcrop cap (#1090). A row closer to the wall leaves
+# a cap sliver that the geometry kernel's clip merges away, and the cap then
+# meshes short of its CAD area, loses a rung vertex, or meets no part of the
+# domain. Measured on a unit square with the rung under a straight wall, at cell
+# sizes 0.3, 0.03 and 0.003 alike: refused at 3e-7 and closer, built at 5e-7 and
+# further, so the limit is absolute, not a fraction of the cell. It is measured,
+# not tied to a gmsh option: it is above Geometry.Tolerance (1e-8), and which
+# OCC boolean tolerance sets it was not determined. On an annulus the two
+# refusals of #1090 came at about 3e-8 and
+# 3e-7. 1e-5 is twenty times the measured edge. A placement changes only where a
+# rung lies within it of the wall: its band, and a split along it, end one rung
+# earlier. Coordinates are the mesh's own, non-dimensional.
+_LADDER_CAP_MARGIN = 1.0e-5
+
+
+def _distance_to_loops_2d(pts, domain):
+    """Each point's distance to the nearest segment of the domain's boundary
+    loops."""
+    pts = np.asarray(pts, dtype=float)
+    best = np.full(len(pts), np.inf)
+    for L in domain:
+        L = np.asarray(L, dtype=float)
+        A, B = L, np.roll(L, -1, axis=0)
+        AB = B - A
+        t = np.clip(((pts[:, None, :] - A[None]) * AB[None]).sum(-1)
+                    / np.maximum((AB * AB).sum(-1), 1e-300)[None], 0.0, 1.0)
+        d = np.linalg.norm(pts[:, None, :] - (A[None] + t[..., None] * AB[None]), axis=-1)
+        best = np.minimum(best, d.min(axis=1))
+    return best
+
+
+def _ladder_outcrop_assembly_2d(S, R, width, size, domain):
+    """The ladder that OUTCROPS: the structured band on the samples inside
+    the domain, stopping one rung short of the wall, closed by a small
+    unstructured CAP between its last rung and the wall, clipped against
+    the domain polygon exactly as the default band is.
+
+    The spine keeps its rung vertices (a split walks them, nothing snaps)
+    up to the last rung; the cap carries the band to the wall and its
+    clipped edge is the outcrop band. The cap's cells are where a weak
+    layer bridges a split that must stop blind of the surface (the trench
+    of a convection model), so their being unstructured costs nothing the
+    split needs. Either end may protrude; a sample row counts as inside
+    only when its spine and both rail points are. Returns
+    ``(points, triangles, area)`` with the cap's nodes merged onto the
+    ladder's rung vertices.
+    """
+    import gmsh
+
+    S = np.asarray(S, dtype=float)
+    R = np.asarray(R, dtype=float)
+    rows = np.stack([S + 0.5 * width * R, S, S - 0.5 * width * R], axis=1)
+    flat = rows.reshape(-1, 2)
+    # A row counts as inside when its three points are inside the domain and
+    # at least _LADDER_CAP_MARGIN from its boundary; a closer rung goes to the
+    # cap, which then starts at the rung before it (#1090).
+    inside = (_inside_domain_2d(flat, domain)
+              & (_distance_to_loops_2d(flat, domain) >= _LADDER_CAP_MARGIN)
+              ).reshape(-1, 3).all(axis=1)
+    if inside.all():
+        return _ladder_curved_assembly_2d(S, width, size, reach=R)
+    idx = np.flatnonzero(inside)
+    if idx.size < 2:
+        raise ValueError(
+            "the ladder band has fewer than two rungs inside the domain")
+    # the inside run must be contiguous (a band leaving and re-entering
+    # the domain is two bands)
+    if idx[-1] - idx[0] + 1 != idx.size:
+        raise ValueError(
+            "the ladder band leaves the domain and re-enters it; place it "
+            "as two bands")
+    k0, k1 = int(idx[0]), int(idx[-1])
+    caps = []                                      # (row index, outward dir)
+    if k1 < len(S) - 1:
+        caps.append((k1, S[k1] - S[k1 - 1]))
+    if k0 > 0:
+        caps.append((k0, S[k0] - S[k0 + 1]))
+    pts_l, tris_l, area_l = _ladder_curved_assembly_2d(
+        S[k0:k1 + 1], width, size, reach=R[k0:k1 + 1])
+
+    comp = [_compress_collinear_loop(np.asarray(L, dtype=float)) for L in domain]
+    pts_all = [pts_l]
+    tris_all = [tris_l]
+    area = float(area_l)
+    n_off = len(pts_l)
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        for k, t in caps:
+            t = t / np.linalg.norm(t)
+            rung = rows[k]                          # rail+, spine, rail-
+            # reach past the wall by the band's own scale; the clip trims it
+            ext = 3.0 * size + width
+            gmsh.model.add(f"uw_ladder_cap_{k}")
+            occ = gmsh.model.occ
+            corners = [rung[0], rung[1], rung[2], rung[2] + ext * t,
+                       rung[0] + ext * t]
+            ptags = [occ.addPoint(q[0], q[1], 0.0) for q in corners]
+            ltags = [occ.addLine(ptags[i], ptags[(i + 1) % 5]) for i in range(5)]
+            face = occ.addPlaneSurface([occ.addCurveLoop(ltags)])
+            occ.synchronize()
+            tool = _occ_domain_2d(occ, comp)
+            occ.intersect([(2, face)], [(2, tool)])
+            occ.synchronize()
+            faces = gmsh.model.getEntities(2)
+            if not faces:
+                raise ValueError(
+                    "the ladder's outcrop cap meets no part of the domain")
+            area += sum(occ.getMass(2, f) for _d, f in faces)
+            # the two rung segments stay single edges: their nodes are the
+            # ladder's rung vertices and nothing may be inserted on them
+            for _d, c in gmsh.model.getEntities(1):
+                ends = gmsh.model.getBoundary([(1, c)], oriented=False)
+                xy = [np.asarray(gmsh.model.getValue(0, e[1], []))[:2] for e in ends]
+                if len(xy) == 2 and all(
+                        min(np.linalg.norm(q - r) for r in rung) < 1e-9 for q in xy):
+                    gmsh.model.mesh.setTransfiniteCurve(c, 2)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", 0.7 * size)
+            gmsh.option.setNumber("Mesh.MeshSizeMax", 1.3 * size)
+            gmsh.model.mesh.generate(2)
+            tags, xyz, _ = gmsh.model.mesh.getNodes()
+            xy = np.asarray(xyz).reshape(-1, 3)[:, :2]
+            xy = _snap_to_boundary_2d(xy, comp)
+            renum = {int(tg): i for i, tg in enumerate(tags)}
+            tris = []
+            for _d, f in faces:
+                et, _ei, en = gmsh.model.mesh.getElements(2, f)
+                for ty, nodes in zip(et, en):
+                    if ty == 2:
+                        tris.append(np.array([renum[int(x)] for x in nodes],
+                                             dtype=np.int64).reshape(-1, 3))
+            if not tris:
+                raise RuntimeError("the ladder's outcrop cap meshed to no triangles")
+            tris = np.vstack(tris)
+            # merge the cap's rung nodes onto the ladder's
+            ladder_rung = [k - k0, (k - k0) + (k1 - k0 + 1), (k - k0) + 2 * (k1 - k0 + 1)]
+            remap = np.arange(len(xy)) + n_off
+            keep = np.ones(len(xy), dtype=bool)
+            for r_xy, r_id in zip(rung, ladder_rung):
+                hit = np.flatnonzero(np.linalg.norm(xy - r_xy, axis=1) < 1e-9)
+                if hit.size != 1:
+                    raise RuntimeError(
+                        "the ladder's outcrop cap does not carry its rung "
+                        "vertices as nodes")
+                remap[hit[0]] = r_id
+                keep[hit[0]] = False
+            new_ids = np.cumsum(keep) - 1 + n_off
+            remap[keep] = new_ids[keep]
+            pts_all.append(xy[keep])
+            tris_all.append(remap[tris])
+            n_off += int(keep.sum())
+            gmsh.model.remove()
+    finally:
+        gmsh.finalize()
+    pts = np.vstack(pts_all)
+    tris = np.vstack(tris_all)
+    Q = pts[tris]
+    twice = ((Q[:, 1, 0] - Q[:, 0, 0]) * (Q[:, 2, 1] - Q[:, 0, 1])
+             - (Q[:, 1, 1] - Q[:, 0, 1]) * (Q[:, 2, 0] - Q[:, 0, 0]))
+    flip = twice < 0.0
+    tris[flip] = tris[flip][:, [0, 2, 1]]
+    return pts, tris, float(area)
 
 
 def _occ_ladder_assembly_2d(polylines, width, size, assembly="fuse",
@@ -5441,10 +6009,9 @@ def _occ_ladder_assembly_2d(polylines, width, size, assembly="fuse",
         # rung positions and mitred reach vectors from ONE parametrisation
         # (a coarser level passes S[::2], reach[::2]). Used verbatim.
         S, R = (np.asarray(q, dtype=float) for q in p0)
-        pts_c, tris_c, area_c = _ladder_curved_assembly_2d(
-            S, width, size, reach=R)
-        _ladder_domain_gate_2d(pts_c, domain)
-        return pts_c, tris_c, area_c
+        if domain is not None:
+            return _ladder_outcrop_assembly_2d(S, R, width, size, domain)
+        return _ladder_curved_assembly_2d(S, width, size, reach=R)
     P = np.asarray(p0, dtype=float)[:, :2]
     a, b = P[0], P[-1]
     t = b - a
@@ -5459,21 +6026,26 @@ def _occ_ladder_assembly_2d(polylines, width, size, assembly="fuse",
         # same three-rail structure, mitred. The straight path below
         # stays on gmsh transfinite so the recorded composed benchmark
         # remains bit-identical.
-        pts_c, tris_c, area_c = _ladder_curved_assembly_2d(P, width, size)
-        _ladder_domain_gate_2d(pts_c, domain)
-        return pts_c, tris_c, area_c
+        if domain is not None:
+            seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+            arc = np.concatenate([[0.0], np.cumsum(seg)])
+            n_s = max(2, int(round(float(arc[-1]) / size)))
+            s_ = np.linspace(0.0, float(arc[-1]), n_s + 1)
+            S = np.column_stack([np.interp(s_, arc, P[:, 0]),
+                                 np.interp(s_, arc, P[:, 1])])
+            return _ladder_outcrop_assembly_2d(S, _mitred_reach_2d(S), width,
+                                               size, domain)
+        return _ladder_curved_assembly_2d(P, width, size)
     corners = np.array([a + 0.5 * width * n, b + 0.5 * width * n,
                         b - 0.5 * width * n, a - 0.5 * width * n])
-    if domain is not None:
-        lo = np.min([np.min(np.asarray(Lp, dtype=float), axis=0)
-                     for Lp in domain], axis=0)
-        hi = np.max([np.max(np.asarray(Lp, dtype=float), axis=0)
-                     for Lp in domain], axis=0)
-        if (corners < lo - 1e-12).any() or (corners > hi + 1e-12).any():
-            raise ValueError(
-                "the ladder band protrudes past the domain; it is meshed "
-                "transfinite and cannot be clipped. Shorten the trace or "
-                "use the default band (which clips).")
+    if domain is not None and not _inside_domain_2d(corners, domain).all():
+        # a straight band reaching the wall: the numpy ladder with the
+        # outcrop cap (the gmsh transfinite path below stays for the
+        # interior band, bit-identical to the recorded benchmark)
+        n_s = max(2, int(round(L / size)))
+        S = a[None, :] + np.linspace(0.0, L, n_s + 1)[:, None] * t[None, :]
+        return _ladder_outcrop_assembly_2d(S, np.tile(n, (len(S), 1)), width,
+                                           size, domain)
     n_along = max(2, int(round(L / size)))
 
     gmsh.initialize()
@@ -5505,6 +6077,42 @@ def _occ_ladder_assembly_2d(polylines, width, size, assembly="fuse",
         return xy, np.vstack(tris), float(cad_area)
     finally:
         gmsh.finalize()
+
+
+def _refuse_network_outcrop_2d(polylines, domain, size):
+    """The network path does not build an outcrop (#1177): refuse a strand
+    with a point outside the domain, or on its boundary, before any CAD.
+
+    The network mesher embeds each strand's interior points in the ribbon
+    face, which the domain clips. Measured on development: a strand drawn past
+    a wall left spine points outside the clipped face, and gmsh then meshed
+    nothing or did not return (an hour, on #1177's reproduction); a strand
+    ended exactly on a wall meshed to no triangles. A ribbon whose outline only
+    grazes a wall, its strand inside, builds and is not refused. "On the
+    boundary" is within 1e-9 of the cell size, the scale of the assembly's
+    area gate: a point the user placed on a wall, to round-off.
+    """
+    for P in polylines:
+        P = np.asarray(P, dtype=float)[:, :2]
+        outside = ~_inside_domain_2d(P, domain)
+        on_wall = np.zeros(len(P), dtype=bool)
+        for L in domain:
+            L = np.asarray(L, dtype=float)
+            A, B = L, np.roll(L, -1, axis=0)
+            AB = B - A
+            t = np.clip(((P[:, None, :] - A[None]) * AB[None]).sum(-1)
+                        / np.maximum((AB * AB).sum(-1), 1e-300)[None], 0.0, 1.0)
+            d = np.linalg.norm(P[:, None, :] - (A[None] + t[..., None] * AB[None]), axis=-1)
+            on_wall |= d.min(axis=1) <= 1e-9 * size
+        if (outside | on_wall).any():
+            k = int(np.flatnonzero(outside | on_wall)[0])
+            raise RuntimeError(
+                f"network assembly: a strand reaches the domain boundary (its point "
+                f"{np.round(P[k], 6).tolist()} lies "
+                f"{'outside the domain' if outside[k] else 'on the boundary'}), and "
+                f"mesher='network' does not build an outcrop. Place an outcropping "
+                f"strand with the default mesher (mesher=None) or mesher='ladder', "
+                f"or end it inside the domain (#1177).")
 
 
 def _occ_assembly_2d(polylines, width, size, assembly="fuse", domain=None,
@@ -5540,6 +6148,8 @@ def _occ_assembly_2d(polylines, width, size, assembly="fuse", domain=None,
     """
     import gmsh
 
+    if embed and domain is not None:
+        _refuse_network_outcrop_2d(polylines, domain, size)
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
     try:
@@ -5766,7 +6376,8 @@ def _arc_project(polyline, p):
     return best_d, best_s
 
 
-def _outcrop_ring_splice(ring, X, boundary_pairs, chain_ids, chain_ends):
+def _outcrop_ring_splice(ring, X, boundary_pairs, chain_ids, chain_ends,
+                         keep=None):
     """Replace the cavity ring's boundary span with the ribbon's interior
     chain.
 
@@ -5787,6 +6398,13 @@ def _outcrop_ring_splice(ring, X, boundary_pairs, chain_ids, chain_ends):
     ``(spliced_ring, removed_wall_pairs)``, the removed pairs as old
     vertex rows for the wall-label discovery. A second boundary run
     refuses — the carve spilled onto the boundary away from the outcrop.
+
+    ``keep`` (a vertex mask) names span vertices that SURVIVE: on a curved
+    wall the boundary's own vertices beside the band are protected (each
+    is a corner of the compressed boundary), and the cap must run through
+    them rather than chord across — the chord loses the sagitta, and the
+    area guard refuses. Only the span between the last kept vertex before
+    the band and the first after it is removed.
     """
     n = len(ring)
     wall_edge = [frozenset((ring[i], ring[(i + 1) % n])) in boundary_pairs
@@ -5820,7 +6438,25 @@ def _outcrop_ring_splice(ring, X, boundary_pairs, chain_ids, chain_ends):
     # its corner_l-side end first — the loop's orientation is preserved.
     tail = [ring[(i0 + k + j) % n] for j in range(n - k + 1)]
     seq = chain_ids if ends[0][1] <= ends[1][1] else chain_ids[::-1]
-    return tail + list(seq), removed
+    s_lo, s_hi = sorted(e[1] for e in ends)
+    if keep is None:
+        return tail + list(seq), removed
+    # arc parameter of every span vertex, in the span's own polyline
+    span_ids = [ring[(i0 + j) % n] for j in range(k + 1)]
+    s_v = [_arc_project(span, X[v])[1] for v in span_ids]
+    before = [(v, sv) for v, sv in zip(span_ids[1:-1], s_v[1:-1])
+              if sv < s_lo - 1e-12 and keep[v]]
+    after = [(v, sv) for v, sv in zip(span_ids[1:-1], s_v[1:-1])
+             if sv > s_hi + 1e-12 and keep[v]]
+    before.sort(key=lambda t: t[1])
+    after.sort(key=lambda t: t[1])
+    # the removed wall pairs: a span edge that loses a vertex, or whose arc
+    # overlaps the band's clipped edge between the corners
+    removed = [(span_ids[j], span_ids[j + 1]) for j in range(k)
+               if not (keep[span_ids[j]] and keep[span_ids[j + 1]])
+               or (s_v[j] < s_hi + 1e-12 and s_v[j + 1] > s_lo - 1e-12)]
+    return (tail + [v for v, _sv in before] + list(seq)
+            + [v for v, _sv in after]), removed
 
 
 def _ring_growing(cells, drop, held_mask):
@@ -5966,27 +6602,135 @@ def _ring_growing_multi(cells, drop, held_mask, allow_multiple=False,
 
 
 def _loop_self_crossings(P):
-    """The number of PROPER crossings between non-adjacent edges of the
-    closed polygon ``P`` (an ``(n, 2)`` array in loop order)."""
+    """The number of PROPER crossings between non-adjacent edges of the closed
+    polygon ``P`` (an ``(n, 2)`` array in loop order): each edge's ends lie
+    strictly on opposite sides of the other's line.
+
+    An orientation within 1e-12 of the product of the two edges' lengths counts
+    as zero, on neither side, so an end lying on (or within that of) the other
+    edge is a touching, and not counted. A ladder ribbon's rail is straight and a fill ring
+    runs along it through several points; two of its edges had orientations of
+    exactly 0 and 5e-20 against each other, which a bare sign test read as
+    opposite sides of a crossing, and refused the fill."""
+    P = np.asarray(P, dtype=float)
     n = len(P)
     if n < 4:
         return 0
+    a, b = P[:, None, :], np.roll(P, -1, axis=0)[:, None, :]
+    c, d = P[None, :, :], np.roll(P, -1, axis=0)[None, :, :]
 
-    def orient(a, b, c):
-        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    def orient(p, q, r):
+        return ((q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1])
+                - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0]))
 
-    count = 0
-    for i in range(n):
-        A, B = P[i], P[(i + 1) % n]
-        for j in range(i + 2, n):
-            if i == 0 and j == n - 1:
-                continue
-            C, D = P[j], P[(j + 1) % n]
-            d1, d2 = orient(A, B, C), orient(A, B, D)
-            d3, d4 = orient(C, D, A), orient(C, D, B)
-            if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
-                count += 1
-    return count
+    tol = 1e-12 * (np.linalg.norm(b - a, axis=-1) * np.linalg.norm(d - c, axis=-1))
+
+    def side(o):
+        return np.where(np.abs(o) <= tol, 0, np.sign(o))
+
+    i, j = np.indices((n, n))
+    pairs = (j >= i + 2) & ~((i == 0) & (j == n - 1))
+    crossing = ((side(orient(a, b, c)) * side(orient(a, b, d)) < 0)
+                & (side(orient(c, d, a)) * side(orient(c, d, b)) < 0))
+    return int((crossing & pairs).sum())
+
+
+_RING_TOUCH_REL = 1e-9
+
+
+def _ring_self_touch(P):
+    """The closest a vertex of the closed polygon ``P`` comes to an edge of it that
+    does not end at that vertex, relative to the shorter of that edge and the
+    vertex's own two edges: ``(relative distance, vertex, edge)``, the edge named by
+    its first vertex. A touch (a vertex lying on another edge) is not a proper
+    crossing, so :func:`_loop_self_crossings` does not count it."""
+    P = np.asarray(P, dtype=float)
+    n = len(P)
+    if n < 4:
+        return np.inf, None, None
+    E = np.roll(P, -1, axis=0) - P
+    L = np.linalg.norm(E, axis=1)
+    rel = P[:, None, :] - P[None, :, :]                        # vertex i against edge j
+    u = np.clip((rel * E[None]).sum(-1) / (L * L)[None], 0.0, 1.0)
+    d = np.linalg.norm(rel - u[..., None] * E[None], axis=-1)
+    own = np.minimum(L, np.roll(L, 1))                         # vertex i's two edges
+    d = d / np.minimum(L[None, :], own[:, None])
+    i = np.arange(n)
+    d[i, i] = np.inf
+    d[i, (i - 1) % n] = np.inf
+    k = int(np.argmin(d))
+    return float(d.flat[k]), k // n, k % n
+
+
+def _refuse_a_ring_touching_itself(Xall, ring):
+    """Refuse a fill whose ring has a vertex on one of its own non-adjacent edges
+    (within ``_RING_TOUCH_REL`` of the edge): gmsh does not refuse such a boundary,
+    it spins (measured: a cavity ring with a rail point projected onto a wall edge of
+    the same ring, at 1e-15 of the edge; rings of placements that complete come no
+    closer than 1.8e-2). Raised before any meshing, inside the placement's failure
+    gather, so every rank refuses."""
+    P = np.asarray(Xall)[np.asarray(ring, dtype=int)]
+    rel, i, j = _ring_self_touch(P)
+    if rel <= _RING_TOUCH_REL:
+        raise ValueError(
+            f"the fill ring touches itself: its vertex at ({P[i][0]:.6g}, "
+            f"{P[i][1]:.6g}) lies on the ring's edge from ({P[j][0]:.6g}, "
+            f"{P[j][1]:.6g}) to ({P[(j + 1) % len(P)][0]:.6g}, "
+            f"{P[(j + 1) % len(P)][1]:.6g}), {rel:.1e} of the edge length away; "
+            f"the cavity's boundary pinches there and is not one this placement can fill")
+
+
+def _ring_crossings_with_holes(Xall, ring, holes):
+    """Proper crossings between the edges of a fill ring and the edges of its holes,
+    and the holes not inside the ring: ``(n_crossings, n_outside)``.
+
+    The orientation test is :func:`_loop_self_crossings`': an orientation within
+    1e-12 of the two edges' lengths' product is zero, on neither side, so a hole that
+    touches the ring at a vertex or along an edge is not a crossing. A hole is inside
+    when none of its vertices lies outside the ring; a vertex on the ring counts as
+    inside."""
+    P = np.asarray(Xall)[np.asarray(ring, dtype=int)]
+    A, B = P, np.roll(P, -1, axis=0)
+    scale = float(np.linalg.norm(P.max(axis=0) - P.min(axis=0))) or 1.0
+    crossings, outside = 0, 0
+    for hole in holes:
+        H = np.asarray(Xall)[np.asarray(hole, dtype=int)]
+        C, D = H, np.roll(H, -1, axis=0)
+
+        def orient(a, b, c):
+            # a, b: (n, 1, 2); c: (1, m, 2) or (n, 1, 2) against (1, m, 2)
+            return ((b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1])
+                    - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0]))
+
+        a, b = A[:, None, :], B[:, None, :]
+        c, d = C[None, :, :], D[None, :, :]
+        tol = 1e-12 * (np.linalg.norm(b - a, axis=-1) * np.linalg.norm(d - c, axis=-1))
+
+        def side(o):
+            return np.where(np.abs(o) <= tol, 0, np.sign(o))
+
+        s1, s2 = side(orient(a, b, c)), side(orient(a, b, d))
+        s3, s4 = side(orient(c, d, a)), side(orient(c, d, b))
+        crossings += int(((s1 * s2 < 0) & (s3 * s4 < 0)).sum())
+        on_ring = _segments_distance(H, P, [(i, (i + 1) % len(P)) for i in range(len(P))]) \
+            <= 1e-12 * scale
+        if (~on_ring & ~_inside_polygon_many(P, H)).any():
+            outside += 1
+    return crossings, outside
+
+
+def _refuse_a_ring_crossing_the_band(Xall, ring, holes):
+    """Refuse a fill whose ring crosses its holes (the band's skin) or leaves one
+    outside: gmsh does not refuse such a boundary, it spins (measured: one rank of a
+    seam-conforming placement in GFaceInitialMesh while the others waited). Raised
+    before any meshing, inside the placement's failure gather, so every rank refuses."""
+    crossings, outside = _ring_crossings_with_holes(Xall, ring, holes)
+    if crossings or outside:
+        raise ValueError(
+            f"the fill ring crosses the band's skin {crossings} time(s) and leaves "
+            f"{outside} hole(s) outside it; the cavity's boundary is not one this "
+            f"placement can fill. It is met on the seam-conforming path, where a seam "
+            f"skirts the band's tip: use seams='gather' (the default)")
 
 
 def _segments_cross(P, Q, A, B):
@@ -5997,9 +6741,13 @@ def _segments_cross(P, Q, A, B):
     d3, d4 = orient(P, Q, A), orient(P, Q, B)
     if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
         return True
-    eps = 1e-14
-    return (abs(d1) < eps or abs(d2) < eps or abs(d3) < eps
-            or abs(d4) < eps) and (
+    # touching: relative, as the ring tests are (an orientation within 1e-12 of
+    # the two lengths' product, a span within 1e-12 of the longer)
+    lpq = float(np.hypot(Q[0] - P[0], Q[1] - P[1]))
+    lab = float(np.hypot(B[0] - A[0], B[1] - A[1]))
+    eps_o, eps = 1e-12 * lpq * lab, 1e-12 * max(lpq, lab)
+    return (abs(d1) <= eps_o or abs(d2) <= eps_o or abs(d3) <= eps_o
+            or abs(d4) <= eps_o) and (
         min(A[0], B[0]) - eps <= max(P[0], Q[0])
         and max(A[0], B[0]) + eps >= min(P[0], Q[0])
         and min(A[1], B[1]) - eps <= max(P[1], Q[1])
@@ -6065,6 +6813,16 @@ def _conform_fill_loops_2d(rings, X, victim, seam_edge_set, asm_pts,
             if crossing:
                 span_ends += [v1, v2]
             else:
+                # the span's own seam edges do not meet the band, but a straight
+                # connector between its ends can still cut across the band's tip
+                # where the seam skirted it (a 5.4-cell chord at np 3, which hung
+                # gmsh on one rank)
+                if _edge_meets_band(X[v1], X[v2], asm_pts, loops_asm):
+                    raise RuntimeError(
+                        "the band's tip lies across the seam near a span the band "
+                        "does not cross, so the straight connector closing that "
+                        "span would cut through the band. This path does not place "
+                        "it; use seams='gather' (the default).")
                 link(v1, v2)
         for i in range(n):
             if not removed[i]:
@@ -6503,6 +7261,7 @@ def _remove_embedded_2d(dm, label, label_value, clearance, verbose):
                     "the removal would strand a domain-wall vertex")
             victim |= orphan
 
+            _refuse_a_ring_touching_itself(X, ring)
             gap_tris, extra = _gmsh_fill_2d(X, ring, None)
             placed = np.asarray(extra, dtype=float).reshape(-1, 2)
 
@@ -6869,23 +7628,70 @@ def _assembly_edges_on_polylines(asm_pts, edges, polylines, tol):
     return [keys[i] for i in np.flatnonzero(on)]
 
 
-def _place_thin_volume_2d(dm, polylines, width, label, label_value,
-                          clearance, size, assembly, verbose, mesher=None,
-                          seams="gather", ligament=None, grading=0.35):
-    """The ribbon: the identical construction one dimension down.
+def _check_assembly_area(asm_pts, asm_tris, cad_area, simply_connected=False):
+    """Refuse an assembly mesh that does not fill its own CAD outlines.
 
-    Serial AND parallel through the same gather-first mechanism as the 3-D
-    volume: the assembly is meshed once (rank 0) and broadcast, the region
-    gathers to one rank, the carve and the holes fill run there, every rank
-    rebuilds collectively.
+    Three checks, the first two exact:
 
-    The specify-long contract holds as it does in 3-D: polylines may run
-    past the domain, the assembly is clipped to the box, and a clipped edge
-    left in a wall line is the ribbon's OUTCROP BAND — boundary edges
-    carrying both the skin label and the wall's labels. The 2-D cap is two
-    straight wall segments (the 3-D wall annulus one dimension down), so the
-    outcrop fill is one simply-connected polygon: the cavity ring with its
-    wall span replaced by the skin's interior chain.
+    * no edge borders more than two triangles (a doubled cell, of any size);
+    * with ``simply_connected`` (a ladder assembly, whose outlines have no
+      holes), V - E + F equals the number of connected pieces: a missing cell
+      inside the mesh, of any size, opens a hole and fails it;
+    * the area matches the CAD's to the perimeter times 1e-8 of the diameter, a
+      backstop for a missing cell along the boundary (a notch), which keeps the
+      count.
+
+    Measured: on 296 ladder assemblies (an annulus, dips 10-45 degrees, trace tops
+    0-3 cells below the wall) the areas agree to 8.3e-16 of the CAD's, except where
+    the trace's top lies on the curved wall. There the mesher puts that vertex
+    4.6e-9 from the CAD's, an excess of 1.7e-10 against an allowance of 1.0e-9
+    (perimeter 0.48, diameter 0.22). Every assembly measured has V - E + F = 1."""
+    from collections import Counter
+    tris = np.asarray(asm_tris, dtype=np.int64)
+    edges = Counter(tuple(sorted((int(a), int(b))))
+                    for t in tris for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])))
+    if any(c > 2 for c in edges.values()):
+        raise RuntimeError(
+            "the ribbon assembly has an edge shared by more than two triangles; the "
+            "layer mesh is not a single layer.")
+    if simply_connected and len(tris):
+        parent = {}
+
+        def root(v):
+            while parent.setdefault(v, v) != v:
+                parent[v] = parent[parent[v]]
+                v = parent[v]
+            return v
+
+        for a, b in edges:
+            parent[root(a)] = root(b)
+        verts = np.unique(tris)
+        pieces = len({root(int(v)) for v in verts})
+        if len(verts) - len(edges) + len(tris) != pieces:
+            raise RuntimeError(
+                "the ribbon assembly has a hole its CAD outline does not: a cell is "
+                "missing from inside the layer mesh.")
+    P = asm_pts[tris]
+    twice = np.abs((P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
+                   - (P[:, 1, 1] - P[:, 0, 1]) * (P[:, 2, 0] - P[:, 0, 0]))
+    mesh_area = float(twice.sum() / 2.0)
+    perimeter = sum(float(np.linalg.norm(asm_pts[a] - asm_pts[b]))
+                    for (a, b), c in edges.items() if c == 1)
+    diameter = float(np.linalg.norm(asm_pts.max(axis=0) - asm_pts.min(axis=0))) if len(asm_pts) else 0.0
+    allowed = max(perimeter * 1e-8 * diameter, 1e-9 * cad_area)
+    if abs(mesh_area - cad_area) > allowed:
+        raise RuntimeError(
+            f"the ribbon assembly meshed to area {mesh_area:.12e} "
+            f"against CAD {cad_area:.12e}; the layer mesh does not "
+            "fill its own outlines.")
+
+
+def _thin_volume_assembly_2d(dm, polylines, width, size, assembly, mesher):
+    """The ribbon's assembly, clipped to the domain: meshed once (rank 0) and
+    broadcast. Collective.
+
+    Returns the domain boundary it was clipped to (``dom_verts``,
+    ``dom_edges`` and its loops) and the assembly (``asm_pts``, ``asm_tris``).
     """
     comm = uw.mpi.comm
 
@@ -6915,15 +7721,8 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
             else:
                 asm_pts, asm_tris, cad_area = _occ_assembly_2d(
                     polylines, width, size, assembly, domain=domain_loops)
-            P = asm_pts[asm_tris]
-            twice = ((P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
-                     - (P[:, 1, 1] - P[:, 0, 1]) * (P[:, 2, 0] - P[:, 0, 0]))
-            mesh_area = float(np.abs(twice).sum() / 2.0)
-            if abs(mesh_area - cad_area) > 1e-9 * cad_area:
-                raise RuntimeError(
-                    f"the ribbon assembly meshed to area {mesh_area:.12e} "
-                    f"against CAD {cad_area:.12e}; the layer mesh does not "
-                    "fill its own outlines.")
+            _check_assembly_area(asm_pts, asm_tris, cad_area,
+                                 simply_connected=(mesher == "ladder"))
             asm_pts, asm_tris = _collapse_boundary_imprints(
                 asm_pts, asm_tris, domain_loops, 0.1 * size)
             payload = (asm_pts, asm_tris)
@@ -6934,10 +7733,138 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     if real:
         raise RuntimeError(f"place_thin_volume assembly failed: {real[0]}")
     asm_pts, asm_tris = comm.bcast(payload, root=0)
+    return dom_verts, dom_edges, domain_loops, asm_pts, asm_tris
 
+
+def _assembly_skin_edges(asm_pts, asm_tris):
+    """The assembly's skin, as edges between assembly nodes."""
     _skin_xyz, skin_local, skin_node_ids = _assembly_skin(asm_pts, asm_tris)
-    skin_edges = [(int(skin_node_ids[a]), int(skin_node_ids[b]))
-                  for a, b in skin_local]
+    return [(int(skin_node_ids[a]), int(skin_node_ids[b]))
+            for a, b in skin_local]
+
+
+def _skin_reach_2d(dm, asm_pts, skin_edges, width, clearance):
+    """What the 2-D placement measures on a mesh against a band's skin: the
+    vertex coordinates, the cells wound anticlockwise, each vertex's ``h``,
+    its distance to the skin, and the reach within which a vertex is carved.
+    Collective (``h`` is reconciled across ranks)."""
+    vS, vE = dm.getDepthStratum(0)
+    X = _coords(dm)[: vE - vS]
+    cells = _cells_anticlockwise(dm, X)
+    h_vertex, _hc = _vertex_h_3d(dm, cells, len(X))
+    d_skin = _segments_distance(X, asm_pts, skin_edges)
+    reach_v = np.maximum(clearance * h_vertex, 0.6 * width)
+    return X, cells, h_vertex, d_skin, reach_v
+
+
+def _gathered_vertices_2d(h_vertex, d_skin, reach_v):
+    """The vertices whose cell star the 2-D placement gathers to one rank:
+    those within one ``h`` beyond the carve's reach of the band's skin. The
+    add-on partition marks its regions with the same expression
+    (:func:`_ribbon_region_marks`), so on one mesh and one skin the two
+    agree."""
+    return d_skin < reach_v + 1.0 * h_vertex
+
+
+# The smallest gap, in cells of the wall beside it, between an interior band's
+# skin and a domain wall its cavity reaches. The cavity may run along the wall
+# (its wall vertices are protected, so the wall's edges and labels stay), but
+# the fill between the skin and the wall is a strip of that gap's width.
+# Measured on an annulus with a ladder ribbon at dips 15-45 degrees and two cell
+# sizes: the strip's smallest angle is about 1 degree at 0.01 cells, 8.5 at
+# 0.11, 15.7 at 0.21 and 22.5 at 0.31, and 32-39 degrees (as deep inside the
+# mesh) from about 0.5 cells on.
+_MIN_WALL_GAP_CELLS = 0.3
+
+
+def _wall_gap_2d(ring, X, on_wall, asm_pts, skin_edges, h_vertex, boundary_pairs,
+                 among=None):
+    """The gap between the band's skin and the wall a 2-D cavity's ``ring``
+    runs along, and the wall's cell size there.
+
+    The gap is the smaller of the wall vertices' distance to the skin and the
+    skin's vertices' distance to the ring's wall edges (consecutive ring entries
+    that are an edge of the domain boundary, ``boundary_pairs``, with both ends
+    true wall vertices; a chord across a corner cell joins two wall vertices but
+    is not one, and a partition seam's edge is not a wall's). The cell size is the mean length of the ring's wall edges
+    at the nearest wall vertex, or that vertex's ``h`` when no ring edge lies on
+    the wall. ``among`` (a vertex mask) limits both to part of the wall: an
+    outcrop's ring meets the wall it crosses at no gap at all, and the gap that
+    matters is to the other wall it runs along. Returns ``(gap, h, point)``,
+    ``point`` the nearest wall vertex."""
+    if among is not None:
+        on_wall = on_wall & among
+    old = [int(v) for v in ring if v < len(X)]
+    W = np.asarray([v for v in old if on_wall[v]], dtype=np.int64)
+    d_w = _segments_distance(X[W], asm_pts, skin_edges)
+    w = int(W[np.argmin(d_w)])
+    gap = float(d_w.min())
+    ring = [int(v) for v in ring]
+    wall_edges = [(a, b) for a, b in zip(ring, ring[1:] + ring[:1])
+                  if a < len(X) and b < len(X) and frozenset((a, b)) in boundary_pairs
+                  and on_wall[a] and on_wall[b]]
+    if wall_edges:
+        skin_v = np.unique(np.asarray(skin_edges, dtype=np.int64).ravel())
+        gap = min(gap, float(_segments_distance(asm_pts[skin_v], X, wall_edges).min()))
+    at_w = [float(np.linalg.norm(X[a] - X[b])) for a, b in wall_edges if w in (a, b)]
+    h = float(np.mean(at_w)) if at_w else float(h_vertex[w])
+    return gap, h, X[w]
+
+
+def _refuse_a_partial_ring(ring, shared_v, n_old):
+    """Refuse to measure a wall gap on a cavity ring that another rank also holds.
+
+    The gathered path moves the band's star and one more layer onto the surgery
+    rank, so its ring should hold no vertex shared with another rank (measured:
+    none in 144 placements at 2-3 ranks). That rests on the reach arithmetic,
+    untested on a strongly graded mesh; a ring that still has a shared vertex is
+    partial here, and its gap and cell size would be wrong. The placement's
+    failure gather makes the refusal collective."""
+    old = np.asarray([int(v) for v in ring if int(v) < n_old], dtype=np.int64)
+    if old.size and shared_v[old].any():
+        raise RuntimeError(
+            "the gathered region does not cover the cavity ring: a vertex of it "
+            "is shared with another rank, so the gap to the wall cannot be measured "
+            "on this rank alone")
+
+
+def _wall_gap_refusal_2d(gap, h, point):
+    """The refusal for an interior band closer to a wall than
+    ``_MIN_WALL_GAP_CELLS`` wall cells: the gap, in cells and in mesh
+    units, and the two ways out."""
+    need = _MIN_WALL_GAP_CELLS * h
+    return RuntimeError(
+        f"the ribbon's band comes within {gap / h:.2f} cells ({gap:.3g}) of the domain "
+        f"wall at ({point[0]:.4g}, {point[1]:.4g}), whose cells there are {h:.3g}. An "
+        f"interior band needs at least {_MIN_WALL_GAP_CELLS:g} cells between its skin "
+        f"and the wall: the cells filled in between are slivers below that (smallest "
+        f"angle about 22 degrees at 0.3 cells, 1 degree at 0.01). Move the band at "
+        f"least {need - gap:.3g} further from the wall, or about {gap:.3g} closer, so "
+        f"that it reaches the wall and is placed as an outcrop.")
+
+
+def _place_thin_volume_2d(dm, polylines, width, label, label_value,
+                          clearance, size, assembly, verbose, mesher=None,
+                          seams="gather", ligament=None, grading=0.35):
+    """The ribbon: the identical construction one dimension down.
+
+    Serial AND parallel through the same gather-first mechanism as the 3-D
+    volume: the assembly is meshed once (rank 0) and broadcast, the region
+    gathers to one rank, the carve and the holes fill run there, every rank
+    rebuilds collectively.
+
+    The specify-long contract holds as it does in 3-D: polylines may run
+    past the domain, the assembly is clipped to the box, and a clipped edge
+    left in a wall line is the ribbon's OUTCROP BAND — boundary edges
+    carrying both the skin label and the wall's labels. The 2-D cap is two
+    straight wall segments (the 3-D wall annulus one dimension down), so the
+    outcrop fill is one simply-connected polygon: the cavity ring with its
+    wall span replaced by the skin's interior chain.
+    """
+    comm = uw.mpi.comm
+    dom_verts, dom_edges, domain_loops, asm_pts, asm_tris = (
+        _thin_volume_assembly_2d(dm, polylines, width, size, assembly, mesher))
+    skin_edges = _assembly_skin_edges(asm_pts, asm_tris)
     loops_asm = _skin_loops(skin_edges)
 
     # The outcrop band: the skin's trace on the domain boundary. The
@@ -6958,18 +7885,15 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
 
     vS, vE = dm.getDepthStratum(0)
     pStart, pEnd = dm.getChart()
-    X = _coords(dm)[: vE - vS]
-    cells = _cells_anticlockwise(dm, X)
-    h_vertex, _hc = _vertex_h_3d(dm, cells, len(X))
-    d_skin = _segments_distance(X, asm_pts, skin_edges)
-    reach_v = np.maximum(clearance * h_vertex, 0.6 * width)
+    X, cells, h_vertex, d_skin, reach_v = _skin_reach_2d(
+        dm, asm_pts, skin_edges, width, clearance)
 
     area_before = np.array([float(cell_areas(dm).sum())
                             if len(cells) else 0.0])
     comm.Allreduce(MPI.IN_PLACE, area_before, op=MPI.SUM)
 
     mark = np.zeros(pEnd - pStart, dtype=np.int32)
-    mark[np.flatnonzero(d_skin < reach_v + 1.0 * h_vertex)
+    mark[np.flatnonzero(_gathered_vertices_2d(h_vertex, d_skin, reach_v))
          + vS - pStart] = 1
     if seams in ("ligament", "conform"):
         dm_work, moved = dm, 0          # no gather: each rank carves its own
@@ -6978,11 +7902,8 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     if moved:
         vS, vE = dm_work.getDepthStratum(0)
         pStart, pEnd = dm_work.getChart()
-        X = _coords(dm_work)[: vE - vS]
-        cells = _cells_anticlockwise(dm_work, X)
-        h_vertex, _hc = _vertex_h_3d(dm_work, cells, len(X))
-        d_skin = _segments_distance(X, asm_pts, skin_edges)
-        reach_v = np.maximum(clearance * h_vertex, 0.6 * width)
+        X, cells, h_vertex, d_skin, reach_v = _skin_reach_2d(
+            dm_work, asm_pts, skin_edges, width, clearance)
 
     shared = _shared_point_flags(dm_work).astype(bool)
     on_wall = _true_wall_vertex_mask(dm_work, len(X))
@@ -7029,6 +7950,9 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     # connector back — the outcrop splice with the seam as the wall. The
     # band vertices both sides use become shared points of the rebuild.
     conform = seams == "conform" and comm.size > 1
+    # every refusal on the seam-conforming path is named as one: the users and
+    # the tests see one family, whichever check fires first
+    path = "seam-conforming path: " if conform else ""
     seam_edge_set = set()
     n_spine_moved = 0
     if conform:
@@ -7089,7 +8013,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     real = [f for f in failures if f]
     if real:
         raise RuntimeError(
-            f"place_thin_volume failed on the surgery rank: {real[0]}")
+            f"{path}place_thin_volume failed on the surgery rank: {real[0]}")
 
     # Seam-conforming: the victims on the seam are one decision on both
     # sides (their reach is SF-reconciled already; this makes it a gate
@@ -7136,12 +8060,12 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
         comm.Allreduce(MPI.IN_PLACE, edge_owner, op=MPI.MIN)
         if (edge_owner >= comm.size).any():
             raise RuntimeError(
-                f"place_thin_volume: {int((edge_owner >= comm.size).sum())} "
+                f"{path}place_thin_volume: {int((edge_owner >= comm.size).sum())} "
                 "skin edge(s) face no rank's cavity; the reach did not cover "
                 "the band across the seam.")
         if (tri_owner >= comm.size).any():
             raise RuntimeError(
-                f"place_thin_volume: {int((tri_owner >= comm.size).sum())} "
+                f"{path}place_thin_volume: {int((tri_owner >= comm.size).sum())} "
                 "assembly cell(s) lie in no rank's cavity; the reach did not "
                 "cover the band across the seam.")
         # The two band cells of a SPINE edge stay with one rank. The seam
@@ -7167,7 +8091,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
             ts = tris_of_edge[(a, b)]
             if len(ts) == 2 and tri_owner[ts[0]] != tri_owner[ts[1]]:
                 raise RuntimeError(
-                    "place_thin_volume: a band cell meets two spines whose "
+                    f"{path}place_thin_volume: a band cell meets two spines whose "
                     "seam owners disagree (a junction on the seam); move "
                     "the seam or gather.")
 
@@ -7227,10 +8151,17 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                         raise RuntimeError(
                             "a deleted vertex is on the cavity boundary")
                     if len(old_ring) and on_wall[old_ring].any():
+                        # Seam-conforming, a cavity that runs along the wall is
+                        # still refused: at np 3 one rank's fill ring held a
+                        # chord across the band and gmsh spun on it while the
+                        # others waited, and the outcome depended on the
+                        # partition. The gathered path (the default) places it.
                         raise RuntimeError(
-                            "the ribbon's cavity reached the domain wall; "
-                            "the volume must be interior, with clearance "
-                            "to spare")
+                            "the ribbon's cavity reached the domain wall, and this "
+                            "path does not yet place a band this close to a wall; "
+                            "use seams='gather' (the default), "
+                            "which places it when the band's skin is at least "
+                            f"{_MIN_WALL_GAP_CELLS:g} wall cells from it")
                     carved.append((outer, kept_c, [], holes_k, None, []))
                 comps = []                  # handled
             for ring, comp in comps:
@@ -7289,22 +8220,33 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                 if chain_k is None:
                     if on_wall[np.asarray([v for v in ring
                                            if v < len(X)])].any():
-                        raise RuntimeError(
-                            "the ribbon's cavity reached the domain wall; "
-                            "the volume must be interior, with clearance "
-                            "to spare")
+                        # the cavity runs along the wall: placed, unless the
+                        # band is too close to it for the fill between
+                        _refuse_a_partial_ring(ring, shared_v, len(X))
+                        gap, h_gap, at = _wall_gap_2d(
+                            ring, X, on_wall, asm_pts, skin_edges, h_vertex,
+                            boundary_pairs or {frozenset((a, b)) for _e, a, b
+                                               in _boundary_edges(dm_work)})
+                        if gap < _MIN_WALL_GAP_CELLS * h_gap:
+                            raise _wall_gap_refusal_2d(gap, h_gap, at)
                 else:
                     chain_ids = [len(X) + int(v) for v in chain_k]
                     chain_ends = (asm_pts[chain_k[0]], asm_pts[chain_k[-1]])
                     ring, removed_wall = _outcrop_ring_splice(
-                        ring, X, boundary_pairs, chain_ids, chain_ends)
+                        ring, X, boundary_pairs, chain_ids, chain_ends,
+                        keep=~victim)
                     off_band = [v for v in ring if v < len(X)
                                 and on_wall[v] and not near_touched[v]]
                     if off_band:
-                        raise RuntimeError(
-                            "the ribbon's cavity reached the domain "
-                            "boundary away from the outcrop band; only a "
-                            "one-band outcrop is built.")
+                        # the cavity runs along a second wall as well (a
+                        # band outcropping beside a corner): placed, under the
+                        # same gap rule as an interior band beside a wall
+                        _refuse_a_partial_ring(ring, shared_v, len(X))
+                        gap, h_gap, at = _wall_gap_2d(
+                            ring, X, on_wall, asm_pts, skin_edges, h_vertex,
+                            boundary_pairs, among=~near_touched)
+                        if gap < _MIN_WALL_GAP_CELLS * h_gap:
+                            raise _wall_gap_refusal_2d(gap, h_gap, at)
                 old_ring = np.asarray([v for v in ring if v < len(X)])
                 if victim[old_ring].any():
                     raise RuntimeError(
@@ -7356,14 +8298,18 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                     span_labels.append(pairs_p)
                     span_segments.append((X[int(a)].copy(),
                                           X[int(b)].copy()))
-                # The splice ends: the surviving corner vertices and the
-                # chain ends they meet — the chain is the ring's tail, in
-                # the orientation the splice chose.
+                # The splice ends: the surviving corner vertices (the ends
+                # of the removed span) and the chain ends they meet, in
+                # the orientation the splice chose. The chain is the ring's
+                # one run of assembly rows; on a curved wall the splice
+                # keeps the wall's own vertices after it, so the run is
+                # located, not assumed to be the tail.
+                chain_pos = [i for i, v in enumerate(ring) if v >= len(X)]
                 outcrop = (span_labels, span_segments,
                            int(removed_wall[0][0]),
                            int(removed_wall[-1][1]),
-                           int(ring[-len(chain_k)]) - len(X),
-                           int(ring[-1]) - len(X))
+                           int(ring[chain_pos[0]]) - len(X),
+                           int(ring[chain_pos[-1]]) - len(X))
 
             kept_all = np.zeros(len(asm_tris), dtype=bool)
             ring_band = []
@@ -7436,22 +8382,37 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
                     if n_x:
                         raise ValueError(
                             f"the fill ring crosses itself {n_x} time(s)")
+                    _refuse_a_ring_touching_itself(Xall, ring)
+                    _refuse_a_ring_crossing_the_band(Xall, ring, holes)
                     gap_tris, extra = _gmsh_fill_2d(Xall, ring, None,
                                                     holes=holes,
                                                     size_of=size_of)
                 except Exception as exc:
                     # the fill's inputs, for inspection: a refused fill
                     # is a geometry question, and the ring is the answer
-                    dump = f"place_fill_failure_rank{comm.rank}.npz"
-                    np.savez(dump, Xall=Xall, ring=np.asarray(ring),
-                             holes=np.asarray(
-                                 [len(h) for h in holes] + sum(
-                                     ([int(v) for v in h] for h in holes),
-                                     [])),
-                             seams=str(seams))
+                    # written only where asked for (a directory named by
+                    # UW_PLACE_FILL_DUMP), never into the user's working directory
+                    import os as _os
+                    dump_dir = _os.environ.get("UW_PLACE_FILL_DUMP")
+                    if dump_dir:
+                        dump = _os.path.join(
+                            dump_dir, f"place_fill_failure_rank{comm.rank}.npz")
+                        try:
+                            np.savez(dump, Xall=Xall, ring=np.asarray(ring),
+                                     holes=np.asarray(
+                                         [len(h) for h in holes] + sum(
+                                             ([int(v) for v in h] for h in holes),
+                                             [])),
+                                     seams=str(seams))
+                            where = f"fill inputs saved to {dump}"
+                        except OSError as save_error:
+                            # the refusal's own reason leads; the dump only adds
+                            where = f"the fill inputs could not be saved to {dump}: {save_error}"
+                    else:
+                        where = ("set UW_PLACE_FILL_DUMP to a directory to save the "
+                                 "fill inputs")
                     raise RuntimeError(
-                        f"{type(exc).__name__}: {exc} [fill inputs saved "
-                        f"to {dump}]") from exc
+                        f"{type(exc).__name__}: {exc} [{where}]") from exc
                 n_all = len(Xall)
                 offset = n_rows
 
@@ -7498,7 +8459,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     real = [f for f in failures if f]
     if real:
         raise RuntimeError(
-            f"place_thin_volume failed on the surgery rank: {real[0]}")
+            f"{path}place_thin_volume failed on the surgery rank: {real[0]}")
 
     n_cross_local = 0
     if surgery is not None:
@@ -7589,7 +8550,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     failures = comm.allgather(failure)
     real = [f for f in failures if f]
     if real:
-        raise RuntimeError(real[0])
+        raise RuntimeError(f"{path}{real[0]}")
 
     # The ligament cells: base cells the clipped-away assembly cells
     # cover (centroid inside one). Zone AND ligament labelled, so the band
@@ -7675,7 +8636,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
         failures = comm.allgather(failure)
         real = [f for f in failures if f]
         if real:
-            raise RuntimeError(real[0])
+            raise RuntimeError(f"{path}{real[0]}")
         n_wall = np.array([n_wall_local], dtype=np.int64)
         comm.Allreduce(MPI.IN_PLACE, n_wall, op=MPI.SUM)
         if int(n_wall[0]) != 2 + len(band_pairs):
@@ -7717,7 +8678,7 @@ def _place_thin_volume_2d(dm, polylines, width, label, label_value,
     breaches = comm.allgather(breach)
     real = [b for b in breaches if b]
     if real:
-        raise RuntimeError(real[0])
+        raise RuntimeError(f"{path}{real[0]}")
 
     _validity_and_orientation_gates(new_dm, comm)
 
@@ -8191,6 +9152,13 @@ def place_thin_volume(dm, patches, width, label=ZONE_LABEL, label_value=1,
                     "extra_xyz": cap_extra,
                 }
 
+            # TODO(BUG): no flat-cell gate on this fill. place_sheet's fill
+            # was measured leaving ~1e-20 cells across nearly coplanar shell
+            # nodes on bisection children (both gmsh Delaunay and HXT); this
+            # annulus fill shares the shell and gmsh, so it is likely exposed
+            # too. place_sheet deletes those shell vertices and refills
+            # (_flat_fill_shell_nodes); the same loop belongs here.
+            # Found 2026-09-15 building the tumbling-fault Mohr sweep.
             fill = _gmsh_fill_annulus_3d(shell_xyz, shell_tris, skin_xyz_m,
                                          skin_tris_fill_m, size_out=h,
                                          size_in=size, cap=cap_payload)
@@ -8656,7 +9624,7 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
     >>> mesh, mid, info = place_fault_ribbon(base, sheet_grid, width=0.06)
     >>> stokes = uw.systems.Stokes(mesh, ...)
     >>> stokes.add_fault_bc(0, boundary="Fault")
-    >>> set_custom_fmg(stokes, base._coarse_level_meshes()[:-1] + [base, mid],
+    >>> set_custom_fmg(stokes, base.multigrid_levels + (mid,),
     ...                field_id=0)     # pure contact: no fac_zone
     """
     from enum import Enum
@@ -8748,6 +9716,106 @@ def place_fault_ribbon(base_mesh, sheet, width, *, normals=None,
                    f"{', split' if split else ''})"
                    + (f", mid level {n_mid} cells" if mid_level else ""))
     return mesh, mid, info
+
+
+def _ribbon_bands(extended, sizes, mesher):
+    """The ribbon's bands as ``place_thin_volume`` is given them, one
+    ``(polylines, size)`` per placement: every strand on its own for the
+    ladder, the fused network in one."""
+    if mesher == "network":
+        return [(extended, float(np.mean(sizes)))]
+    return [([(S, _mitred_reach_2d(S))], size)
+            for S, size in zip(extended, sizes)]
+
+
+def _ribbon_region_marks(dm, extended, width, clearance, sizes, mesher):
+    """The region marks the add-on partition is given for a ribbon's bands:
+    the vertices each placement gathers, from the band's own skin.
+
+    ``extended`` are the bands' paths as the placement is given them, ``sizes``
+    their rung lengths; the bands are assembled against the boundary of
+    ``dm``. Collective. Returns ``marks(dm)`` for
+    :func:`~underworld3.utilities.addon_partition.partition_addon`, with one
+    region id per placement; ``marks`` is collective too.
+
+    The marks are the first placement's own. A later placement runs on the
+    mesh the earlier ones left, so its gather is held by the partition's
+    second layer and by the merging of regions that touch, not by
+    construction; a gather that does move a cell is refused where the
+    provenance is inherited.
+
+    A region measured from the band's path does not hold an outcropping
+    ladder band: its cap runs along the wall past the path's end.
+    """
+    width = float(width)
+    skins = []
+    for polylines, size in _ribbon_bands(extended, sizes, mesher):
+        # "fuse": the ribbon places its bands with place_thin_volume's default
+        _dv, _de, _loops, asm_pts, asm_tris = _thin_volume_assembly_2d(
+            dm, polylines, width, float(size), "fuse", mesher)
+        skins.append((asm_pts, _assembly_skin_edges(asm_pts, asm_tris)))
+
+    def marks(level_dm):
+        vS, vE = level_dm.getDepthStratum(0)
+        pStart, pEnd = level_dm.getChart()
+        ids = np.zeros(pEnd - pStart, dtype=np.int32)
+        X = None
+        for k, (asm_pts, skin_edges) in enumerate(skins, start=1):
+            if X is None:
+                X, _cells, h_vertex, d_skin, reach_v = _skin_reach_2d(
+                    level_dm, asm_pts, skin_edges, width, clearance)
+            else:       # only the distance depends on the band
+                d_skin = _segments_distance(X, asm_pts, skin_edges)
+            near = np.flatnonzero(
+                _gathered_vertices_2d(h_vertex, d_skin, reach_v)) + vS - pStart
+            ids[near] = np.maximum(ids[near], k)
+        return ids
+    return marks
+
+
+# Below this smallest angle, in degrees, in the cells where an outcropping band meets
+# the wall, the placement warns. Measured on an annulus (dips 10-60 degrees, two cell
+# sizes): the angle there depends on where the band crosses the wall relative to the
+# wall's own vertices, and jumps from below 1 to 30 degrees between depths a tenth of
+# a cell apart. Moving the trace's top by 0.1-0.2 cells cleared 27 of 43 cases below
+# 5 degrees, and by up to 0.4 cells 33 of 43: nearly all at dips of 20 degrees and
+# more, about half at 10-15.
+_OUTCROP_SLIVER_DEG = 5.0
+
+
+def _outcrop_sliver_angle(dm, band, fault_labels=()):
+    """The smallest angle, in degrees, of the cells beside the wall where the band
+    meets it (band cells and their neighbours that touch a wall vertex); 180 when
+    the band does not reach the wall. The same on every rank (a minimum over them).
+
+    A split fault's sides are boundary too; their vertices (``fault_labels``, the
+    split's side labels) are not the wall's, since a fault is strictly interior."""
+    vS, vE = dm.getDepthStratum(0)
+    X = _coords(dm)[: vE - vS]
+    cells = _cells_anticlockwise(dm, X)
+    on_wall = _true_wall_vertex_mask(dm, len(X)).copy()
+    for name in fault_labels:
+        if not dm.hasLabel(name):
+            continue
+        lab = dm.getLabel(name)
+        for value in lab.getValueIS().getIndices():
+            for p in lab.getStratumIS(int(value)).getIndices():
+                for q in dm.getTransitiveClosure(int(p))[0]:
+                    if vS <= q < vE:
+                        on_wall[int(q) - vS] = False
+    band = np.asarray(band, dtype=bool)[: len(cells)]
+    smallest = 180.0
+    if band.any() and on_wall[cells[band]].any():
+        near = np.zeros(len(X), dtype=bool)
+        near[cells[band].ravel()] = True
+        beside = near[cells].any(axis=1) & on_wall[cells].any(axis=1)
+        for tri in cells[beside]:
+            P = X[tri]
+            for i in range(3):
+                u, w = P[(i + 1) % 3] - P[i], P[(i + 2) % 3] - P[i]
+                c = float(u @ w / (np.linalg.norm(u) * np.linalg.norm(w)))
+                smallest = min(smallest, float(np.degrees(np.arccos(np.clip(c, -1, 1)))))
+    return uw.mpi.comm.allreduce(smallest, op=MPI.MIN)
 
 
 def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
@@ -8874,7 +9942,6 @@ def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
             f"{labels}")
     if spines is None:
         spines = [(label, np.asarray(P, dtype=float)) for label, P in traces]
-    dm = base_mesh.dm
     spacing_all, rungs_all, extended = [], [], []
     for label, P in spines:
         P = np.asarray(P, dtype=float)
@@ -8887,15 +9954,31 @@ def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
             float(np.linalg.norm(np.diff(P, axis=0), axis=1).mean()))
         rungs_all.append(len(P))
 
+    # In parallel, gather mode: the add-on is partitioned for the bands
+    # first, so each placement's gather moves nothing and the tail is not
+    # co-located behind it (utilities.addon_partition). The ligament and
+    # conform modes mesh across the seams in place, by design.
+    host = base_mesh
+    if base_mesh.dm.getComm().getSize() > 1 and seams == "gather":
+        from underworld3.utilities.addon_partition import partition_addon
+        host = partition_addon(
+            base_mesh,
+            _ribbon_region_marks(base_mesh.dm, extended, width, clearance,
+                                 spacing_all, mesher),
+            layers=2, verbose=verbose)
+    dm = host.dm
+
+    bands = _ribbon_bands(extended, spacing_all, mesher)
     if mesher == "network":
         # ONE placement call for the whole network: the ribbons are fused
         # in CAD, so touching strands and shared bands are ordinary cells
         # of the union, and every spine is EMBEDDED, so the cut below
         # walks its own vertices (#595). The fused band is one region and
         # therefore carries one label value.
+        (polylines, size), = bands
         dm, _info = place_thin_volume(
-            dm, extended, width, label=band_label, label_value=band_value,
-            clearance=clearance, size=float(np.mean(spacing_all)),
+            dm, polylines, width, label=band_label, label_value=band_value,
+            clearance=clearance, size=size,
             mesher="network", verbose=verbose, seams=seams,
             ligament=ligament, grading=grading)
     else:
@@ -8903,21 +9986,24 @@ def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
             raise ValueError(
                 "seams='ligament' needs mesher='network' (the spines must "
                 "be embedded for the label-only cut)")
-        for k, S in enumerate(extended):
+        for k, (polylines, size) in enumerate(bands):
             # the ladder places strands one after another, and a later
             # cavity may not take a cell of an earlier band's skin: the
             # linear fill keeps that room between close strands (the
             # harder grading is the network mesher's, one placement)
             dm, _info = place_thin_volume(
-                dm, [(S, _mitred_reach_2d(S))], width, label=band_label,
+                dm, polylines, width, label=band_label,
                 label_value=band_value + k, clearance=clearance,
-                size=spacing_all[k], mesher="ladder", verbose=verbose,
+                size=size, mesher="ladder", verbose=verbose,
                 grading=1.0)
 
     mesh = discretisation.Mesh(
         dm, simplex=True, qdegree=base_mesh.qdegree,
         coordinate_system_type=base_mesh.CoordinateSystem.coordinate_type,
         boundaries=base_mesh.boundaries, verbose=False)
+    mesh._inherit_rotation_modes(base_mesh)
+    from underworld3.utilities.addon_partition import inherit_provenance
+    inherit_provenance(mesh, host)
     # The placed mesh OWNS the base's multigrid tail (the coarse levels do
     # not need the fault): every solver on it drives FMG automatically,
     # and the band label is its FAC patch key for volumetric rheologies.
@@ -8925,11 +10011,9 @@ def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
     band_all = np.zeros(int(mesh.dm.getHeightStratum(0)[1]), dtype=bool)
     for k in range(len(spines)):
         band_all |= mesh.cells_labelled(band_label, band_value + k)
-    adopt_hierarchy(mesh, base_mesh, fac_zone=band_all)
+    adopt_hierarchy(mesh, host, fac_zone=band_all)
     if split:
-        # ONE network call — cut all, then split all (chained add_fault
-        # calls do not compose: each split re-derives the pairing records
-        # and drops the earlier fault's).
+        # ONE network call — cut all, then split all.
         # Under the seam ligament the spines are already the mesh's edges
         # and the ligament is deliberately uncut: label, do not cut.
         # Under the conforming seam the spines cross it and are split
@@ -8974,12 +10058,26 @@ def place_fault_ribbon_2d(base_mesh, traces, width, *, margin_rings=2,
         half_reach=0.6 * float(width),
         overhang=0.5 * float(np.mean(spacing_all)))
 
+    # where an outcropping band meets the wall the cells can be slivers: a
+    # known limit of the outcrop path, warned about rather than refused
+    outcrop_angle = _outcrop_sliver_angle(
+        mesh.dm, band, [f"{label}{side}" for label, _P in traces for side in ("Plus", "Minus")])
+    if outcrop_angle < _OUTCROP_SLIVER_DEG:
+        uw.pprint(
+            f"place_fault_ribbon_2d: WARNING: where the band meets the domain wall, a "
+            f"cell's smallest angle is {outcrop_angle:.1f} degrees. This is a known "
+            f"limit of an outcropping band: the angle depends on where the band crosses "
+            f"the wall, relative to the wall's own vertices. Moving the trace's top by "
+            f"0.1-0.4 of a cell usually clears it (about three cases in four, fewer at "
+            f"dips below 20 degrees).")
+
     # The seam ligament's cells (empty under the gather): the band material
     # the fault is NOT cut through, for apply() to paint the weak plane on.
     ligament_mask = mesh.cells_labelled(band_label + "_ligament")
     info = {"n_cells": int(mesh.dm.getHeightStratum(0)[1]),
             "spacing": spacing_all, "n_rungs": rungs_all,
             "footprints": footprints, "band": band, "mesher": mesher,
+            "outcrop_min_angle": outcrop_angle,
             "extended": extended, "width": float(width),
             "margin_rings": margin_rings,
             "spines": [label for label, _P in spines],

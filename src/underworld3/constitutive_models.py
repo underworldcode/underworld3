@@ -49,6 +49,8 @@ from underworld3.swarm import IndexSwarmVariable
 from underworld3.discretisation import MeshVariable
 from underworld3.systems.ddt import SemiLagrangian as SemiLagrangian_DDt
 from underworld3.systems.ddt import _bdf_coefficients, _as_float
+from underworld3.systems.ddt import (
+    _create_exp_coefficients, _update_exp_values, _etd_one_minus_phi, _etd_phi_minus_alpha)
 from underworld3.function.quantities import UWQuantity
 from underworld3.systems.ddt import Lagrangian as Lagrangian_DDt
 
@@ -73,6 +75,72 @@ def _parameter_is_zero(par):
     except (TypeError, ValueError, AttributeError, sympy.SympifyError):
         # an expression we cannot reduce to a number is a stated (non-zero) term
         return False
+
+
+def _fields_read_by(par):
+    """The names of the mesh or swarm variables a parameter reads (the pressure, a
+    damage field, ...): a value not known until the solve, which can change sign."""
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        value = unwrap_expression(par, mode="nondimensional")
+    except (TypeError, ValueError, AttributeError):
+        # Sanctioned: a parameter that cannot be unwrapped is not inspected, and the
+        # residual-strength check then trusts it (fails open, as before #759)
+        return []
+    names = set()
+    for f in sympy.sympify(value).atoms(sympy.Function):
+        if hasattr(f, "meshvar"):
+            variable = f.meshvar() if callable(f.meshvar) else f.meshvar
+            names.add(getattr(variable, "name", None) or str(f.func))
+    return sorted(names)
+
+
+def _numeric_value(par):
+    """A parameter's non-dimensional value as a float, or None when it is not a
+    number (an expression of a field)."""
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        value = unwrap_expression(par, mode="nondimensional")
+        return float(getattr(value, "magnitude", value))
+    except (TypeError, ValueError, AttributeError):
+        # Sanctioned: an expression has no single value; None says so
+        return None
+
+
+def _floor_is_off(floor):
+    """True when the yield-stress floor is disabled: -oo, bare or wrapped in an
+    expression (a wrapped -oo applied as a floor evaluates to NaN)."""
+    if floor.sym == -sympy.oo:
+        return True
+    value = _numeric_value(floor)
+    return value is not None and value == -float("inf")
+
+
+def _require_residual_strength(constitutive_model, parameters):
+    """Refuse a yield stress that reads a field (Drucker-Prager through the pressure,
+    a cohesion that weakens with damage) with a floor that is not positive: where it
+    reaches the floor the plastic viscosity tau_y / (2 edot_II) is zero or negative
+    and the operator singular (#759). The residual strength must be stated, > 0 in
+    stress units; an explicit -oo removes the floor for a yield stress known to stay
+    positive. A floor that is itself a field expression is trusted as stated."""
+    floor = parameters.yield_stress_min
+    if _floor_is_off(floor):
+        return
+    value = _numeric_value(floor)
+    if value is not None and value > 0.0:
+        return
+    if value is None and not _parameter_is_zero(floor):
+        return                                     # a floor that is itself a field
+    fields = _fields_read_by(parameters.yield_stress)
+    if fields:
+        material = getattr(constitutive_model, "_material_name", None)
+        where = type(constitutive_model).__name__ + (f" ({material})" if material else "")
+        raise ValueError(
+            f"{where}: the yield stress reads {', '.join(fields)} and can fall to the "
+            f"floor yield_stress_min = {floor.sym}, where the plastic viscosity is zero or "
+            "negative and the operator singular. Set Parameters.yield_stress_min to the "
+            "residual strength (> 0, in stress units), or to -sympy.oo if the yield "
+            "stress is known to stay positive.")
 
 
 def _plastic_rate_strengthening_parameter():
@@ -637,6 +705,19 @@ class Constitutive_Model(uw_object):
         self._Unknowns = unknowns
         self._solver_is_setup = False
         return
+
+    def _second_invariant(self, M):
+        r"""Second invariant of a deviatoric tensor of this model (a strain
+        rate, a stress), as the solver's kinematics define it.
+
+        The solver supplies it (``Unknowns.second_invariant``) because only the
+        solver knows what its tensors leave out: the thin sheet's in-plane
+        tensors stand for 3-D ones with :math:`M_{nn} = -\operatorname{tr}M`.
+        Otherwise the plain contraction :math:`\sqrt{M_{ij}M_{ij}/2}`."""
+        invariant = getattr(self.Unknowns, "second_invariant", None)
+        if invariant is None:
+            return sympy.sqrt((M**2).trace() / 2)
+        return invariant(M)
 
     @property
     def K(self):
@@ -1219,13 +1300,9 @@ class ViscousFlowModel(Constitutive_Model):
             \dot{\varepsilon}_{ij} = \frac{1}{2}\left(\frac{\partial u_i}{\partial x_j}
             + \frac{\partial u_j}{\partial x_i}\right)
         """
-        mesh = self.Unknowns.u.mesh
-
-        return mesh.vector.strain_tensor(self.Unknowns.u.sym)
-
-        # ddu = self.Unknowns.u.sym.jacobian(mesh.CoordinateSystem.N)
-        # edot = (ddu + ddu.T) / 2
-        # return edot
+        # The solver owns the kinematics: Unknowns.E is sym(grad u) on a volume
+        # mesh and the in-plane (projected) strain rate on a thin sheet.
+        return sympy.Matrix(self.Unknowns.E)
 
     @property
     def plastic_fraction(self):
@@ -1590,9 +1667,11 @@ class ViscousFlowModel(Constitutive_Model):
         Which SIDE of ``Min`` a family sits on is set by ``yield_anchor``, not by the
         family — see that property.
 
-        Selecting ``"powermean"`` bumps a zero ``yield_softness`` to ``1.0``
-        (``s≈1``, the parameter-free harmonic mean) since ``δ=0`` is the sharp
-        hard-``Min`` limit it only *approaches*.
+        Selecting a family never changes ``yield_softness``: the power mean runs
+        at the δ the model states, ``s = 1/(δ + 0.001)`` -- ``δ = 0`` is
+        ``s = 1000``, close to the exact ``Min``; ``δ = 1`` is the harmonic mean,
+        a distinct, strongly smoothed law (#782: selecting it used to bump a zero
+        δ to 1 silently).
         """
         return getattr(self, "_yield_smoother", "sqrt")
 
@@ -1603,10 +1682,6 @@ class ViscousFlowModel(Constitutive_Model):
                 f"yield_smoother must be 'sqrt' or 'powermean', got '{value}'"
             )
         self._yield_smoother = value
-        if value == "powermean" and getattr(self, "_yield_softness", 0.0) == 0.0:
-            # δ=0 ⇒ s=1/δ=∞ is the singular Min limit; default to the
-            # parameter-free harmonic mean (s=1) instead.
-            self.yield_softness = 1.0
         self._reset()
 
     # --- Smooth lower bounds (viscosity / yield floors) -----------------------------
@@ -1849,7 +1924,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
 
         self._strainrate_inv_II = expression(
             r"\dot\varepsilon_{II}",
-            sympy.sqrt((self.grad_u**2).trace() / 2),
+            self._second_invariant(self.grad_u),
             "Strain rate 2nd Invariant",
         )
 
@@ -1917,7 +1992,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         yield_stress_min = api_tools.Parameter(
             R"{\tau_{y, \mathrm{min}}}",
             lambda inner_self: 0,
-            "Yield stress (DP) minimum cutoff",
+            "Residual strength: the floor of the yield stress (stated, > 0, when the yield stress reads a field)",
             units="Pa",
         )
 
@@ -1962,10 +2037,12 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         # than propagated into tau_y/(2 edot_II). (The ±oo defaults elsewhere in
         # Parameters exist so sympy can cancel an unused term away; that trick is
         # wrong here, so this one defaults to 0 — maintainer ruling 2026-07-26.)
-        # An explicit -oo still disables the floor.
+        # An explicit -oo still disables the floor. A yield stress that reads a field
+        # needs a stated, positive floor (_require_residual_strength).
         # A regularisation's shift (Micromorphic) enters before the floor.
+        _require_residual_strength(self, inner_self)
         tau_y = self._regularised_yield_stress(inner_self.yield_stress)
-        if inner_self.yield_stress_min.sym != -sympy.oo:
+        if not _floor_is_off(inner_self.yield_stress_min):
             yield_stress = self._apply_floor(tau_y, inner_self.yield_stress_min)
         else:
             yield_stress = tau_y
@@ -2023,7 +2100,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         # the viscosity above, so the ladder reads the law the solve runs.
         inner_self = self.Parameters
         tau = self._regularised_yield_stress(inner_self.yield_stress)
-        if inner_self.yield_stress_min.sym != -sympy.oo:
+        if not _floor_is_off(inner_self.yield_stress_min):
             tau = self._apply_floor(tau, inner_self.yield_stress_min)
         edot = self._strainrate_inv_II
         if not _parameter_is_zero(inner_self.strainrate_inv_II_min):
@@ -2094,7 +2171,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
 
         # The yield criterion in this case is assumed to be a bound on the second invariant of the stress
 
-        stress_II = sympy.sqrt((stress**2).trace() / 2)
+        stress_II = self._second_invariant(stress)
 
         correction = self._regularised_yield_stress(parameters.yield_stress) / stress_II
 
@@ -2137,7 +2214,88 @@ def _logm_sym2(m):
                          [k * c, (l1 + l2) / 2 + k * (b - mean)]])
 
 
-class ViscoElasticPlasticFlowModel(ViscousFlowModel):
+def _nondimensional_float(par):
+    """A parameter's value as the kernels see it: scaled by the units system, as a
+    float. ``float(par.sym)`` would be the magnitude in the parameter's own units
+    (a viscosity in Pa s against a step in kyr). Raises TypeError or ValueError
+    when the parameter is not a number."""
+    from underworld3.function.expressions import unwrap_expression
+    value = unwrap_expression(par, mode="nondimensional")
+    return float(getattr(value, "magnitude", value))
+
+
+def _etd_maxwell_time(eta, mu):
+    """The Maxwell time tau = eta/mu the ETD coefficients are formed from: a plain
+    number when both parameters are numbers, otherwise the ratio of the parameters'
+    own expression atoms -- a field the kernels evaluate pointwise, scaled by the
+    units system like any other parameter."""
+    if mu.sym is sympy.oo:
+        return sympy.oo
+    try:
+        eta_val = _nondimensional_float(eta)
+        mu_val = _nondimensional_float(mu)
+    except (TypeError, ValueError):
+        # a vanishing modulus is the elastic limit (tau -> inf), as below
+        return eta / sympy.Max(mu, uw.maths.functions.vanishing)
+    return eta_val / mu_val if mu_val > 0 else sympy.oo
+
+
+def _etd_timestep(dt):
+    """The elastic timestep as a plain number, or None when it is unset (infinite)
+    or cannot be read as one."""
+    try:
+        return _nondimensional_float(dt) if dt.sym is not sympy.oo else None
+    except (TypeError, ValueError):
+        return None
+
+
+class _ExponentialCoefficients:
+    r"""The exponential (ETD) integrator's coefficients, owned by the model:
+    :math:`\alpha = e^{-\Delta t/\tau}` and :math:`\varphi = (1-\alpha)\,\tau/\Delta t`
+    with :math:`\tau` the model's own Maxwell time. Models that share one stress
+    history (the constituents of a multi-material model) each relax on theirs;
+    a single pair on the history would carry whichever Maxwell time was written
+    last."""
+
+    def _allocate_exp_coefficients(self):
+        """Allocate ``[alpha, phi]`` at the viscous limit (both zero); called once
+        the model has its instance number."""
+        self._exp_coeffs = _create_exp_coefficients(self._global_instance_number)
+        _update_exp_values(self._exp_coeffs, None, None)
+
+    @property
+    def _exp_alpha(self):
+        r"""The ETD :math:`\alpha` coefficient UWexpression."""
+        return self._exp_coeffs[0]
+
+    @property
+    def _exp_phi(self):
+        r"""The ETD :math:`\varphi` coefficient UWexpression."""
+        return self._exp_coeffs[1]
+
+    @property
+    def _exp_one_minus_phi(self):
+        r"""The ETD :math:`1-\varphi` coefficient UWexpression, formed without
+        the cancellation of the difference as :math:`\Delta t/\tau \to 0`."""
+        return self._exp_coeffs[2]
+
+    @property
+    def _exp_phi_minus_alpha(self):
+        r"""The ETD :math:`\varphi-\alpha` coefficient UWexpression, formed
+        without the cancellation of the difference as :math:`\Delta t/\tau \to 0`."""
+        return self._exp_coeffs[3]
+
+    def _update_exp_coefficients(self, maxwell_time, first_order=False):
+        """Refresh ``[alpha, phi, 1-phi, phi-alpha]`` for this step from
+        ``maxwell_time``; the step enters as the ``dt_elastic`` atom, so a field
+        Maxwell time stays symbolic. ``first_order`` is the ETD-1 reduction
+        ``phi = alpha``."""
+        dt = self.Parameters.dt_elastic
+        _update_exp_values(self._exp_coeffs, _etd_timestep(dt), maxwell_time,
+                           dt_symbol=dt, first_order=first_order)
+
+
+class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
     r"""
     Viscoelastic-plastic flow constitutive model.
 
@@ -2161,7 +2319,8 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
 
     def __init__(self, unknowns, order=1, integrator: str = "bdf",
                  material_name: str = None, objective_rate: str = "none",
-                 stress_history: str = "stress", convected_step: str = None):
+                 stress_history: str = "stress", convected_step: str = None,
+                 objective_order=None):
         """Construct a viscoelastic-plastic flow model.
 
         Parameters
@@ -2218,6 +2377,28 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
             stretching of the relaxation target is completed the same way).
             Default ``"linear"``, or ``"deformation"`` with the
             log-conformation history, which requires it.
+        objective_order : int or "cayley", optional
+            How much of the step that carries the stress is taken, with
+            ``convected_step="linear"``. Over one step the convected stress is
+            :math:`M\sigma^*M^T` with :math:`M = e^{\Delta t K}` (:math:`K = W`
+            for the Jaumann rate, :math:`L` for the upper-convected); order
+            :math:`q` keeps the terms of total order up to :math:`q` in
+            :math:`\Delta t`,
+
+            .. math::
+                \sum_{i+j \le q} \frac{\Delta t^{i+j}}{i!\,j!}\,
+                K^i\sigma^*(K^T)^j ,
+
+            so ``1`` is :math:`\sigma^* + \Delta t\,(K\sigma^* + \sigma^*K^T)`,
+            the explicit source, and each order adds the next terms.
+            ``"cayley"`` (Jaumann only) rotates by
+            :math:`R = (I - \Delta tW/2)^{-1}(I + \Delta tW/2)`: exactly
+            orthogonal, so a rigid rotation carries the stress rigidly at any
+            step, with an angle :math:`2\arctan(\omega\Delta t/2)` against
+            :math:`\omega\Delta t`. The step acts on the newest history level:
+            orders above one, and ``"cayley"``, need a first-order history.
+            Default ``1``; a thin sheet takes ``"cayley"`` with the Jaumann
+            rate and a first-order history unless an order is given here.
         """
         if integrator not in ("bdf", "etd"):
             raise ValueError(
@@ -2247,6 +2428,20 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
             convected_step = "deformation" if stress_history == "log_conformation" else "linear"
         if convected_step not in ("linear", "deformation"):
             raise ValueError(f"convected_step must be 'linear' or 'deformation', got {convected_step!r}")
+        # left to the solver when not given: 1, the explicit source, unless the
+        # solver selects otherwise (a thin sheet takes "cayley")
+        self._objective_order_given = objective_order is not None
+        if objective_order is None:
+            objective_order = 1
+        if objective_order != "cayley" and not (isinstance(objective_order, int) and objective_order >= 1):
+            raise ValueError("objective_order must be a positive integer (the order in dt of the "
+                             f"step that carries the stress) or 'cayley', got {objective_order!r}")
+        if objective_order == "cayley" and objective_rate != "jaumann":
+            raise ValueError("objective_order='cayley' is the orthogonal rotation by the spin: it "
+                             "needs objective_rate='jaumann'")
+        if convected_step == "deformation" and objective_order != 1:
+            raise ValueError("convected_step='deformation' takes its own positive-definite step; "
+                             "objective_order applies to convected_step='linear'")
         if stress_history == "log_conformation" and convected_step != "deformation":
             raise ValueError("the log-conformation history needs convected_step='deformation': the "
                              "linear step can hand it an indefinite conformation, which has no logarithm")
@@ -2259,6 +2454,7 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
                                           "logarithm and exponential; 3-D is not implemented")
         self._stress_history = stress_history
         self._convected_step = convected_step
+        self._objective_order = objective_order
 
         # Store material_name before creating expressions (needed by create_unique_symbol)
         self._material_name = material_name
@@ -2330,6 +2526,8 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
 
         super().__init__(unknowns, material_name=material_name)
 
+        self._allocate_exp_coefficients()
+
         return
 
     class _Parameters(_ParameterBase, _ViscousParameterAlias, _PlasticRegularisationSlot):
@@ -2400,7 +2598,7 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         yield_stress_min = api_tools.Parameter(
             R"{\tau_{y, \mathrm{min}}}",
             lambda inner_self: 0,
-            "Yield stress (DP) minimum cutoff",
+            "Residual strength: the floor of the yield stress (stated, > 0, when the yield stress reads a field)",
             units="Pa",
         )
 
@@ -2450,10 +2648,10 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         @property
         def ve_effective_viscosity(inner_self):
             r"""Visco-elastic effective viscosity: :math:`\eta_{\mathrm{eff}} = \frac{\eta G \Delta t}{\eta + G \Delta t}`."""
-            # the dt_elastic defaults to infinity, t_relax to zero,
-            # so this should be well behaved in the viscous limit
-
-            if inner_self.shear_modulus == sympy.oo:
+            # An infinite modulus or an infinite step (the default before the
+            # solver sets one) is the viscous limit; written out, either is
+            # inf/inf or 0*inf.
+            if inner_self.shear_modulus == sympy.oo or inner_self.dt_elastic.sym is sympy.oo:
                 return inner_self.shear_viscosity_0
 
             # BDF-k effective viscosity: eta_eff = eta*mu*dt / (c0*eta + mu*dt)
@@ -2587,38 +2785,19 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         Dispatches on ``(self._integrator, self._order)``:
         - ``"bdf"`` (order 1 or 2): updates BDF c-coefficients via
           :py:meth:`_update_bdf_coefficients`.
-        - ``"etd"`` order=2 (Phase B ETD-2): updates α, φ on the DDt
+        - ``"etd"`` order=2 (Phase B ETD-2): updates the model's own α, φ
           from ``τ_VE = η/μ``; forcing-history slot active.
         - ``"etd"`` order=1 (ETD-1): updates α, φ as for ETD-2 then
           forces ``φ = α`` so the ``(φ-α)·ε̇*`` term zeros out — fully
           L-stable single-step, no forcing-history slot needed.
         """
         if self._integrator == "etd":
-            if self.Unknowns.DFDt is None:
-                return
             params = self.Parameters
-            if params.shear_modulus.sym is sympy.oo:
-                tau_eff = sympy.oo
-            else:
-                try:
-                    eta_val = float(params.shear_viscosity_0.sym)
-                    mu_val = float(params.shear_modulus.sym)
-                    tau_eff = eta_val / mu_val if mu_val > 0 else sympy.oo
-                except (TypeError, ValueError):
-                    tau_eff = None
-            try:
-                dt_val = (
-                    float(params.dt_elastic.sym)
-                    if params.dt_elastic.sym is not sympy.oo
-                    else None
-                )
-            except (TypeError, ValueError):
-                dt_val = None
-            self.Unknowns.DFDt.update_exp_coefficients(dt_val, tau_eff)
-            if self._order == 1:
-                # ETD-1 reduction: φ = α makes the (φ-α)·ε̇* term zero
-                # AND turns (1-φ)·ε̇ into (1-α)·ε̇.
-                self.Unknowns.DFDt._exp_phi.sym = self.Unknowns.DFDt._exp_alpha.sym
+            # ETD-1 reduction (order 1): φ = α makes the (φ-α)·ε̇* term zero
+            # AND turns (1-φ)·ε̇ into (1-α)·ε̇.
+            self._update_exp_coefficients(
+                _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus),
+                first_order=(self._order == 1))
         else:
             self._update_bdf_coefficients()
 
@@ -2651,6 +2830,10 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         if order != 1 and self._convected_step == "deformation":
             raise NotImplementedError("convected_step='deformation' and the log-conformation history "
                                       "are first order only")
+        if order != 1 and self._objective_rate != "none" and self._objective_order != 1:
+            raise NotImplementedError(f"objective_order={self._objective_order!r} carries the newest "
+                                      "history level only: it needs a first-order history (use "
+                                      "objective_order=1 with order 2)")
 
     def _carried_stress_sym(self, level=0):
         r"""The carried stress :math:`\sigma^*` of history level ``level``: the
@@ -2729,21 +2912,33 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
             # ETD-1 (order=1): φ = α (set in _update_history_coefficients),
             # so the (φ-α)·ε̇* term zeros out and (1-φ)·ε̇ → (1-α)·ε̇ — same
             # expression tree, no separate code path needed.
-            alpha = DDt._exp_alpha
-            phi = DDt._exp_phi
+            # 1-φ and φ-α are coefficients of their own: as differences of α
+            # and φ they cancel as dt/τ -> 0, losing the elastic increment
+            alpha = self._exp_alpha
+            one_minus_phi = self._exp_one_minus_phi
+            phi_minus_alpha = self._exp_phi_minus_alpha
             sigma_star = self._carried_stress_sym(0)
             if DDt.forcing_star is not None:
                 edot_star = DDt.forcing_star.sym
             else:
                 edot_star = sympy.zeros(*E.shape)
             eta_raw = self.Parameters.shear_viscosity_0
-            E_eff = (
-                (1 - phi) * E
-                + (alpha / (2 * eta_raw)) * sigma_star
-                + (phi - alpha) * edot_star
-                # objective rate: the flux gains alpha * dt * S(sigma*)
-                + alpha * self.Parameters.dt_elastic * self._objective_term(sigma_star) / (2 * eta_raw)
-            )
+            if self._objective_rate != "none" and self._objective_order != 1:
+                # the stress carried through the step at the chosen order
+                # replaces sigma* + dt S(sigma*)
+                E_eff = (
+                    one_minus_phi * E
+                    + (alpha / (2 * eta_raw)) * self._carried_through_step(sigma_star)
+                    + phi_minus_alpha * edot_star
+                )
+            else:
+                E_eff = (
+                    one_minus_phi * E
+                    + (alpha / (2 * eta_raw)) * sigma_star
+                    + phi_minus_alpha * edot_star
+                    # objective rate: the flux gains alpha * dt * S(sigma*)
+                    + alpha * self.Parameters.dt_elastic * self._objective_term(sigma_star) / (2 * eta_raw)
+                )
             if self._convected_step == "deformation":
                 # The relaxation target is stretched during the step too. The
                 # exponential step carries that as (1-a) I + b (L + L^T) with
@@ -2751,19 +2946,27 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
                 # adding (b^2/(1-a)) L L^T makes it the product
                 # (sqrt(1-a) I + b L/sqrt(1-a))(...)^T, positive semi-definite,
                 # without touching the first-order part. Written in x, not in the
-                # integrator's alpha, which is clamped to one in the elastic limit.
+                # integrator's coefficients (ETD-1 sets phi = alpha), and with
+                # 1 - (1+x) e^-x = x (phi - alpha) and 1 - a = -expm1(-x) formed
+                # without cancellation, which as x -> 0 left b noise and 1 - a zero.
+                from sympy.codegen.cfunctions import expm1
                 L = sympy.Matrix(self.Unknowns.u.sym).jacobian(self.Unknowns.u.mesh.X)
                 lam = eta_raw / self.Parameters.shear_modulus
                 x = self.Parameters.dt_elastic / lam
-                decay = sympy.exp(-x)
-                b = lam * (1 - (1 + x) * decay)
-                E_eff = E_eff + (b ** 2 / (1 - decay)) * L * L.T / (2 * lam)
+                b = lam * x * _etd_phi_minus_alpha(x)
+                E_eff = E_eff + (b ** 2 / -expm1(-x)) * L * L.T / (2 * lam)
             self._E_eff.sym = E_eff
             return self._E_eff
 
         # BDF default
         mu_dt = self.Parameters.dt_elastic * self.Parameters.shear_modulus
         bdf_cs = [self._bdf_c1, self._bdf_c2, self._bdf_c3]
+        if self._objective_rate != "none" and self._objective_order != 1:
+            # first-order history (checked): the newest level carried through
+            # the step at the chosen order replaces sigma* + dt S(sigma*)
+            E += -bdf_cs[0] * self._carried_through_step(self._carried_stress_sym(0)) / (2 * mu_dt)
+            self._E_eff.sym = E
+            return self._E_eff
         for i in range(DDt.order):
             E += -bdf_cs[i] * self._carried_stress_sym(i) / (2 * mu_dt)
         # objective rate on the newest level, explicit and first order: the
@@ -2775,14 +2978,102 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         self._E_eff.sym = E
         return self._E_eff
 
+    def _carried_through_step(self, sigma):
+        r"""The stress carried through one step at ``objective_order``:
+        :math:`\sum_{i+j\le q} \Delta t^{i+j} K^i\sigma(K^T)^j/(i!\,j!)`, the
+        expansion of :math:`e^{\Delta tK}\sigma\,e^{\Delta tK^T}` to total order
+        :math:`q` (:math:`K = W` Jaumann, :math:`L` upper-convected), or for
+        ``"cayley"`` :math:`R\sigma R^T` with
+        :math:`R = (I - A)^{-1}(I + A) = I + 2(A + A^2)/(1 + \theta^2)`,
+        :math:`A = \Delta t\,W/2`, :math:`\theta^2 = -\mathrm{tr}(A^2)/2`
+        (closed form for a skew :math:`A`, in 2-D and 3-D)."""
+        dim = self.Unknowns.u.mesh.cdim
+        dt = self.Parameters.dt_elastic
+        sigma = sympy.Matrix(sigma)
+        if self._objective_rate == "jaumann":
+            K = sympy.Matrix(self.Unknowns.W)
+        else:
+            K = sympy.Matrix(self.Unknowns.u.sym).jacobian(self.Unknowns.u.mesh.X)
+        # the first-order step, kept as the Newton tangent's stand-in for the
+        # frozen carried stress (see _tangent_surrogates)
+        self._carried_step_linear = sigma + dt * (K * sigma + sigma * K.T)
+        if self._objective_order == "cayley":
+            A = dt * K / 2
+            A2 = A * A
+            theta2 = -A2.trace() / 2
+            R = sympy.eye(dim) + 2 * (A + A2) / (1 + theta2)
+            carried = R * sigma * R.T
+        else:
+            q = self._objective_order
+            powers = [sympy.eye(dim)]
+            for _ in range(q):
+                powers.append(powers[-1] * dt * K)
+            carried = sympy.zeros(dim, dim)
+            for i in range(q + 1):
+                for j in range(q + 1 - i):
+                    carried += powers[i] * sigma * powers[j].T / (sympy.factorial(i) * sympy.factorial(j))
+        return self._frozen_carried_stress(carried)
+
+    @property
+    def _tangent_surrogates(self):
+        r"""Frozen atoms of this model's flux and the differentiable stand-in
+        the Newton tangent uses for each, ``{atom: expression}``; empty when
+        nothing is frozen.
+
+        The carried stress after an objective step above first order is frozen
+        (see :meth:`_frozen_carried_stress`): differentiating the Cayley rotation
+        or a long series directly is prohibitively expensive. Its first-order
+        form :math:`\sigma^* + \Delta t\,(K\sigma^* + \sigma^*K^T)` carries the
+        same leading dependence on the velocity gradient and is cheap to
+        differentiate, so the Newton tangent (``consistent_jacobian``) uses it in
+        place of each frozen entry. The residual keeps the exact step; the solver
+        applies the substitution to its own flux, so a solver's closure (the
+        thin sheet's plane-stress trace term) stays in the tangent."""
+        atoms = getattr(self, "_carried_step_atoms", None)
+        linear = getattr(self, "_carried_step_linear", None)
+        if atoms is None or linear is None or self._objective_order == 1:
+            return {}
+        dim = atoms.shape[0]
+        return {atoms[i, j]: (linear[i, j] + linear[j, i]) / 2
+                for i in range(dim) for j in range(i, dim)}
+
+    def _frozen_carried_stress(self, carried):
+        r"""The carried stress as one wrapped atom per independent entry.
+
+        The same freezing contract as the effective viscosity: the residual
+        compiles the exact entries, while the default (Picard) tangent sees each
+        atom as a constant, and only the Newton tangent (``consistent_jacobian``)
+        differentiates through it. Differentiating the Cayley rotation or a
+        high-order series directly — a rational function of all the velocity
+        gradients, in every entry — took tens of minutes per setup on a sphere
+        (measured 2026-10-11); its velocity dependence is O(dt), which the frozen
+        tangent omits at no cost to the converged answer."""
+        dim = carried.shape[0]
+        atoms = getattr(self, "_carried_step_atoms", None)
+        if atoms is None or atoms.shape != (dim, dim):
+            atoms = sympy.zeros(dim, dim)
+            for i in range(dim):
+                for j in range(i, dim):
+                    atoms[i, j] = expression(
+                        rf"{{\sigma^{{\circ}}_{{{i}{j}}}}}", 0,
+                        "carried stress after the objective step (frozen in the Picard tangent)")
+                    atoms[j, i] = atoms[i, j]
+            self._carried_step_atoms = atoms
+        for i in range(dim):
+            for j in range(i, dim):
+                atoms[i, j].sym = (carried[i, j] + carried[j, i]) / 2
+        return atoms
+
     def _objective_term(self, sigma):
         r"""The stretching / rotation source of the chosen objective rate,
         :math:`S(\sigma)`, on the carried stress with the current velocity
         gradient :math:`L_{ij} = \partial u_i / \partial x_j`: zero for
         ``"none"``, :math:`L\sigma + \sigma L^T` for ``"upper_convected"``,
-        :math:`W\sigma - \sigma W` with :math:`W = (L - L^T)/2` for
-        ``"jaumann"``. Symmetric whenever ``sigma`` is."""
-        dim = self.Unknowns.u.mesh.dim
+        :math:`W\sigma - \sigma W` with the solver's spin :math:`W`
+        (:math:`(L - L^T)/2` on a volume mesh) for ``"jaumann"``. Symmetric
+        whenever ``sigma`` is."""
+        # the carried stress has one component per embedding dimension
+        dim = self.Unknowns.u.mesh.cdim
         if self._objective_rate == "none":
             return sympy.zeros(dim, dim)
         sigma = sympy.Matrix(sigma)
@@ -2796,7 +3087,11 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
                 G = self.Parameters.shear_modulus
                 return L * sigma + sigma * L.T + dt * (L * sigma * L.T + G * L * L.T)
             return L * sigma + sigma * L.T
-        W = (L - L.T) / 2
+        # The spin is the solver's: on a volume mesh it is (L - L^T)/2 of the
+        # gradient above, identically; a sheet on a curved surface supplies the
+        # spin of a material element including the turning of its normal, which
+        # the surface gradient alone does not carry.
+        W = sympy.Matrix(self.Unknowns.W)
         return W * sigma - sigma * W
 
     # ----- Health of the carried stress (#768) -----
@@ -2849,7 +3144,8 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         for any timestep, so this limit does not apply) or with no flow; a
         velocity that is not finite raises rather than returning a silent ``nan``.
         """
-        if self._objective_rate == "none" or self._convected_step == "deformation":
+        if (self._objective_rate == "none" or self._convected_step == "deformation"
+                or self._objective_order == "cayley"):
             return float("inf")
         E = sympy.Matrix(self.Unknowns.E)
         rate = sympy.sqrt(2 * (E.T * E).trace())
@@ -2923,7 +3219,7 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
     def E_eff_inv_II(self):
         r"""Second invariant of effective strain rate: :math:`\dot{\varepsilon}_{II} = \sqrt{\frac{1}{2}\dot{\varepsilon}_{ij}\dot{\varepsilon}_{ij}}`."""
         E_eff = self.E_eff.sym
-        self._E_eff_inv_II.sym = sympy.sqrt((E_eff**2).trace() / 2)
+        self._E_eff_inv_II.sym = self._second_invariant(E_eff)
 
         return self._E_eff_inv_II
 
@@ -3045,15 +3341,17 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
 
         strainrate_inv_II = expression(
             R"{\dot\varepsilon_{II}'}",
-            sympy.sqrt((Edot**2).trace() / 2),
+            self._second_invariant(Edot),
             "Strain rate 2nd Invariant including elastic strain rate term",
         )
 
         # Guard on the DISABLING sentinel, not on zero: zero is the default and a
         # physically meaningful floor (the yield stress is compared against the second
         # invariant of the stress, so a negative tau_y is meaningless). Only an
-        # explicit -oo turns the floor off.
-        if parameters.yield_stress_min.sym != -sympy.oo:
+        # explicit -oo turns the floor off. A yield stress that reads a field needs a
+        # stated, positive floor (_require_residual_strength).
+        _require_residual_strength(self, parameters)
+        if not _floor_is_off(parameters.yield_stress_min):
             # Literal 0 for the default floor, not the parameter atom: sympy cannot
             # fuzzy-compare an opaque UWexpression and Max canonicalisation recurses.
             # smooth_max keeps both operands symbolic (the JIT routes the floor
@@ -3086,7 +3384,7 @@ class ViscoElasticPlasticFlowModel(ViscousFlowModel):
         stress = self.stress_projection()
 
         # The yield criterion in this case is assumed to be a bound on the second invariant of the stress
-        stress_inv_II = sympy.sqrt((stress**2).trace() / 2)
+        stress_inv_II = self._second_invariant(stress)
         correction = self._regularised_yield_stress(parameters.yield_stress) / stress_inv_II
 
         return correction
@@ -3700,34 +3998,76 @@ class DarcyFlowModel(Constitutive_Model):
         return self._q(ddu)
 
 
+def _director_as_column(value):
+    """A director as a column, the shape its default has and its readers assume
+    (``T = Edot * n``), #1185.
+
+    - A row Matrix, which is what a mesh variable's ``.sym`` is, is transposed.
+    - A list, a tuple or a numpy array (1-D, row or column) becomes a column.
+    - A named expression (``uw.expression``) holding a matrix is refused: a row
+      reads wrong in the yield law without an error, and a column is not
+      followed when its value changes. A Matrix of scalar expressions works.
+    - A mesh variable passed itself is refused, naming ``.sym``.
+    """
+    import numpy
+    from underworld3.function.expressions import UWexpression
+
+    if isinstance(value, UWexpression):
+        inner = getattr(value, "_sym", None)
+        if isinstance(inner, sympy.MatrixBase):
+            raise ValueError(
+                f"director: the expression '{value.name}' holds a {inner.shape} matrix. "
+                "A matrix-valued expression does not work as a director: a row reads "
+                "wrong in the yield law, and a column is not followed when its value "
+                "changes. Pass a sympy Matrix of scalar expressions instead, e.g. "
+                "sympy.Matrix([[nx], [ny]]) with nx and ny uw.expression scalars; it "
+                "stays live (#1185).")
+        return value
+    if hasattr(value, "sym") and not isinstance(value, (sympy.Basic, sympy.MatrixBase)):
+        raise TypeError(
+            "director: pass the variable's symbolic form, e.g. "
+            "Parameters.director = n.sym, not the variable itself (#1185).")
+    if isinstance(value, numpy.ndarray):
+        return sympy.Matrix(numpy.asarray(value).reshape(-1).tolist())
+    if isinstance(value, (list, tuple)):
+        return sympy.Matrix(value)
+    if isinstance(value, sympy.MatrixBase) and value.shape[0] == 1 and value.shape[1] > 1:
+        return value.T
+    return value
+
+
 class TransverseIsotropicFlowModel(ViscousFlowModel):
-    # TODO(BUG): the CONSISTENT (Newton) tangent of this model is inconsistent
-    # with its residual when the anisotropy is active (eta_1 != eta_0): PETSc
-    # -snes_test_jacobian at bounded curvature reads ||J-Jfd||/||J|| ~ 2e-3-5e-3
-    # in developed flow where the isotropic control is FD-limited (~4e-6) — the
-    # dC/d(eps_II) director-coupled terms are missing or wrong, so TI "Newton"
-    # runs at Picard pace. Native-path evidence (no rotated machinery); the
-    # isotropic limit through this class is clean at rest but shares the defect
-    # once eta_1 differs. See issue #457 (incl. the checker-regularisation
-    # methodology: at 1e-12 the FD reference itself is invalid for power-law).
+    # The Newton tangent is consistent with the residual (#457, fixed by #493):
+    # -snes_test_jacobian for a TI power law with eta_1 = 0.01 eta_0 reads the
+    # same as the isotropic control, at the finite-difference floor. It has no
+    # major symmetry, so the assembled Newton velocity block is non-symmetric
+    # (1e-1); the Picard block is symmetric (docs/developer/subsystems/solvers.md).
     r"""
     Transversely isotropic (anisotropic) viscous flow model.
 
     .. math::
 
-        \tau_{ij} = \eta_{ijkl} \cdot \frac{1}{2} \left[ \frac{\partial u_k}{\partial x_l}
+        \tau_{ij} = 2 \eta_{ijkl} \dot{\varepsilon}_{kl}, \qquad
+        \dot{\varepsilon}_{kl} = \frac{1}{2} \left[ \frac{\partial u_k}{\partial x_l}
         + \frac{\partial u_l}{\partial x_k} \right]
 
-    where :math:`\eta` is the viscosity tensor defined as:
+    where :math:`\eta` is the viscosity tensor (Moresi & Mühlhaus, 2006):
 
     .. math::
 
-        \eta_{ijkl} = \eta_0 \cdot I_{ijkl} + (\eta_0-\eta_1) \left[ \frac{1}{2} \left[
-        n_i n_l \delta_{jk} + n_j n_k \delta_{il} + n_i n_l \delta_{jk}
-        + n_j n_l \delta_{ik} \right] - 2 n_i n_j n_k n_l \right]
+        \eta_{ijkl} = \eta_0 I_{ijkl} - (\eta_0-\eta_1) \Lambda_{ijkl},
 
-    and :math:`\hat{\mathbf{n}} \equiv \{n_i\}` is the unit vector defining
-    the local orientation of the weak plane (a.k.a. the director).
+        \Lambda_{ijkl} = \frac{1}{2} \left( n_i n_k \delta_{jl} + n_j n_k \delta_{il}
+        + n_i n_l \delta_{jk} + n_j n_l \delta_{ik} \right) - 2 n_i n_j n_k n_l
+
+    :math:`I_{ijkl} = \frac{1}{2}(\delta_{ik}\delta_{jl} + \delta_{il}\delta_{jk})`
+    is the symmetric rank-4 identity and :math:`\hat{\mathbf{n}} \equiv \{n_i\}` is
+    the unit normal to the weak plane (the director). :math:`\Lambda` projects a
+    strain rate onto its shear on the weak plane, so shear along the plane sees
+    :math:`\eta_1` and every other component sees :math:`\eta_0`: for a unit
+    tangent :math:`\hat{\mathbf{t}}` in the plane,
+    :math:`\tau_{nt} = 2 \eta_1 \dot{\varepsilon}_{nt}`.
+    The model's tensor ``viscous_model.c`` is :math:`2\eta_{ijkl}`.
 
     The Mandel constitutive matrix is available in ``viscous_model.C`` and the
     rank-4 tensor form is in ``viscous_model.c``.
@@ -3791,6 +4131,7 @@ class TransverseIsotropicFlowModel(ViscousFlowModel):
             lambda inner_self: sympy.Matrix([0] * (inner_self._owning_model.dim - 1) + [1]),
             "Director orientation",
             units=None,  # Dimensionless unit vector
+            validator=_director_as_column,
         )
 
         def __init__(
@@ -3902,7 +4243,7 @@ class TransverseIsotropicFlowModel(ViscousFlowModel):
 
 
 
-class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
+class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotropicFlowModel):
     r"""Transversely isotropic viscoelastic-plastic flow model for fault mechanics.
 
     Combines the anisotropic viscosity tensor from :class:`TransverseIsotropicFlowModel`
@@ -4068,6 +4409,8 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
 
         super().__init__(unknowns, material_name=material_name)
 
+        self._allocate_exp_coefficients()
+
         return
 
     class _Parameters(_ParameterBase, _ViscousParameterAlias, _PlasticRegularisationSlot):
@@ -4092,6 +4435,7 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
             r"\hat{n}",
             lambda inner_self: sympy.Matrix([0] * (inner_self._owning_model.dim - 1) + [1]),
             "Director orientation (fault normal)", units=None,
+            validator=_director_as_column,
         )
 
         # Elastic parameter
@@ -4108,10 +4452,17 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
 
         @dt_elastic.setter
         def dt_elastic(inner_self, value):
+            model = inner_self._owning_model
+            was_viscous = model._dt.sym is sympy.oo
             if hasattr(value, 'sym'):
-                inner_self._owning_model._dt.sym = value.sym
+                model._dt.sym = value.sym
             else:
-                inner_self._owning_model._dt.sym = value
+                model._dt.sym = value
+            # The tensor is cached, and built from the raw viscosities while the
+            # step is infinite (the viscous limit) but from the step's atom once
+            # it is finite: crossing between the two is a different tensor.
+            if was_viscous != (model._dt.sym is sympy.oo):
+                model._reset()
 
         # Viscosity limits
         shear_viscosity_min = api_tools.Parameter(
@@ -4128,7 +4479,7 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
         yield_stress_min = api_tools.Parameter(
             R"{\tau_{y, \mathrm{min}}}",
             lambda inner_self: 0,
-            "Yield stress minimum cutoff", units="Pa",
+            "Residual strength: the floor of the yield stress (stated, > 0, when the yield stress reads a field)", units="Pa",
         )
         strainrate_inv_II_min = api_tools.Parameter(
             R"{\dot\varepsilon_{II,\mathrm{min}}}",
@@ -4153,7 +4504,9 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
         def ve_effective_viscosity(inner_self):
             r"""VE effective viscosity using η₁ (fault-plane viscosity)."""
             mu_val = inner_self.shear_modulus.sym if hasattr(inner_self.shear_modulus, 'sym') else inner_self.shear_modulus
-            if mu_val is sympy.oo:
+            # infinite modulus or infinite step: the viscous limit (see the
+            # isotropic model)
+            if mu_val is sympy.oo or inner_self.dt_elastic.sym is sympy.oo:
                 return inner_self.shear_viscosity_1
 
             eta = inner_self.shear_viscosity_1
@@ -4219,46 +4572,26 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
             return min(self._order, ddt_eff)
         return self._order
 
-    def _update_etd_coefficients(self):
-        """Refresh DDt's (α, φ) UWexpressions from τ_eff = η_1/μ."""
-        if self.Unknowns.DFDt is None:
-            return
+    def _update_etd_coefficients(self, first_order=False):
+        """Refresh the model's (α, φ, 1-φ, φ-α) UWexpressions from τ_eff = η_1/μ;
+        ``first_order`` is the ETD-1 reduction φ = α."""
         params = self.Parameters
-        if params.shear_modulus.sym is sympy.oo:
-            tau_eff = sympy.oo
-        else:
-            try:
-                eta_val = float(params.shear_viscosity_1.sym)
-                mu_val = float(params.shear_modulus.sym)
-                tau_eff = eta_val / mu_val if mu_val > 0 else sympy.oo
-            except (TypeError, ValueError):
-                tau_eff = None
-        try:
-            dt_val = (
-                float(params.dt_elastic.sym)
-                if params.dt_elastic.sym is not sympy.oo
-                else None
-            )
-        except (TypeError, ValueError):
-            dt_val = None
-        self.Unknowns.DFDt.update_exp_coefficients(dt_val, tau_eff)
+        self._update_exp_coefficients(
+            _etd_maxwell_time(params.shear_viscosity_1, params.shear_modulus),
+            first_order=first_order)
 
     def _update_history_coefficients(self):
         r"""Pre-solve hook — dispatches BDF, ETD (order 1/2), or hybrid.
 
-        BDF: refresh ``_bdf_c0..c3``. ETD-2 (order=2): refresh ``α, φ``
-        on the DDt from ``η_1/μ``. ETD-1 (order=1): same plus force
+        BDF: refresh ``_bdf_c0..c3``. ETD-2 (order=2): refresh the model's
+        ``α, φ`` from ``η_1/μ``. ETD-1 (order=1): same plus force
         ``φ = α`` so the ``(φ-α)·ε̇*`` history term vanishes. Hybrid:
         refresh both BDF and ETD-2 — flux uses both per-spatial weight.
         """
         if self._integrator == "etd":
-            self._update_etd_coefficients()
-            if self._order == 1:
-                # ETD-1 reduction: φ = α zeros (φ-α)·ε̇* and turns
-                # (1-φ)·ε̇ into (1-α)·ε̇.
-                DDt = self.Unknowns.DFDt
-                if DDt is not None:
-                    DDt._exp_phi.sym = DDt._exp_alpha.sym
+            # ETD-1 reduction (order 1): φ = α zeros (φ-α)·ε̇* and turns
+            # (1-φ)·ε̇ into (1-α)·ε̇.
+            self._update_etd_coefficients(first_order=(self._order == 1))
         elif self._integrator == "hybrid":
             # Hybrid uses BOTH integrators with spatial blend; update
             # both coefficient sets each step.
@@ -4383,8 +4716,7 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
         DDt = self.Unknowns.DFDt
 
         if integrator_mode == "etd":
-            alpha = DDt._exp_alpha
-            phi = DDt._exp_phi
+            alpha = self._exp_alpha
             sigma_star = DDt.psi_star[0].sym
             if DDt.forcing_star is not None:
                 edot_star = DDt.forcing_star.sym
@@ -4392,9 +4724,9 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
                 edot_star = sympy.zeros(*E.shape)
             eta_1 = self.Parameters.shear_viscosity_1
             return (
-                (1 - phi) * E
+                self._exp_one_minus_phi * E
                 + (alpha / (2 * eta_1)) * sigma_star
-                + (phi - alpha) * edot_star
+                + self._exp_phi_minus_alpha * edot_star
             )
 
         # BDF default
@@ -4423,7 +4755,7 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
     def E_eff_inv_II(self):
         r"""Second invariant of effective strain rate."""
         E_eff = self.E_eff.sym
-        self._E_eff_inv_II.sym = sympy.sqrt((E_eff**2).trace() / 2)
+        self._E_eff_inv_II.sym = self._second_invariant(E_eff)
         return self._E_eff_inv_II
 
     @property
@@ -4492,7 +4824,9 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
         tau_y = self._regularised_yield_stress(parameters.yield_stress)
         # Guard on the DISABLING sentinel, not on zero — zero is the default and a
         # real floor (a negative yield stress is meaningless against an invariant).
-        if parameters.yield_stress_min.sym != -sympy.oo:
+        # A yield stress that reads a field needs a stated, positive floor.
+        _require_residual_strength(self, parameters)
+        if not _floor_is_off(parameters.yield_stress_min):
             # Literal 0 for the default floor (sympy fuzzy-compare recursion on atoms).
             # smooth_max: keeps the floor symbolic, no ordering test (see the note
             # in Constitutive_Model._apply_floor). eps = 0 is exactly Max.
@@ -4536,7 +4870,7 @@ class TransverseIsotropicVEPFlowModel(TransverseIsotropicFlowModel):
             dt_e = self.Parameters.dt_elastic
             c0 = self._bdf_c0
             mu_val = mu.sym if hasattr(mu, 'sym') else mu
-            if mu_val is sympy.oo:
+            if mu_val is sympy.oo or dt_e.sym is sympy.oo:
                 eta_0 = eta_0_raw
             else:
                 eta_0 = eta_0_raw * mu * dt_e / (c0 * eta_0_raw + mu * dt_e)
@@ -4875,8 +5209,8 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
     relaxes each channel on its proper timescale; the analytical floor
     on ``σ_∥`` is then ``≲ τ_y`` by construction.
 
-    Implementation choice: ``α_⊥, φ_⊥`` come from the DDt's existing
-    scalar ``_exp_coeffs`` (matrix viscosity is fixed and spatially
+    Implementation choice: ``α_⊥, φ_⊥`` are the model's own scalar
+    ``_exp_coeffs`` (matrix viscosity is fixed and spatially
     uniform — a single per-step scalar is right). ``α_∥, φ_∥`` are
     inlined as sympy expressions of the yield-clipped ``η_∥_eff`` so
     the JIT evaluates them per quadrature point (spatial heterogeneity
@@ -4926,27 +5260,16 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         ``(α_∥, φ_∥)`` are inlined per-quadrature in :py:meth:`stress`.
         Picks ``τ_⊥ = η_0/μ`` (raw matrix viscosity).
         """
-        if self._integrator != "etd" or self.Unknowns.DFDt is None:
+        if self._integrator != "etd":
             return super()._update_history_coefficients()
         params = self.Parameters
-        if params.shear_modulus.sym is sympy.oo:
-            tau_perp = sympy.oo
-        else:
-            try:
-                eta_val = float(params.shear_viscosity_0.sym)
-                mu_val = float(params.shear_modulus.sym)
-                tau_perp = eta_val / mu_val if mu_val > 0 else sympy.oo
-            except (TypeError, ValueError):
-                tau_perp = None
-        try:
-            dt_val = (
-                float(params.dt_elastic.sym)
-                if params.dt_elastic.sym is not sympy.oo
-                else None
-            )
-        except (TypeError, ValueError):
-            dt_val = None
-        self.Unknowns.DFDt.update_exp_coefficients(dt_val, tau_perp)
+        # built at order 1 (there is no strain-rate history for the
+        # (phi - alpha) E* term): the ETD-1 reduction phi = alpha, as the parallel
+        # branch in stress(); the second-order coefficients without that term
+        # loaded at half the elastic rate
+        self._update_exp_coefficients(
+            _etd_maxwell_time(params.shear_viscosity_0, params.shear_modulus),
+            first_order=True)
 
     def _eta_par_eff(self):
         """Yield-clipped ``η_∥_eff`` — same softmin/min/harmonic as parent.
@@ -5017,6 +5340,8 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
                 edot_min_val = 1.0e-6
 
         # the regularisation's shift, as on the current-state path (_eta_par_eff)
+        # TODO(BUG): the lagged estimate uses the unfloored yield stress, so it ignores
+        # yield_stress_min and the residual-strength rule (#759); see _require_residual_strength.
         tau_y = self._regularised_yield_stress(params.yield_stress)
         tau_y_sym = getattr(tau_y, "sym", tau_y)
         vp_eff_lag = tau_y_sym / (
@@ -5110,9 +5435,10 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         DDt = self.Unknowns.DFDt
         E = self.Unknowns.E
 
-        # Matrix branch: scalar (α_⊥, φ_⊥) from DDt
-        alpha_perp = DDt._exp_alpha
-        phi_perp = DDt._exp_phi
+        # Matrix branch: the model's scalar (α_⊥, φ_⊥)
+        alpha_perp = self._exp_alpha
+        one_minus_phi_perp = self._exp_one_minus_phi
+        phi_minus_alpha_perp = self._exp_phi_minus_alpha
         eta_perp = params.shear_viscosity_0
         eta_perp_sym = eta_perp.sym
 
@@ -5148,11 +5474,20 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
         # Equivalent to capping τ_∥ ≥ c·Δt (recommendation #4).
         if self._tau_par_cap_factor > 0.0:
             c = sympy.Float(self._tau_par_cap_factor)
-            x_par = (1 - sympy.exp(-c * x_par_natural)) / c
+            # (1 - e^-cx)/c with expm1: as 1 - exp it lost its digits as x -> 0
+            # and was zero below x ~ 1e-16, with the branch's elastic increment
+            from sympy.codegen.cfunctions import expm1
+            x_par = -expm1(-c * x_par_natural) / c
         else:
             x_par = x_par_natural
         alpha_par = sympy.exp(-x_par)
-        phi_par = (1 - alpha_par) / x_par
+        # 1-φ_∥ and φ_∥-α_∥ formed without the cancellation of the differences
+        # as x_∥ -> 0 (the elastic limit)
+        # the model is built at order 1 (no strain-rate history): the ETD-1
+        # step phi = alpha, as the matrix branch
+        from sympy.codegen.cfunctions import expm1
+        one_minus_phi_par = -expm1(-x_par)
+        phi_minus_alpha_par = sympy.Integer(0)
 
         # C_∥ uses the natural lagged η (no cap) — preserves the
         # σ_∥ ≈ τ_y enforcement on the yield surface. The cap only
@@ -5168,17 +5503,17 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
 
         # E_eff_⊥ = (1-φ_⊥)·ε̇ + α_⊥/(2η_⊥)·σ* + (φ_⊥-α_⊥)·ε̇*
         e_eff_perp = (
-            (1 - phi_perp) * E
+            one_minus_phi_perp * E
             + (alpha_perp / (2 * eta_perp)) * sigma_star
-            + (phi_perp - alpha_perp) * edot_star
+            + phi_minus_alpha_perp * edot_star
         )
         # E_eff_∥ uses lagged α_∥, φ_∥ but current η_∥_eff in the
         # σ*-projection denominator (so the projected history reads
         # off the same modulus the next step's flux is built on).
         e_eff_par = (
-            (1 - phi_par) * E
+            one_minus_phi_par * E
             + (alpha_par / (2 * eta_par_current)) * sigma_star
-            + (phi_par - alpha_par) * edot_star
+            + phi_minus_alpha_par * edot_star
         )
 
         def _contract(c, x):
@@ -5208,6 +5543,24 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
     - Solver owns Unknowns (including :math:`D\mathbf{F}/Dt` stress history)
     - All constituent models share solver's Unknowns
     - Composite flux becomes stress history for all materials
+
+    Viscoelastic constituents
+    -------------------------
+    The stress history stores the composite stress
+    :math:`\sigma^* = \sum_i \phi_i \sigma_i^*`, which inside material :math:`i`
+    is that material's own stress. Each constituent advances it with its own
+    law, its own integrator and its own coefficients (the BDF weights, or the
+    exponential :math:`\alpha, \varphi` from its own Maxwell time), so any mix of
+    viscous, viscoelastic(-plastic) and transversely isotropic constituents,
+    BDF or exponential, first or second order, is the same set of Maxwell laws
+    each integrated where it applies. The composite forwards the elastic
+    timestep and the history hooks to every constituent; the history is
+    allocated at the highest order any constituent asks for, with every slot
+    (a forcing history) any of them asks for. Refused: a constituent that
+    stores something other than the stress (``stress_history='log_conformation'``)
+    and constituents whose history requests contradict each other.
+    Across the interface the history is the projection of a stress that jumps,
+    so it is smeared over about a cell there.
     """
 
     def __init__(
@@ -5238,10 +5591,6 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
         # utilities/_jitextension.py and tests/test_0103_jit_rampable_constants.py.
         # Validate compatibility before initialization
         self._validate_model_compatibility(constitutive_models)
-        if any(getattr(m, "_stress_history", "stress") != "stress" for m in constitutive_models):
-            raise NotImplementedError(
-                "the multi-material model stores its averaged flux as a stress; a constituent "
-                "with stress_history='log_conformation' cannot share that history")
 
         self._material_var = material_swarmVariable
         self._constitutive_models = constitutive_models
@@ -5259,6 +5608,39 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
 
         # Composite model doesn't have its own material_name - constituents do
         super().__init__(unknowns, material_name=None)
+
+    class _Parameters(_ParameterBase):
+        """The composite has no material parameters: each constituent carries its
+        own. It exposes the elastic timestep, which the solver sets once per step
+        and every viscoelastic constituent integrates over, and passes the
+        solver reference on to every constituent, so that a change to any
+        constituent's parameters rebuilds the solver's functions."""
+
+        def __init__(inner_self, _owning_model):
+            inner_self._owning_model = _owning_model
+
+        @property
+        def dt_elastic(inner_self):
+            """The elastic timestep the viscoelastic constituents share."""
+            constituents = inner_self._owning_model._viscoelastic_constituents()
+            if not constituents:
+                raise AttributeError("no constituent of this multi-material model is viscoelastic")
+            return constituents[0].Parameters.dt_elastic
+
+        @dt_elastic.setter
+        def dt_elastic(inner_self, value):
+            for constituent in inner_self._owning_model._viscoelastic_constituents():
+                constituent.Parameters.dt_elastic = value
+
+        @property
+        def _solver(inner_self):
+            return inner_self._solver_reference
+
+        @_solver.setter
+        def _solver(inner_self, solver):
+            inner_self._solver_reference = solver
+            for constituent in inner_self._owning_model._constitutive_models:
+                constituent.Parameters._solver = solver
 
     def _setup_shared_unknowns(self, constitutive_models, unknowns):
         """
@@ -5287,6 +5669,11 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
         - Same spatial dimension (2D/3D consistency)
         - Compatible flux tensor shapes
         - All models properly initialized
+        - A stress history, if any, stores the stress: the averaged flux is a
+          stress, so a constituent that stores another quantity (the
+          log-conformation) cannot share it. Mixed integrators and orders are
+          allowed (see the class docstring); contradictory history requests are
+          refused when the history is created (:attr:`stress_history_ddt_kwargs`).
         """
         if not models:
             raise ValueError("At least one constitutive model required")
@@ -5304,20 +5691,32 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
             if not hasattr(model, "Unknowns"):
                 raise ValueError(f"Model {i} is not properly initialized")
 
+        if any(getattr(m, "_stress_history", "stress") != "stress" for m in models):
+            raise NotImplementedError(
+                "the multi-material model stores its averaged flux as a stress; a constituent "
+                "with stress_history='log_conformation' cannot share that history")
+
         return True
 
     def _material_indicator(self, i):
-        """Material ``i``'s indicator, the weight of its flux (normalised when the
-        level sets are). The same object on every call, so a constituent's mask is
-        compared by identity."""
+        """Material ``i``'s indicator, the weight of its flux in
+        :meth:`_level_set_weighted` (normalised when the level sets are). The same
+        object on every call, so a constituent's mask is compared by identity.
+
+        The cache holds expressions in the level-set variable's symbols, whose
+        values are read from the field at assembly, so a level-set update (new
+        values) leaves it valid. It is rebuilt when the variable, its number of
+        materials or the normalisation changes."""
+        key = (id(self._material_var), self._material_var.indices,
+               bool(self._normalize_levelsets))
         cache = getattr(self, "_material_indicators", None)
-        if cache is None or len(cache) != self._material_var.indices:
+        if cache is None or cache[0] != key:
             phi = [self._material_var.sym[j] for j in range(self._material_var.indices)]
             if self._normalize_levelsets:
                 total = sum(phi)
                 phi = [p / total for p in phi]
-            cache = self._material_indicators = phi
-        return cache[i]
+            cache = self._material_indicators = (key, phi)
+        return cache[1][i]
 
     def _coupled_field_requests(self, material_indicator=None):
         """The constituents' coupled-field requests. A constituent's yield-law
@@ -5332,6 +5731,97 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
             fraction = self._material_indicator(i)
             requests.extend(model._coupled_field_requests(material_indicator=fraction))
         return requests
+    # ----- the stress-history interface, forwarded to the constituents -----
+
+    def _viscoelastic_constituents(self):
+        """The constituents that integrate a stress history."""
+        return [m for m in self._constitutive_models if m.requires_stress_history]
+
+    @property
+    def requires_stress_history(self):
+        """True when any constituent integrates a stress history."""
+        return bool(self._viscoelastic_constituents())
+
+    @property
+    def order(self):
+        """The history order: the highest any constituent asks for (0 when none
+        integrates a history)."""
+        return max((m.order for m in self._viscoelastic_constituents()), default=0)
+
+    @order.setter
+    def order(self, value):
+        """The solver passes the order of a history it already holds. Each
+        constituent keeps its own order: a history of at least the highest of
+        them serves every one (a lower-order constituent reads its extra levels
+        with zero weight), and one of lower order cannot serve them all."""
+        if value < self.order:
+            raise ValueError(
+                f"the stress history has order {value}, but a constituent of the "
+                f"multi-material model integrates at order {self.order}; create the "
+                f"history at that order or lower the constituent's order")
+
+    @property
+    def effective_order(self):
+        """The highest order any constituent is integrating at this step. The
+        solver rebuilds its functions when this changes, so it must follow the
+        start-up ramp of the highest-order constituent; the lowest would hide
+        it behind a first-order one."""
+        return max((m.effective_order for m in self._viscoelastic_constituents()), default=0)
+
+    @property
+    def stress_history_ddt_kwargs(self):
+        """Every history slot any constituent asks for; contradictory requests
+        (one constituent asking for a slot another refuses) are an error."""
+        kwargs = {}
+        for constituent in self._constitutive_models:
+            for key, value in constituent.stress_history_ddt_kwargs.items():
+                if key in kwargs and kwargs[key] != value:
+                    raise ValueError(
+                        f"constituents of the multi-material model ask the stress history for "
+                        f"{key}={kwargs[key]!r} and {key}={value!r}; one history cannot be both")
+                kwargs[key] = value
+        return kwargs
+
+    def _update_history_coefficients(self):
+        """Pre-solve: each constituent refreshes its own integrator coefficients."""
+        for constituent in self._constitutive_models:
+            constituent._update_history_coefficients()
+
+    def _update_history_post_solve(self):
+        """Post-solve: each constituent stores its own integrator state. The
+        forcing history (ETD-2) is the strain rate, the same for every
+        constituent, so a second second-order constituent rewrites the same
+        values."""
+        for constituent in self._constitutive_models:
+            constituent._update_history_post_solve()
+
+    @property
+    def _solver_is_setup(self):
+        """Set up only while every constituent is: a change to any constituent's
+        parameters must rebuild what the solver compiled from the composite."""
+        return self._composite_is_setup and all(
+            m._solver_is_setup for m in self._constitutive_models)
+
+    @_solver_is_setup.setter
+    def _solver_is_setup(self, value):
+        self._composite_is_setup = value
+        for constituent in self._constitutive_models:
+            constituent._solver_is_setup = value
+
+    def _level_set_weighted(self, constituent_flux):
+        r""":math:`\sum_i \phi_i\, f_i` over the constituents, with
+        :math:`f_i` = ``constituent_flux(model_i)`` and the level sets
+        normalised to a partition of unity when asked for."""
+        weights = [self._material_var.sym[i] for i in range(self._material_var.indices)]
+        if self._normalize_levelsets:
+            total_levelset = sum(weights)
+            weights = [w / total_levelset for w in weights]
+
+        fluxes = [constituent_flux(m) for m in self._constitutive_models]
+        combined_flux = sympy.Matrix.zeros(*fluxes[0].shape)
+        for weight, flux in zip(weights, fluxes):
+            combined_flux += weight * flux
+        return combined_flux
 
     @property
     def flux(self):
@@ -5342,36 +5832,19 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
         all constituent models (including elastic ones) will read via
         ``DFDt.psi_star[0]`` in the next time step.
         """
-        # Get reference flux shape from first model
-        reference_flux = self._constitutive_models[0].flux
-        combined_flux = sympy.Matrix.zeros(*reference_flux.shape)
+        return self._level_set_weighted(lambda m: m.flux)
 
-        if self._normalize_levelsets:
-            # Compute normalization factor to ensure partition of unity
-            total_levelset = sum(
-                self._material_var.sym[i] for i in range(self._material_var.indices)
-            )
+    @property
+    def history_flux(self):
+        r"""The stress the history carries: the level-set average of each
+        constituent's own history stress (its flux without any solvent part,
+        see :attr:`ViscoElasticPlasticFlowModel.history_flux`), or its flux
+        when it has none."""
+        def history_part(constituent):
+            part = getattr(constituent, "history_flux", None)
+            return constituent.flux if part is None else part
 
-            for i in range(self._material_var.indices):
-                # Get normalized level-set function for material i
-                material_fraction = self._material_var.sym[i] / total_levelset
-
-                # Get flux contribution from constituent model i
-                model_flux = self._constitutive_models[i].flux
-
-                # Add weighted contribution to composite flux
-                combined_flux += material_fraction * model_flux
-        else:
-            # Use level-sets directly (assuming they already maintain partition of unity)
-            for i in range(self._material_var.indices):
-                # Get flux contribution from constituent model i
-                model_flux = self._constitutive_models[i].flux
-
-                # Add weighted contribution using level-set directly
-                combined_flux += self._material_var.sym[i] * model_flux
-
-        # This combined_flux will become the stress history for ALL materials
-        return combined_flux
+        return self._level_set_weighted(history_part)
 
     @property
     def K(self):

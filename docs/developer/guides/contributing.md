@@ -58,7 +58,10 @@ See the [Style Guide](../UW3_Style_and_Patterns_Guide.md) for coding conventions
 
 ### Commit Messages
 
-Write clear commit messages focused on "why" not "what". For AI-assisted work:
+Write clear commit messages focused on "why" not "what". For AI-assisted work, end
+the message with `Underworld development team with AI support from <assistant name>`,
+naming the assistant used (Claude Code, Codex, ...). No `Co-Authored-By:` line with a
+noreply address, and no emoji. For example:
 
 ```
 Fix stale .data cache after DM rebuild with self-validating mechanism

@@ -110,6 +110,7 @@ class TestCoordinateSymbolEvaluation:
 
         yield
 
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
     @pytest.mark.tier_a  # Production-ready - critical regression test

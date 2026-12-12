@@ -244,6 +244,14 @@ pytest
 pytest -m "not tier_c"
 ```
 
+For a long suite, or repeated sweeps, give pytest a base temporary directory
+on a real disk: `pytest tests --basetemp=$HOME/scratch/pytest-tmp -m ...`.
+By default pytest keeps the `tmp_path` directories of its last three runs
+under the system temporary directory. On a server where `/tmp` is a tmpfs
+with a fixed number of inodes, thousands of them, together with any other
+leftovers, can fill it and stop every session on the machine. `--basetemp`
+is emptied at the start of each run, so give each concurrent run its own.
+
 ## Current Test Classification Status
 
 ### 2025-11-15 Audit Results
@@ -378,4 +386,4 @@ The following slash commands help manage test reliability:
 
 - **Pytest Markers**: https://docs.pytest.org/en/stable/how-to/mark.html
 - **Test Coverage Analysis**: `docs/reviews/2025-10/TEST-COVERAGE-ANALYSIS.md`
-- **Project Test Organization**: `CLAUDE.md` (Test Suite Organization section)
+- **Project Test Organization**: `tests/AGENTS.md`

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import sympy
 import underworld3 as uw
-from parallel.serial_reference import _MPI_ENV_PREFIXES
+from parallel.serial_reference import _child_env
 
 pytestmark = [pytest.mark.tier_b]
 
@@ -31,7 +31,19 @@ def _checkpoint_fields(wrapper):
                     data.visititems(lambda key, obj: arrays.update({key: obj[()]})
                                     if isinstance(obj, h5py.Dataset) else None)
                 assert arrays, f"Missing checkpoint datasets for {name}"
-                assert f"uw_checkpoint/{name}" in arrays
+                # The field's saved vector, wherever the writer put it. It sat
+                # at uw_checkpoint/<name> until #756 moved the payload under
+                # /restart/petsc, where the same vector is one group deeper as
+                # .../dms/<name>/vecs/<name>/<name>. Pinning one spelling made
+                # this test fail on a relocation that broke nothing -- both
+                # phases had already restarted and the metadata already
+                # compared equal by the time this line ran -- and it is the
+                # same assumption that regressed #640 in the reader (#847).
+                assert any(
+                    key == f"uw_checkpoint/{name}"
+                    or key.endswith(f"dms/{name}/vecs/{name}/{name}")
+                    for key in arrays
+                ), sorted(arrays)
                 fields[mesh_name, name] = arrays
     assert fields
     return fields
@@ -75,8 +87,7 @@ def test_symbolic_diffusion_fresh_process_disk_restart(tmp_path):
     ranks = int(os.environ.get("UW_DIFFUSION_TEST_RANKS", "1"))
     root = Path(__file__).resolve().parents[1]
     worker = root / "tests/parallel/ptest_1079_diffusion_disk_restart.py"
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(_MPI_ENV_PREFIXES)}
+    env = _child_env(os.environ)
     launcher = [] if ranks == 1 else [str(Path(sys.executable).with_name("mpirun")), "-np", str(ranks)]
     for phase in ("write", "resume"):
         command = [sys.executable, str(root / "scripts/mpi_supervisor.py"),

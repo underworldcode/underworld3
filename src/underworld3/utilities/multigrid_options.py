@@ -78,10 +78,10 @@ def _user_owns(opts, name, owned):
     return opts.getString(name) != owned.get(name)
 
 
-#: Coarse-solve variants of the geometric bundle. ``"redundant"`` (redundant+LU)
-#: is the default and is np-safe; ``"svd"`` is required whenever the coarse
-#: operator inherits a null space — see :func:`geometric_mg_bundle`.
-GEOMETRIC_MG_COARSE_SOLVERS = ("redundant", "svd")
+#: Coarse-solve variants of the geometric bundle. ``"redundant"`` (redundant+LU,
+#: zero-pivot shift) is the default and is np-safe; ``"gamg"`` is a distributed coarse solve, only
+#: when asked for — see :func:`geometric_mg_bundle`.
+GEOMETRIC_MG_COARSE_SOLVERS = ("redundant", "gamg")
 
 #: Smoother variants. These are measured regimes, not a taste setting:
 #: ``"robust"`` survives a badly-conditioned operator where a stationary smoother
@@ -169,6 +169,8 @@ def describe(settings, levels=None, overridden=()):
         coarse = settings.get("mg_coarse_pc_type", "?")
         if coarse == "redundant":
             coarse += f"/{settings.get('mg_coarse_redundant_pc_type', '?')}"
+        elif coarse == "python":           # the asked-for GAMG coarse solve
+            coarse = "gamg"
         text = f"{what}, {cycle} cycle, smoother {smoother}, coarse {coarse}"
     elif pc == "gamg":
         text = (f"algebraic multigrid (gamg/{settings.get('pc_gamg_type', '?')}), "
@@ -185,10 +187,11 @@ def describe(settings, levels=None, overridden=()):
 def _geometric_mg_settings(coarse, smoother="robust"):
     """The geometric-MG settings for one coarse-solve and smoother variant.
 
-    Every variant sets the SAME keys — only values differ — so the derived stale-key
-    sets are variant-independent. A variant that needs a key the others do not have
-    must add it to all of them (with a default), or the invariant breaks: this is why
-    ``"bulletproof"`` takes PETSc's own ASM defaults rather than tuning overlap."""
+    The smoother variants set the SAME keys, only the values differ: this is why
+    ``"bulletproof"`` takes PETSc's own ASM defaults rather than tuning overlap. The
+    coarse variants do not: only ``"redundant"`` sets
+    ``mg_coarse_redundant_pc_type`` and its factor shift. A key one variant sets and another does not is
+    in the other's stale list (:func:`_bundle`), so switching variants clears it."""
     settings = {
         # The KSP this preconditioner serves must be FLEXIBLE, for both
         # variants. The "robust" smoother is a Krylov solve, so the
@@ -224,7 +227,8 @@ def _geometric_mg_settings(coarse, smoother="robust"):
         # levels, 25% at 4). Four iterations, not more: per unit work gmres/4
         # (rho^(1/4) = 0.87) beats gmres/8 (0.91).
         #
-        # TODO(DESIGN): the MECHANISM on record for that result is wrong. Both
+        # TODO(DESIGN): for the isotropic rheologies the MECHANISM on record for
+        # that result is wrong; under transverse isotropy it is open. Both
         # this comment and design/nonlinear-solver-homotopy-warmstart.md (Layer 3)
         # said richardson degrades because the consistent-Newton tangent makes the
         # velocity block NON-SYMMETRIC. Measured (velocity_block_symmetry.py in the
@@ -233,10 +237,13 @@ def _geometric_mg_settings(coarse, smoother="robust"):
         # power-law AND Drucker-Prager with pressure-dependent yield, with a control
         # confirming the Newton term contributed 5-40% of ||A||. For an isotropic
         # eta(eps_II) the Newton term is a rank-one outer product a (x) a with
-        # a = eps_dot(u), which is symmetric. Non-symmetry does appear under
-        # transverse isotropy, but it appears under the PICARD tangent there too
-        # (7e-2), where a frozen-coefficient form is symmetric by construction --
-        # i.e. a defect signature, see #457. The likely real mechanism is operator
+        # a = eps_dot(u), which is symmetric. Under transverse isotropy the Newton
+        # block IS non-symmetric (1e-1): the TI tangent has no major symmetry. The
+        # Picard block is symmetric (6.6e-17), as a frozen-coefficient form must
+        # be. So symmetry does not explain the isotropic cases, where the Newton
+        # block is symmetric too; under TI, where it is not, whether it matters is
+        # unmeasured (docs/developer/subsystems/solvers.md). For the isotropic
+        # cases the likely real mechanism is operator
         # CONDITIONING: at eta contrast 1e26 the SOR-preconditioned spectrum is
         # spread far enough that a stationary iteration stalls where a Krylov
         # smoother adapts its polynomial. That also predicts the cost measured on
@@ -297,14 +304,29 @@ def _geometric_mg_settings(coarse, smoother="robust"):
         # small-np users.
         settings["mg_coarse_pc_type"] = "redundant"
         settings["mg_coarse_redundant_pc_type"] = "lu"
+        # The nonzero factor shift acts only on a pivot below PETSc's zero-pivot
+        # tolerance (relative to the row's off-diagonals), then refactors with a
+        # small diagonal shift: a level whose pivots stay clear of zero factors as
+        # without it, a singular one factors instead of failing (#901). The coarse
+        # LU reads it at its set-up, on every route, the rotated one included.
+        settings["mg_coarse_redundant_pc_factor_shift_type"] = "nonzero"
+    elif coarse == "gamg":
+        # GAMG as the coarse solve, only when asked for: a bottom level too
+        # large for every rank to factor. The caller installs
+        # custom_mg.GamgCoarseSolve, which attaches the restricted rigid-body
+        # near-null space.
+        settings["mg_coarse_pc_type"] = "python"
     elif coarse == "svd":
-        # The Galerkin-coarsened ROTATED velocity block inherits every
-        # rigid-rotation null-space mode of the constrained problem (a closed
-        # circle: one; a spherical shell: three), and redundant/LU hits a zero
-        # pivot there (SUBPC_ERROR, outer reason -11 — the #306 fix). SVD is
-        # null-space robust and the coarse level is small. Same choice as the
-        # native spherical FMG setups.
-        settings["mg_coarse_pc_type"] = "svd"
+        # Removed, not deprecated (#901): the variant existed for the rotated
+        # route, whose coarse levels are near-singular, not singular, and the
+        # shifted LU above gives the SVD's answer at a fraction of its O(n^3)
+        # cost on every rank.
+        raise ValueError(
+            'coarse="svd" was removed (#901). Use the default, coarse="redundant": '
+            "redundant LU with a zero-pivot shift, which also factors a singular "
+            "coarse level. On the standard solve path a dense SVD can still be set "
+            "by hand through the PETSc option mg_coarse_pc_type=svd under the "
+            "block's prefix; the rotated free-slip route takes no coarse override.")
     else:
         raise ValueError(
             f"coarse must be one of {GEOMETRIC_MG_COARSE_SOLVERS} (got {coarse!r})")
@@ -389,11 +411,11 @@ def geometric_mg_bundle(coarse="redundant", smoother="robust"):
         Which of the two MEASURED regimes to configure. ``"robust"`` is
         ``gmres``/4 and is the default; ``"fast"`` is ``richardson``/3. Chosen by
         ``solver.strategy``, not usually here.
-    coarse : {"redundant", "svd"}
-        The coarse-level solve. ``"redundant"`` (redundant+LU) is the default.
-        Use ``"svd"`` when the coarse operator inherits a null space — which the
-        Galerkin-coarsened *rotated* velocity block always does, because the
-        rigid rotations survive the constraint.
+    coarse : {"redundant", "gamg"}
+        The coarse-level solve. ``"redundant"`` (redundant+LU with a zero-pivot
+        shift) is the default on every route. ``"gamg"``
+        is a distributed coarse solve for a bottom level too large to gather
+        (the caller installs ``custom_mg.GamgCoarseSolve``).
 
     Returns
     -------

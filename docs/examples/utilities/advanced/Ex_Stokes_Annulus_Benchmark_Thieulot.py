@@ -104,7 +104,7 @@ if plot_ana:
 if plot_ana:
     with mesh_ana.access(v_ana, p_ana, rho_ana):
         # velocities
-        r = uw.function.evalf(r_ana, v_ana.coords)
+        r = uw.function.evaluate(r_ana, v_ana.coords).squeeze()
         for i, coord in enumerate(v_ana.coords):
             if r[i]>r_int:
                 v_ana.data[i] = solution_above.velocity_cartesian(coord)
@@ -113,7 +113,7 @@ if plot_ana:
         
         
         # pressure 
-        r = uw.function.evalf(r_ana, p_ana.coords)
+        r = uw.function.evaluate(r_ana, p_ana.coords).squeeze()
         for i, coord in enumerate(p_ana.coords):
             if r[i]>r_int:
                 p_ana.data[i] = solution_above.pressure_cartesian(coord)
@@ -121,7 +121,7 @@ if plot_ana:
                 p_ana.data[i] = solution_below.pressure_cartesian(coord)
     
         # density
-        r = uw.function.evalf(r_ana, rho_ana.coords)
+        r = uw.function.evaluate(r_ana, rho_ana.coords).squeeze()
         for i, coord in enumerate(rho_ana.coords):
             if r[i]>r_int:
                 rho_ana.data[i] = solution_above.radial_stress_cartesian(coord)
@@ -240,8 +240,6 @@ stokes.petsc_options["ksp_type"] = "fgmres"
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_type", "kaskade")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_cycle_type", "w")
 
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
-
 stokes.petsc_options[f"fieldsplit_velocity_ksp_type"] = "fcg"
 stokes.petsc_options[f"fieldsplit_velocity_mg_levels_ksp_type"] = "chebyshev"
 stokes.petsc_options[f"fieldsplit_velocity_mg_levels_ksp_max_it"] = 5
@@ -265,7 +263,7 @@ stokes.solve()
 
 with mesh_uw.access(v_uw, p_uw, v_err, p_err):
         # velocities
-        r = uw.function.evalf(r_uw, v_err.coords)
+        r = uw.function.evaluate(r_uw, v_err.coords).squeeze()
         for i, coord in enumerate(v_err.coords):
             if r[i]>r_int:
                 v_err.data[i] = v_uw.data[i] - solution_above.velocity_cartesian(coord)
@@ -274,7 +272,7 @@ with mesh_uw.access(v_uw, p_uw, v_err, p_err):
         
         
         # pressure 
-        r = uw.function.evalf(r_uw, p_err.coords)
+        r = uw.function.evaluate(r_uw, p_err.coords).squeeze()
         for i, coord in enumerate(p_err.coords):
             if r[i]>r_int:
                 p_err.data[i] = p_uw.data[i] - solution_above.pressure_cartesian(coord)

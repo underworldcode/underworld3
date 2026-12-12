@@ -164,7 +164,7 @@ th = sympy.atan2(y + 1.0e-10, x + 1.0e-10)
 
 v_soln = uw.discretisation.MeshVariable("U", mesh, mesh.dim, degree=2)
 p_soln = uw.discretisation.MeshVariable("P", mesh, 1, degree=1)
-t_soln = uw.discretisation.MeshVariable("T", mesh, 1, degree=3)
+t_soln = uw.discretisation.MeshVariable("T3", mesh, 1, degree=3)
 
 swarm = uw.swarm.Swarm(mesh=mesh)
 v_star = uw.swarm.SwarmVariable("Vs", swarm, mesh.dim, proxy_degree=2)
@@ -189,7 +189,7 @@ stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
 stokes.add_dirichlet_bc((0.0, 0.0, 0.0), "Upper", (0, 1, 2))
 
 stokes.viscosity = 1.0
-stokes.bodyforce = mesh.rvec * sympy.sin(th)
+stokes.bodyforce = mesh.X * sympy.sin(th)
 
 
 stokes.solve()
@@ -221,7 +221,7 @@ print(I.evaluate())  # should be zero
 I.fn = x + y + z
 print(I.evaluate())  # should be zero
 
-meshvar.data[:, 0] = uw.function.evaluate(x + y + z, meshvar.coords)
+meshvar.array[:, 0, 0] = uw.function.evaluate(x + y + z, meshvar.coords)[:, 0, 0]
 
 I.fn = meshvar.fn
 print(I.evaluate())  # should be zero

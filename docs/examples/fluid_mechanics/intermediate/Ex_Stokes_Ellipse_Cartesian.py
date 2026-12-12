@@ -240,8 +240,6 @@ stokes.constitutive_model.Parameters.shear_viscosity_0 = 1
 stokes.penalty = 1.0
 stokes.saddle_preconditioner = sympy.simplify(1 / (stokes.constitutive_model.viscosity + stokes.penalty))
 
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
-
 # Free-slip BCs using mesh-provided normals
 Gamma = elliptical_mesh.Gamma
 stokes.add_natural_bc(10000 * Gamma.dot(v_soln.sym) * Gamma, "Outer")
@@ -269,7 +267,7 @@ timing.print_table()
 
 # %%
 # Solve with projected normals
-stokes._reset()
+stokes.reset.all()
 stokes.add_natural_bc(10000 * n_vect.sym.dot(v_soln.sym) * n_vect.sym, "Outer")
 stokes.add_natural_bc(10000 * n_vect.sym.dot(v_soln.sym) * n_vect.sym, "Inner")
 
@@ -280,7 +278,7 @@ with elliptical_mesh.access(v_soln_0):
 
 # %%
 # Solve with analytic normals
-stokes._reset()
+stokes.reset.all()
 stokes.add_natural_bc(10000 * Gamma_N_Outer.dot(v_soln.sym) * Gamma_N_Outer, "Outer")
 stokes.add_natural_bc(10000 * Gamma_N_Inner.dot(v_soln.sym) * Gamma_N_Inner, "Inner")
 

@@ -195,7 +195,7 @@ For convergence studies, refine the mesh and increase `proxy_degree`.
 
 - RBF interpolation is **O(N log N)** where N = number of particles
 - Integration scales with mesh resolution
-- Accessing `.sym` triggers automatic proxy update (lazy evaluation)
+- The proxy is refreshed lazily, where its values are read (the integral, a solve, `evaluate`), not when `.sym` is taken
 
 For large swarms (>1M particles), integration-based statistics can be expensive.
 

@@ -29,6 +29,7 @@ from typing import Optional, Tuple
 from enum import Enum
 
 import tempfile
+import weakref
 import numpy as np
 from petsc4py import PETSc
 
@@ -112,8 +113,11 @@ class UWCoordinate(BaseScalar):
         return obj
 
     def __init__(self, index, system, pretty_str=None, latex_str=None, mesh=None, axis_index=None):
-        # Store UW3-specific attributes
-        self._mesh = mesh
+        # Store UW3-specific attributes. The mesh owns its coordinates, so the
+        # coordinate holds it weakly: a coordinate symbol outlives its mesh in
+        # sympy's function caches, and a strong link there pinned the mesh,
+        # its DM hierarchy and its solvers for the rest of the process.
+        self._mesh_ref = weakref.ref(mesh) if mesh is not None else None
         self._axis_index = axis_index if axis_index is not None else index
         self._coord_name = pretty_str or f"x_{index}"
 
@@ -206,14 +210,14 @@ class UWCoordinate(BaseScalar):
         numpy.ndarray
             Coordinate values for this axis at all mesh nodes
         """
-        if self._mesh is None:
+        if self.mesh is None:
             raise ValueError("UWCoordinate not attached to a mesh")
-        return self._mesh.X.coords[:, self._axis_index]
+        return self.mesh.X.coords[:, self._axis_index]
 
     @property
     def mesh(self):
-        """Parent mesh."""
-        return self._mesh
+        """Parent mesh (``None`` once the mesh has been freed)."""
+        return self._mesh_ref() if self._mesh_ref is not None else None
 
     @property
     def axis(self):
@@ -520,6 +524,11 @@ class GeographicCoordinateAccessor:
     approximately 10-11 arcminutes, which matters for regional models.
     """
 
+    @property
+    def mesh(self):
+        """The mesh, read through the coordinate system (held weakly there)."""
+        return self.cs.mesh
+
     def __init__(self, coordinate_system):
         """
         Initialize geographic coordinate accessor.
@@ -530,7 +539,6 @@ class GeographicCoordinateAccessor:
             The coordinate system object with GEOGRAPHIC type
         """
         self.cs = coordinate_system
-        self.mesh = coordinate_system.mesh
 
         # Cache for coordinate arrays
         self._lon_cache = None
@@ -975,6 +983,11 @@ class SphericalCoordinateAccessor:
     use a GEOGRAPHIC mesh with ``mesh.X.geo`` instead.
     """
 
+    @property
+    def mesh(self):
+        """The mesh, read through the coordinate system (held weakly there)."""
+        return self.cs.mesh
+
     def __init__(self, coordinate_system):
         """
         Initialize spherical/polar coordinate accessor.
@@ -985,7 +998,6 @@ class SphericalCoordinateAccessor:
             The coordinate system object with SPHERICAL or CYLINDRICAL2D type
         """
         self.cs = coordinate_system
-        self.mesh = coordinate_system.mesh
         # 2 for polar (cdim=2 mesh), 3 for spherical (cdim=3 mesh —
         # either a 3-D volume mesh or a 2-manifold in 3-space).
         # Always branch on cdim, not dim: spherical coords are a
@@ -1370,6 +1382,11 @@ class CoordinateSystem:
 
     """
 
+    @property
+    def mesh(self):
+        """The mesh this system belongs to (``None`` once it has been freed)."""
+        return self._mesh_ref()
+
     def __init__(
         self,
         mesh,
@@ -1383,7 +1400,9 @@ class CoordinateSystem:
                 "This object is not meant to be reconstructed by SymPy."
             )
 
-        self.mesh = mesh
+        # Held weakly: the mesh owns its coordinate system, and the system's
+        # symbols live on in sympy's caches after the mesh is dropped.
+        self._mesh_ref = weakref.ref(mesh)
         self.coordinate_type = system
 
         # are the mesh coordinates XYZ or have they been replaced by
@@ -1580,7 +1599,7 @@ class CoordinateSystem:
                     [
                         -sympy.sin(r2),
                         +sympy.cos(r2),
-                        self.independent_of_N,
+                        sympy.Integer(0),
                     ],
                 ]
             )
@@ -1603,7 +1622,7 @@ class CoordinateSystem:
                     [
                         -y / rz,
                         +x / rz,
-                        self.independent_of_N,
+                        sympy.Integer(0),
                     ],
                 ]
             )
@@ -1724,7 +1743,7 @@ class CoordinateSystem:
             rxy = sympy.sqrt(x**2 + y**2)
             unit_east_x = -y / rxy
             unit_east_y = x / rxy
-            unit_east_z = self.independent_of_N  # Zero, but symbolic
+            unit_east_z = sympy.Integer(0)
 
             # Unit north vector (tangent to meridian, perpendicular to both up and east)
             # Computed via cross product: north = up × east
@@ -1773,7 +1792,7 @@ class CoordinateSystem:
                 [
                     [x / r, y / r, z / r],
                     [(x * z) / r_x_rz, (y * z) / r_x_rz, -(x**2 + y**2) / r_x_rz],
-                    [-y / rz, +x / rz, self.independent_of_N],
+                    [-y / rz, +x / rz, sympy.Integer(0)],
                 ]
             )
             self._rRotN = rRotN
@@ -1935,36 +1954,44 @@ class CoordinateSystem:
             # Coordinates are scaled to SI base units (meters), not the reference unit
             # The scale factor (self._length_scale) converts dimensionless (0-1) to meters
             # So we label the result as "meter" regardless of the original reference unit
-            return UnitAwareArray(coords, units="meter")
+            from underworld3.utilities.nd_array_callback import mesh_vertex_coordinates
+            # a vertex on a partition boundary is on several ranks: the
+            # counting global reductions count it once, on its owner
+            return mesh_vertex_coordinates(UnitAwareArray(coords, units="meter"), self.mesh)
 
-        return coords
+        from underworld3.utilities.nd_array_callback import mesh_vertex_coordinates
+        return mesh_vertex_coordinates(coords, self.mesh)        # the same, without units
 
     @property
     def units(self):
         """
-        Physical units of the coordinate system.
+        Physical units of the coordinates returned by ``.coords``.
 
-        Returns the units for coordinates accessed via ``.coords``. This is
-        derived from the mesh's reference quantities and indicates the physical
-        scale of the coordinate data.
+        ``.coords`` holds SI metres, from the length scale, whatever unit the
+        reference length was given in, so this is ``meter`` in a model with
+        reference quantities and None otherwise. It used to return
+        ``mesh.units`` (kilometres for a reference length in km), which
+        mislabelled the coordinates by a factor of 1000 (#979).
 
         Returns
         -------
-        str or None
-            Unit string (e.g., 'kilometer', 'meter'), or None if no reference
-            quantities are set.
+        pint.Unit or None
 
         Examples
         --------
-        >>> print(mesh.X.units)  # 'kilometer'
-        >>> coords = mesh.X.coords  # Coordinates in kilometers
+        >>> print(mesh.X.units)  # 'meter'
+        >>> coords = mesh.X.coords  # Coordinates in metres
 
         See Also
         --------
         coords : Coordinate data array.
-        mesh.units : Same as mesh.X.units.
+        mesh.units : The unit output is written in (XDMF, plots), e.g. km.
         """
-        return self.mesh.units
+        if self.mesh.units is None:
+            return None
+        import underworld3 as uw
+
+        return uw.units("meter").units
 
     @property
     def with_units(self):
@@ -2144,7 +2171,7 @@ class CoordinateSystem:
         >>> x_values = mesh.X.coords[:, 0]
 
         >>> # Coordinate units (if set)
-        >>> units = mesh.X.units  # e.g., 'kilometer'
+        >>> units = mesh.X.units  # 'meter' in a units model
 
         See Also
         --------

@@ -1,6 +1,6 @@
 ---
 name: adapt-on-top-faults
-description: Recipe for Underworld3 FAULT models on an NVB adapt-on-top mesh — resolve a fault Surface by LOCAL refinement (mesh.adapt(metric, max_levels=...) returns a child; NVB is the 2D default engine), drive it from the fault's EXACT signed distance, use rotated strong free-slip (composes with transverse-isotropy where Nitsche does not), recover dynamic topography from the constraint reaction, and run advection-diffusion on the adapted mesh with field transfer across re-adaptation. Reach for THIS for instantaneous/coupled fault-flow problems. For MMPDE node-movement convection use the `adaptive-meshing` skill instead; for rendering use `uw-visualisation`.
+description: Recipe for Underworld3 FAULT models on an NVB adapt-on-top mesh — resolve a fault Surface by LOCAL refinement (mesh.adapt(metric, max_levels=...) returns a child; NVB is the 2D default engine), drive it from the fault's EXACT signed distance, use rotated strong free-slip (no leakage, and its reaction is the boundary traction), recover dynamic topography from the constraint reaction, and run advection-diffusion on the adapted mesh with field transfer across re-adaptation. Reach for THIS for instantaneous/coupled fault-flow problems. For MMPDE node-movement convection use the `adaptive-meshing` skill instead; for rendering use `uw-visualisation`.
 families: [Stokes]
 kind: recipe
 ---
@@ -96,7 +96,12 @@ vertex. Consequences:
 **Both run in parallel, 2-D and 3-D, and both are bit-confluent** (identical mesh
 at any communicator size). `edge_split` drives the same compiled `uwnvb_bisect`
 transform as NVB, so it inherits star-forest propagation, co-partitioning, labels
-and coordinates. Verified at np=1/2/3/4 up to 56k cells.
+and coordinates. Verified at np=1/2/3/4 up to 56k cells. The choice of
+multigrid levels follows the mesh and not its partition: a generation is kept as
+a level on the 5th percentile of its cell diameters over the whole mesh (#865).
+With `repair=True` the generations themselves depend on the partition, and so
+do the levels. A `node_budget` is one cut over the whole mesh (#1122), so it
+does not.
 
 ```python
 child = base.adapt(metric, max_levels=3, engine="edge_split")
@@ -187,18 +192,24 @@ point-smoother doesn't damp — bounded and contrast-independent, not a bug. TI 
 
 ## Rotated strong free-slip (the reason to use this, not Nitsche)
 
-Nitsche free-slip is INCOMPATIBLE with the TI model (its penalty scales by an
-isotropic viscosity). Rotated strong free-slip imposes `u·n̂=0` as an ESSENTIAL
-constraint in a per-node (n,t) frame → machine-zero leakage AND composes with TI.
+Rotated strong free-slip imposes `u·n̂=0` as an ESSENTIAL constraint in a per-node
+(n,t) frame → machine-zero leakage where Nitsche leaks ~1e-3, a reaction that is the
+boundary normal traction, and it composes with TI.
+
+Nitsche free-slip is not ruled out with the TI model. Its penalty scales by the
+constitutive model's `K`, which is the bulk `η₀` for the TI models, and its boundary
+tangent is checked against a finite difference for a TI stress
+(`tests/test_1066_stokes_jacobian_layout.py`). That is from reading the code and that
+test: we have not measured a Nitsche + TI solve on a fault model, so its leakage and
+its convergence there are not known.
 
 ```python
-# normal=None (the default) is measure-weighted and consistent with the assembly —
-# prefer it. An analytic nhat is exact for the TRUE circle but keeps a consistency
-# error against the faceted integral (#560); use it only when the constraint must
-# follow the geometry rather than the mesh.
-nhat = mesh.CoordinateSystem.unit_e_0                    # exact radial normal (annulus/sphere)
-stokes.add_rotated_freeslip_bc(0, "Upper", normal=nhat)
-stokes.add_rotated_freeslip_bc(0, "Lower", normal=nhat)
+# normal=None (the default) is measure-weighted and consistent with the assembly.
+# Keep it on an adapted mesh: the wall facets are of unequal length there, and a
+# given normal (even the exact radial one) costs most of the wall slip (#1168;
+# consistency error against the faceted integral, #560).
+stokes.add_rotated_freeslip_bc(0, "Upper")
+stokes.add_rotated_freeslip_bc(0, "Lower")
 stokes.petsc_use_pressure_nullspace = True               # enclosed -> pressure gauge
 stokes.solve()                                            # rigid-rotation gauge auto-removed
 # Convergence status: read stokes._rotated_freeslip_info = {ksp_reason,
@@ -207,9 +218,9 @@ stokes.solve()                                            # rigid-rotation gauge
 ```
 
 **Nonlinear rheology / warm-start / timestepping (PR #298, `feature/rotated-snes`):**
-rotated free-slip now works *inside* the nonlinear iteration — a nonlinearity probe
-auto-dispatches power-law / VEP / TI-with-yield models to a Newton/Picard loop
-(`solve_rotated_freeslip_nonlinear`), so warm-started time loops are correct. On the
+rotated free-slip now works *inside* the nonlinear iteration — `solve_rotated_freeslip`
+runs one Newton/Picard loop for linear and nonlinear models alike (a linear model
+converges after its first increment), so warm-started time loops are correct. On the
 worktree state *before* #298 lands, the rotated path is a SINGLE linear solve — it
 silently returns one Newton linearisation from `u=0` for a nonlinear model. If you
 run nonlinear TI + timestepping with rotated free-slip, make sure #298 is in.
@@ -247,6 +258,18 @@ near-optimal for TI — do **not** hand-roll a "TI-aware Schur"; measured, the d
 `1/η₀` beats every alternative (the weak TI mode is fault-parallel shear, which is
 volume-preserving, so pressure sees η₀).
 
+**Split-node faults on an add-on mesh.** `child.add_fault(...)` carries the fault
+through every add-on level of the tail (the background is never cut), so the coarse
+spaces contain the discontinuity and the velocity iterations FALL with refinement
+(6, 5, 4 at k = 2, 3, 4 against 13, 18, 23 with the welded levels; slip identical).
+This works in serial and in parallel (the pairing rides every redistribution as
+labels) and for the extruded thick twin. `split_levels=False` keeps the welded
+tail. A later `add_fault` on the result adds a fault and keeps the earlier ones, on
+the mesh and on those levels. Each split fault needs a law in the solver
+(`add_fault_bc`) or a condition on each side: a solve that finds neither warns and
+leaves the fault a traction-free crack. Governing doc:
+[`subsystems/fault-split-multigrid.md`](../subsystems/fault-split-multigrid.md).
+
 ---
 
 ## Moving fault + re-adaptation + field transfer
@@ -257,7 +280,8 @@ static base, carry any field by interpolation:
 ```python
 for step in range(N):
     fault_pts = move(fault_pts, step)                    # kinematics
-    fault = uw.meshing.Surface(f"fault{step}", base, fault_pts, symbol="F"); fault.discretize()
+    # geometry only: no discretize() (that would make distance fields on base)
+    fault = uw.meshing.Surface(f"fault{step}", base, fault_pts, symbol="F")
     child = base.adapt(fault.refinement_metric_function(...), max_levels=3)
     # verify: folded=0 (all cell |vol|>0), base unchanged (non-cumulative)
     # carry a field child_{k-1} -> child_k by interpolation:
@@ -356,7 +380,7 @@ Measured guidance, all at matched cell count:
 | adapt added-cell count jitters ±30% step-to-step | small-number geometry on a thin band. Deterministic; quality (near-fault h) is constant. Base ≈ **2× target** minimises it (CoV ~10% at 0.08 base vs 19% at 0.14, 24% at 0.05). |
 | tiny AD timestep / slow advection | `estimate_dt` returns the fault-band Courant limit. Use a fixed dt (SLCN is unconditionally stable). **Rough edge**: `estimate_dt` not adapt-aware. |
 | surface-breaking fault: huge local vmax; topo peak keeps growing | real stress singularity at the outcrop. Topo peak **saturates** (integrable/log, bounded by finite buoyancy) — far field is fine; only the pointwise outcrop value is mesh-dependent. |
-| rotated free-slip Stokes "not converged" | `s.snes` isn't the solving object (manual loop). Read `stokes._rotated_freeslip_info['ksp_reason']` / `['nonlinear_iterations']` (PR #298); sanity-check v·n leakage. |
+| rotated free-slip Stokes "not converged" | `s.snes` isn't the solving object (manual loop). Read `stokes._rotated_freeslip_info['ksp_reason']` / `['nonlinear_iterations']` (PR #298); sanity-check v·n leakage. A cold solve whose first linear solve fails RAISES, naming the reason, after recording that record (#907); `stokes.tolerate_linear_failure = True` warns instead. |
 | nonlinear TI/VEP + rotated free-slip + timestepping gives a wrong (frozen) answer | pre-#298 the rotated path is ONE linear solve (one Newton step from u=0). PR #298 runs it inside a Newton/Picard loop — ensure it's merged for nonlinear/warm-start runs. |
 | FMG under rotated free-slip on a plain (non-adapt) refined mesh | the rotated KSP resolves hierarchies via `custom_mg.build_transfers`: an adapt child's mesh-owned tail is picked up AUTOMATICALLY (#467 fixed the old silent GAMG fallback), but the native `dm_hierarchy` is still not read — on a plain refined mesh, `set_custom_fmg(..., field_id=0)`. |
 | NVB at np>1 raises NotImplementedError | native `_nvb_transform` extension not built (needs the custom-PETSc/amr env). Both `nvb` and `edge_split` are otherwise fully parallel, 2-D and 3-D. |

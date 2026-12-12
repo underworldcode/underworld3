@@ -6,6 +6,7 @@
 from setuptools import setup, Extension, find_packages
 from Cython.Build import cythonize
 
+import glob
 import os
 import shutil
 import numpy
@@ -174,6 +175,16 @@ def configure():
 
 conf = configure()
 
+# The build directory persists between builds, and an extension is recompiled only
+# when one of its sources or dependencies is newer than it. Cython lists the headers
+# a .pyx names; a header those headers include (uw_face_orientation.h from
+# petsc_compat.h, nanoflann.hpp from kdtree_interface.hpp) has to be listed here, so
+# every extension depends on every header of the package.
+conf["depends"] = sorted(
+    glob.glob("src/underworld3/**/*.h", recursive=True)
+    + glob.glob("src/underworld3/**/*.hpp", recursive=True)
+)
+
 extra_compile_args = ["-O3", "-g"]
 # extra_compile_args = ['-O0', '-g']
 extensions = [
@@ -273,6 +284,17 @@ extensions = [
         extra_compile_args=extra_compile_args,
         **conf,
     ),
+    # Bulk DMPlex topology tables (closures by depth, supports, per-cell
+    # sections) in one C loop per stratum, for the fault and add-on machinery.
+    Extension(
+        "underworld3.utilities._plex_topology",
+        sources=[
+            "src/underworld3/utilities/_plex_topology.pyx",
+        ],
+        extra_compile_args=extra_compile_args,
+        define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")],
+        **conf,
+    ),
     Extension(
         "underworld3.function._dmfield_wrapper",
         sources=[
@@ -296,7 +318,7 @@ if not os.path.isfile(idfile):
 
 setup(
     name="underworld3",
-    packages=find_packages(),
+    packages=find_packages(where="src"),
     # Version is derived from git tags via setuptools_scm (configured in pyproject.toml)
     package_data={
         "underworld3": ["*.pxd", "*.h", "function/*.h", "cython/*.pxd"],

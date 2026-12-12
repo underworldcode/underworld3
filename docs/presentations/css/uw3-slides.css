@@ -1,0 +1,108 @@
+/* Underworld3 slide styling, on top of reveal.js's "white" theme.
+ * The Underworld palette and type of the earlier Quarto theme (uw3_slides):
+ * Jost throughout, maroon titles and emphasis, Fira Code for code. Text is
+ * kept a little small, with room around paragraphs, and slides are centred
+ * vertically. */
+
+@import url("https://indestructibletype.com/fonts/Jost.css");
+@import url("https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&display=swap");
+
+:root {
+  --uw3-maroon: #883344;
+  --uw3-dark: #2d2d2d;
+  --uw3-grey: #6b6b6b;
+  --uw3-accent: #4a90a4;
+
+  --r-main-color: var(--uw3-dark);
+  --r-heading-color: var(--uw3-maroon);
+  --r-link-color: var(--uw3-maroon);
+  --r-link-color-hover: #a84c5e;
+  --r-selection-background-color: #ecd5da;
+  --r-main-font: "Jost", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --r-heading-font: "Jost", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --r-code-font: "Fira Code", Menlo, monospace;
+  --r-main-font-size: 29px;
+  --r-block-margin: 0.9em;
+  --r-heading-text-transform: none;
+  --r-heading-font-weight: 500;
+  --r-heading1-size: 2.0em;
+  --r-heading2-size: 1.45em;
+  --r-heading3-size: 1.1em;
+}
+
+.reveal .slides { text-align: left; }
+.reveal .slides section > h2 { margin-bottom: 0.6em; }
+.reveal ul, .reveal ol { display: block; margin-left: 1em; }
+.reveal li { margin: 0.35em 0; }
+.reveal p, .reveal li { line-height: 1.3; }
+.reveal .katex-display { margin: 0.7em 0; }
+.reveal strong { color: var(--uw3-maroon); font-weight: 600; }
+
+/* code */
+.reveal pre {
+  width: 100%;
+  box-shadow: none;
+  border-left: 4px solid var(--uw3-maroon);
+  border-radius: 4px;
+  font-size: 0.68em;
+}
+.reveal pre code { background: #f5f5f5; padding: 0.7em 1em; line-height: 1.4; max-height: none; }
+.reveal :not(pre) > code {
+  background: rgba(136, 51, 68, 0.1);
+  padding: 0.05em 0.3em;
+  border-radius: 3px;
+  font-size: 0.85em;
+}
+
+/* figures */
+.reveal img.fig { display: block; margin: 0.3em auto; border: 0; box-shadow: none; }
+/* screenshots: a thin frame so the page edge shows against the slide */
+.reveal img.fig.shot { width: 100%; border: 1px solid #ccc; box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
+.reveal .caption { font-size: 0.6em; margin: 0.3em 0 0; text-align: center; }
+/* two screenshots: images centred on each other, captions top-aligned below */
+.reveal .shotpair { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1.2em; align-items: center; }
+.reveal .shotpair .caption { align-self: start; }
+
+/* two columns */
+.reveal .cols { display: flex; gap: 1.2em; align-items: center; }
+.reveal .cols > * { flex: 1; min-width: 0; }
+
+/* quiet text, closing remarks */
+.reveal .aside { font-size: 0.6em; color: var(--uw3-grey); }
+.reveal .moral { border-left: 3px solid var(--uw3-accent); padding-left: 0.7em; font-style: italic; }
+.reveal .moral b { font-style: normal; color: var(--uw3-maroon); }
+.reveal .smaller { font-size: 0.85em; }
+
+/* title slide */
+.reveal .title-slide h1 { margin-bottom: 0.3em; }
+.reveal .title-slide .subtitle { color: var(--uw3-grey); font-size: 1.1em; }
+
+/* quotations */
+.reveal blockquote {
+  width: 100%; margin: 0.6em 0; padding: 0.2em 0 0.2em 0.8em;
+  box-shadow: none; background: none; border-left: 3px solid var(--uw3-maroon);
+  font-size: 0.85em; font-style: italic;
+}
+.reveal blockquote p { margin: 0.3em 0; }
+
+/* strong, weak, template: three statements on one slide */
+.reveal .forms { font-size: 0.85em; }
+.reveal .forms p { margin: 0.5em 0 0.1em; }
+.reveal .forms .katex-display { margin: 0.2em 0 0.6em; }
+
+/* mock notebook cells: input in a grey box, output beside an Out label */
+.reveal .nb pre, .reveal .nbview pre { margin: 0.2em 0; font-size: 0.68em; border-left: 3px solid #bbb; }
+.reveal .nb pre code, .reveal .nbview pre code { background: #f5f5f5; padding: 0.4em 0.8em; }
+.reveal .nb .out { position: relative; padding-left: 3.2em; margin: 0.1em 0 0.6em; font-size: 0.8em; }
+.reveal .nb .out::before { content: "Out:"; position: absolute; left: 0; top: 0.9em; color: #b05050; font-family: var(--r-code-font); font-size: 0.7em; }
+.reveal .nb .out .katex-display { text-align: left; margin: 0.4em 0; }
+.reveal .nb .out .katex-display > .katex { text-align: left; }
+/* mock view() output: a white panel in the notebook's sans-serif */
+.reveal .nbview .panel {
+  border: 1px solid #ddd; padding: 0.4em 1em; margin-top: 0.3em;
+  font-family: system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; font-size: 0.78em; color: #222;
+}
+.reveal .nbview .panel h3 { color: #222; font-family: inherit; font-size: 1.5em; margin: 0.3em 0; }
+.reveal .nbview .panel p { margin: 0.4em 0; }
+.reveal .nbview .panel strong { color: #222; }
+.reveal .nbview .panel .katex-display { margin: 0.3em 0; }

@@ -17,6 +17,7 @@ Design Philosophy:
 - Materials are just dictionaries of expressions/values
 """
 
+import gc
 import weakref
 import json
 from typing import Optional, Dict, Any, List
@@ -43,6 +44,16 @@ except ImportError:
     class PintNativeModelMixin:
         pass
 
+
+
+# The SI base unit of each fundamental dimension. Any of them the model has no
+# reference for takes it as its scale: amount of substance always, and length,
+# mass, time or temperature when the reference quantities do not fix it (see
+# Model.get_scale_for_dimensionality).
+_SI_BASE_UNITS = {
+    "length": "meter", "mass": "kilogram", "time": "second", "temperature": "kelvin",
+    "substance": "mole", "current": "ampere", "luminosity": "candela",
+}
 
 class _AutoSentinel:
     """Sentinel for "the user has not said where the transcript goes".
@@ -249,6 +260,8 @@ def _operator_text(event):
         return name
     if kind == "history_shift":
         return f"shift {name}"
+    if kind == "history_projection":
+        return f"project {name}"
     if kind == "adjoint_solve":
         return f"adjoint {name}"
     return f"{kind}:{name}"
@@ -416,8 +429,15 @@ class Model(PintNativeModelMixin, BaseModel):
     )
 
     # Declare private attributes for Pydantic v2
-    _meshes: Any = PrivateAttr(default_factory=dict)
+    # Weak, like the swarms below: a strong registry kept every mesh ever
+    # built, with its DM hierarchy, its variables' vectors and its solvers'
+    # matrices. A driver that rebuilds a faulted mesh at each fault move grew
+    # by ~0.4 GB per rank per rebuild until it was killed (an HPC cluster, 2026-10).
+    _meshes: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
     _primary_mesh_id: Optional[int] = PrivateAttr(default=None)
+    # The primary mesh itself, held weakly: an id alone outlives its mesh and
+    # can be reused by an unrelated later mesh (differently on each rank).
+    _primary_mesh_ref: Any = PrivateAttr(default=None)
     # WeakValueDictionary so dropping the user's last reference to a swarm
     # actually lets it be garbage-collected. Without this, transient swarms
     # used inside functions (global expression evaluation, checkpoint reads,
@@ -429,8 +449,11 @@ class Model(PintNativeModelMixin, BaseModel):
     # traversal (summaries, snapshots) should iterate a copy such as
     # ``list(self._swarms.items())``.
     _swarms: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
-    _variables: Dict[str, Any] = PrivateAttr(default_factory=dict)
-    _solvers: Dict[str, Any] = PrivateAttr(default_factory=dict)
+    # Weak: the model indexes variables and solvers, it does not own them (a
+    # mesh owns its variables; a variable or solver holds its mesh), so a
+    # strong entry here pinned the mesh.
+    _variables: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
+    _solvers: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
 
     # State-bearing objects (DDt instances, parameter-history holders,
     # any helper that exposes a .state dataclass per the Snapshottable
@@ -479,7 +502,9 @@ class Model(PintNativeModelMixin, BaseModel):
     _parts: Dict[str, Any] = PrivateAttr(default_factory=dict)
     # part -> the live object behind it (solver, history manager), so a
     # pass over the transcript can call the operator a record names.
-    _part_objects: Dict[str, Any] = PrivateAttr(default_factory=dict)
+    # Weak: a record names its part's object while it lives; a strong entry
+    # kept every solver that ever solved in a step, and its mesh.
+    _part_objects: Any = PrivateAttr(default_factory=weakref.WeakValueDictionary)
     # Set while rewind() is doing its own restore, so load_state does not log a
     # second, less informative note for the same backtrack.
     _restoring: Any = PrivateAttr(default=False)
@@ -528,10 +553,9 @@ class Model(PintNativeModelMixin, BaseModel):
 
     @property
     def mesh(self):
-        """The primary mesh for this model"""
-        if self._primary_mesh_id is None:
-            return None
-        return self._meshes.get(self._primary_mesh_id)
+        """The primary mesh for this model (``None`` once it has been freed)."""
+        ref = self._primary_mesh_ref
+        return ref() if ref is not None else None
 
     def _register_mesh(self, mesh):
         """
@@ -546,9 +570,10 @@ class Model(PintNativeModelMixin, BaseModel):
         mesh_id = id(mesh)
         self._meshes[mesh_id] = mesh
 
-        # Set as primary mesh if no primary mesh exists
-        if self._primary_mesh_id is None:
+        # Set as primary mesh if there is none, or it has been freed
+        if self.mesh is None:
             self._primary_mesh_id = mesh_id
+            self._primary_mesh_ref = weakref.ref(mesh)
 
         self.version += 1
 
@@ -559,6 +584,19 @@ class Model(PintNativeModelMixin, BaseModel):
     def get_mesh(self, mesh_id: int):
         """Get a mesh by ID from the model registry"""
         return self._meshes.get(mesh_id)
+
+    def _live_meshes(self):
+        """The registered meshes, after a collection pass.
+
+        A dropped mesh with variables is a reference cycle (the mesh owns its
+        variables, each variable holds its mesh), so it stays in the weak
+        registry until the cyclic collector runs, and that runs at a different
+        moment on each rank. A traversal that makes a collective call per mesh
+        (a snapshot's checkpoint writes) takes its list from here, so every
+        rank visits the same meshes.
+        """
+        gc.collect()
+        return list(self._meshes.values())
 
     def set_primary_mesh(self, mesh):
         """
@@ -571,12 +609,11 @@ class Model(PintNativeModelMixin, BaseModel):
         """
         mesh_id = id(mesh)
         if mesh_id not in self._meshes:
-            # Register the mesh first
             self._register_mesh(mesh)
-        else:
-            # Just update the primary mesh pointer
-            self._primary_mesh_id = mesh_id
-            self.version += 1
+        # always this mesh: registering alone keeps an existing live primary
+        self._primary_mesh_id = mesh_id
+        self._primary_mesh_ref = weakref.ref(mesh)
+        self.version += 1
 
     def _register_swarm(self, swarm):
         """
@@ -609,7 +646,7 @@ class Model(PintNativeModelMixin, BaseModel):
         except ImportError:
             return
         names_to_drop = [
-            name for name, var in self._variables.items()
+            name for name, var in list(self._variables.items())
             if isinstance(var, SwarmVariable) and getattr(var, "_swarm_ref", None) is not None
             and var._swarm_ref() is swarm
         ]
@@ -776,7 +813,10 @@ class Model(PintNativeModelMixin, BaseModel):
         - Updating model's mesh reference
         - Registering swarm with new mesh
         """
-        old_mesh = self.mesh
+        # The mesh the swarm is LEAVING, which need not be the model's primary
+        # mesh: unregistering from the primary left the swarm on its old mesh,
+        # synchronised (a per-swarm allreduce) on every update_lvec there (#867).
+        old_mesh = getattr(swarm, "_mesh", None)
 
         # Unregister swarm from old mesh
         if old_mesh is not None:
@@ -865,7 +905,7 @@ class Model(PintNativeModelMixin, BaseModel):
         str or None : Qualified name if found, None otherwise
         """
         # Search through all registered names
-        for name, registered_var in self._variables.items():
+        for name, registered_var in list(self._variables.items()):
             if registered_var is variable:
                 return name
         return None
@@ -1386,7 +1426,8 @@ class Model(PintNativeModelMixin, BaseModel):
             # older transcript may carry is not an operator and is left out.
             operators = " > ".join(
                 _operator_text(e) for e in events
-                if e.get("kind") in ("solve", "history_shift", "adjoint_solve")
+                if e.get("kind") in ("solve", "history_shift", "history_projection",
+                                     "adjoint_solve")
             ) or "(nothing)"
 
             notes = []
@@ -2137,10 +2178,12 @@ class Model(PintNativeModelMixin, BaseModel):
             and scale derivation. Default: False.
         nondimensional_scaling : bool, optional
             Enable automatic non-dimensionalization for solvers (default: True).
-            When True (recommended), solver operations work in non-dimensional
-            [0-1] space while user-facing values remain in physical units.
-            Set to False for expert mode (dimensional units only, no scaling).
-            Disabling this may cause numerical conditioning issues.
+            Solver operations work in non-dimensional [0-1] space while
+            user-facing values remain in physical units. ``False`` is refused:
+            scaling off with reference quantities is not supported (values were
+            read in SI in some places and in model units in others). To work in
+            dimensional units with no scaling, set no reference quantities: every
+            value is then SI.
         **quantities : dict
             Named reference quantities using Pint units or UWQuantity objects,
             e.g. ``domain_depth=uw.quantity(2900, "km")``.
@@ -2149,6 +2192,8 @@ class Model(PintNativeModelMixin, BaseModel):
         ------
         RuntimeError
             If called after a mesh has been created (units are locked)
+        ValueError
+            If ``nondimensional_scaling=False``
 
         Notes
         -----
@@ -2161,6 +2206,11 @@ class Model(PintNativeModelMixin, BaseModel):
         """
         # Check if units are locked
         self._check_units_locked()
+
+        # Reference quantities need non-dimensional scaling on
+        if not nondimensional_scaling:
+            import underworld3 as uw
+            raise ValueError(uw._SCALING_OFF_WITH_REFERENCES)
 
         # Store verbose flag for use in helper methods
         self._verbose_units = verbose
@@ -2388,7 +2438,7 @@ class Model(PintNativeModelMixin, BaseModel):
         results = {"valid": True, "warnings": [], "errors": []}
 
         # Check all registered variables
-        for var_name, var in self._variables.items():
+        for var_name, var in list(self._variables.items()):
             # Skip variables without units
             if not hasattr(var, "units") or var.units is None:
                 continue
@@ -3623,6 +3673,16 @@ class Model(PintNativeModelMixin, BaseModel):
 
             if scale_key in scales:
                 result = result * (scales[scale_key] ** power)
+            elif scale_key in _SI_BASE_UNITS:
+                # No reference for this dimension (amount of substance always;
+                # any other fundamental dimension the references do not fix, a
+                # temperature with no temperature reference among them): its
+                # scale is one SI base unit.
+                # Raising here sent every caller to a raw-number fallback, so an
+                # activation energy over the gas constant (J/mol over
+                # J/(mol K)) never met the temperature reference: 1000 times
+                # too large against 1000 K (#1284).
+                result = result * (ureg.Quantity(1.0, _SI_BASE_UNITS[scale_key]) ** power)
             else:
                 available = list(scales.keys())
                 raise ValueError(
@@ -5733,14 +5793,14 @@ class Model(PintNativeModelMixin, BaseModel):
         facts["variables"] = len(self._variables)
         facts["swarms"] = len(self._swarms)
         facts["solvers"] = len(self._solvers) + sum(
-            1 for obj in getattr(self, "_part_objects", {}).values()
-            if not any(obj is s for s in self._solvers.values()))
+            1 for obj in list(getattr(self, "_part_objects", {}).values())
+            if not any(obj is s for s in list(self._solvers.values())))
         if self.materials:
             facts["materials"] = list(self.materials.keys())
         children = []
         if depth > 0:
             held = list(self._meshes.values()) + list(self._swarms.values()) + list(self._solvers.values())
-            for obj in getattr(self, "_part_objects", {}).values():
+            for obj in list(getattr(self, "_part_objects", {}).values()):
                 if not any(obj is h for h in held):
                     held.append(obj)
             for obj in held:
@@ -5948,6 +6008,15 @@ def reset_default_model():
     All previously registered objects will be orphaned from the model registry.
 
     Also resets global state including strict units mode to default (ON).
+
+    It does NOT switch the non-dimensional scaling flag off: after
+    ``set_reference_quantities(...)`` and then ``reset_default_model()``,
+    ``uw.is_nondimensional_scaling_active()`` is still True although the new
+    model has no reference quantities. That is the maintainer's decision (#1001,
+    2026-11-13), pinned by ``test_0816::test_flag_state_persistence``. To turn it
+    off, call ``uw.use_nondimensional_scaling(False)`` after the reset (it is
+    refused while the model has reference quantities). The test suite's
+    ``conftest.py`` resets the flag between tests (#1045).
 
     Returns
     -------

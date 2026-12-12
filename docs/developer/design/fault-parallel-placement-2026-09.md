@@ -1,5 +1,9 @@
 # Fault networks in parallel: what moves, why, and the decision (September 2026)
 
+**Status:** implemented on `development` (#669, #672). The rulings it records
+(the base is never rebalanced; the fault's cell star is gathered onto one rank)
+are restated for users in [`guides/fault-multigrid.md`](../guides/fault-multigrid.md).
+
 This note records how the fault-network machinery behaves in parallel,
 the measurements that established it, the design decision taken with
 Louis on 2 September 2026, and the test that keeps the numbers honest.
@@ -7,6 +11,17 @@ It is the governing document for the parallel placement of faults; the
 subsystem description is `../subsystems/conforming-surfaces-and-fault-zones.md`
 and the multigrid side is `fault-patch-multigrid-2026-08.md`. Issues:
 #670 (the gather), #671 (the tail), PRs #669 and #672.
+
+```{note}
+For the cut, the 3-D sheet placement and the split reached through the Mesh API, the
+per-region gather and the per-split moves described here are superseded by one
+partition of the add-on hierarchy before any surgery
+([parallel-addon-distribution-2026-10](parallel-addon-distribution-2026-10.md)), and
+so is the band routes' gather (`FaultNetwork.build`, `place_fault_ribbon_2d` in
+gather mode). The gather remains the mechanism of a direct `place_sheet` or
+`place_thin_volume` call; the seam-ligament and seam-conform modes below are
+unchanged.
+```
 
 ## The frame: adapt-on-top
 
@@ -733,7 +748,7 @@ The rig's fine profiles sit within 2% of serial everywhere along the
 Main (the fill's noise at the crossing) and within 0.1% along Cont, where
 the ligament had lost 8-10% and shifted the partition onto the Branch.
 The repeat solve on the fine rig is 5.0 s at np=2 against 7.4 s serial.
-`ptest_0864` pins the long fault at np=2 and np=3; the rig case's README
+`ptest_0864` pins the long fault at np=2 (on development 01dec8d2 it fails at np=3 and np=4, #956); the rig case's README
 carries the profiles and `sf_partition_fine_conform_np2.png` the
 partition, with the seam running through the Main's band along its own
 edges at the junction.
@@ -743,7 +758,8 @@ band along strike (its vertices are all victims and the two fills have
 no common boundary to keep); a crossing so oblique that the skin
 changes hands at fewer than two vertices; and 3-D, where the thin volume
 still gathers. A refused fill saves its inputs to
-`place_fill_failure_rank<r>.npz` beside the script.
+`place_fill_failure_rank<r>.npz` in the directory named by `UW_PLACE_FILL_DUMP`, when
+that is set.
 
 ### The fill graded harder (4 September)
 
@@ -823,7 +839,8 @@ overlap layer.
 The last row is the default now when a zone is keyed: `fac_zone` masks
 give the blocks, the structural split is off, the sub-solve is LU with a
 nonzero shift, the overlap one layer (`UW_FAC_MODE`, `UW_FAC_SUB_PC`,
-`UW_FAC_OVERLAP`, `UW_FAC_STRUCTURAL` remain as measurement knobs). One
+`UW_FAC_OVERLAP` remain as measurement knobs; `UW_FAC_STRUCTURAL`, listed here
+at the time, and `UW_FAC_COVER` were removed in 2026-11 by #921 and #918). One
 parallel trap on the way: the structural split's cover gate is a
 collective, and a rank with no band cells decided alone to take it while
 the others skipped it, a hang at np=4; the decision is now made from
@@ -950,7 +967,7 @@ junction 0.17 below it, h = 0.03) gives the same result:
 | 2 | 346 / 280 | 0.3438 | 0.2130 | 0.0433 |
 | 3 | 127 / 224 / 265 | 0.3438 | 0.2130 | 0.0433 |
 
-`ptest_0865` pins the long fault at np=2 and 3 (owned pairs equal the
+`ptest_0865` pins the long fault at np=2 (it fails at np=3 and np=4 on development 01dec8d2, #956) (owned pairs equal the
 serial count, the seam pair owned by one rank, star forest consistent,
 the owned-point Euler characteristic of a slit disc, the contact solve
 converged with no opening and the gathered peak within 3%) and a

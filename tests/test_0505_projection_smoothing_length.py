@@ -119,6 +119,7 @@ def test_smoothing_length_pint_quantity_roundtrip(mesh):
             f"Pint input should round-trip as a Pint Quantity, got {type(L_out)}"
         assert float(L_out.to("m").magnitude) == pytest.approx(0.05)
     finally:
+        uw.reset_default_model()   # references need scaling on: drop them first
         uw.use_nondimensional_scaling(False)
 
 

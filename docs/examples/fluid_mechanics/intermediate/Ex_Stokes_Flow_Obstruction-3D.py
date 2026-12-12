@@ -259,7 +259,7 @@ stokes.penalty = 10
 stokes.bodyforce = sympy.Matrix([0, 0, 0])
 
 with pipemesh.access(r_inc):
-    r_inc.data[:, 0] = uw.function.evalf(r_cyl, pipemesh.X.coords)
+    r_inc.array[:, 0, 0] = uw.function.evaluate(r_cyl, pipemesh.X.coords)[:, 0, 0]
 
 # Boundary conditions
 stokes.add_dirichlet_bc((0.0, 0.0, 0.0), "walls")
@@ -283,7 +283,6 @@ stokes.petsc_options["ksp_type"] = "fgmres"
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_type", "mg")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_type", "kaskade")
 stokes.petsc_options.setValue("fieldsplit_velocity_pc_mg_cycle_type", "w")
-stokes.petsc_options["fieldsplit_velocity_mg_coarse_pc_type"] = "svd"
 stokes.petsc_options["fieldsplit_velocity_ksp_type"] = "fcg"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_type"] = "chebyshev"
 stokes.petsc_options["fieldsplit_velocity_mg_levels_ksp_max_it"] = 2
