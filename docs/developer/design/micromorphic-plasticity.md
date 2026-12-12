@@ -43,7 +43,7 @@ cm = uw.constitutive_models.ViscoPlasticFlowModel
 cm.Parameters.yield_stress = C + sin_phi * p
 cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")   # residual strength: p and the shift can lower tau_y (#759)
 cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
-    length=uw.quantity(1, "km"))          # modulus default 0.1 x shear_viscosity_0
+    length=uw.quantity(1, "km"))          # modulus default 0.1 x a constant shear_viscosity_0
 stokes.solve()
 ```
 
@@ -113,6 +113,10 @@ conflicting corner values and resolve them differently. Pre-existing.
    length=uw.quantity(1, "km"))`.
 2. **Default $H = 0.1 \times$ `shear_viscosity_0`** ($\beta = 0.1$) when only the
    length is given.
+   The default is a constant (maintainer ruling, 2026-12-12): it needs a constant
+   `shear_viscosity_0`, and a viscosity that reads a field or the coordinates is
+   refused with a message asking for `modulus=`. $H$ never follows the viscosity
+   in space unless the user writes it that way.
 3. **Region mask: the material indicator.** 1 everywhere on a single model; in a
    `MultiMaterialConstitutiveModel` each yielding material's own indicator. An optional
    override on the object.

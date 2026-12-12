@@ -118,6 +118,43 @@ def test_a_stated_modulus_and_the_refusals():
         stokes.solve()
 
 
+def test_the_default_modulus_is_a_constant():
+    # The default H is 0.1 x shear_viscosity_0 only when that viscosity is a constant;
+    # a viscosity that reads a field or a coordinate gives no single default, so the
+    # model refuses it and names the parameter, rather than letting H vary in space.
+    mesh, stokes, tau0 = _shear_box()
+    x, y = mesh.X
+    damage = uw.discretisation.MeshVariable("damage_1078", mesh, 1, degree=1)
+
+    def model(eta, modulus=None):
+        cm = uw.constitutive_models.ViscoPlasticFlowModel(stokes.Unknowns)
+        cm.Parameters.shear_viscosity_0 = eta
+        cm.Parameters.yield_stress = tau0
+        cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
+        reg = Micromorphic(length=ELL, modulus=modulus)
+        cm.Parameters.plastic_regularisation = reg
+        return cm, reg
+
+    # a constant viscosity: H = 0.1 eta
+    cm, reg = model(3.0)
+    from underworld3.function.expressions import unwrap
+    assert float(sympy.sympify(unwrap(reg.modulus))) == pytest.approx(0.3, rel=1e-15)
+
+    # a viscosity that reads a field, or the coordinates, with the default modulus
+    for eta in (1.0 + damage.sym[0], 1.0 + 10 * y):
+        cm, reg = model(eta)
+        with pytest.raises(ValueError, match=r"modulus=uw\.quantity\(.*Pa\*s"):
+            reg.modulus
+        with pytest.raises(ValueError, match="modulus"):
+            cm._coupled_field_requests()
+
+    # the same viscosity with a stated modulus is accepted
+    cm, reg = model(1.0 + damage.sym[0], modulus=0.5)
+    assert float(sympy.sympify(unwrap(reg.modulus))) == 0.5
+    (field, F0, F1), = cm._coupled_field_requests()
+    assert field is reg.chi
+
+
 def _flux_has(cm, symbol):
     """Whether the model's compiled flux depends on ``symbol``."""
     from underworld3.function.expressions import unwrap

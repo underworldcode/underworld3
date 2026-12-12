@@ -239,7 +239,7 @@ scale:
 ```python
 cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")      # residual strength, > 0
 cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
-    length=uw.quantity(1, "km"))                   # modulus default 0.1 x shear_viscosity_0
+    length=uw.quantity(1, "km"))                   # modulus default 0.1 x a constant shear_viscosity_0
 ```
 
 The model owns a field chi, the strain-rate invariant smoothed over `length`, and the
@@ -249,6 +249,10 @@ no extra stiffness; a collapsing band (shorter than `l`) sees about `H`. On Visc
 VEP (the effective strain rate, elastic history included) and TI-VEP (the in-plane shear
 rate on the weak plane). In a `MultiMaterialConstitutiveModel` each material's chi
 source is masked by its own indicator; `mask=` overrides.
+
+The default modulus is 0.1 x `shear_viscosity_0` and needs that viscosity to be a
+constant. With a viscosity that reads a field or the coordinates, state the modulus,
+a constant: `Micromorphic(length=..., modulus=uw.quantity(1e22, "Pa*s"))`.
 
 The shift can lower the yield stress, so a floor that is not positive is refused, as
 for a yield stress that reads a field (#759): state the residual strength, or set

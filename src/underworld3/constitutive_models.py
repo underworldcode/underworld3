@@ -201,9 +201,9 @@ class Micromorphic:
         The length scale :math:`\ell` (a length).
     modulus : float, quantity or expression, optional
         The modulus :math:`H` (a viscosity). Default :math:`0.1\,\eta_0`, a tenth of
-        the model's ``shear_viscosity_0`` taken pointwise: where ``shear_viscosity_0``
-        varies in space, so does :math:`H`. For a constant :math:`H`, pass a value,
-        e.g. ``modulus=uw.quantity(1e22, "Pa*s")``.
+        the model's ``shear_viscosity_0``, which must then be a constant. A viscosity
+        that reads a field or the coordinates is refused with the default; state
+        :math:`H` instead, e.g. ``modulus=uw.quantity(1e22, "Pa*s")``.
     mask : expression, optional
         The region :math:`m` where the source and the shift apply. Default 1; inside a
         :class:`MultiMaterialConstitutiveModel`, the material's own indicator, so a
@@ -248,13 +248,25 @@ class Micromorphic:
 
     @property
     def modulus(self):
-        r"""The modulus :math:`H` as an expression (default :math:`0.1\,\eta_0`)."""
-        if self._modulus is None:
-            value = self._modulus_value
-            if value is None and self._model is None:
+        r"""The modulus :math:`H` as an expression (default :math:`0.1\,\eta_0`, which
+        needs a constant ``shear_viscosity_0``)."""
+        if self._modulus_value is None:
+            if self._model is None:
                 raise RuntimeError(
                     "Micromorphic: the default modulus is 0.1 x the model's "
                     "shear_viscosity_0; set the regularisation on a model first")
+            # Checked at every read, not only the first: the viscosity can be
+            # reassigned after the regularisation is set.
+            eta_0 = self._model.Parameters.shear_viscosity_0
+            if _numeric_value(eta_0) is None:
+                raise ValueError(
+                    "Micromorphic: the default modulus is 0.1 x shear_viscosity_0, which "
+                    "needs a constant viscosity; this model's shear_viscosity_0 varies "
+                    "(it reads a field or the coordinates). State the modulus H, a "
+                    "constant: Micromorphic(length=..., "
+                    "modulus=uw.quantity(1e22, \"Pa*s\"))")
+        if self._modulus is None:
+            value = self._modulus_value
             if value is None:
                 value = sympy.Rational(1, 10) * self._model.Parameters.shear_viscosity_0
             self._modulus = expression(r"H_{\chi}", value, "micromorphic modulus")
