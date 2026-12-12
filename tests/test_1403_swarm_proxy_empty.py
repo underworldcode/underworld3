@@ -159,16 +159,25 @@ def nearest_particle(nodes, particles):
 
 
 def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
+    """Each node reads only the particles within the radius: with its whole stencil (the
+    6 nearest) inside, the fit, which reproduces the linear field; with some inside, their
+    bounded mean; with none, the stated value."""
     points, _ = band_points(mesh, diagonal_band)
     swarm, var = nodal_swarm(mesh, points, proxy_empty=EMPTY, proxy_empty_radius=RADIUS)
     nodes, values = proxy_by_node(var)
-    near = nearest_particle(nodes, points) <= RADIUS
-    assert near.any() and (~near).any()
-    # nodes with a particle within the radius reproduce the linear field
-    assert np.allclose(values[near], field(nodes[near]), atol=1e-8), \
-        np.abs(values[near] - field(nodes[near])).max()
-    # every other node reads the stated value, not the field carried out from the band
-    assert np.all(values[~near] == EMPTY), np.unique(values[~near])[:5]
+    d = np.sqrt(((nodes[:, None, :] - points[None, :, :]) ** 2).sum(-1))
+    ds = np.sort(d, axis=1)
+    full, none = ds[:, 5] <= RADIUS, ds[:, 0] > RADIUS
+    partial = ~full & ~none
+    assert full.any() and none.any() and partial.any()
+    assert np.allclose(values[full], field(nodes[full]), atol=1e-8), \
+        np.abs(values[full] - field(nodes[full])).max()
+    fp = field(points)
+    lo = np.array([fp[row <= RADIUS].min() for row in d[partial]])
+    hi = np.array([fp[row <= RADIUS].max() for row in d[partial]])
+    assert np.all((values[partial] >= lo - 1e-12) & (values[partial] <= hi + 1e-12))
+    # every node with no particle within the radius reads the stated value
+    assert np.all(values[none] == EMPTY), np.unique(values[none])[:5]
 
 
 def test_one_particle_gives_the_nodes_within_the_radius_its_value(mesh):

@@ -184,7 +184,9 @@ def local_nodes(var):
 
 
 def one_rank_fit(var, nodes, empty, order=1):
-    """What one rank computes: the fit of ALL the particles (gathered) at these nodes."""
+    """What one rank computes from ALL the particles (gathered), node by node, reading only
+    particles within the radius: the full stencil inside -> the fit; some inside -> their
+    inverse-distance mean (a particle on the node gives its value); none -> the stated value."""
     X = np.asarray(var.swarm._particle_coordinates.data).reshape(-1, 2)
     D = np.asarray(var.array).reshape(-1, 1)
     X = np.concatenate(uw.mpi.comm.allgather(X))
@@ -194,11 +196,19 @@ def one_rank_fit(var, nodes, empty, order=1):
         return out
     nnn, order = var._resolve_stencil(None, order, len(X))
     kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
-    fit = np.asarray(kdt.rbf_interpolator_local(np.ascontiguousarray(nodes), np.ascontiguousarray(D),
-                                                nnn, order=order, monotone=False)).reshape(-1)
-    dist, _ = kdt.query(np.ascontiguousarray(nodes), k=1, sqr_dists=False)
-    near = np.asarray(dist).reshape(-1) <= RADIUS
-    out[near] = fit[near]
+    c = np.ascontiguousarray(nodes)
+    dist, idx = kdt.query(c, k=nnn, sqr_dists=False)
+    dist = np.asarray(dist, dtype=float).reshape(len(c), -1)
+    idx = np.asarray(idx).reshape(len(c), -1)
+    full = dist[:, -1] <= RADIUS
+    partial = (dist[:, 0] <= RADIUS) & ~full
+    if full.any():
+        out[full] = np.asarray(kdt.rbf_interpolator_local(c[full], np.ascontiguousarray(D), nnn,
+                                                          order=order, monotone=False)).reshape(-1)
+    for i in np.flatnonzero(partial):
+        inside = dist[i] <= RADIUS
+        di, vi = dist[i][inside], D[idx[i][inside], 0]
+        out[i] = vi[np.argmin(di)] if di.min() <= 1e-14 * RADIUS else np.sum(vi / di) / np.sum(1.0 / di)
     return out
 
 

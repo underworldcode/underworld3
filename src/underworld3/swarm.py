@@ -431,7 +431,13 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         how the mesh is split. The exchange is meant for a sparse swarm: each
         rank receives the particles within twice the radius of its part of
         the mesh, a share that grows as the parts shrink, so a dense swarm
-        pays for it on every refresh.
+        pays for it on every refresh. Each node reads only the particles
+        within the radius: with its whole stencil inside, the fit; with
+        fewer inside, their bounded inverse-distance mean; with none, the
+        stated value. The proxy is therefore the same however the mesh is
+        split. Where a node's stencil crosses the radius (at a band's edge,
+        or as particles move) it changes from the fit to the mean, and its
+        value can step there while staying within its particles' values.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
