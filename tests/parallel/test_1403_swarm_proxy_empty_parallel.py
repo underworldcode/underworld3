@@ -183,7 +183,7 @@ def local_nodes(var):
     return np.asarray(mv.coords).reshape(-1, 2), np.asarray(mv.data).reshape(-1)
 
 
-def one_rank_fit(var, nodes, empty, order=1):
+def one_rank_fit(var, nodes, empty, order=1, radius=RADIUS):
     """What one rank computes from ALL the particles (gathered), node by node, reading only
     particles within the radius: the full stencil inside -> the fit; some inside -> their
     inverse-distance mean (a particle on the node gives its value); none -> the stated value."""
@@ -194,21 +194,22 @@ def one_rank_fit(var, nodes, empty, order=1):
     out = np.full(len(nodes), float(empty))
     if len(X) == 0 or len(nodes) == 0:
         return out
-    nnn, order = var._resolve_stencil(None, order, len(X))
+    k_full = 2 * (var.swarm.mesh.dim + 1)          # the same stencil size on every rank
+    nnn, order = var._resolve_stencil(k_full, order, max(len(X), k_full))
     kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
     c = np.ascontiguousarray(nodes)
-    dist, idx = kdt.query(c, k=nnn, sqr_dists=False)
+    dist, idx = kdt.query(c, k=min(k_full, len(X)), sqr_dists=False)
     dist = np.asarray(dist, dtype=float).reshape(len(c), -1)
     idx = np.asarray(idx).reshape(len(c), -1)
-    full = dist[:, -1] <= RADIUS
-    partial = (dist[:, 0] <= RADIUS) & ~full
+    full = (dist[:, k_full - 1] <= radius) if len(X) >= k_full else np.zeros(len(c), dtype=bool)
+    partial = (dist[:, 0] <= radius) & ~full
     if full.any():
         out[full] = np.asarray(kdt.rbf_interpolator_local(c[full], np.ascontiguousarray(D), nnn,
                                                           order=order, monotone=False)).reshape(-1)
     for i in np.flatnonzero(partial):
-        inside = dist[i] <= RADIUS
+        inside = dist[i] <= radius
         di, vi = dist[i][inside], D[idx[i][inside], 0]
-        out[i] = vi[np.argmin(di)] if di.min() <= 1e-14 * RADIUS else np.sum(vi / di) / np.sum(1.0 / di)
+        out[i] = vi[np.argmin(di)] if di.min() <= 1e-14 * radius else np.sum(vi / di) / np.sum(1.0 / di)
     return out
 
 
@@ -305,3 +306,25 @@ def test_one_particle_on_rank_zero_reaches_nodes_on_other_ranks(mesh):
     assert np.all(values[~near] == 0.0)
     reached = uw.mpi.comm.allgather(int(near.sum()))
     assert sum(reached[1:]) > 0, reached     # the particle's value reached another rank's nodes
+
+
+def test_clusters_smaller_than_the_stencil_read_the_same_at_every_np():
+    """Two 4-particle clusters, fewer than the 6-particle stencil, on a 16 x 16 box with
+    radius 0.09. A rank that sees one cluster used to take its own particle count as the
+    stencil size and fit its nodes, where one rank, seeing both clusters, averages them:
+    the size that makes a node "full" must be the same on every rank."""
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(16, 16), minCoords=(0, 0), maxCoords=(1, 1))
+    pts = []
+    for cx, cy in [(0.12, 0.5), (0.88, 0.5)]:
+        for dx, dy in [(-0.02, -0.02), (0.02, -0.02), (-0.02, 0.02), (0.03, 0.025)]:
+            pts.append([cx + dx, cy + dy])
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("clusters", swarm, 1, proxy_location="nodes", proxy_degree=1,
+                                 proxy_empty=0.0, proxy_empty_radius=0.09)
+    swarm.add_particles_with_coordinates(np.array(pts))
+    xy = np.asarray(swarm._particle_coordinates.data).reshape(-1, 2)
+    var.array[:, 0, 0] = 1.0 + 3.0 * xy[:, 0] + 5.0 * xy[:, 1]
+    nodes, values = local_nodes(var)
+    expect = one_rank_fit(var, nodes, 0.0, radius=0.09)
+    assert worst_everywhere(values - expect) < 1e-10

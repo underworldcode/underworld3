@@ -286,6 +286,11 @@ def _proxy_scalar_in_model_units(value, target_units, what, meaning):
     if q is None:
         return float(value)
     from underworld3.scaling import units as ureg
+    if not uw.get_default_model().has_units():
+        raise ValueError(
+            f"{what} is given with units ({q.units}), but the model has no reference "
+            f"quantities, so it has no units to read them in: give {what} as a plain "
+            f"number in model units, or set the model's reference quantities")
     if target_units is None:
         raise ValueError(
             f"{what} is given with units ({q.units}), but the variable has none: give "
@@ -1862,17 +1867,26 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             if X.shape[0] > 0:
                 coords = np.ascontiguousarray(new_coords)
                 r = float(radius)
-                resolved_nnn, resolved_order = self._resolve_stencil(nnn, order, X.shape[0])
+                # The stencil size that makes a node "full" is the same on every rank
+                # (2(dim+1), or nnn if given), not capped by how many particles this
+                # rank happens to see: capped, a rank holding fewer particles than the
+                # stencil would fit nodes another rank (or one rank) averages.
+                k_full = nnn if nnn is not None else 2 * (self.swarm.mesh.dim + 1)
+                full_nnn, full_order = self._resolve_stencil(k_full, order, max(X.shape[0], k_full))
+                k_query = min(k_full, X.shape[0])
                 kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
-                dist, idx = kdt.query(coords, k=resolved_nnn, sqr_dists=False)
+                dist, idx = kdt.query(coords, k=k_query, sqr_dists=False)
                 dist = np.asarray(dist, dtype=np.float64).reshape(coords.shape[0], -1)
                 idx = np.asarray(idx).reshape(coords.shape[0], -1)
-                full = dist[:, -1] <= r
+                if X.shape[0] >= k_full:
+                    full = dist[:, k_full - 1] <= r
+                else:
+                    full = np.zeros(coords.shape[0], dtype=bool)
                 partial = (dist[:, 0] <= r) & ~full
                 if full.any():
                     Values[full] = np.asarray(kdt.rbf_interpolator_local(
-                        coords[full], np.ascontiguousarray(D), resolved_nnn,
-                        order=resolved_order, monotone=monotone,
+                        coords[full], np.ascontiguousarray(D), full_nnn,
+                        order=full_order, monotone=monotone,
                     )).reshape(-1, Values.shape[1])
                 if partial.any():
                     d = dist[partial]
