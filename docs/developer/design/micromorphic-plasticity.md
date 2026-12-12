@@ -10,10 +10,13 @@ scale. An extra field $\chi$, the strain-rate invariant smoothed over $\ell$, is
 solved in the same Newton system as the flow:
 
 $$
-H\,(\chi - \dot\varepsilon_{II}) - \nabla\cdot\left(H\ell^2\,\nabla\chi\right) = 0,
+H\,(\chi - m\,\dot\varepsilon_{II}) - \nabla\cdot\left(H\ell^2\,\nabla\chi\right) = 0,
 \qquad
-\tau_y \;\rightarrow\; \tau_y + H\,(\dot\varepsilon_{II} - \chi).
+\tau_y \;\rightarrow\; \tau_y + m\,H\,(\dot\varepsilon_{II} - \chi),
 $$
+
+where $m$ is the region mask: 1 on a model used alone, the material's indicator in a
+`MultiMaterialConstitutiveModel` (maintainer decision 3), or a mask stated on the object.
 
 Modes longer than $\ell$ see no extra stiffness; modes shorter than $\ell$ (the
 collapsing band) see about $H$. The shear-band campaign uses it on the Spiegelman
@@ -47,7 +50,7 @@ changes: no field to create, no coupled field to register, no solver options.
 **Model side.**
 - Owns $\chi$: a P1 scalar `MeshVariable` (units 1/s), created lazily on the
   solver's mesh, named after the model so two models cannot collide.
-- Adds the shift $H(\dot\varepsilon_{II} - \chi)$ to the yield stress *before* the
+- Adds the shift $m\,H(\dot\varepsilon_{II} - \chi)$ to the yield stress *before* the
   floor (`yield_stress_min`), in one helper shared by the three yielding families.
 - Declares its coupled-field request: $(\chi, F_0, F_1)$ with
   $F_0 = H(\chi - m\,\dot\varepsilon_{II})$, $F_1 = H\ell^2\nabla\chi$.
