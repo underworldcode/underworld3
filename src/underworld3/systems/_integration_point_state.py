@@ -284,7 +284,9 @@ class IntegrationPointState:
         from underworld3.discretisation.discretisation_mesh_variables import (_mark_made_by,
                                                                              _owned_name)
         _refuse_a_manifold(mesh)
+        import weakref
         self.mesh = mesh
+        self._owner = weakref.ref(owner) if owner is not None else None
         self._variables = {}
         self._descriptions = {}
         dim = mesh.dim
@@ -310,6 +312,11 @@ class IntegrationPointState:
                 var.data[...] = 0.0          # a new owner's state starts at zero
             self._variables[name] = var
             self._descriptions[name] = description
+
+    @property
+    def owner(self):
+        """The object the state belongs to, or ``None``."""
+        return self._owner() if self._owner is not None else None
 
     def __getitem__(self, name):
         try:

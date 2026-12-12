@@ -189,9 +189,20 @@ strain is the law's state, which the solver keeps at the integration points
 (`solver.state["viscous_strain"]`). A step is `solver.solve(timestep=dt)`:
 backward Euler, with $x = \Delta t\,\mu/\eta$, the stress over the step is
 $2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)/(1 + x)$, linear in the displacement (one
-Newton step), and after it the viscous strain is updated at every point from
-that cell's own strain. A solve with no time step is elastic and keeps the
-state; between steps `solver.stress` is the elastic stress of the current state.
+Newton step when the linear solve is exact), and after it the viscous strain is
+updated at every point from that cell's own strain. A solve with no time step is
+elastic and keeps the state; between steps `solver.stress` is the elastic stress
+of the current state. Read it at the integration points, where the state is
+exact (`evaluate_at_integration_points` in
+`underworld3.systems._integration_point_state`): `uw.function.evaluate` projects
+the strain onto a continuous field first, which near a fixed corner moved the
+stress by 11% of its largest value. A step is a positive, finite quantity of
+time (a plain number only without reference quantities); a step that does not
+converge raises and leaves the state as it was. Giving a solver the law it holds
+keeps the state; a new law starts from zero; a law held by another solver is
+refused. Inside `model.step` the solve records the step length, and the state
+update is an event of its own, whose adjoint the transcript walk does not
+differentiate.
 
 ```python
 solver = uw.systems.Elasticity_Mixed(mesh)
@@ -211,8 +222,9 @@ takes it with a warning. Validated (`tests/test_1405_maxwell_viscoelastic.py`)
 against the discrete recurrences, exact for a uniform strain: under a fixed
 strain the stress decays as $(1+x)^{-n}$ in plane strain and 3-D, in both forms;
 a confined column under a constant load creeps step by step to its relaxed
-strain $-q/K$, at $K/\mu = 1000$ too; a step in years with a viscosity in Pa s
-gives the same relaxation.
+strain $-q/K$, at $K/\mu = 1000$ too; a strain that varies in space relaxes point
+by point with the step length changing between steps; a step in years with a
+viscosity in Pa s gives the same relaxation.
 
 ## Not here yet
 

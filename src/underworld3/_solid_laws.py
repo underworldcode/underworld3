@@ -41,10 +41,27 @@ class _SolidParameters(_ParameterBase):
     ``30.0e9`` is 3e10 reference moduli, not 30 GPa. A *quantity* without units
     is refused in such a model as ambiguous (the 2026-11-13 units ruling)."""
 
+    #: Parameters a law needs positive (a viscosity): a number that is not is
+    #: refused when set; an expression or a field is not checked.
+    _positive = ()
+
     def __setattr__(self, name, value):
         if not name.startswith("_"):
             _refuse_another_dimension(type(self), name, value)
+            if name in self._positive:
+                _refuse_what_is_not_positive(name, value)
         super().__setattr__(name, value)
+
+
+def _refuse_what_is_not_positive(name, value):
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        number = float(getattr(unwrap_expression(value, mode="nondimensional"),
+                               "magnitude", unwrap_expression(value, mode="nondimensional")))
+    except (TypeError, ValueError):
+        return                       # an expression or a field: not a number to check
+    if not number > 0:
+        raise ValueError(f"Parameters.{name} must be positive; {value!r} is not.")
 
 
 def _refuse_another_dimension(parameters_class, name, value):
@@ -289,8 +306,9 @@ class MaxwellViscoelastic(LinearElastic):
         \boldsymbol\varepsilon^v_{n+1} = \boldsymbol\varepsilon^v_n
             + \frac{x}{1+x}\left(\mathbf e_{n+1} - \boldsymbol\varepsilon^v_n\right),
 
-    so the stress is linear in the displacement over a step (one Newton step),
-    and its tangent is the elastic one with the shear modulus
+    so the stress is linear in the displacement over a step (one Newton step
+    when the linear solve is exact), and its tangent is the elastic one with the
+    shear modulus
     :math:`\mu/(1+x)`, :attr:`K`. Under a fixed strain the stress decays as
     :math:`(1+x)^{-n}`; as :math:`x \to \infty` the deviatoric stress vanishes
     and the material is a fluid of bulk modulus :math:`K`, nearly incompressible
@@ -320,6 +338,8 @@ class MaxwellViscoelastic(LinearElastic):
         r"""The moduli and the viscosity of a Maxwell solid, and the step length."""
 
         import underworld3.utilities._api_tools as api_tools
+
+        _positive = ("shear_viscosity",)
 
         shear_viscosity = api_tools.Parameter(
             r"\eta", lambda inner_self: 1, "Shear viscosity", units="Pa*s")

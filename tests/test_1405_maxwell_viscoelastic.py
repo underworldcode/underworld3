@@ -102,6 +102,123 @@ def test_under_fixed_strain_the_stress_follows_the_backward_euler_recurrence(for
         assert _global_max(error) < 1.0e-7 * np.abs(expected).max()
 
 
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form,dim", [("displacement", 2), ("mixed", 2), ("mixed", 3)])
+def test_a_varying_strain_relaxes_point_by_point_with_a_varying_step(form, dim):
+    r"""An affine field plus a divergence-free harmonic quadratic,
+    :math:`a(x^2 - y^2, -2xy)` (and :math:`b(yz, zx, xy)` in 3-D), held on every
+    wall: its deviatoric stress is divergence-free for any shear stiffness and
+    any viscous strain proportional to it, so the displacement is the same at
+    every step and the strain at each integration point is known. The viscous
+    strain there is :math:`\mathbf e(\mathbf x)(1 - \prod_k (1 + x_k)^{-1})` with the
+    step changing between steps. A strain read as each cell's mean, or a step
+    length frozen at the first, fails this."""
+    from underworld3.systems._integration_point_state import integration_points
+    K, a, b = 5.0 / 3.0, 0.02, 0.015
+    E = STRAIN[dim]
+    mesh = _box(dim)
+    X = sympy.Matrix(mesh.X).reshape(dim, 1)          # mesh.X is a row
+    harmonic = [a * (X[0] ** 2 - X[1] ** 2), -2 * a * X[0] * X[1]]
+    if dim == 3:
+        harmonic = [harmonic[0] + b * X[1] * X[2], harmonic[1] + b * X[2] * X[0],
+                    b * X[0] * X[1]]
+    exact = sympy.Matrix(E) * X + sympy.Matrix(harmonic)
+    solver = FORMS[form](mesh)
+    _maxwell(solver, K)
+    for wall in _walls(dim):
+        solver.add_essential_bc(exact.T, wall)
+    P = integration_points(mesh).reshape(-1, dim)
+    e = np.repeat(_deviator(E)[None], P.shape[0], axis=0)
+    e[:, 0, 0] += 2 * a * P[:, 0]
+    e[:, 1, 1] -= 2 * a * P[:, 0]
+    e[:, 0, 1] -= 2 * a * P[:, 1]
+    e[:, 1, 0] -= 2 * a * P[:, 1]
+    if dim == 3:
+        for (i, j), k in (((0, 1), 2), ((1, 2), 0), ((0, 2), 1)):
+            e[:, i, j] += b * P[:, k]
+            e[:, j, i] += b * P[:, k]
+    remaining = 1.0
+    for dt in (0.5, 2.0, 0.1, 10.0):
+        solver.solve(timestep=dt)
+        remaining /= 1 + dt * MU / ETA
+        error = np.abs(_stored(solver.state["viscous_strain"]) - e * (1 - remaining))
+        assert _global_max(error.max(initial=0.0)) < 1.0e-9 * np.abs(e).max()
+
+
+@pytest.mark.tier_b
+def test_the_state_survives_what_should_not_touch_it():
+    """Giving the solver the law it already holds keeps the state; a step that
+    does not converge, and a failure inside a step, leave the state as it was
+    and the step length at zero; a law held by another solver is refused (its
+    state would rebind there)."""
+    mesh = _box(2, cell=0.25)
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    law = _maxwell(solver, 5.0 / 3.0)
+    # a loaded column: each step moves the displacement, so a capped step fails
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.add_essential_bc([None, 0.0], "Bottom")
+    solver.add_natural_bc([0.0, 1.0e-3], "Top")
+    solver.solve()
+    solver.solve(timestep=0.5)
+    held = np.array(solver.state["viscous_strain"].data, copy=True)
+    assert np.abs(held).max() > 0
+
+    solver.constitutive_model = law
+    assert np.array_equal(np.asarray(solver.state["viscous_strain"].data), held)
+
+    def fails():
+        raise RuntimeError("an update that fails")
+
+    original = solver.state.update
+    solver.state.update = lambda values: fails()
+    with pytest.raises(RuntimeError, match="an update that fails"):
+        solver.solve(timestep=0.5)
+    solver.state.update = original
+    assert float(law.Parameters.time_step.sym) == 0.0
+    assert np.array_equal(np.asarray(solver.state["viscous_strain"].data), held)
+
+    # another step length: the failed update left the displacement at the
+    # solution of a 0.5 step from this same state, so that step has nothing to do
+    solver.petsc_options["snes_max_it"] = 0
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solver.solve(timestep=2.0)
+    assert float(law.Parameters.time_step.sym) == 0.0
+    assert np.array_equal(np.asarray(solver.state["viscous_strain"].data), held)
+
+    other = uw.systems.Elasticity_Mixed(mesh)
+    with pytest.raises(TypeError, match="another solver"):
+        other.constitutive_model = law
+
+
+@pytest.mark.tier_b
+def test_a_step_records_its_length_and_the_state_update():
+    """Inside ``model.step`` the solve event carries the step length, and the
+    state update is an event of its own with its adjoint verdict (the
+    transcript walk does not differentiate it)."""
+    uw.reset_default_model()
+    try:
+        model = uw.get_default_model()
+        mesh = _box(2)
+        solver = uw.systems.Elasticity_Mixed(mesh)
+        _maxwell(solver, 5.0 / 3.0)
+        exact = sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).T
+        for wall in _walls(2):
+            solver.add_essential_bc(exact.T, wall)
+        with model.step(0.5) as step:
+            solver.solve(timestep=0.5)
+        events = step.events
+        solves = [ev for ev in events if ev.get("kind") == "solve"]
+        assert solves and solves[-1].get("timestep") == pytest.approx(0.5)
+        updates = [ev for ev in events if ev.get("kind") == "state_update"]
+        assert len(updates) == 1
+        assert updates[0]["adjoint"]["supported"] is False
+        assert updates[0]["state"] == ["viscous_strain"]
+        assert updates[0]["dt"] == pytest.approx(0.5)
+    finally:
+        uw.reset_default_model()
+
+
 def _column_recurrence(K, q, x, steps):
     """Uniaxial strain under a constant pressure q: the top's strain after the
     elastic solve and after each step, from the scalar recurrence."""
@@ -194,6 +311,13 @@ def test_what_a_step_refuses_and_what_it_warns():
         solver.solve(timestep=-1.0)
     with pytest.raises(ValueError, match="positive"):
         solver.solve(timestep=0.0)
+    with pytest.raises(ValueError, match="finite"):
+        solver.solve(timestep=float("inf"))
+    with pytest.raises(ValueError, match="time"):
+        solver.solve(timestep=uw.quantity(1.0, "m"))
+    for eta in (0.0, -1.0):
+        with pytest.raises(ValueError, match="positive"):
+            solver.constitutive_model.Parameters.shear_viscosity = eta
 
     elastic = uw.systems.Elasticity(mesh)
     elastic.constitutive_model = uw.constitutive_models.solid.LinearElastic

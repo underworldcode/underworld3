@@ -270,8 +270,9 @@ class _SolidMechanics:
         with state.
 
         Without a time step the solve is elastic: a law with state answers with
-        its current state, which it keeps. With ``timestep`` (a positive number in
-        model units, or a quantity of time) the law's step length is set for the
+        its current state, which it keeps. With ``timestep`` (a positive, finite
+        quantity of time; a plain number is taken in model units, and only in a
+        model without reference quantities) the law's step length is set for the
         solve (backward Euler, so the stress over the step is the law's
         :meth:`flux` at the step's end), then its state is set to its
         :meth:`state_update`, evaluated with each cell's own fields at the
@@ -297,14 +298,15 @@ class _SolidMechanics:
         law = self.constitutive_model
         stepping = timestep is not None
         if stepping:
-            length = _numeric_value(uw.function.quantities.from_raw_pint(timestep))
-            if length is None or not length > 0:
-                raise ValueError(f"solve(timestep={timestep!r}): a step must be positive.")
+            timestep = uw.function.quantities.from_raw_pint(timestep)
+            length = _refuse_a_step_that_is_not_one(timestep)
         steps_state = stepping and law is not None and bool(type(law).state_declaration)
         if steps_state:
             law.Parameters.time_step = timestep
         try:
             result = super().solve(*args, **kwargs)
+            if stepping:
+                self._annotate_the_solve_event(timestep=length)
             if steps_state:
                 if self.snes.getConvergedReason() <= 0:
                     raise RuntimeError(
@@ -312,10 +314,48 @@ class _SolidMechanics:
                         f"{self.snes.getConvergedReason()}); the law's state is as it was "
                         "at the start of the step.")
                 self.state.update(law.state_update())
+                self._record_state_update(length)
         finally:
             if steps_state:
                 law.Parameters.time_step = 0
         return result
+
+    def _annotate_the_solve_event(self, **detail):
+        """Add ``detail`` to the solve event this solve recorded in the open
+        ``model.step``. A no-op outside one; a failure to record never stops
+        the solve."""
+        try:
+            step = uw.get_default_model()._open_step
+            if step is None:
+                return
+            part, _label = self._transcript_identity()
+            for event in reversed(step.events):
+                if event.get("kind") == "solve" and event.get("part") == part:
+                    event.update(detail)
+                    return
+        except Exception:
+            # Charter S4: sanctioned. The transcript records the run and never
+            # takes part in it; a missing detail is a gap in the record.
+            pass
+
+    def _record_state_update(self, length):
+        """Record the law's state update as an operator of the step, with its
+        adjoint verdict. A no-op outside ``model.step``; a failure to record
+        never stops the solve."""
+        try:
+            model = uw.get_default_model()
+            part, _label = self._transcript_identity()
+            law = self.constitutive_model
+            model._record_step_event(
+                "state_update", f"{type(law).__name__}({', '.join(self.state.names)})",
+                part=part, dt=float(length), state=list(self.state.names),
+                adjoint={"supported": False,
+                         "reason": "the solid law's state update at the integration "
+                                   "points is not differentiated by the transcript walk"})
+        except Exception:
+            # Charter S4: sanctioned, as above: an unrecorded update is a gap in
+            # the record, not a failure of the step.
+            pass
 
     @property
     def state(self):
@@ -325,10 +365,24 @@ class _SolidMechanics:
         empty for a law without state."""
         return getattr(self, "_state", None)
 
+    def _refuse_a_law_held_elsewhere(self, model_or_class):
+        """A law instance whose state another solver holds would rebind its
+        state here and leave the other solver reading this one's: refused."""
+        held = getattr(model_or_class, "_state", None)
+        owner = held.owner if held is not None else None
+        if owner is not None and owner is not self:
+            raise TypeError(
+                f"this {type(model_or_class).__name__} is held by another solver: give "
+                "each solver its own law (assign the class, or a new instance).")
+
     def _bind_law_state(self):
-        """Allocate the state the law declares, at zero, and bind it to the law."""
+        """Allocate the state the law declares, at zero, and bind it to the law.
+        A law given again to the solver that holds it keeps its state; a new law
+        starts from zero."""
         from ._integration_point_state import IntegrationPointState
         law = self.constitutive_model
+        if law is not None and self.state is not None and getattr(law, "_state", None) is self.state:
+            return
         declared = dict(type(law).state_declaration) if law is not None else {}
         self._state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
                                             owner=self)
@@ -439,6 +493,7 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
     @constitutive_model.setter
     def constitutive_model(self, model_or_class):
         self._refuse_what_is_not_a_solid_law(model_or_class)
+        self._refuse_a_law_held_elsewhere(model_or_class)
         SNES_Vector.constitutive_model.fset(self, model_or_class)
         self._bind_law_state()
         self._needs_function_rewire = True
@@ -568,6 +623,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     @constitutive_model.setter
     def constitutive_model(self, model_or_class):
         self._refuse_what_is_not_a_solid_law(model_or_class)
+        self._refuse_a_law_held_elsewhere(model_or_class)
         SNES_Stokes.constitutive_model.fset(self, model_or_class)
         self._bind_law_state()
         self._needs_function_rewire = True
@@ -772,6 +828,28 @@ def _solver_displacement(mesh, degree, owner):
         varsymbol=r"\mathbf{u}")
     _mark_made_by(displacement, owner)
     return displacement
+
+
+def _refuse_a_step_that_is_not_one(timestep):
+    """The step length in model units, after refusing a step that is not a
+    positive, finite time: a quantity of another dimension, a plain number in a
+    model with reference quantities (ambiguous), zero, negative or infinite."""
+    import math
+    units = uw.get_units(timestep)
+    if units is not None:
+        if uw.units(str(units)).dimensionality != uw.units("s").dimensionality:
+            raise ValueError(f"solve(timestep={timestep!r}): a step is a time; this is "
+                             f"in {units}.")
+    elif uw.get_default_model().has_units() and not isinstance(timestep, sympy.Basic):
+        raise ValueError(
+            f"solve(timestep={timestep!r}): in a model with reference quantities give "
+            "the step as a quantity of time, e.g. uw.quantity(10, 'year').")
+    length = _numeric_value(timestep)
+    if length is None or not length > 0:
+        raise ValueError(f"solve(timestep={timestep!r}): a step must be positive.")
+    if not math.isfinite(length):
+        raise ValueError(f"solve(timestep={timestep!r}): a step must be finite.")
+    return length
 
 
 def _numeric_value(value):
