@@ -48,3 +48,9 @@ The laws of the elasticity solvers, written in strain, exported as
 ```{eval-rst}
 .. autoclass:: underworld3._solid_laws.LinearElastic
 ```
+
+### MaxwellViscoelastic
+
+```{eval-rst}
+.. autoclass:: underworld3._solid_laws.MaxwellViscoelastic
+```

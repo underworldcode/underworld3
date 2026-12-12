@@ -1,7 +1,7 @@
 ---
 name: elasticity
-description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, and what is not there yet (laws with state, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
-families: [Elasticity, Elasticity_Mixed, LinearElastic]
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), and what is not there yet (power-law creep, plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic]
 kind: guide
 ---
 
@@ -180,10 +180,44 @@ multiplier vanishes and the solution is `Elasticity`'s on the same mesh. A penal
 above $K/\mu$ would change the sign of the row's $\operatorname{tr}\boldsymbol\varepsilon$
 term and is refused where the moduli are numbers.
 
+## Laws with state: Maxwell viscoelasticity
+
+`uw.constitutive_models.solid.MaxwellViscoelastic` adds a dashpot in series
+with the shear spring: $\boldsymbol\tau = 2\mu(\mathbf e - \boldsymbol\varepsilon^v)$,
+$\dot{\boldsymbol\varepsilon}^v = \boldsymbol\tau/2\eta$, the bulk elastic. The viscous
+strain is the law's state, which the solver keeps at the integration points
+(`solver.state["viscous_strain"]`). A step is `solver.solve(timestep=dt)`:
+backward Euler, with $x = \Delta t\,\mu/\eta$, the stress over the step is
+$2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)/(1 + x)$, linear in the displacement (one
+Newton step), and after it the viscous strain is updated at every point from
+that cell's own strain. A solve with no time step is elastic and keeps the
+state; between steps `solver.stress` is the elastic stress of the current state.
+
+```python
+solver = uw.systems.Elasticity_Mixed(mesh)
+solver.constitutive_model = uw.constitutive_models.solid.MaxwellViscoelastic
+law = solver.constitutive_model
+law.Parameters.shear_modulus = uw.quantity(30, "GPa")
+law.Parameters.bulk_modulus = uw.quantity(50, "GPa")
+law.Parameters.shear_viscosity = uw.quantity(1.0e19, "Pa*s")
+solver.solve()                                   # the elastic response
+for step in range(n):
+    solver.solve(timestep=uw.quantity(10, "year"))
+```
+
+As it relaxes the material approaches a fluid of bulk modulus $K$, nearly
+incompressible: give a relaxing law to `Elasticity_Mixed`. The displacement form
+takes it with a warning. Validated (`tests/test_1405_maxwell_viscoelastic.py`)
+against the discrete recurrences, exact for a uniform strain: under a fixed
+strain the stress decays as $(1+x)^{-n}$ in plane strain and 3-D, in both forms;
+a confined column under a constant load creeps step by step to its relaxed
+strain $-q/K$, at $K/\mu = 1000$ too; a step in years with a viscosity in Pa s
+gives the same relaxation.
+
 ## Not here yet
 
-- **Laws with state** (Maxwell viscoelasticity, power-law creep, plasticity) and
-  their time stepping. The store they will keep their state in is built
+- **More laws with state**: power-law creep (a pointwise implicit solve) and
+  plasticity. They keep their state in the same store
   (`underworld3.systems._integration_point_state`): named integration-point
   variables, updated from each cell's own field values and gradients at the
   points (no point location, no projection; exact to round-off on simplices,
@@ -191,6 +225,8 @@ term and is refused where the moduli are numbers.
   `write_timestep(..., petsc_reload=True, create_xdmf=False)` and read back with
   the store's `read_checkpoint` on another partition (another quadrature degree
   is refused).
+- **The gravity restoring traction** and the other stage-3 benchmarks
+  (isostatic relaxation of a loaded layer, Savage-Prescott).
 - **Faults**: prescribed slip and friction on split-node faults.
 
 The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,

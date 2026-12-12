@@ -138,7 +138,7 @@ derivative *is* the consistent algorithmic tangent: no hand-derived tangent.
 | Stage | Law | Stored state | Update in a step |
 |---|---|---|---|
 | 1 | `LinearElastic` ($\mu$, $K$; or $E$, $\nu$) | none | none |
-| 3 | `MaxwellViscoelastic` ($\eta$) | viscous strain $\boldsymbol\varepsilon^v$ | closed form: $\boldsymbol\tau = \boldsymbol\tau^{\rm tr}/(1 + \Delta t/\tau_M)$, $\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)$ |
+| 3 | `MaxwellViscoelastic` ($\eta$), built | viscous strain $\boldsymbol\varepsilon^v$ | closed form: $\boldsymbol\tau = \boldsymbol\tau^{\rm tr}/(1 + \Delta t/\tau_M)$, $\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)$ |
 | 3 | power-law creep ($A$, $n$) | $\boldsymbol\varepsilon^v$ | the scalar equation $\tau_{II} + 2\mu\Delta t A\,\tau_{II}^n = \tau^{\rm tr}_{II}$ per point, by a pointwise implicit-solve primitive (decision 6) |
 | 4 | J2 / Drucker–Prager ($C$, $\phi$, hardening $H$) | plastic strain $\boldsymbol\varepsilon^p$, accumulated $\bar\varepsilon^p$ | closed-form radial return, $\boldsymbol\tau = \min(1, \tau_y/\tau^{\rm tr}_{II})\,\boldsymbol\tau^{\rm tr}$ (perfect plasticity; linear hardening also closed form), with $\tau_y = C\cos\phi + p\sin\phi$ reading the pressure unknown |
 | 3–4 | Maxwell with a yield cap | $\boldsymbol\varepsilon^v$, $\boldsymbol\varepsilon^p$ | closed form: both returns are radial in deviatoric space |
@@ -289,11 +289,15 @@ The integrator is an object the solver holds; `solve(timestep)` delegates one st
 | `correct(solver, dt)` | update the integration-point state; then `u_n`, `v` (and `a`); fault state |
 | `stable_timestep(solver)` | $\infty$ for implicit schemes; the stability bound for explicit ones |
 
-Stage 1 ships **one** implementation, `QuasiStatic` (backward Euler: no inertia,
-$\mathbf v = (\mathbf u - \mathbf u_n)/\Delta t$ after the step). A purely elastic solve
-takes no time step at all. The table is written down now so that the inertia stage adds a
-class rather than rewriting the solver; no stub or reserved branch ships before it is
-needed (Charter §5).
+The quasi-static scheme is backward Euler with no inertia. As built (stage 3, with the first
+law that has state), it is `solve(timestep=dt)` on the solvers themselves: the law's step
+length is set, the solve is the step, the state is updated at the integration points, and
+the step length returns to zero. It is not yet an integrator object, and $\mathbf u_n$ and
+$\mathbf v$ are not yet fields: no law of stage 3 reads them (Maxwell's step reads only its
+stored viscous strain). Both come with the first scheme or condition that does read them
+(implicit Newmark, the absorbing boundary, rate-and-state friction), and the table above is
+the interface they take then; no stub or reserved branch ships before it is needed
+(Charter §5). A purely elastic solve takes no time step at all.
 
 The inertia stage adds `Newmark(beta, gamma)`:
 

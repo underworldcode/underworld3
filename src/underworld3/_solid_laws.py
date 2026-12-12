@@ -97,7 +97,44 @@ class SolidLaw(Constitutive_Model):
     ``K``, the stiffness every underworld3 law exposes to its solver for scaling
     (the viscosity, for a flow law), is the shear modulus. The bulk modulus is a
     parameter of the law, ``Parameters.bulk_modulus``.
+
+    A law with memory declares its state, ``state_declaration``, as ``{name:
+    (type, description)}`` with the type an integration-point variable type
+    (``"SCALAR"``, ``"VECTOR"``, ``"TENSOR"``, ``"SYM_TENSOR"``). The solver
+    allocates it at the integration points (``solver.state``), binds it to the
+    law, and at the end of each step sets it to :meth:`state_update`, evaluated
+    with each cell's own fields at the points.
     """
+
+    #: The state the law stores at the integration points, ``{name: (type,
+    #: description)}``: none for an elastic law.
+    state_declaration = {}
+
+    #: Whether the law's deviatoric stiffness falls over a step (it relaxes or
+    #: yields), so that the displacement form locks near incompressibility.
+    relaxes = False
+
+    def _bind_state(self, state):
+        """Called by the solver with the state it allocated from the declaration."""
+        self._state = state
+        self._solver_is_setup = False
+
+    @property
+    def state(self):
+        r"""The law's state at the integration points, allocated and bound by the
+        solver that holds the law."""
+        state = getattr(self, "_state", None)
+        if state is None and self.state_declaration:
+            raise RuntimeError(
+                f"{type(self).__name__} keeps state at the integration points, which the "
+                "solver allocates: give the law to an elasticity solver first.")
+        return state
+
+    def state_update(self):
+        r"""The state at the end of a step, ``{name: expression}``, in the
+        displacement just solved for and the state at the start of the step.
+        None for a law without state."""
+        return {}
 
     @property
     def Unknowns(self):
@@ -192,10 +229,11 @@ class LinearElastic(SolidLaw):
     def _build_c_tensor(self):
         r"""The deviatoric stiffness, :math:`c_{ijkl} = 2\mu\left(\tfrac12(\delta_{ik}\delta_{jl}
         + \delta_{il}\delta_{jk}) - \tfrac13\delta_{ij}\delta_{kl}\right)`, so that
-        :math:`\tau_{ij} = c_{ijkl}\varepsilon_{kl}`."""
+        :math:`\tau_{ij} = c_{ijkl}\varepsilon_{kl}`, with :math:`\mu` the law's
+        shear stiffness over a step, :attr:`K`."""
         d = self.dim
         c = sympy.MutableDenseNDimArray.zeros(d, d, d, d)
-        mu = self.Parameters.shear_modulus
+        mu = self.K
         for i in range(d):
             for j in range(d):
                 for k in range(d):
@@ -226,3 +264,89 @@ class LinearElastic(SolidLaw):
         r"""Young's modulus, :math:`E = 9K\mu/(3K + \mu)` (read-only)."""
         mu, K = self._moduli()
         return 9 * K * mu / (3 * K + mu)
+
+
+class MaxwellViscoelastic(LinearElastic):
+    r"""Maxwell viscoelasticity: a spring and a dashpot in series in shear, an
+    elastic bulk.
+
+    .. math::
+
+        \boldsymbol\tau = 2\mu\left(\mathbf e - \boldsymbol\varepsilon^v\right),
+        \qquad \dot{\boldsymbol\varepsilon}^v = \frac{\boldsymbol\tau}{2\eta},
+        \qquad p = -K\operatorname{tr}\boldsymbol\varepsilon ,
+
+    with :math:`\mathbf e` the 3-D deviator of the strain and
+    :math:`\boldsymbol\varepsilon^v` the viscous strain, the law's state, stored
+    at the integration points. The Maxwell time is :math:`\tau_M = \eta/\mu`.
+
+    **The step**, backward Euler, with :math:`x = \Delta t/\tau_M`:
+
+    .. math::
+
+        \boldsymbol\tau_{n+1} = \frac{2\mu\left(\mathbf e_{n+1}
+            - \boldsymbol\varepsilon^v_n\right)}{1 + x}, \qquad
+        \boldsymbol\varepsilon^v_{n+1} = \boldsymbol\varepsilon^v_n
+            + \frac{x}{1+x}\left(\mathbf e_{n+1} - \boldsymbol\varepsilon^v_n\right),
+
+    so the stress is linear in the displacement over a step (one Newton step),
+    and its tangent is the elastic one with the shear modulus
+    :math:`\mu/(1+x)`, :attr:`K`. Under a fixed strain the stress decays as
+    :math:`(1+x)^{-n}`; as :math:`x \to \infty` the deviatoric stress vanishes
+    and the material is a fluid of bulk modulus :math:`K`, nearly incompressible
+    when :math:`K \gg \mu/(1+x)`: use ``uw.systems.Elasticity_Mixed`` there.
+
+    Between steps (and in a solve with no time step) the step length is zero and
+    the stress is the elastic stress of the current state,
+    :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^v)`. In plane strain the
+    viscous strain is the in-plane block of a 3-D deviator; its out-of-plane
+    component is minus its in-plane trace.
+
+    Notes
+    -----
+    Set ``Parameters.shear_modulus`` and ``Parameters.bulk_modulus`` (Pa) and
+    ``Parameters.shear_viscosity`` (Pa s). ``Parameters.time_step`` is set by
+    the solver, ``solver.solve(timestep=dt)``, and is zero between steps.
+    """
+
+    state_declaration = {
+        "viscous_strain": ("SYM_TENSOR",
+                           "viscous strain: the 3-D deviatoric strain the dashpot has "
+                           "taken (its in-plane block in plane strain)"),
+    }
+    relaxes = True
+
+    class _Parameters(LinearElastic._Parameters):
+        r"""The moduli and the viscosity of a Maxwell solid, and the step length."""
+
+        import underworld3.utilities._api_tools as api_tools
+
+        shear_viscosity = api_tools.Parameter(
+            r"\eta", lambda inner_self: 1, "Shear viscosity", units="Pa*s")
+        time_step = api_tools.Parameter(
+            r"\Delta t", lambda inner_self: 0,
+            "Step length, set by the solver; zero between steps", units="s")
+
+    def _relaxation(self):
+        r""":math:`x = \Delta t\,\mu/\eta`."""
+        P = self.Parameters
+        return P.time_step * P.shear_modulus / P.shear_viscosity
+
+    @property
+    def K(self):
+        r"""The shear stiffness over a step, :math:`\mu/(1 + \Delta t/\tau_M)`: the
+        shear modulus between steps."""
+        return self.Parameters.shear_modulus / (1 + self._relaxation())
+
+    @property
+    def flux(self):
+        r"""The deviatoric stress, :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)/(1 + x)`."""
+        viscous = sympy.Matrix(self.state["viscous_strain"].sym)
+        return 2 * self.K * (_deviator(self.strain) - viscous)
+
+    def state_update(self):
+        r"""The viscous strain at the end of the step,
+        :math:`\boldsymbol\varepsilon^v_n + \tfrac{x}{1+x}(\mathbf e - \boldsymbol\varepsilon^v_n)`."""
+        viscous = sympy.Matrix(self.state["viscous_strain"].sym)
+        x = self._relaxation()
+        return {"viscous_strain": viscous + x / (1 + x) * (_deviator(self.strain) - viscous)}

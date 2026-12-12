@@ -265,15 +265,28 @@ class _SolidMechanics:
             "for a velocity. Faults in displacement form come in a later stage.")
 
     @timing.routine_timer_decorator
-    def solve(self, *args, **kwargs):
-        r"""Solve, as the vector solver does, after refusing a problem whose
-        rigid-body motions nothing fixes: with no displacement condition at all
-        (no ``add_essential_bc``, no ``add_rotated_freeslip_bc``) the solve
-        reported convergence with an arbitrary rigid displacement. Fix a point, a
-        side, or the normal component on enough walls; on the mixed form, a
-        declared rigid-body basis (``petsc_velocity_nullspace_basis``) also
-        answers it. A condition that fixes some rigid motions and not others
-        (rollers on one wall only) is not detected."""
+    def solve(self, *args, timestep=None, **kwargs):
+        r"""Solve for the displacement; with ``timestep``, take one step of a law
+        with state.
+
+        Without a time step the solve is elastic: a law with state answers with
+        its current state, which it keeps. With ``timestep`` (a positive number in
+        model units, or a quantity of time) the law's step length is set for the
+        solve (backward Euler, so the stress over the step is the law's
+        :meth:`flux` at the step's end), then its state is set to its
+        :meth:`state_update`, evaluated with each cell's own fields at the
+        integration points, and the step length goes back to zero. A step that
+        does not converge leaves the state as it was and raises. A law with no
+        state takes a step as an elastic solve.
+
+        A problem whose rigid-body motions nothing fixes is refused: with no
+        displacement condition at all (no ``add_essential_bc``, no
+        ``add_rotated_freeslip_bc``) the solve reported convergence with an
+        arbitrary rigid displacement. Fix a point, a side, or the normal component
+        on enough walls; on the mixed form, a declared rigid-body basis
+        (``petsc_velocity_nullspace_basis``) also answers it. A condition that
+        fixes some rigid motions and not others (rollers on one wall only) is not
+        detected."""
         if (not self.essential_bcs and not getattr(self, "_rotated_freeslip_bcs", None)
                 and not getattr(self, "_petsc_velocity_nullspace_basis", None)):
             raise ValueError(
@@ -281,7 +294,46 @@ class _SolidMechanics:
                 "its rigid-body motions "
                 "are undetermined: add an essential condition (fix a point or a side) "
                 "or rotated free slip on enough walls to fix them.")
-        return super().solve(*args, **kwargs)
+        law = self.constitutive_model
+        stepping = timestep is not None
+        if stepping:
+            length = _numeric_value(uw.function.quantities.from_raw_pint(timestep))
+            if length is None or not length > 0:
+                raise ValueError(f"solve(timestep={timestep!r}): a step must be positive.")
+        steps_state = stepping and law is not None and bool(type(law).state_declaration)
+        if steps_state:
+            law.Parameters.time_step = timestep
+        try:
+            result = super().solve(*args, **kwargs)
+            if steps_state:
+                if self.snes.getConvergedReason() <= 0:
+                    raise RuntimeError(
+                        f"the step did not converge (reason "
+                        f"{self.snes.getConvergedReason()}); the law's state is as it was "
+                        "at the start of the step.")
+                self.state.update(law.state_update())
+        finally:
+            if steps_state:
+                law.Parameters.time_step = 0
+        return result
+
+    @property
+    def state(self):
+        r"""The law's state at the integration points
+        (:class:`~underworld3.systems._integration_point_state.IntegrationPointState`),
+        allocated from the law's ``state_declaration`` when the law is given;
+        empty for a law without state."""
+        return getattr(self, "_state", None)
+
+    def _bind_law_state(self):
+        """Allocate the state the law declares, at zero, and bind it to the law."""
+        from ._integration_point_state import IntegrationPointState
+        law = self.constitutive_model
+        declared = dict(type(law).state_declaration) if law is not None else {}
+        self._state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
+                                            owner=self)
+        if law is not None:
+            law._bind_state(self._state)
 
     def add_nitsche_bc(self, *args, **kwargs):
         r"""Not available on the elasticity solvers: refused.
@@ -388,7 +440,15 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
     def constitutive_model(self, model_or_class):
         self._refuse_what_is_not_a_solid_law(model_or_class)
         SNES_Vector.constitutive_model.fset(self, model_or_class)
+        self._bind_law_state()
         self._needs_function_rewire = True
+        if type(self._constitutive_model).relaxes:
+            import warnings
+            warnings.warn(
+                f"{type(self._constitutive_model).__name__} relaxes or yields: over a step "
+                "its shear stiffness falls below its bulk modulus, and the displacement "
+                "form locks as the effective Poisson ratio approaches one half. Use "
+                "uw.systems.Elasticity_Mixed for such a law.", UserWarning, stacklevel=2)
 
     @property
     def pressure(self):
@@ -509,6 +569,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     def constitutive_model(self, model_or_class):
         self._refuse_what_is_not_a_solid_law(model_or_class)
         SNES_Stokes.constitutive_model.fset(self, model_or_class)
+        self._bind_law_state()
         self._needs_function_rewire = True
 
     @property

@@ -269,14 +269,20 @@ class IntegrationPointState:
     declarations : dict
         ``{name: (vtype, description)}`` or ``{name: (vtype, description,
         units)}``; ``vtype`` a :class:`~underworld3.VarType` (``SCALAR``,
-        ``VECTOR``, ``TENSOR`` or ``SYM_TENSOR``).
+        ``VECTOR``, ``TENSOR`` or ``SYM_TENSOR``), or its name.
     prefix : str
         Prefixed to each variable's name, so two owners on one mesh do not
         share storage.
+    owner : object, optional
+        The object the state belongs to (a solver). A variable name another
+        owner holds on the mesh is then numbered, ``<prefix><k>_<name>``, as a
+        solver's own fields are; the state starts at zero.
     """
 
-    def __init__(self, mesh, declarations, prefix="state"):
+    def __init__(self, mesh, declarations, prefix="state", owner=None):
         import underworld3 as uw
+        from underworld3.discretisation.discretisation_mesh_variables import (_mark_made_by,
+                                                                             _owned_name)
         _refuse_a_manifold(mesh)
         self.mesh = mesh
         self._variables = {}
@@ -287,14 +293,22 @@ class IntegrationPointState:
                       uw.VarType.SYM_TENSOR: dim * (dim + 1) // 2}
         for name, declaration in declarations.items():
             vtype, description, *rest = declaration
+            if isinstance(vtype, str) and vtype in ("SCALAR", "VECTOR", "TENSOR", "SYM_TENSOR"):
+                vtype = getattr(uw.VarType, vtype)
             if vtype not in components:
                 raise ValueError(
                     f"IntegrationPointState: {name!r} has type {vtype}; a state is a "
                     "SCALAR, VECTOR, TENSOR or SYM_TENSOR.")
             units = rest[0] if rest else None
-            self._variables[name] = uw.discretisation.IntegrationPointVariable(
-                f"{prefix}_{name}", mesh, num_components=components[vtype], vtype=vtype,
-                units=units)
+            varname = (f"{prefix}_{name}" if owner is None else
+                       _owned_name(mesh, f"{prefix}_{name}",
+                                   lambda k, name=name: f"{prefix}{k}_{name}", owner))
+            var = uw.discretisation.IntegrationPointVariable(
+                varname, mesh, num_components=components[vtype], vtype=vtype, units=units)
+            if owner is not None:
+                _mark_made_by(var, owner)
+                var.data[...] = 0.0          # a new owner's state starts at zero
+            self._variables[name] = var
             self._descriptions[name] = description
 
     def __getitem__(self, name):
