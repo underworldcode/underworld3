@@ -2,7 +2,7 @@
 
 Branch `feature/shear-band-length-scale`, commits `003d3b95` (`add_coupled_field`) and
 `6f0627ce` (`add_coupled_dirichlet_bc`, the shared essential-BC helper, the Cosserat
-shear-layer test), written overnight on Hyperion (Linux, conda-forge PETSc). Reviewed on
+shear-layer test), written overnight on a 48-core Linux workstation (conda-forge PETSc). Reviewed on
 the Mac (`runtime` environment) against the installed build of those commits.
 
 ## What the branch does
@@ -24,7 +24,7 @@ strengthening; the campaign report is `notch_length_scale/REPORT.md` in uw3-camp
 - **Ordinary Stokes C is byte-identical.** The fingerprint script
   (`notch_length_scale/drivers/stokes_c_md5.py`) hashes the header of three ordinary
   solvers: isoviscous Picard, Drucker-Prager Newton, and block-constrained. On the Mac it
-  reproduces Hyperion's branch and base values exactly
+  reproduces the Linux workstation's branch and base values exactly
   (`655ff38a…`, `d5a5ba4b…`, `4fc089ca…`), including after the fixes below.
 - **The generated C indexes the coupled field correctly.** `petsc_u[3]` is χ and
   `petsc_u[2]` is p, against DS components `[2, 1, 1]` (offsets 0, 2, 3).
@@ -43,7 +43,7 @@ strengthening; the campaign report is `notch_length_scale/REPORT.md` in uw3-camp
      be resolved below |F| ≈ 2.
    - The solve then stopped on step size (`SNES_CONVERGED_SNORM_RELATIVE`) without
      converging, and the test never checked.
-   - Hyperion's MUMPS kept the constant small, so the test passed there.
+   - MUMPS on the Linux workstation kept the constant small, so the test passed there.
 
    Fix: the fixture declares `petsc_use_pressure_nullspace`, and the test asserts
    |F| < 1e-8 before the Taylor steps. The negative control (frozen tangent) still fails,
@@ -66,7 +66,7 @@ strengthening; the campaign report is `notch_length_scale/REPORT.md` in uw3-camp
 5. **The default solver path was never exercised: every test and run used exact LU
    (fixed: test).** It converges for two-way coupling in 6 Newton steps to |F| = 8e-9.
    Its split 0 is velocity plus coupled fields under the velocity multigrid, and split 1
-   is pressure. Pinned by a test. Hyperion has since run FMG on the notch: same Newton
+   is pressure. Pinned by a test. The Linux workstation has since run FMG on the notch: same Newton
    counts as LU when every linear solve is tight.
 6. **The stale strict xfail in test_1064 is pre-existing** (XPASS on the base
    `f57c2a27` too). The branch's `TODO(BUG)` comment there is reverted: it is outside this
@@ -100,7 +100,7 @@ strengthening; the campaign report is `notch_length_scale/REPORT.md` in uw3-camp
      - The driven-box fixture leaves its right wall traction-free, so the pressure is
        fixed. See finding 10 for why the declared null space was not enough.
    - **Result.** test_1070: 9/9 serially, and 9/9 on every rank at np = 3, five runs
-     out of five (Hyperion) and three out of three (Mac).
+     out of five (Linux workstation) and three out of three (Mac).
 
 9. **OPEN (latent): the multipliers-only split keeps the mirrored block size.** With block
    constraints but no coupled field, split 0 is the velocity alone, and
@@ -114,7 +114,7 @@ strengthening; the campaign report is `notch_length_scale/REPORT.md` in uw3-camp
 10. **OPEN: the closed-box pressure drifted at np = 3 with the null space declared.** Before
     the fixture change, the two-way Taylor test (closed box, `petsc_use_pressure_nullspace`,
     monolithic MUMPS LU) reached |F| = 2.1 instead of < 1e-8 at np = 3 in one run of five
-    (Hyperion), the same symptom as the Mac's serial drift without the null space. So the
+    (Linux workstation), the same symptom as the Mac's serial drift without the null space. So the
     declared null space is not always effective under monolithic exact LU in parallel.
     **Plain Stokes does not reproduce it.**
     - The check, `notch_length_scale/drivers/nullspace_drift_probe.py` in uw3-campaigns:
