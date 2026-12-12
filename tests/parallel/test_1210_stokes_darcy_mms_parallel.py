@@ -20,7 +20,8 @@ The errors are compared against ``LINEAR_REFERENCE_ERRORS[8]``, which holds the
 serial values, so the test asks the parallel solve to reproduce the serial answer
 rather than merely to converge. The second test repeats it in ``compaction`` mode
 with no pin at all, where the fluid pressure carries its own Dirichlet datum on
-all four walls and the level is therefore already fixed.
+all four walls and the level is therefore already fixed; its errors are compared
+against ``COMPACTION_REFERENCE_ERRORS[8]``, the same way.
 
 Measured 2026-12-11 against the serial references ``u_s`` 1.2369e-2, ``p_t``
 4.6393e-4, ``p_f`` 5.6445e-5. Total mode with ``pin="api"``: at np=1 ``u_s``
@@ -29,6 +30,22 @@ np=1 within 3e-8 relative and np=4 within 5e-7. The deviation from the reference
 is 1.9e-5 relative at worst, inside the half-ulp those five-figure values can
 carry (5e-5 relative), so the tolerance below is tenfold the measurement and no
 tighter.
+
+Measured 2026-12-11 for compaction mode, ``element_res=8``, ``pin=None``: at np=1
+``u_s`` 1.23539296e-2, ``p_c`` 3.01599164e-4, ``p_f`` 5.64456705e-5, reached in
+one Newton step against a direct factorisation and in two under
+``phys_mult_a11``, to the same errors. The compaction reference below is those
+values.
+
+Both reference tables are the discrete solution of the problem, not an iterate
+that stopped where a tolerance said so: the serial solve is a direct
+factorisation of the same operator, so these are the values any correct solver
+reaches, and a solve that misses them is wrong rather than merely converged.
+The serial direct solve and the iterative preset were compared at np = 2 and
+np = 4. The largest relative deviation from the reference is 6e-6 against the
+2e-4 tolerance (compaction mode, ``u_s``), while the parallel answers agree with
+np = 1 to within 4e-7 and np = 2 with np = 4 to 1e-8 -- so the 6e-6 is the
+rounding of a five-figure reference, not a difference between the solves.
 
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1210_stokes_darcy_mms_parallel.py
     mpirun -n 4 python -m pytest --with-mpi tests/parallel/test_1210_stokes_darcy_mms_parallel.py
@@ -56,6 +73,15 @@ pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.level_3, pytest.mark.tier
 # Ten times the largest measured deviation from the serial reference, which sits
 # inside that reference's own five-figure rounding.
 REFERENCE_TOLERANCE = 2.0e-4
+
+# The serial value of the same compaction problem at element_res=8 with no pin,
+# from a direct factorisation: the gauge is fixed by the Dirichlet p_f on every
+# wall, so no pin is needed and the two answers are comparable. Kept in the
+# structure LINEAR_REFERENCE_ERRORS uses; the key is the solid-pressure field of
+# that mode (p_c), not p_t.
+COMPACTION_REFERENCE_ERRORS = {
+    8: {"u_s": 1.2354e-2, "p_c": 3.0160e-4, "p_f": 5.6446e-5},
+}
 
 
 def _solve_with_iterative_preset(element_res, pressure_mode, pin):
@@ -101,11 +127,27 @@ def test_linear_total_mms_matches_the_serial_reference(element_res):
         )
 
 
-def test_linear_compaction_mms_converges_without_a_pin():
-    """Compaction mode fixes the level itself: every wall carries ``p_f``."""
-    solver, errors = _solve_with_iterative_preset(8, "compaction", None)
+@pytest.mark.parametrize("element_res", (8,))
+def test_linear_compaction_mms_converges_without_a_pin(element_res):
+    """Compaction mode fixes the gauge itself: every wall carries ``p_f``.
+
+    The Dirichlet datum on ``p_f`` is what makes the serial and the parallel
+    answers the same field rather than the same field plus a constant, so the
+    errors are compared against the serial ``COMPACTION_REFERENCE_ERRORS`` and
+    not merely checked for convergence: a compaction system assembled wrongly
+    can converge to a different field, and convergence alone cannot say.
+
+    The solid-pressure key is ``p_c`` here, the field the compaction mode
+    carries in the ``p_t`` slot.
+    """
+    solver, errors = _solve_with_iterative_preset(element_res, "compaction", None)
     assert int(solver.snes.getConvergedReason()) > 0
     print(
         f"np={uw.mpi.size} compaction pin=None: "
         f"iterations={int(solver.snes.getIterationNumber())}, errors={errors}"
     )
+    for name, target in COMPACTION_REFERENCE_ERRORS[element_res].items():
+        assert abs(errors[name] - target) / target < REFERENCE_TOLERANCE, (
+            f"{name} at np={uw.mpi.size}: {errors[name]:.6e} against the serial "
+            f"reference {target:.6e}"
+        )

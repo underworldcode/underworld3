@@ -241,6 +241,33 @@ def test_field_names_must_work_as_petsc_option_prefixes():
             )
 
 
+@pytest.mark.tier_b
+def test_a_degree_0_fluid_pressure_needs_an_explicit_projection_field():
+    """A degree-0 ``p_f`` has no lower degree for the Darcy velocity to use.
+
+    The projected velocity is built on ``p_f.degree - 1``, so a degree-0
+    pressure asked PETSc for a degree -1 element and failed inside the element
+    constructor. The refusal says which field and which way out: pass
+    ``v_Field``, at whatever degree the caller wants.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    u_s = uw.discretisation.MeshVariable("dg_u_s", mesh, 2, degree=2)
+    p_t = uw.discretisation.MeshVariable("dg_p_t", mesh, 1, degree=1)
+    p_f = uw.discretisation.MeshVariable("dg_p_f", mesh, 1, degree=0)
+    with pytest.raises(ValueError, match="degree 1 or higher"):
+        uw.systems.TwoPhaseStokesDarcy(
+            mesh,
+            u_s,
+            p_t,
+            p_f,
+            xi_inv=sympy.Rational(1, 10),
+            lambda_inv=sympy.Float("1e-8"),
+        )
+
+
 @pytest.mark.parametrize("compaction_law", ("reference", "paper"))
 @pytest.mark.tier_a
 def test_nonlinear_manufactured_strong_residuals_are_zero(compaction_law):
@@ -880,22 +907,40 @@ def test_preset_prefixes_follow_dm_field_names(preset, expected):
     assert subsolvers == expected
 
 
-def _hydrostatic_column(model_class=None, stress_transport=None, **parameters):
+def _hydrostatic_column(model_class=None, stress_transport=None, units=None,
+                        scales=None, **parameters):
     """Hydrostatic column with a chosen solid model; return the solver.
 
     The fluid weight is left in ``darcy_source`` so the solid carries the column
     alone, which makes the vertical velocity a direct readout of the solid
     response: stiffer means slower. ``stress_transport`` is set before the model
     because assigning the model is what creates the history.
+
+    ``units`` gives the fields their dimensions (velocity, ``p_t``, ``p_f``) in a
+    model with reference quantities of one SI unit each, so a boundary value has
+    a dimension to be checked against and the column solves in the same numbers
+    as the dimensionless one. The parameters then need units too. ``scales``
+    replaces those reference quantities one at a time, for a test that has to
+    tell a converted value from the raw magnitude it came from: a scale of one
+    makes the two the same number.
     """
     uw.reset_default_model()
+    units = units or (None, None, None)
+    if units[0] is not None:
+        reference = {
+            "length": uw.quantity(1, "m"),
+            "velocity": uw.quantity(1, "m/s"),
+            "pressure": uw.quantity(1, "Pa"),
+        }
+        reference.update(scales or {})
+        uw.get_default_model().set_reference_quantities(**reference)
     mesh = uw.meshing.StructuredQuadBox(
         elementRes=(8, 8), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
     )
     variable = uw.discretisation.MeshVariable
-    u_s = variable("u_s_model", mesh, mesh.dim, degree=2, continuous=True)
-    p_t = variable("p_t_model", mesh, 1, degree=1, continuous=True)
-    p_f = variable("p_f_model", mesh, 1, degree=1, continuous=True)
+    u_s = variable("u_s_model", mesh, mesh.dim, degree=2, continuous=True, units=units[0])
+    p_t = variable("p_t_model", mesh, 1, degree=1, continuous=True, units=units[1])
+    p_f = variable("p_f_model", mesh, 1, degree=1, continuous=True, units=units[2])
     solver = uw.systems.TwoPhaseStokesDarcy(
         mesh,
         u_s,
@@ -908,11 +953,21 @@ def _hydrostatic_column(model_class=None, stress_transport=None, **parameters):
         solver.stress_transport = stress_transport
     if model_class is not None:
         solver.solid_model = model_class
-    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    if units[0] is None:
+        viscosity, permeability, bodyforce = (
+            sympy.Integer(100), sympy.Integer(1), sympy.Matrix([0, -1])
+        )
+    else:
+        # A parameter and a body force with units: a bare number is ambiguous
+        # in a model with reference quantities.
+        viscosity = uw.quantity(100, "Pa*s")
+        permeability = uw.quantity(1, "m**2")
+        bodyforce = (0, uw.quantity(-1, "Pa/m"))
+    solver.solid_model.Parameters.shear_viscosity_0 = viscosity
     for parameter, value in parameters.items():
         setattr(solver.solid_model.Parameters, parameter, value)
-    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
-    solver.bodyforce = sympy.Matrix([0, -1])
+    solver.fluid_model.Parameters.permeability = permeability
+    solver.bodyforce = bodyforce
     for boundary in ("Bottom", "Top"):
         solver.add_dirichlet_bc((0.0, 0.0), boundary, field_id=0)
     for boundary in ("Left", "Right"):
@@ -1219,3 +1274,583 @@ def test_viscoelastic_solid_model_approaches_viscous_as_the_modulus_grows():
     )
     assert 1.9 < soft / viscous < 2.1
 
+
+@pytest.mark.tier_b
+def test_describe_reports_a_mixed_solver_without_templates():
+    """``describe`` reports a solver whose rows are pairs, not F0/F1 templates.
+
+    The description contract asks a solver to declare the terms it was given,
+    and ``describe`` is what reads them. ``SolverBaseClass.F0``/``F1`` are
+    guards that raise, and a mixed-field solver has no templates, so the
+    description reports the rows as terms and no forms.
+    """
+    description = _hydrostatic_column().describe()
+    assert description["terms_declared"] is True
+    assert description["forms"] == {}
+    assert "_row_residuals" in [term["name"] for term in description["terms"]]
+
+
+@pytest.mark.parametrize("field_id", (1, 2))
+@pytest.mark.tier_b
+def test_a_boundary_value_of_the_wrong_dimension_is_refused_on_every_field(field_id):
+    """Every mixed field checks a condition's dimension against itself.
+
+    The units check resolved the field the condition applies to from a lookup
+    that knew only the single-field layout: ``Unknowns.u`` for field 0 and
+    ``Unknowns.p`` for field 1, nothing beyond. A mixed solver keeps its three
+    fields in ``mixed_fields`` and its ``Unknowns`` has no ``p``, so fields 1
+    and 2 had no field to check against and a temperature passed as a fluid
+    pressure. Measured: 300 K on ``p_f`` raised nothing before the fix.
+    """
+    solver = _hydrostatic_column(units=("m/s", "Pa", "Pa"))
+    with pytest.raises(ValueError, match="has the dimension.*field 'p_"):
+        solver.add_dirichlet_bc(uw.quantity(300, "K"), "Top", field_id=field_id)
+
+
+@pytest.mark.tier_b
+def test_a_boundary_value_in_the_field_units_is_accepted_and_solves():
+    """The refusal above is about the dimension, not about values in general.
+
+    A fluid pressure given in pascals on the last field is taken, and the
+    column it configures solves. The values matter only as a dimensional
+    pressure: what this pins is that the field's own unit passes the check and
+    reaches a complete solve.
+    """
+    solver = _hydrostatic_column(units=("m/s", "Pa", "Pa"))
+    solver.add_dirichlet_bc(uw.quantity(29500, "Pa"), "Bottom", field_id=2)
+    solver.add_dirichlet_bc(uw.quantity(0, "Pa"), "Top", field_id=2)
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+
+@pytest.mark.parametrize("field_id", (1, 2))
+@pytest.mark.tier_b
+def test_the_component_count_is_checked_on_every_field(field_id):
+    """A value with more entries than its field has components is refused.
+
+    That check was guarded by the same lookup, which returns nothing for the
+    mixed solver's ``Unknowns`` (it has no ``p``), so two values on the scalar
+    ``p_f`` were recorded. The message names the field the condition applies
+    to, which is also what the lookup supplies.
+    """
+    solver = _hydrostatic_column(units=("m/s", "Pa", "Pa"))
+    with pytest.raises(ValueError, match="2 values for the field 'p_") as refused:
+        solver.add_condition(field_id, "dirichlet", (0.0, 1.0), "Top")
+    assert "which has 1 component" in str(refused.value)
+
+
+def _xi_inv_column(compaction_law):
+    """The reference column with ``compaction_law(mesh, variable)`` as xi_inv.
+
+    ``lambda_inv=1`` closes the continuum row with its level term, the solid
+    viscosity is 100 and the fluid permeability 1, and the body force is a unit
+    weight downwards, so the vertical velocity is a readout of the compaction
+    response. Returns the solver, the solid velocity field and the coefficient
+    the law built (a field, or the scalar passed through).
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(8, 8), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    variable = uw.discretisation.MeshVariable
+    xi_inv = compaction_law(mesh, variable)
+    u_s = variable("u_s_xi", mesh, mesh.dim, degree=2, continuous=True)
+    p_t = variable("p_t_xi", mesh, 1, degree=1, continuous=True)
+    p_f = variable("p_f_xi", mesh, 1, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_t, p_f, xi_inv=xi_inv, lambda_inv=sympy.Integer(1)
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.bodyforce = sympy.Matrix([0, -1])
+    for boundary in ("Bottom", "Top"):
+        solver.add_dirichlet_bc((0.0, 0.0), boundary, field_id=0)
+    for boundary in ("Left", "Right"):
+        solver.add_dirichlet_bc((0.0, None), boundary, field_id=0)
+    solver.add_dirichlet_bc(0.0, "Top", field_id=2)
+    solver.solve(zero_init_guess=True)
+    return solver, u_s, xi_inv
+
+
+def _max_vertical_velocity(solver, u_s):
+    """The converged column's largest |u_y|, asserting it converged."""
+    assert int(solver.snes.getConvergedReason()) > 0
+    return float(np.abs(np.asarray(u_s.array)[:, 0, 1]).max())
+
+
+@pytest.mark.tier_b
+def test_a_scalar_field_as_xi_inv_builds_and_solves_the_column():
+    """``xi_inv`` may be a field, and its value is the coefficient.
+
+    A scalar ``MeshVariable`` sympifies through ``_sympy_`` to a 1x1 matrix, so
+    ``sqrt(xi_inv**2 + e**2)`` raised ``TypeError`` on a matrix plus an integer
+    before the coefficient was unwrapped. A uniform field of 1 is the same
+    compaction law as the scalar 1, so the column must reach the same velocity
+    the scalar reference does: 9.338408e-04 is the viscous column's max |u_y|
+    (see ``test_viscoplastic_solid_model_yields_and_speeds_the_flow``).
+    """
+
+    def uniform_one(mesh, variable):
+        field = variable("xi_inv_field", mesh, 1, degree=1, continuous=True)
+        field.array[:, 0, 0] = 1.0
+        return field
+
+    solver, u_s, xi_inv = _xi_inv_column(uniform_one)
+    assert solver.xi_inv == xi_inv.sym[0]
+    assert _max_vertical_velocity(solver, u_s) == pytest.approx(
+        9.338408e-04, rel=1.0e-5
+    )
+
+
+@pytest.mark.tier_b
+def test_a_varying_field_as_xi_inv_changes_the_column():
+    """A field that varies is read where it varies, not as one number.
+
+    The uniform field above cannot tell a field from a constant: a substitution
+    of the field's single value passes it. ``xi_inv = 1 + x/2`` is largest at
+    the right wall and smallest at the left, so the compaction response differs
+    from the uniform law's, and it must agree with the same law written
+    symbolically -- which is the reference the field has to reproduce. Measured
+    on this column: 9.343227e-04 against the uniform law's 9.338408e-04, a
+    relative difference of 5.2e-5, and the symbolic law gives the same 9.343227e-04
+    to every printed digit.
+    """
+
+    def varying(mesh, variable):
+        field = variable("xi_inv_field", mesh, 1, degree=1, continuous=True)
+        field.array[:, 0, 0] = 1.0 + 0.5 * np.asarray(field.coords)[:, 0]
+        return field
+
+    def varying_symbolic(mesh, variable):
+        return 1 + sympy.Rational(1, 2) * mesh.X[0]
+
+    solver, u_s, xi_inv = _xi_inv_column(varying)
+    assert solver.xi_inv == xi_inv.sym[0], "the property does not carry the field"
+    varying_velocity = _max_vertical_velocity(solver, u_s)
+
+    symbolic_solver, symbolic_u_s, _ = _xi_inv_column(varying_symbolic)
+    symbolic_velocity = _max_vertical_velocity(symbolic_solver, symbolic_u_s)
+
+    assert varying_velocity == pytest.approx(symbolic_velocity, rel=1.0e-9)
+    assert varying_velocity > 9.338408e-04 * (1.0 + 1.0e-5), (
+        f"the varying field gave {varying_velocity:.9e}, the uniform law's "
+        f"answer, so its values were not read"
+    )
+
+
+@pytest.mark.tier_b
+def test_a_matrix_as_xi_inv_is_refused_by_name():
+    """A non-scalar matrix has no meaning as a coefficient and names itself.
+
+    ``xi_inv=sympy.Matrix([1, 2])`` would otherwise enter the compaction term
+    as a 2x1 object and fail later, inside the assembly, with nothing to say
+    which argument was wrong.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(1, 1), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("u_s_xi_bad", mesh, mesh.dim, degree=2)
+    p_t = variable("p_t_xi_bad", mesh, 1, degree=1)
+    p_f = variable("p_f_xi_bad", mesh, 1, degree=1)
+    with pytest.raises(ValueError, match="xi_inv must be a scalar"):
+        uw.systems.TwoPhaseStokesDarcy(
+            mesh,
+            u_s,
+            p_t,
+            p_f,
+            xi_inv=sympy.Matrix([sympy.Integer(1), sympy.Integer(2)]),
+            lambda_inv=sympy.Integer(1),
+        )
+
+
+@pytest.mark.tier_b
+def test_assigning_v_retargets_the_projection():
+    """``solver.v = field`` sends the projected Darcy velocity into that field.
+
+    The assignment used to sympify its argument and leave the projector writing
+    into the field it was built with, so the given field stayed empty and ``v``
+    was no longer a ``MeshVariable``. The fresh field is a different polynomial
+    degree, so the projection has to rebuild its DM around it; the values must
+    then match a standalone projection of the same flux, and the field that was
+    replaced must not move.
+    """
+    solver = _hydrostatic_column()
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    original = solver.v
+    original_before = np.array(original.array)
+    assert np.abs(original_before).max() > 0.0
+
+    retarget = uw.discretisation.MeshVariable(
+        "v_retarget", solver.mesh, solver.mesh.dim, degree=1, continuous=True
+    )
+    solver.v = retarget
+    assert solver.v is retarget
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+    reference = uw.discretisation.MeshVariable(
+        "v_reference", solver.mesh, solver.mesh.dim, degree=1, continuous=True
+    )
+    projection = uw.systems.Vector_Projection(solver.mesh, reference)
+    projection.uw_function = -solver.darcy_flux
+    projection.smoothing = solver._v_projector.smoothing
+    projection.solve(zero_init_guess=True)
+
+    projected = np.asarray(retarget.array)
+    expected = np.asarray(reference.array)
+    assert np.abs(projected).max() > 0.0
+    np.testing.assert_allclose(
+        projected[np.lexsort(retarget.coords.T)],
+        expected[np.lexsort(reference.coords.T)],
+        rtol=1.0e-12,
+        atol=1.0e-15,
+    )
+    np.testing.assert_array_equal(np.asarray(original.array), original_before)
+
+
+@pytest.mark.tier_b
+def test_a_solved_field_cannot_be_the_projection_target():
+    """The projection target must be a field of its own, not a solved unknown.
+
+    ``solver.v = solver.u_s`` was accepted: the next solve projected the Darcy
+    flux into the velocity field and the solve after that read the flux back as
+    its velocity unknown, with nothing raised. The two pressures are refused
+    even earlier, for their component count; ``u_s`` is the one that matched
+    every type and shape check.
+    """
+    solver = _hydrostatic_column()
+    with pytest.raises(ValueError, match="one of the solved unknowns"):
+        solver.v = solver.u_s
+    assert solver.v is not solver.u_s, "the refused assignment retargeted the projector"
+
+
+@pytest.mark.tier_b
+def test_a_solved_field_cannot_be_the_projection_field_of_the_constructor():
+    """``v_Field`` is refused for a solved field too, before any solve.
+
+    The constructor has the three fields at hand rather than in
+    ``mixed_fields``, and passing ``u_s`` as ``v_Field`` builds a projector that
+    overwrites the velocity on its first solve.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("shared_u_s", mesh, mesh.dim, degree=2, continuous=True)
+    p_t = variable("shared_p_t", mesh, 1, degree=1, continuous=True)
+    p_f = variable("shared_p_f", mesh, 1, degree=1, continuous=True)
+    with pytest.raises(ValueError, match="one of the solved unknowns"):
+        uw.systems.TwoPhaseStokesDarcy(
+            mesh, u_s, p_t, p_f, v_Field=u_s, xi_inv=sympy.Integer(1),
+            lambda_inv=sympy.Integer(1),
+        )
+
+
+@pytest.mark.tier_b
+def test_a_dimensional_body_force_configures_and_solves():
+    """A body force given as a quantity enters at its converted value.
+
+    ``uw.quantity(-29500, "N/m^3")`` sympifies by raising, so the dimensional
+    form was refused outright. It is a force per unit volume, which is what the
+    stock setter checks and converts. The pressure reference here is 1 MPa and
+    the length reference 1 m, so a force density's scale is 1e6 N/m^3: the
+    stored value is -29500 / 1e6 = -0.0295, and a setter that used the raw
+    magnitude would store -29500. With one SI unit per reference the two are
+    the same number, which is why the earlier form of this test could not tell
+    them apart.
+    """
+    solver = _hydrostatic_column(
+        units=("m/s", "Pa", "Pa"),
+        scales={"pressure": uw.quantity(1, "MPa")},
+    )
+    solver.bodyforce = (0, uw.quantity(-29500, "N/m^3"))
+    assert solver.bodyforce.shape == (2, 1)
+    assert float(solver.bodyforce[0, 0]) == 0.0
+    assert float(solver.bodyforce[1, 0]) == pytest.approx(-0.0295, rel=1.0e-12)
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert np.abs(np.asarray(solver.u_s.array)[:, 0, 1]).max() > 0.0
+
+
+@pytest.mark.tier_b
+def test_a_buoyancy_body_force_carrying_a_field_is_accepted_and_solves():
+    r"""A body force whose magnitude is a field is taken as the expression.
+
+    A buoyancy :math:`\rho g \alpha (T - T_{ref})` is a quantity whose magnitude
+    holds the temperature field, and ``non_dimensionalise`` reads a magnitude
+    with ``float``, which a field's symbol refuses (measured: ``TypeError:
+    Cannot convert expression to float``). The setter divides the expression's
+    constants by the quantity's scale and leaves the field's symbol alone, so
+    the residual assembles the buoyancy the model was given.
+
+    The temperature is held at 1800 K against a 1600 K reference, so the
+    buoyancy is 3300 * 9.8 * 2.5e-5 * 200 = 161.7 N/m^3 upwards. The pressure
+    reference is 1 MPa and the length reference 1 m, so a force density is
+    stored in units of 1e6 N/m^3: the constant reaches the residual as
+    161.7e-6, and a setter that kept the raw magnitude would store 161.7.
+    """
+    solver = _hydrostatic_column(
+        units=("m/s", "Pa", "Pa"),
+        scales={"pressure": uw.quantity(1, "MPa")},
+    )
+    temperature = uw.discretisation.MeshVariable(
+        "buoyancy_T", solver.mesh, 1, degree=2, continuous=True
+    )
+    temperature.array[:, 0, 0] = 1800.0
+    buoyancy = 3300 * 9.8 * 2.5e-5 * (temperature.sym[0] - 1600.0)
+    solver.bodyforce = (0, uw.quantity(buoyancy, "N/m^3"))
+
+    stored = sympy.sympify(solver.bodyforce[1, 0])
+    assert stored.has(temperature.sym[0]), (
+        f"the stored body force {stored} does not carry the field"
+    )
+    assert float(stored.subs(temperature.sym[0], 1800.0)) == pytest.approx(
+        161.7e-6, rel=1.0e-9
+    )
+
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert np.abs(np.asarray(solver.u_s.array)[:, 0, 1]).max() > 0.0
+
+
+@pytest.mark.tier_b
+def test_a_body_force_of_the_wrong_dimension_is_refused():
+    """A temperature is not a force per unit volume, and says so.
+
+    The refusal is the stock solver's, reused: the message names the dimension
+    it found and the one a body force has.
+    """
+    solver = _hydrostatic_column(units=("m/s", "Pa", "Pa"))
+    with pytest.raises(ValueError, match="force per unit volume"):
+        solver.bodyforce = (0, uw.quantity(-29500, "K"))
+
+
+@pytest.mark.tier_b
+def test_a_body_force_of_a_dimensional_function_argument_is_refused():
+    """A function applied to a length has no meaning until the argument is scaled.
+
+    ``sin(pi*x)`` with ``x`` a length is the stock solver's example: the
+    argument carries units, so the expression would be read as a number in
+    model units. The setter's docstring says these are the stock checks, and
+    this is the one of them that refuses a form rather than a dimension.
+    """
+    solver = _hydrostatic_column(units=("m/s", "Pa", "Pa"))
+    with pytest.raises(ValueError, match="carries units"):
+        solver.bodyforce = (0, sympy.sin(sympy.pi * solver.mesh.X[0]))
+
+
+@pytest.mark.tier_b
+def test_a_plain_body_force_matrix_is_still_taken():
+    """A ``sympy.Matrix`` of plain model numbers keeps working, as it did.
+
+    Without reference quantities every value is in SI and a bare number is a
+    model value, so the conversion path the quantity takes must leave the
+    ordinary form alone.
+    """
+    solver = _hydrostatic_column()
+    solver.bodyforce = sympy.Matrix([0, -1])
+    assert solver.bodyforce == sympy.Matrix([0, -1])
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+
+@pytest.mark.tier_b
+def test_solve_takes_every_argument_after_the_first_by_keyword():
+    """``solve`` refuses a positional second argument.
+
+    ``timestep`` sits second in the documented order, so ``solve(False, True)``
+    -- a ``verbose`` flag in the generation of callers that predates the stress
+    history -- would step the model by 1.0 instead of raising. Every argument
+    but ``zero_init_guess`` is keyword-only, so it raises.
+    """
+    solver = _hydrostatic_column()
+    with pytest.raises(TypeError, match="positional"):
+        solver.solve(False, True)
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+
+
+@pytest.mark.tier_b
+def test_a_degree_0_fluid_pressure_with_an_explicit_projection_field_solves():
+    """A DG0 ``p_f`` with its own ``v_Field`` builds and solves.
+
+    The projected velocity is built on ``p_f.degree - 1``, so a degree-0
+    pressure asks for a degree -1 element. The projector takes its unknown from
+    ``v_Field`` when one is given and never reads that ``degree`` (measured:
+    ``solver._v_projector.Unknowns.u is v``, at v's own degree), so the solve
+    is unaffected; this is the test that says so, and it finishes with a
+    projection that is not empty.
+
+    A DG0 pressure has no gradient inside a cell, so the Darcy flux comes from
+    the fluid model's own body term ``s``: with ``s = (0, -1)`` and a unit
+    permeability the assembly flux is ``F = (0, 1)`` and the physical velocity
+    ``q = -F = (0, -1)``, which the projection reproduces.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("dg0_u_s", mesh, mesh.dim, degree=2, continuous=True)
+    p_t = variable("dg0_p_t", mesh, 1, degree=1, continuous=True)
+    p_f = variable("dg0_p_f", mesh, 1, degree=0, continuous=False)
+    v = variable("dg0_v", mesh, mesh.dim, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_t, p_f, v_Field=v, xi_inv=sympy.Integer(10),
+        lambda_inv=sympy.Float("1e-8"),
+    )
+    assert solver._v_projector.Unknowns.u is v
+    assert solver._v_projector.Unknowns.u.degree == v.degree
+
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(100)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.fluid_model.Parameters.s = sympy.Matrix([[0, -1]])
+    solver.bodyforce = sympy.Matrix([0, -1])
+    for boundary in ("Bottom", "Top"):
+        solver.add_dirichlet_bc((0.0, 0.0), boundary, field_id=0)
+    for boundary in ("Left", "Right"):
+        solver.add_dirichlet_bc((0.0, None), boundary, field_id=0)
+    for boundary in ("Bottom", "Top", "Left", "Right"):
+        solver.add_dirichlet_bc(sympy.Matrix([0.0]), boundary, field_id=2)
+    solver.solve(zero_init_guess=True)
+
+    assert int(solver.snes.getConvergedReason()) > 0
+    projected = np.asarray(v.array)
+    assert np.abs(projected).max() > 0.0, "the projection wrote nothing into v"
+    np.testing.assert_allclose(
+        projected[:, 0, 0], 0.0, rtol=0.0, atol=1.0e-12
+    )
+    np.testing.assert_allclose(
+        projected[:, 0, 1], -1.0, rtol=0.0, atol=1.0e-10
+    )
+
+
+@pytest.mark.tier_b
+def test_a_pin_on_a_discontinuous_field_is_refused():
+    """A DG0 field's dofs are inside the cells, so a vertex label pins nothing.
+
+    The call used to return a label name and constrain no dof at all, which
+    reads as a pin that fixed the level while the system stayed singular.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(4, 4), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("dg_u_s", mesh, mesh.dim, degree=2, continuous=True)
+    p_t = variable("dg_p_t", mesh, 1, degree=1, continuous=True)
+    p_f = variable("dg_p_f", mesh, 1, degree=0, continuous=False)
+    # The projected-velocity field is created at ``p_f.degree - 1``, which a
+    # degree-0 pressure cannot supply: given explicitly here.
+    v = variable("dg_v", mesh, mesh.dim, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_t, p_f, v_Field=v, xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+    )
+    with pytest.raises(ValueError, match="discontinuous"):
+        solver.pin_field_at_point(field_id=2, value=0.0, at=(0.0, 0.0))
+
+
+@pytest.mark.tier_b
+def test_a_second_pin_under_the_default_name_is_refused():
+    """One label carries one condition, so a second default-named pin refuses.
+
+    The second call used to be accepted and the label then carried both
+    vertices and both values, which is two conditions under one name. The
+    default name is per field, so the first further pin has to be named; the
+    message says which.
+    """
+    solver = _hydrostatic_column()
+    first = solver.pin_field_at_point(field_id=1, value=0.0, at=(0.0, 0.0))
+    assert first == "pin_field_1"
+    with pytest.raises(ValueError, match="distinct label_name"):
+        solver.pin_field_at_point(field_id=1, value=1.0, at=(1.0, 0.0))
+
+
+@pytest.mark.tier_b
+def test_a_refused_pin_leaves_no_label_behind():
+    """A pin that finds no vertex must not reserve its name.
+
+    The label was registered before the vertex search, so a refused call left
+    the name in ``mesh.boundaries`` and every later call that asked for it was
+    refused in turn.
+    """
+    solver = _hydrostatic_column()
+    name = "pin_off_the_mesh"
+    with pytest.raises(ValueError, match="no mesh vertex within"):
+        solver.pin_field_at_point(
+            field_id=1, value=0.0, at=(10.0, 10.0), label_name=name
+        )
+    assert name not in solver.mesh.boundaries.__members__
+    # The name is free, so the pin the caller meant to make can still be made.
+    assert solver.pin_field_at_point(
+        field_id=1, value=0.0, at=(0.0, 0.0), label_name=name
+    ) == name
+
+
+@pytest.mark.tier_b
+def test_a_pin_refused_for_its_value_leaves_no_label_behind():
+    """A pin whose value is refused must not reserve its name either.
+
+    The condition was recorded after the label had been registered and the
+    vertex marked, so a value in the wrong dimension raised from
+    ``add_dirichlet_bc`` with the name already on the mesh: it pinned nothing,
+    and the retry with a good value was refused as a duplicate. The value is
+    checked before anything is created now.
+    """
+    solver = _hydrostatic_column(units=("m/s", "Pa", "Pa"))
+    name = "pin_bad_value"
+    with pytest.raises(ValueError, match="has the dimension"):
+        solver.pin_field_at_point(
+            field_id=1, value=uw.quantity(300, "K"), at=(0.0, 0.0), label_name=name
+        )
+    assert name not in solver.mesh.boundaries.__members__
+    # Zero is the same value in any units, so the retry goes through.
+    assert solver.pin_field_at_point(
+        field_id=1, value=0.0, at=(0.0, 0.0), label_name=name
+    ) == name
+
+
+@pytest.mark.tier_b
+def test_an_update_callback_on_a_mixed_solver_sees_the_iterate():
+    r"""A per-iteration callback runs on a mixed solver and reads its fields.
+
+    The dispatcher scatters the current iterate through
+    :meth:`_scatter_global_to_fields`, which :class:`SNES_MixedField` defined
+    under the post-solve name ``_scatter_solution_to_fields``. The base class's
+    single-field copy ran instead, assigning the whole mixed local vector to
+    the velocity field, so the callback never reached its first line.
+
+    The column is warm-started from a velocity of its own so the first iterate
+    is a number the test knows. The callback must see that number at every node
+    the walls do not hold, and the imposed zero on the top and bottom walls,
+    which is the boundary-correct scatter a callback reading a driven boundary
+    relies on. A field left empty, or holding the wrong vector, fails both.
+    """
+    solver = _hydrostatic_column()
+    solver.u_s.array[:, 0, 1] = 0.123
+    seen = {"iterations": [], "velocity": []}
+
+    def record(inner_solver, iteration):
+        seen["iterations"].append(int(iteration))
+        seen["velocity"].append(np.array(inner_solver.u_s.array))
+
+    solver.add_update_callback(record)
+    solver.solve(zero_init_guess=False)
+
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert seen["iterations"], "the update callback never ran"
+    assert seen["iterations"][0] == 0
+    vertical = seen["velocity"][0][:, 0, 1]
+    coords = np.asarray(solver.u_s.coords)
+    off_the_walls = (coords[:, 1] > 0.0) & (coords[:, 1] < 1.0)
+    np.testing.assert_allclose(
+        vertical[off_the_walls], 0.123, rtol=0.0, atol=1.0e-12
+    )
+    np.testing.assert_allclose(
+        vertical[~off_the_walls], 0.0, rtol=0.0, atol=1.0e-12
+    )

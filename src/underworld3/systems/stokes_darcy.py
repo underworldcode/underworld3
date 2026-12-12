@@ -9,22 +9,88 @@ import numpy
 import sympy
 
 import underworld3 as uw
-from underworld3.cython.generic_solvers import SNES_MixedField
-from underworld3.systems.solvers import _StressHistoryMixin
+from underworld3.cython.generic_solvers import SNES_MixedField, _refuse_on_every_rank
+from underworld3.systems.solvers import (
+    _StressHistoryMixin,
+    _refuse_a_body_force_of_another_dimension,
+    _refuse_a_plain_body_force,
+)
 from underworld3.utilities import multigrid_options
 
 
-def _symbolic_value(value):
-    """Convert a supported coefficient input to its symbolic representation."""
+def _symbolic_value(value, name="a coefficient"):
+    """Convert a supported coefficient input to its symbolic representation.
+
+    A scalar ``MeshVariable`` sympifies through its ``_sympy_`` to a 1x1
+    matrix, so it is unwrapped to its single entry: a coefficient given as a
+    field is that field's value, not a matrix. Any other matrix shape has no
+    scalar meaning here and is refused by the argument's name.
+    """
     if hasattr(value, "_sympify_"):
         value = value._sympify_()
-    return sympy.sympify(value)
+    value = sympy.sympify(value)
+    if isinstance(value, sympy.MatrixBase):
+        if value.shape == (1, 1):
+            return value[0, 0]
+        raise ValueError(
+            f"{name} must be a scalar or a scalar field, not a "
+            f"{value.shape[0]}x{value.shape[1]} matrix"
+        )
+    return value
 
 
 #: Characters that stop a ``MeshVariable`` name working as a PETSc option
 #: prefix. The name reaches the options database as ``fieldsplit_<name>_...``,
 #: so whitespace, a comma or ``=`` would split or truncate the option.
 _INVALID_FIELD_NAME = re.compile(r"[\s,=]")
+
+
+def _refuse_a_solved_field_as_a_projection_target(solved_fields, target):
+    """Refuse a projection target that is one of the solver's own unknowns.
+
+    The projected Darcy velocity is written into its target after every solve.
+    A target that is also solved for is overwritten with the flux, and the next
+    solve then starts from that flux read as its unknown: the answer is lost
+    with no error to show it.
+    """
+    for solved in solved_fields:
+        if target is solved:
+            raise ValueError(
+                f"v cannot be {solved.name!r}: it is one of the solved unknowns. "
+                f"The projected Darcy velocity is written into its target after "
+                f"every solve, so it would overwrite that unknown. Give v a field "
+                f"of its own."
+            )
+
+
+def _symbolic_body_force_in_model_units(quantity):
+    """A body-force quantity's value in model units if its magnitude is
+    symbolic, else None.
+
+    A buoyancy quantity holds an expression in its magnitude -- a temperature
+    field among its terms -- and ``non_dimensionalise`` reads that magnitude
+    with ``float``, which a field's symbol refuses. The constants in the
+    expression are in the quantity's own units, so they are taken to SI and
+    divided by the scale the model uses for a force per unit volume, which is
+    what ``non_dimensionalise`` does to a number. The fields in it stay as they
+    are: a field's symbol is already its model-unit value. Without reference
+    quantities, or in a dimension the model has no reference for, the model
+    works in SI and the SI value is the model value.
+    """
+    pint_value = getattr(quantity, "_pint_qty", None)
+    if pint_value is None:
+        return None
+    magnitude = pint_value.to_base_units().magnitude
+    if not isinstance(magnitude, sympy.Basic) or magnitude.is_number:
+        return None
+    model = uw.get_default_model()
+    if not model.has_units() or not uw.is_nondimensional_scaling_active():
+        return magnitude
+    try:
+        scale = model.get_scale_for_dimensionality(quantity.dimensionality)
+    except ValueError:
+        return magnitude
+    return magnitude / sympy.Float(float(scale.magnitude))
 
 
 class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
@@ -218,6 +284,14 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
             raise ValueError("u_s must have one component per mesh dimension")
         if p_t.num_components != 1 or p_f.num_components != 1:
             raise ValueError("p_t and p_f must be scalar MeshVariables")
+        if v_Field is None and p_f.degree < 1:
+            # The projected Darcy velocity is built on degree p_f.degree - 1,
+            # so a degree-0 p_f asks PETSc for a degree -1 element.
+            raise ValueError(
+                "p_f must be degree 1 or higher, or pass v_Field: the projected "
+                "Darcy velocity is built on degree p_f.degree - 1, and a degree-0 "
+                "pressure leaves no lower degree to project onto."
+            )
         if v_Field is not None and not isinstance(
             v_Field, uw.discretisation.MeshVariable
         ):
@@ -226,17 +300,21 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
             v_Field.mesh is not mesh or v_Field.num_components != mesh.dim
         ):
             raise ValueError("v_Field must be a vector MeshVariable on the solver mesh")
+        if v_Field is not None:
+            _refuse_a_solved_field_as_a_projection_target((u_s, p_t, p_f), v_Field)
 
         self.u_s = u_s
         self.p_t = p_t
         self.p_f = p_f
         self._pressure_mode = pressure_mode
-        self._xi_inv = _symbolic_value(xi_inv)
+        self._xi_inv = _symbolic_value(xi_inv, name="xi_inv")
         self._lambda_inv = (
-            None if lambda_inv is None else _symbolic_value(lambda_inv)
+            None
+            if lambda_inv is None
+            else _symbolic_value(lambda_inv, name="lambda_inv")
         )
-        self._e = _symbolic_value(e)
-        self._divergence_coefficient = _symbolic_value(c)
+        self._e = _symbolic_value(e, name="e")
+        self._divergence_coefficient = _symbolic_value(c, name="c")
         self._fluid_unknowns = SimpleNamespace(u=p_f, DuDt=None, DFDt=None)
         self._solid_model = None
         self._fluid_model = None
@@ -385,7 +463,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     def xi_inv(self, value):
         if value is None:
             raise ValueError("xi_inv is required; choose and pass the compaction law")
-        self._xi_inv = _symbolic_value(value)
+        self._xi_inv = _symbolic_value(value, name="xi_inv")
         self.is_setup = False
 
     @property
@@ -411,7 +489,9 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     def lambda_inv(self, value):
         if value is None and self.pressure_mode == "total":
             raise ValueError("lambda_inv is required when no intrinsic eta is supplied")
-        self._lambda_inv = None if value is None else _symbolic_value(value)
+        self._lambda_inv = (
+            None if value is None else _symbolic_value(value, name="lambda_inv")
+        )
         self.is_setup = False
 
     @property
@@ -421,7 +501,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @e.setter
     def e(self, value):
-        self._e = _symbolic_value(value)
+        self._e = _symbolic_value(value, name="e")
         self.is_setup = False
 
     @property
@@ -431,7 +511,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @c.setter
     def c(self, value):
-        self._divergence_coefficient = _symbolic_value(value)
+        self._divergence_coefficient = _symbolic_value(value, name="c")
         self.is_setup = False
 
     @property
@@ -446,13 +526,39 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @property
     def v(self):
-        """Projected physical Darcy velocity :math:`q=-F`."""
+        """Projected physical Darcy velocity :math:`q=-F`, as the target field."""
         return self._v
 
     @v.setter
     def v(self, value):
+        r"""Retarget the projection of the physical Darcy velocity at ``value``.
+
+        The projection builds its DM and its kernels from the field it writes
+        to, so giving it a new field means a new DM: the target is set on the
+        projector and the projector is marked unset, which is what makes the
+        next solve write into ``value``. Setting the attribute alone would have
+        left the projector writing into the previous field.
+
+        The target must be a field of its own. ``u_s`` and the two pressures are
+        solved unknowns: the next solve would overwrite the answer there with the
+        projected flux, and the solver would read that field back as its unknown.
+        """
+        if not isinstance(value, uw.discretisation.MeshVariable):
+            raise TypeError(f"v must be a MeshVariable; got {type(value).__name__}")
+        if value.mesh is not self.mesh:
+            raise ValueError("v must be a MeshVariable on the solver mesh")
+        if value.num_components != self.mesh.dim:
+            raise ValueError(
+                f"v must have one component per mesh dimension "
+                f"({self.mesh.dim}); got {value.num_components}"
+            )
+        _refuse_a_solved_field_as_a_projection_target(self.mixed_fields, value)
+        # The public unknown, not Unknowns.u: the projector's own setter is the
+        # way its unknown is retargeted, and it is where the DM's field would be
+        # told too, if it ever needs telling.
+        self._v_projector.u = value
         self._v_projector.is_setup = False
-        self._v = sympy.sympify(value)
+        self._v = value
 
     @property
     def bodyforce(self):
@@ -461,8 +567,56 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @bodyforce.setter
     def bodyforce(self, value):
-        self._bodyforce = sympy.Matrix(value).reshape(self.mesh.dim, 1)
+        r"""Set the momentum source, converting quantities as the stock setter does.
+
+        A body force is a force per unit volume, so a quantity given here
+        carries both a dimension to check and a scale to remove:
+        ``uw.quantity(-29500, "N/m^3")`` enters the solver at its
+        non-dimensional value in a model with reference quantities. The
+        checks are the stock solver's, so a wrong dimension and a bare number
+        on a dimensional velocity are refused with the same messages.
+
+        A component may be symbolic -- a buoyancy :math:`\rho g \alpha (T -
+        T_{ref})` is a quantity whose magnitude holds the temperature field --
+        and ``non_dimensionalise`` reads its magnitude with ``float``, which a
+        field refuses. Its constants are divided by the quantity's scale here
+        instead; the fields in it are already model values, which is what
+        ``unwrap`` leaves them as.
+        """
+        converted = []
+        for item in value:
+            # a raw pint quantity is taken as a uw.quantity is (#1306)
+            item = uw.function.quantities.from_raw_pint(item)
+            _refuse_a_body_force_of_another_dimension(item)
+            _refuse_a_plain_body_force(item, self.Unknowns.u)
+            if isinstance(item, uw.function.quantities.UWQuantity):
+                magnitude = _symbolic_body_force_in_model_units(item)
+                if magnitude is not None:
+                    converted.append(magnitude)
+                    continue
+                # Otherwise the value is a number, and non_dimensionalise reads
+                # it (its magnitude may be a 1x1 array, whose single entry is
+                # the number).
+                nd = uw.non_dimensionalise(item)
+                sympified = nd.magnitude if hasattr(nd, "magnitude") else nd
+                if hasattr(sympified, "shape") and tuple(sympified.shape) == (1, 1):
+                    converted.append(sympified[0, 0])
+                else:
+                    converted.append(sympified)
+            else:
+                converted.append(item)
+        self._bodyforce = sympy.Matrix(converted).reshape(self.mesh.dim, 1)
+        # The stock setter's remaining check: a function applied to a
+        # dimensional argument -- sin(pi*x) with x a length -- has no meaning
+        # until the argument is divided by a reference, and is refused rather
+        # than read as a number.
+        from underworld3.function import functions_unit_system as _fus
+
+        _fus._refuse_dimensional_function_argument(
+            self._bodyforce, where="'bodyforce'"
+        )
         self.is_setup = False
+
 
     @property
     def continuity_source(self):
@@ -471,7 +625,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @continuity_source.setter
     def continuity_source(self, value):
-        self._continuity_source = _symbolic_value(value)
+        self._continuity_source = _symbolic_value(value, name="continuity_source")
         self.is_setup = False
 
     @property
@@ -481,7 +635,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @darcy_source.setter
     def darcy_source(self, value):
-        self._darcy_source = _symbolic_value(value)
+        self._darcy_source = _symbolic_value(value, name="darcy_source")
         self.is_setup = False
 
     @property
@@ -514,14 +668,21 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         A field may be pinned at several vertices: each pin gets its own boundary
         label and its own label value (``1200 + field_id`` for the first pin on
         the field, widening by 1000 for each further pin), so the pins coexist
-        instead of overwriting one another.
+        instead of overwriting one another. One label carries one condition, so
+        a name already on the mesh is refused: the first pin may take the
+        default name, and every further vertex of that field needs its own
+        ``label_name``.
 
         Parameters
         ----------
         field_id : int, default=1
-            Index into the solver's ordered ``fields``. Must be a scalar field.
+            Index into the solver's ordered ``fields``. Must be a continuous
+            scalar field: a discontinuous field's dofs are inside the cells, so
+            a vertex label would constrain none of them.
         value : float or SymPy expression, default=0.0
-            Value imposed at the pinned vertex.
+            Value imposed at the pinned vertex. It is checked as a Dirichlet
+            value of that field before the label is created, so a quantity must
+            be in the field's units.
         at : sequence of float
             Coordinates of the vertex to pin. The nearest vertex is used, so the
             point does not have to coincide exactly with a node. If several
@@ -552,6 +713,13 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         field = self.mixed_fields[field_id]
         if field.num_components != 1:
             raise ValueError("pin_field_at_point applies to scalar fields only")
+        if not getattr(field, "continuous", True):
+            raise ValueError(
+                f"field {field_id} ('{field.name}') is discontinuous: its dofs "
+                f"live inside the cells, not on vertices, so a point pin cannot "
+                f"constrain it. Constrain it with a Dirichlet boundary instead, "
+                f"or pin a continuous field."
+            )
 
         # Pin labels occupy a namespace above the mesh's own boundary values.
         # The first pin on a field keeps 1200 + field_id; further pins on that
@@ -580,14 +748,34 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         used_values = set(labels.values())
         pin_index = 0
         label_value = _PIN_BASE + field_id
-        while label_value in used_values and labels.get(name) != label_value:
+        while label_value in used_values:
             pin_index += 1
             label_value = _PIN_BASE + field_id + _PIN_STRIDE * pin_index
-        if name in labels and labels[name] != label_value:
-            raise ValueError(f"boundary label {name!r} already exists")
-        labels[name] = label_value
-        self.mesh.boundaries = Enum("Boundaries", labels)
-        self.mesh.dm.createLabel(name)
+        # A label carries one condition, and a reused one would pin two
+        # vertices and impose both values. Refused before the vertex search, so
+        # the caller learns of it whichever point they passed.
+        if name in labels:
+            raise ValueError(
+                f"boundary label {name!r} is already on this mesh, so reusing it "
+                f"would pin this vertex under the existing condition as well. "
+                f"Pass a distinct label_name for each further vertex of the same "
+                f"field."
+            )
+
+        # The value is checked before the label is created. add_dirichlet_bc
+        # below checks it again on the way in, but by then the name would
+        # already be on the mesh: a pin refused for a value in the wrong
+        # dimension would leave a label that constrains nothing and refuses its
+        # own retry as a duplicate. _condition_on_this_rank is not collective
+        # and does not need the label to exist, so it raises here with the same
+        # message the recorded condition would raise with.
+        conds = (value,)
+        try:
+            self._condition_on_this_rank(field_id, "dirichlet", conds, name)
+            refused = None
+        except Exception as refusal:        # agreed below and raised on every rank
+            refused = refusal
+        _refuse_on_every_rank(refused)
 
         section = self.mesh.dm.getCoordinateSection()
         coordinates = self.mesh.dm.getCoordinatesLocal()
@@ -658,11 +846,23 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         # One pin means one vertex. A split-node fault or a periodic seam leaves
         # two distinct vertices at the same coordinates, and labelling by
         # coordinate alone constrained both of them -- more dofs than the caller
-        # asked for, with nothing in the answer to show it. Every rank holds any
-        # given vertex at most once, so more than one local candidate is already
-        # proof of a coincidence.
+        # asked for, with nothing in the answer to show it.
+        #
+        # A vertex is held by every rank that shares it, so the matches are
+        # counted once each: a ghost is the same vertex as its owner's, and the
+        # owner's rank counts it. Counting every local match and reducing with
+        # MAX missed the case where the two copies sit on different ranks, each
+        # holding one, which is the case a fault across a partition boundary
+        # makes. The point SF says which local points are ghosts.
         match_tolerance = 1.0e-10 * extent
-        local_matches = 0
+        # A serial DM has no ghosts, so there is nothing to filter; and its
+        # empty point SF has no graph to read (petsc4py sizes the arrays from
+        # the -1 that an empty SF reports).
+        ghosts = set()
+        if uw.mpi.size > 1:
+            ghosts = set(int(point) for point in self.mesh.dm.getPointSF().getGraph()[1])
+        matching_points = []
+        owned_matches = 0
         for point in range(*section.getChart()):
             dof = section.getDof(point)
             offset = section.getOffset(point)
@@ -670,31 +870,35 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
                 continue
             xyz = coordinates.array[offset : offset + dof]
             if numpy.allclose(xyz, target_coordinate, rtol=0.0, atol=match_tolerance):
-                local_matches += 1
-        most_matches = comm.allreduce(int(local_matches), op=MPI.MAX)
-        if most_matches > 1:
+                matching_points.append(point)
+                if point not in ghosts:
+                    owned_matches += 1
+        distinct_vertices = comm.allreduce(int(owned_matches), op=MPI.SUM)
+        if distinct_vertices > 1:
             raise ValueError(
-                f"at={tuple(target)} coincides with {most_matches} distinct vertices "
+                f"at={tuple(target)} coincides with {distinct_vertices} distinct vertices "
                 f"(a split-node fault or a periodic seam); a point pin cannot choose "
                 f"between them. Pin a vertex away from the seam, or constrain the "
                 f"field with a Dirichlet boundary instead."
             )
 
+        # The label is created only now that a vertex has been chosen and its
+        # value accepted: a call that raises above -- no vertex in tolerance, a
+        # coincidence, a value in the wrong dimension -- must leave the namespace
+        # as it found it, or a name reserved for a pin that was never made would
+        # refuse the next call that asks for it.
+        labels[name] = label_value
+        self.mesh.boundaries = Enum("Boundaries", labels)
+        self.mesh.dm.createLabel(name)
+
         # Label the vertex on every rank that holds it, owned or ghost: assembly
         # runs on the rank owning the adjacent cells, which need not own the point.
-        labelled = False
-        for point in range(*section.getChart()):
-            dof = section.getDof(point)
-            offset = section.getOffset(point)
-            if dof != self.mesh.dim:
-                continue
-            xyz = coordinates.array[offset : offset + dof]
-            if numpy.allclose(xyz, target_coordinate, rtol=0.0, atol=match_tolerance):
-                self.mesh.dm.setLabelValue(name, point, label_value)
-                labelled = True
-        if comm.allreduce(int(labelled), op=MPI.SUM) < 1:
-            raise RuntimeError("failed to label the target vertex on any rank")
-        self.add_dirichlet_bc(sympy.Matrix([value]), name, field_id=field_id)
+        # The matches were collected above, against the coordinate of a vertex
+        # that this rank or another holds, so this list is never empty: the
+        # sample is a vertex's own coordinate, and its owner scans it too.
+        for point in matching_points:
+            self.mesh.dm.setLabelValue(name, point, label_value)
+        self.add_dirichlet_bc(conds, name, field_id=field_id)
         self.is_setup = False
         return name
 
@@ -1050,6 +1254,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     def solve(
         self,
         zero_init_guess=None,
+        *,
         timestep=None,
         verbose=False,
         debug=False,
@@ -1059,19 +1264,25 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     ):
         """Solve the coupled fields, then project the physical Darcy velocity.
 
+        Every argument after ``zero_init_guess`` is keyword-only. ``timestep``
+        sits second in the documented order, so a positional second argument --
+        read as ``verbose`` by the generation of callers before ``timestep``
+        existed -- would now step the model by 1.0. It is refused instead:
+        ``solve(zero_init_guess, timestep=...)`` is the only way to give it.
+
         Parameters
         ----------
         zero_init_guess : bool, optional
             Start the SNES iterate from zero instead of the current fields.
             Defaults to the solver's own setting; see
             :meth:`SNES_MixedField.solve`.
-        timestep : float, optional
+        timestep : float, optional keyword
             The Maxwell timestep, and the interval the stress history is
             transported over. Required when the solid model carries a stress
             history; accepted and ignored otherwise.
         verbose, debug, debug_name, divergence_retries
-            As for :meth:`SNES_MixedField.solve`.
-        evalf : bool, default=False
+            As for :meth:`SNES_MixedField.solve`. Keyword only.
+        evalf : bool, default=False, keyword
             Force numerical evaluation during the history update.
         """
         if (

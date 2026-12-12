@@ -21,9 +21,12 @@ vacuously.
 """
 
 import numpy as np
+import pytest
 import sympy
 
 import underworld3 as uw
+
+pytestmark = pytest.mark.level_1
 
 HEIGHT = 1.0
 RHO_BULK = 2700.0
@@ -90,6 +93,7 @@ def _relative_l2(field, exact):
     return float(np.sqrt(max(float(error), 0.0) / max(float(norm), np.finfo(float).tiny)))
 
 
+@pytest.mark.tier_b
 def test_absolute_pressures_reproduce_the_hydrostatic_column():
     """With the static term subtracted in the closure, the column is at rest.
 
@@ -112,6 +116,7 @@ def test_absolute_pressures_reproduce_the_hydrostatic_column():
     assert error_pf < 1.0e-8, f"p_f relative L2 error {error_pf:.3e}"
 
 
+@pytest.mark.tier_b
 def test_without_the_static_term_the_column_is_wrong():
     """The uncorrected formulation cannot satisfy the closure at rest.
 

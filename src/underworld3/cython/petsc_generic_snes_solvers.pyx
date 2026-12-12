@@ -1474,7 +1474,8 @@ class SolverBaseClass(uw_object):
         post-solve copy-back: globalToLocal -> boundary FEM -> copy into the field.
 
         Stokes overrides this to split its multi-field DM (see
-        ``SNES_Stokes_SaddlePt._scatter_global_to_fields``).
+        ``SNES_Stokes_SaddlePt._scatter_global_to_fields``), as does
+        ``SNES_MixedField``, whose fields are separate ``MeshVariable``s.
         """
         cdef DM dm = self.dm
         cdef Vec clvec = self.dm.getLocalVec()
@@ -1903,7 +1904,7 @@ class SolverBaseClass(uw_object):
             values = [variable.sym[0, component] for component in range(column_components)]
         coordinates = list(self.mesh.CoordinateSystem.N)
         gradients = [
-            [sympy.diff(values[component], coordinates[direction]) for direction in range(dim)]
+            [diff_wrt_field(values[component], coordinates[direction]) for direction in range(dim)]
             for component in range(column_components)
         ]
         G0 = sympy.zeros(row_components, column_components)
@@ -3752,7 +3753,21 @@ class SolverBaseClass(uw_object):
             return out
 
         forms, seen = {}, set()
+        # SolverBaseClass's F0/F1 are guards that raise. A solver that declares
+        # its terms but has replaced none of the template properties takes its
+        # rows some other way -- SNES_MixedField takes (F0, F1) pairs -- so
+        # having no templates is not an error to describe. It is only that
+        # case: a solver which declares terms and overrides some templates but
+        # not others still meets the guard below, which is the developer error
+        # it exists to report.
+        declares_terms = getattr(type(self), "_solver_terms", None) is not None
+        inherits_every_template = all(
+            getattr(type(self), guard, None) is getattr(SolverBaseClass, guard, None)
+            for guard in ("F0", "F1", "PF0")
+        )
         for name in ("F0", "F1", "PF0"):
+            if declares_terms and inherits_every_template:
+                continue
             template = getattr(self, name, None)
             if template is None:
                 continue
@@ -3814,10 +3829,17 @@ class SolverBaseClass(uw_object):
             described_terms = []
             for term in terms:
                 value = term.get("value")
+                # Not every declared term is a mathematical expression: a
+                # natural condition is a record of what was given (a label, a
+                # component array, a matrix of values, PETSc ids), and sympy
+                # renders such a record as the repr of a Python tuple -- which
+                # is neither LaTeX nor the equation. A term that is not a
+                # symbolic expression is reported as text alone.
+                symbolic = isinstance(value, (sympy.Basic, sympy.MatrixBase))
                 described_terms.append({
                     "name": term.get("name"),
                     "description": term.get("description", ""),
-                    "latex": sympy.latex(value) if value is not None else None,
+                    "latex": sympy.latex(value) if symbolic else None,
                     "text": str(value) if value is not None else None,
                     "where": unpack(value, 1, set()) if value is not None else [],
                 })
@@ -5763,6 +5785,14 @@ class SolverBaseClass(uw_object):
         # leaves it as it was)
         self.is_setup = False
 
+    def _condition_field(self, f_id):
+        """The MeshVariable a boundary condition on field ``f_id`` applies to, or None."""
+        if f_id == 0:
+            return self.Unknowns.u
+        if f_id == 1:
+            return getattr(self.Unknowns, "p", None)
+        return None
+
     def _condition_on_this_rank(self, f_id, c_type, conds, label, components=None):
         """``add_condition`` on this rank: the list to record in, and the condition,
         or the refusal. Not collective."""
@@ -5814,8 +5844,7 @@ class SolverBaseClass(uw_object):
                 # a field with units its dimension must be the field's. 1 MPa on
                 # a velocity wall is refused, not converted to a believable
                 # number (0.0316) in the wrong units.
-                field = (self.Unknowns.u if f_id == 0
-                         else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+                field = self._condition_field(f_id)
                 field_units = getattr(field, "units", None)
                 if field_units is not None:
                     # the unit itself, not 1 * unit: an offset unit (degC)
@@ -6001,12 +6030,7 @@ class SolverBaseClass(uw_object):
             # guessed example could free a constrained component, move a value
             # to another, or name nothing at all and be accepted.
             named = [int(c) for c in components]
-            if f_id == 0:
-                field_var = self.Unknowns.u
-            elif f_id == 1:
-                field_var = getattr(self.Unknowns, "p", None)
-            else:
-                field_var = None
+            field_var = self._condition_field(f_id)
             n_field = getattr(field_var, "num_components", None)
             example = ""
             if (n_field is not None and n_entries == len(named)
@@ -6050,8 +6074,7 @@ class SolverBaseClass(uw_object):
         # gone with it: on a field with units it no longer receives one, and on
         # a field without units its coefficient is 1.
         from underworld3.function import functions_unit_system as _fus
-        field = (self.Unknowns.u if f_id == 0
-                 else getattr(self.Unknowns, "p", None) if f_id == 1 else None)
+        field = self._condition_field(f_id)
         field_units = getattr(field, "units", None)
         n_field = getattr(field, "num_components", 1) or 1
         kind = "essential (Dirichlet)" if c_type == 'dirichlet' else "natural (Neumann)"
@@ -14762,6 +14785,20 @@ class SNES_MixedField(SolverBaseClass):
         Print solver setup messages.
     """
 
+    #: What this solver is given, by the attribute it was given on. The rows
+    #: are the residual pairs; the two override maps and the natural conditions
+    #: are the rest of the weak form a subclass supplies. Enforced by
+    #: ``tests/test_0016_solver_description_contract.py``.
+    _solver_terms = (
+        ("_row_residuals", "one F0/F1 residual pair per field, in field order"),
+        ("_jacobian_overrides",
+         "(row, column) -> G0..G3 blocks given explicitly instead of differentiated"),
+        ("_preconditioner_overrides",
+         "(row, column) -> G0..G3 blocks the preconditioner sees in place of "
+         "the Jacobian"),
+        ("natural_bcs", "flux or traction conditions added by add_natural_bc"),
+    )
+
     def __init__(self, mesh, fields, residuals, jacobian_blocks=None,
                  field_names=None, verbose=False, preconditioner_blocks=None):
         super().__init__(mesh)
@@ -14821,6 +14858,17 @@ class SNES_MixedField(SolverBaseClass):
         self._tolerance = float(value)
         self.petsc_options["snes_rtol"] = self._tolerance
         self.petsc_options["snes_atol"] = self._tolerance * 1.0e-6
+
+    def _condition_field(self, f_id):
+        """The ``MeshVariable`` a condition on mixed field ``f_id`` applies to.
+
+        Every field is its own variable here, so a condition on any of them is
+        checked against that field's units and component count, not only the
+        first two.
+        """
+        if 0 <= f_id < self.n_fields:
+            return self.mixed_fields[f_id]
+        return None
 
     def add_dirichlet_bc(self, conds, boundary, field_id=0):
         """Add an essential BC to a selected mixed field.
@@ -14935,7 +14983,7 @@ class SNES_MixedField(SolverBaseClass):
             values = [variable.sym[0, component] for component in range(column_components)]
         coordinates = list(self.mesh.CoordinateSystem.N)
         gradients = [
-            [sympy.diff(values[component], coordinates[direction]) for direction in range(dim)]
+            [diff_wrt_field(values[component], coordinates[direction]) for direction in range(dim)]
             for component in range(column_components)
         ]
 
@@ -15293,7 +15341,15 @@ class SNES_MixedField(SolverBaseClass):
             subdm.localToGlobal(field.vec, subvector)
             global_vector.restoreSubVector(index_set, subvector)
 
-    def _scatter_solution_to_fields(self, global_vector):
+    def _scatter_global_to_fields(self, global_vector):
+        """Scatter the solved global vector into every mixed field.
+
+        This is the hook ``SolverBaseClass._dispatch_snes_update`` calls before
+        an update callback, and the post-solve copy-back calls it too. The
+        multi-field DM has one field per ``MeshVariable``, so it splits the
+        local vector by field section; the base class's single-field copy would
+        put the whole mixed vector into ``Unknowns.u``.
+        """
         import numpy as np
 
         cdef DM dm = self.dm
@@ -15350,7 +15406,7 @@ class SNES_MixedField(SolverBaseClass):
         # from the values the hook left behind.
         self._refresh_auxiliary_vec()
         self._snes_solve_with_retries(global_vector, divergence_retries, verbose)
-        self._scatter_solution_to_fields(global_vector)
+        self._scatter_global_to_fields(global_vector)
         self.dm.restoreGlobalVec(global_vector)
         self._warn_on_divergence()
         self._record_convergence_status()
