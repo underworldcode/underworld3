@@ -84,7 +84,14 @@ def _proxy_derivative(tag):
     swarm.populate(fill_param=3)
     X = np.asarray(swarm._particle_coordinates.data)
     M.data[:, 0] = X[:, 0] ** 2 + X[:, 1]
+    # The swarm and the variable are kept with the expressions: the swarm holds
+    # its variables by weak reference, and a proxy whose variable or swarm is
+    # gone can never be projected (#1398); its derivative read zero here.
+    _KEEP.append((swarm, M))
     return M.sym[0].diff(x), M.sym[0].diff(mesh.X[1])
+
+
+_KEEP = []
 
 
 PTS = np.array([[0.31, 0.4], [0.62, 0.3], [0.5, 0.5]])
@@ -108,6 +115,7 @@ def test_an_evaluators_projection_does_not_depend_on_an_earlier_call():
     after_global = (_ev(G, dfdx), _ev(E, dfdx))
     _ev(E, dfdy)                      # another expression through the same projector
     after_other = _ev(E, dfdx)
+    np.testing.assert_allclose(first, 2.0 * PTS[:, 0], atol=0.02)   # d(x^2 + y)/dx, not zero
     assert np.array_equal(first, again)
     assert np.array_equal(first, after_global[1])
     assert np.array_equal(first, after_other)
