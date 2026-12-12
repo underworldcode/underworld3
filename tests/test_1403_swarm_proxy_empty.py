@@ -159,16 +159,25 @@ def nearest_particle(nodes, particles):
 
 
 def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
+    """Each node reads only the particles within the radius: with its whole stencil (the
+    6 nearest) inside, the fit, which reproduces the linear field; with some inside, their
+    bounded mean; with none, the stated value."""
     points, _ = band_points(mesh, diagonal_band)
     swarm, var = nodal_swarm(mesh, points, proxy_empty=EMPTY, proxy_empty_radius=RADIUS)
     nodes, values = proxy_by_node(var)
-    near = nearest_particle(nodes, points) <= RADIUS
-    assert near.any() and (~near).any()
-    # nodes with a particle within the radius reproduce the linear field
-    assert np.allclose(values[near], field(nodes[near]), atol=1e-8), \
-        np.abs(values[near] - field(nodes[near])).max()
-    # every other node reads the stated value, not the field carried out from the band
-    assert np.all(values[~near] == EMPTY), np.unique(values[~near])[:5]
+    d = np.sqrt(((nodes[:, None, :] - points[None, :, :]) ** 2).sum(-1))
+    ds = np.sort(d, axis=1)
+    full, none = ds[:, 5] <= RADIUS, ds[:, 0] > RADIUS
+    partial = ~full & ~none
+    assert full.any() and none.any() and partial.any()
+    assert np.allclose(values[full], field(nodes[full]), atol=1e-8), \
+        np.abs(values[full] - field(nodes[full])).max()
+    fp = field(points)
+    lo = np.array([fp[row <= RADIUS].min() for row in d[partial]])
+    hi = np.array([fp[row <= RADIUS].max() for row in d[partial]])
+    assert np.all((values[partial] >= lo - 1e-12) & (values[partial] <= hi + 1e-12))
+    # every node with no particle within the radius reads the stated value
+    assert np.all(values[none] == EMPTY), np.unique(values[none])[:5]
 
 
 def test_one_particle_gives_the_nodes_within_the_radius_its_value(mesh):
@@ -242,6 +251,71 @@ def test_proxy_order_is_zero_or_one(mesh):
             uw.swarm.SwarmVariable(f"o0_{location}", swarm, 1, proxy_location=location, proxy_order=0)
 
 
+# --- proxy_empty and proxy_empty_radius in a units model ----------------------------
+
+
+@pytest.fixture
+def units_box():
+    """A 10 km box, with reference quantities 10 km and 2 MPa (a stress of 2 MPa is 1 in model units)."""
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(10, "km"), velocity=uw.quantity(5, "mm/year"), pressure=uw.quantity(2, "MPa"))
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(uw.quantity(0, "km"),) * 2,
+                                             maxCoords=(uw.quantity(10, "km"),) * 2,
+                                             cellSize=uw.quantity(1, "km"))
+    yield mesh
+    uw.reset_default_model()
+
+
+def _one_particle_proxy(mesh, location, **kw):
+    swarm = uw.swarm.Swarm(mesh)
+    var = uw.swarm.SwarmVariable("stress", swarm, 1, units="MPa", proxy_location=location,
+                                 proxy_degree=1, **kw)
+    swarm.add_particles_with_coordinates(np.array([[0.5, 0.5]]))        # model units
+    var.array[:, 0, 0] = uw.quantity(6, "MPa")                            # 3 in model units
+    uw.function.global_evaluate(var.sym[0], np.array([[0.5, 0.5]]))
+    nodes = np.asarray(var._meshVar.coords_nd).reshape(-1, 2)              # model units, as the radius is
+    return swarm, var, np.asarray(var._meshVar.data).reshape(-1), nodes
+
+
+@pytest.mark.parametrize("location", ["cells", "nodes"])
+@pytest.mark.parametrize("empty", [uw.quantity(2, "MPa"), uw.quantity(2e6, "Pa")], ids=["MPa", "Pa"])
+def test_a_stated_value_with_units_is_read_in_the_variables_units(units_box, location, empty):
+    """2 MPa or 2e6 Pa is 1 in model units, wherever there are no particles."""
+    kw = dict(proxy_empty_radius=uw.quantity(1, "km")) if location == "nodes" else {}
+    swarm, var, values, _ = _one_particle_proxy(units_box, location, proxy_empty=empty, **kw)
+    assert np.isclose(values, 1.0).sum() > 0.5 * len(values)
+    assert not np.any(np.isclose(values, 4.0))              # the number 2 read as 2 x 2 MPa
+
+
+@pytest.mark.parametrize("radius", [uw.quantity(1, "km"), uw.quantity(1000, "m")], ids=["km", "m"])
+def test_a_radius_with_units_is_a_length_in_model_units(units_box, radius):
+    """1 km (or 1000 m) is 0.1 in model units: only nodes within it of the particle are fitted."""
+    swarm, var, values, nodes = _one_particle_proxy(units_box, "nodes", proxy_empty=0.0,
+                                                    proxy_empty_radius=radius)
+    near = np.sqrt(((nodes - 0.5) ** 2).sum(axis=1)) <= 0.1
+    assert near.any() and (~near).any()
+    assert np.allclose(values[near], 3.0) and np.all(values[~near] == 0.0)
+
+
+def test_a_stated_value_or_radius_of_the_wrong_dimension_is_refused(units_box):
+    swarm = uw.swarm.Swarm(units_box)
+    with pytest.raises(ValueError, match="proxy_empty must be in the variable's units"):
+        uw.swarm.SwarmVariable("w1", swarm, 1, units="MPa", proxy_location="cells",
+                               proxy_empty=uw.quantity(2, "km"))
+    with pytest.raises(ValueError, match="proxy_empty_radius must be in a length"):
+        uw.swarm.SwarmVariable("w2", swarm, 1, units="MPa", proxy_location="nodes", proxy_empty=0.0,
+                               proxy_empty_radius=uw.quantity(1, "s"))
+    with pytest.raises(ValueError, match="the variable has none"):
+        uw.swarm.SwarmVariable("w3", swarm, 1, proxy_location="cells", proxy_empty=uw.quantity(2, "MPa"))
+
+
+@pytest.mark.parametrize("radius", [0.0, -0.1])
+def test_a_radius_that_is_not_positive_is_refused(mesh, radius):
+    swarm = uw.swarm.Swarm(mesh)
+    with pytest.raises(ValueError, match="must be positive"):
+        uw.swarm.SwarmVariable("r", swarm, 1, proxy_location="nodes", proxy_empty=0.0,
+                               proxy_empty_radius=radius)
 # --- proxy_sampling="project": the lumped projection --------------------------------
 
 
@@ -304,8 +378,20 @@ def test_project_options_are_refused_where_they_do_not_apply(mesh):
     with pytest.raises(ValueError, match="continuous P1"):
         uw.swarm.SwarmVariable("pd", swarm, 1, proxy_location="nodes", proxy_degree=1,
                                proxy_continuous=False, proxy_sampling="project")
+    with pytest.raises(ValueError, match="does not apply to proxy_sampling='project'"):
+        uw.swarm.SwarmVariable("po", swarm, 1, proxy_location="nodes", proxy_degree=1,
+                               proxy_sampling="project", proxy_order=0)
     with pytest.raises(ValueError, match="proxy_min_weight"):
         uw.swarm.SwarmVariable("pm", swarm, 1, proxy_location="nodes", proxy_min_weight=0.1)
     with pytest.raises(ValueError, match="proxy_empty_radius"):
         uw.swarm.SwarmVariable("pr", swarm, 1, proxy_location="nodes", proxy_sampling="project",
                                proxy_empty=0.0, proxy_empty_radius=0.08)
+
+
+@pytest.mark.parametrize("empty", [uw.quantity(2, "MPa"), uw.quantity(2e6, "Pa")], ids=["MPa", "Pa"])
+def test_project_reads_a_stated_value_with_units_in_the_variables_units(units_box, empty):
+    """The projection takes proxy_empty through the same conversion: 2 MPa is 1 in model units."""
+    swarm, var, values, _ = _one_particle_proxy(units_box, "nodes", proxy_sampling="project",
+                                                proxy_empty=empty)
+    assert np.isclose(values, 1.0).sum() > 0.5 * len(values)
+    assert not np.any(np.isclose(values, 4.0))

@@ -271,6 +271,35 @@ def _read_failure(err, *paths):
     return message, error
 
 
+def _proxy_scalar_in_model_units(value, target_units, what, meaning):
+    """A proxy option (``proxy_empty``, ``proxy_empty_radius``) in the model
+    units the proxy is compared in. A plain number is taken as already in
+    model units. A quantity must carry the dimension of ``target_units`` (the
+    variable's units, or a length); it is converted to them and
+    non-dimensionalised. A quantity of another dimension, or one given where
+    the target has no units, is refused."""
+    if value is None:
+        return None
+    q = getattr(value, "_pint_qty", None)
+    if q is None and hasattr(value, "magnitude") and hasattr(value, "dimensionality"):
+        q = value
+    if q is None:
+        return float(value)
+    from underworld3.scaling import units as ureg
+    if target_units is None:
+        raise ValueError(
+            f"{what} is given with units ({q.units}), but the variable has none: give "
+            f"{what} as a plain number in model units, or give the variable units")
+    target = ureg.Quantity(1.0, str(target_units))
+    if q.dimensionality != target.dimensionality:
+        raise ValueError(
+            f"{what} must be in {meaning} ({target.units}, dimension {target.dimensionality}), "
+            f"not {q.units} (dimension {q.dimensionality})")
+    nd = uw.non_dimensionalise(q.to(target.units))
+    nd = getattr(nd, "magnitude", getattr(nd, "value", nd))
+    return float(nd)
+
+
 def _coordinates_problem(points, cdim):
     """(message, class) when ``points`` is not an ``(n, cdim)`` numpy array,
     else ``(None, None)``: the add methods' input check, as a verdict that
@@ -426,11 +455,13 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         how the mesh is split. The exchange is meant for a sparse swarm: each
         rank receives the particles within twice the radius of its part of
         the mesh, a share that grows as the parts shrink, so a dense swarm
-        pays for it on every refresh. A node near an isolated particle, whose
-        next nearest particles lie beyond twice the radius, can still be
-        fitted from different particles at different rank counts; for a very
-        sparse swarm, ``proxy_sampling="project"`` gives the same values
-        however the mesh is split, by construction.
+        pays for it on every refresh. Each node reads only the particles
+        within the radius: with its whole stencil inside, the fit; with
+        fewer inside, their bounded inverse-distance mean; with none, the
+        stated value. The proxy is therefore the same however the mesh is
+        split. Where a node's stencil crosses the radius (at a band's edge,
+        or as particles move) it changes from the fit to the mean, and its
+        value can step there while staying within its particles' values.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
@@ -708,10 +739,21 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 "is non-negative, as the P1 basis is; a higher-order basis goes negative and "
                 "the ratio can take any value")
         self._proxy_min_weight = 0.0 if proxy_min_weight is None else float(proxy_min_weight)
+        proxy_empty = _proxy_scalar_in_model_units(
+            proxy_empty, getattr(self, "_units", None), "proxy_empty",
+            "the variable's units")
+        proxy_empty_radius = _proxy_scalar_in_model_units(
+            proxy_empty_radius, "meter", "proxy_empty_radius", "a length")
+        if proxy_empty_radius is not None and not proxy_empty_radius > 0:
+            raise ValueError(f"proxy_empty_radius must be positive, not {proxy_empty_radius!r}")
         self._proxy_empty = proxy_empty
         self._proxy_empty_radius = proxy_empty_radius
         if proxy_order not in (0, 1):
             raise ValueError(f"proxy_order must be 0 or 1, not {proxy_order!r}")
+        if proxy_order != 1 and proxy_sampling == "project":
+            raise ValueError(
+                f"proxy_order={proxy_order!r} does not apply to proxy_sampling='project': the "
+                "projection is a weighted mean, bounded already, with no order to choose")
         if proxy_order != 1 and proxy_location != "nodes":
             raise ValueError(
                 f"proxy_order={proxy_order!r} applies to proxy_location='nodes' only "
@@ -1915,18 +1957,38 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             # halo of this rank's nodes), so a node at a rank seam sees the
             # particles on both sides of it; a node with no particle within the
             # radius takes the stated value. Collective (the shadow exchange).
+            # Every node is fitted only from particles within the radius, so the result
+            # cannot depend on which rank's particles happen to be nearest (the shadow
+            # halo, twice the radius, holds every particle within the radius of a node):
+            # a node whose whole stencil lies within the radius takes the fit; one with
+            # fewer particles within the radius than the stencil takes their bounded
+            # (inverse-distance, order-0) mean; one with none takes the stated value.
             X, D = self._shadow_particles(np.asarray(new_coords), 2.0 * float(radius))
             Values = np.full_like(current_values, float(empty))
             if X.shape[0] > 0:
+                coords = np.ascontiguousarray(new_coords)
+                r = float(radius)
                 resolved_nnn, resolved_order = self._resolve_stencil(nnn, order, X.shape[0])
                 kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
-                fitted = np.asarray(kdt.rbf_interpolator_local(
-                    np.ascontiguousarray(new_coords), np.ascontiguousarray(D), resolved_nnn,
-                    order=resolved_order, monotone=monotone,
-                )).reshape(Values.shape)
-                dist, _ = kdt.query(np.ascontiguousarray(new_coords), k=1, sqr_dists=False)
-                near = np.asarray(dist).reshape(-1) <= float(radius)
-                Values[near] = fitted[near]
+                dist, idx = kdt.query(coords, k=resolved_nnn, sqr_dists=False)
+                dist = np.asarray(dist, dtype=np.float64).reshape(coords.shape[0], -1)
+                idx = np.asarray(idx).reshape(coords.shape[0], -1)
+                full = dist[:, -1] <= r
+                partial = (dist[:, 0] <= r) & ~full
+                if full.any():
+                    Values[full] = np.asarray(kdt.rbf_interpolator_local(
+                        coords[full], np.ascontiguousarray(D), resolved_nnn,
+                        order=resolved_order, monotone=monotone,
+                    )).reshape(-1, Values.shape[1])
+                if partial.any():
+                    d = dist[partial]
+                    inside = d <= r
+                    exact = inside & (d <= 1.0e-14 * max(r, 1.0e-300))
+                    w = np.where(inside, 1.0 / np.maximum(d, 1.0e-300), 0.0)
+                    hit = exact.any(axis=1)
+                    w[hit] = exact[hit].astype(np.float64)   # a particle on the node gives its own value
+                    vals = D[idx[partial]]                       # (n, k, ncomp)
+                    Values[partial] = np.einsum("nk,nkc->nc", w, vals) / w.sum(axis=1)[:, None]
         elif self.swarm.local_size <= 1:
             # Warn only once the swarm has ever held particles: proxied
             # variables are created (and their .sym touched) before
