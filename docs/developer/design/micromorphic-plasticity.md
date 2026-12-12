@@ -17,6 +17,8 @@ $$
 
 where $m$ is the region mask: 1 on a model used alone, the material's indicator in a
 `MultiMaterialConstitutiveModel` (maintainer decision 3), or a mask stated on the object.
+The field $\chi$ carries the natural boundary condition, zero flux
+($H\ell^2\,\nabla\chi\cdot\mathbf{n} = 0$), on the whole boundary.
 
 Modes longer than $\ell$ see no extra stiffness; modes shorter than $\ell$ (the
 collapsing band) see about $H$. The shear-band campaign uses it on the Spiegelman

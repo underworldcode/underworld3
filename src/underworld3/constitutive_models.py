@@ -178,6 +178,9 @@ class Micromorphic:
         \qquad
         \tau_y \rightarrow \tau_y + m\,H\,(\dot\varepsilon_{II} - \chi).
 
+    The field :math:`\chi` carries the natural boundary condition, zero flux
+    (:math:`H\ell^2\,\nabla\chi\cdot\mathbf{n} = 0`), on the whole boundary.
+
     Modes longer than :math:`\ell` see no extra stiffness; modes shorter than
     :math:`\ell` (a collapsing shear band) see about :math:`H`. The shift enters the
     yield stress before its floor (``yield_stress_min``), and it can lower the yield
@@ -198,7 +201,9 @@ class Micromorphic:
         The length scale :math:`\ell` (a length).
     modulus : float, quantity or expression, optional
         The modulus :math:`H` (a viscosity). Default :math:`0.1\,\eta_0`, a tenth of
-        the model's ``shear_viscosity_0``.
+        the model's ``shear_viscosity_0`` taken pointwise: where ``shear_viscosity_0``
+        varies in space, so does :math:`H`. For a constant :math:`H`, pass a value,
+        e.g. ``modulus=uw.quantity(1e22, "Pa*s")``.
     mask : expression, optional
         The region :math:`m` where the source and the shift apply. Default 1; inside a
         :class:`MultiMaterialConstitutiveModel`, the material's own indicator, so a
