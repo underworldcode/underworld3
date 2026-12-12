@@ -1845,18 +1845,38 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             # halo of this rank's nodes), so a node at a rank seam sees the
             # particles on both sides of it; a node with no particle within the
             # radius takes the stated value. Collective (the shadow exchange).
+            # Every node is fitted only from particles within the radius, so the result
+            # cannot depend on which rank's particles happen to be nearest (the shadow
+            # halo, twice the radius, holds every particle within the radius of a node):
+            # a node whose whole stencil lies within the radius takes the fit; one with
+            # fewer particles within the radius than the stencil takes their bounded
+            # (inverse-distance, order-0) mean; one with none takes the stated value.
             X, D = self._shadow_particles(np.asarray(new_coords), 2.0 * float(radius))
             Values = np.full_like(current_values, float(empty))
             if X.shape[0] > 0:
+                coords = np.ascontiguousarray(new_coords)
+                r = float(radius)
                 resolved_nnn, resolved_order = self._resolve_stencil(nnn, order, X.shape[0])
                 kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
-                fitted = np.asarray(kdt.rbf_interpolator_local(
-                    np.ascontiguousarray(new_coords), np.ascontiguousarray(D), resolved_nnn,
-                    order=resolved_order, monotone=monotone,
-                )).reshape(Values.shape)
-                dist, _ = kdt.query(np.ascontiguousarray(new_coords), k=1, sqr_dists=False)
-                near = np.asarray(dist).reshape(-1) <= float(radius)
-                Values[near] = fitted[near]
+                dist, idx = kdt.query(coords, k=resolved_nnn, sqr_dists=False)
+                dist = np.asarray(dist, dtype=np.float64).reshape(coords.shape[0], -1)
+                idx = np.asarray(idx).reshape(coords.shape[0], -1)
+                full = dist[:, -1] <= r
+                partial = (dist[:, 0] <= r) & ~full
+                if full.any():
+                    Values[full] = np.asarray(kdt.rbf_interpolator_local(
+                        coords[full], np.ascontiguousarray(D), resolved_nnn,
+                        order=resolved_order, monotone=monotone,
+                    )).reshape(-1, Values.shape[1])
+                if partial.any():
+                    d = dist[partial]
+                    inside = d <= r
+                    exact = inside & (d <= 1.0e-14 * max(r, 1.0e-300))
+                    w = np.where(inside, 1.0 / np.maximum(d, 1.0e-300), 0.0)
+                    hit = exact.any(axis=1)
+                    w[hit] = exact[hit].astype(np.float64)   # a particle on the node gives its own value
+                    vals = D[idx[partial]]                       # (n, k, ncomp)
+                    Values[partial] = np.einsum("nk,nkc->nc", w, vals) / w.sum(axis=1)[:, None]
         elif self.swarm.local_size <= 1:
             # Warn only once the swarm has ever held particles: proxied
             # variables are created (and their .sym touched) before
