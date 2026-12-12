@@ -1,7 +1,7 @@
 ---
 name: boundary-condition-rulings
 description: Which boundary treatment to use in Underworld3 and why — rotated strong free-slip over Nitsche or penalty, Nitsche only for a condition that must evolve, natural tractions, essential data as controls in an adjoint, what happens at corners, and the mesh-side traps that leave a condition silently empty. Read with the class-level view of a solver, which lists the mechanisms it accepts.
-families: [Stokes, Stokes_Constrained, VE_Stokes, NavierStokes, Poisson, Diffusion, AdvDiffusion, SteadyStateDarcy, TransientDarcy, Richards]
+families: [Stokes, Stokes_Constrained, VE_Stokes, NavierStokes, Poisson, Diffusion, AdvDiffusion, SteadyStateDarcy, TransientDarcy, Richards, Elasticity]
 kind: guide
 ---
 
@@ -77,7 +77,15 @@ Nitsche condition (`add_nitsche_bc`). These rulings come with it:
 
 ## Natural conditions: tractions and fluxes
 
-`add_natural_bc(value, boundary)` is a facet load. `mesh.Gamma` in the
+`add_natural_bc(value, boundary)` is a facet load. The value is the boundary term
+of the residual, $-F_1\cdot\hat{\mathbf n}$ with $\hat{\mathbf n}$ outward. On a vector
+solver whose flux is the stress (Stokes, Elasticity) that is **minus the traction**,
+$-\boldsymbol\sigma\cdot\hat{\mathbf n}$: a pressure $p$ on a boundary is `p * n`. On the
+generic vector solver and the projections it is $-F_1\cdot\hat{\mathbf n}$ of whatever
+flux they are given. Measured on Lamé's cylinder, and pinned for the vector
+solvers by the traction patch tests in `tests/test_1401_elasticity_static.py` and
+for Stokes by `tests/test_1393_compressible_saddle_point_tangent.py`.
+`mesh.Gamma` in the
 expression resolves to the facet normal: exact per quadrature point on an
 external boundary, the declared analytic normal on an internal one, where
 PETSc's normal is orientation-ambiguous (#327). A parameter in a natural

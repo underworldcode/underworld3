@@ -972,13 +972,17 @@ def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
             f"or check the parameters' units if the flux's are not what you meant.")
 
 
-def _refuse_a_plain_body_force(value, velocity):
+def _refuse_a_plain_body_force(value, velocity, owner="Stokes.bodyforce", unknown="velocity",
+                               example_units="Pa/m"):
     """Raise if ``value``, a body force component, is a plain nonzero constant
     (a number, a SymPy number, or a named expression holding one without units)
     while the model has reference quantities and ``velocity`` has units: it is
     ambiguous (Pa/m, or model units?), as a plain nonzero boundary value is.
     Zero, an expression of a field or coordinate, and any plain constant without
-    reference quantities (SI) are taken."""
+    reference quantities (SI) are taken. ``owner``, ``unknown`` and
+    ``example_units`` name the setting, its solver's unknown and the units a
+    value should carry, for the message (another load of another solver uses
+    the same rule)."""
     field_units = getattr(velocity, "units", None)
     if field_units is None or not uw.get_default_model().has_units():
         return
@@ -996,10 +1000,30 @@ def _refuse_a_plain_body_force(value, velocity):
         return
     if float(val) != 0.0:
         raise ValueError(
-            f"Stokes.bodyforce: the plain number {float(val):g}, with the velocity "
+            f"{owner}: the plain number {float(val):g}, with the {unknown} "
             f"'{getattr(velocity, 'name', velocity)}' in {field_units}, in a model "
             f"with reference quantities, is ambiguous: {float(val):g} of what? Give "
-            f"it units, e.g. uw.quantity({float(val):g}, \"Pa/m\"). Zero needs none.")
+            f"it units, e.g. uw.quantity({float(val):g}, \"{example_units}\"). Zero needs none.")
+
+
+def _constant_dimensionality(value):
+    """The dimension of ``value`` when it is a constant that carries units: a
+    quantity of a number, a named constant, or a sum of named quantities.
+    ``None`` for anything else (a plain number, an expression of a field or a
+    coordinate, which reads without the field's units)."""
+    if isinstance(value, uw.function.expressions.UWexpression):
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        return None if units is None else uw.units(str(units)).dimensionality
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None
+            and isinstance(value.value, numbers.Number)):
+        return value._pint_qty.dimensionality
+    if isinstance(value, uw.function.expressions._LazySum):
+        # a sum of named quantities of one dimension, kept symbolic: compared
+        # by its terms' units, as the folded sum was by its own
+        units = value._sum_units()
+        return None if units is None else (1 * units).dimensionality
+    return None
 
 
 def _refuse_a_body_force_of_another_dimension(value):
@@ -1011,23 +1035,8 @@ def _refuse_a_body_force_of_another_dimension(value):
     is not; nor is a dimensionless one, a plain number or any other expression.
     With reference quantities a plain constant is taken in model units, unlike
     a plain boundary value: a test relies on it."""
-    if isinstance(value, uw.function.expressions.UWexpression):
-        units = uw.get_units(value) if _a_named_constant(value) else None
-        if units is None:
-            return
-        dimensionality = uw.units(str(units)).dimensionality
-    elif (isinstance(value, uw.function.quantities.UWQuantity)
-            and getattr(value, "_pint_qty", None) is not None
-            and isinstance(value.value, numbers.Number)):
-        dimensionality = value._pint_qty.dimensionality
-    elif isinstance(value, uw.function.expressions._LazySum):
-        # a sum of named quantities of one dimension, kept symbolic: compared
-        # by its terms' units, as the folded sum was by its own
-        units = value._sum_units()
-        if units is None:
-            return
-        dimensionality = (1 * units).dimensionality
-    else:
+    dimensionality = _constant_dimensionality(value)
+    if dimensionality is None:
         return
     expected = uw.units("Pa/m").dimensionality
     if dimensionality == uw.units("").dimensionality or dimensionality == expected:

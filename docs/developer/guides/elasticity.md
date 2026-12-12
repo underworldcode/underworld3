@@ -1,0 +1,149 @@
+---
+name: elasticity
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), and what is not there yet (the mixed displacement-pressure form, laws with state, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+families: [Elasticity, LinearElastic]
+kind: guide
+---
+
+# Elasticity
+
+`uw.systems.Elasticity` solves total equilibrium for the **displacement**
+$\mathbf u$ in small strain on a fixed mesh:
+
+$$
+\nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0, \qquad
+\boldsymbol\sigma = \boldsymbol\sigma_0 - p\,\mathbf I + \boldsymbol\tau, \qquad
+p = -K\operatorname{tr}\boldsymbol\varepsilon .
+$$
+
+This is the **displacement form**: the pressure is eliminated, and the problem is
+a vector Poisson problem with no Schur complement. A purely elastic problem is
+linear: one Newton step, with no time step, its linear solve iterative (GMRES with
+algebraic multigrid by default). The solver's tolerance defaults to 1e-6 (at the
+solvers' shared 1e-4 the solver error on Lamé's cylinder exceeded the P2
+discretisation error).
+
+```python
+solver = uw.systems.Elasticity(mesh, degree=2)
+solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+solver.constitutive_model.Parameters.shear_modulus = 30.0e9      # mu, Pa
+solver.constitutive_model.Parameters.bulk_modulus = 50.0e9       # K, Pa
+solver.bodyforce = [0.0, -rho * g]
+solver.add_essential_bc([0.0, 0.0], "Bottom")
+solver.solve()
+```
+
+These plain numbers are SI only in a model **without** reference quantities. In
+a model with them a plain number is a model-unit value, so `30.0e9` pasted into a
+scaled model is 3e10 times the reference modulus, with no error; give moduli as
+quantities there (see Units).
+
+## The laws are a family of their own
+
+The laws of this solver live in `uw.constitutive_models.solid` and are written in
+**strain**. The flow laws (`ViscousFlowModel`, `ViscoElasticPlasticFlowModel`, ...)
+are written in strain rate. `Elasticity` refuses a flow law, and a flow solver
+refuses a solid law: the strain read in the other's place would be the wrong
+quantity, not a different model.
+
+`LinearElastic` takes the shear modulus $\mu$ and the bulk modulus $K$. Lamé's
+$\lambda$, Poisson's ratio and Young's modulus are read-only views of them. A law
+returns the deviatoric stress $\boldsymbol\tau = 2\mu\operatorname{dev}\boldsymbol\varepsilon$
+as its `flux`, and the solver adds the volumetric part. A modulus given with units
+must be a pressure; a value in Pa s (a viscosity) is refused when it is set.
+
+## Plane strain
+
+A 2-D problem is plane strain. The deviator is the 3-D one in 2-D as well,
+$\operatorname{dev}\boldsymbol\varepsilon = \boldsymbol\varepsilon -
+\tfrac13\operatorname{tr}\boldsymbol\varepsilon\,\mathbf I$, and $K$ is the 3-D bulk
+modulus, $\lambda + \tfrac23\mu$. The in-plane stress is then exactly
+$\lambda\operatorname{tr}\boldsymbol\varepsilon\,\mathbf I + 2\mu\boldsymbol\varepsilon$, and
+$\sigma_{zz} = \lambda\operatorname{tr}\boldsymbol\varepsilon$. Do not give the 2-D bulk
+modulus $\lambda + \mu$.
+
+## Boundary conditions: the traction sign
+
+`add_essential_bc` prescribes displacement components, with `None` for a free one
+(a roller is `[0.0, None]`); `add_rotated_freeslip_bc` is free slip on a curved or
+oblique wall. `add_nitsche_bc` is refused on this solver: the vector solvers'
+Nitsche term is built from the law's flux, which for a solid law is the
+deviatoric stress only. `add_natural_bc` takes the **boundary term of the
+residual, which is minus the traction**, $-\boldsymbol\sigma\cdot\hat{\mathbf n}$, with
+$\hat{\mathbf n}$ the outward normal. So a pressure $p$ acting on a boundary is
+`p * n`. In the bore of Lamé's cylinder, where the outward normal is
+$-\hat{\mathbf r}$, the pressure is `-p * r_hat`. This is the convention of every
+underworld3 vector solver whose flux is the stress; the tests pin it with an
+affine patch test, where a traction of the wrong sign moves the solution by its
+own size.
+
+Some displacement condition is required. With none (tractions alone) the
+rigid-body motions are undetermined, and the solve is refused; a condition that
+fixes some rigid motions and not others (rollers on one wall only) is not
+detected. `add_fault_bc` is refused: its law is viscous, written for a velocity.
+
+## Initial stress
+
+`solver.initial_stress` is $\boldsymbol\sigma_0$, a symmetric matrix of numbers or
+expressions. It is part of the stress, so a body whose initial stress is not
+balanced by its boundary tractions and body force deforms until it is. A rupture
+problem is posed this way: a prestress, and a perturbation. A prestress in
+equilibrium with its loads (lithostatic under gravity, or balanced by its face
+tractions, or confined by its constraints) leaves the body at rest, and the
+solve converges: where the loads cancel, the convergence target is floored at
+the residual's round-off rather than at their vanishing sum, on the classic route
+and on the rotated free-slip route alike. The round-off is read from the loads at
+rest with the constrained rows included, since a confining stress on rollers acts
+only there. A perturbation on such a prestress, a rupture problem's load, is
+solved to the solver's tolerance relative to itself.
+
+## Units
+
+Give three reference quantities: a **length** (the domain or fault size), a
+**modulus** (it sets the stress scale) and a **time** (the Maxwell time for
+relaxation, or the shear-wave transit time for dynamics; a static problem needs
+one only to close the scales):
+
+```python
+uw.get_default_model().set_reference_quantities(
+    domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+    loading_time=uw.quantity(1, "kyr"))
+u = uw.discretisation.MeshVariable("u", mesh, mesh.dim, degree=2, units="m")
+solver = uw.systems.Elasticity(mesh, displacementField=u)
+solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+solver.constitutive_model.Parameters.shear_modulus = uw.quantity(30, "GPa")
+solver.constitutive_model.Parameters.bulk_modulus = uw.quantity(50, "GPa")
+solver.initial_stress = [[uw.quantity(-100, "MPa"), 0], [0, uw.quantity(-100, "MPa")]]
+```
+
+Give the displacement units, as above: the solver's own default field has none,
+and then holds the displacement in model units (kilometres here). Give loads and
+moduli units too. With reference quantities and a displacement in metres, a
+plain nonzero number for a body force or an initial stress is refused as
+ambiguous, and so is a modulus given as a quantity without units. A modulus
+given as a **plain number** is accepted and read in model units, as every
+underworld3 parameter is: `shear_modulus = 30.0e9` is then 3e10 reference
+moduli, not 30 GPa. A value of
+the wrong dimension (a modulus in Pa s, an initial stress in Pa s, a body force
+in Pa) is refused in either mode. A displacement solved this way equals the SI
+one to the solver's tolerance (`tests/test_1402_elasticity_units.py`).
+
+## What is validated
+
+`tests/test_1400_solid_laws.py`, `tests/test_1401_elasticity_static.py`,
+`tests/test_1402_elasticity_units.py`: affine patch tests (exact), Lamé's cylinder
+and a manufactured solution against their closed forms (second order at P1;
+third order at P2 on a box, second on the polygonal boundary of the cylinder), an
+initial stress relaxing to its closed-form strain, and the SI and scaled solves
+agreeing.
+
+## Not here yet
+
+- **The mixed displacement-pressure form.** A relaxing or yielding material is
+  nearly incompressible, where the displacement form locks on low-order elements.
+- **Laws with state** (Maxwell viscoelasticity, power-law creep, plasticity) and
+  their time stepping.
+- **Faults**: prescribed slip and friction on split-node faults.
+
+The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,
+gives the order in which they come.

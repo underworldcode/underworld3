@@ -70,6 +70,7 @@ pages, never copies. A change to a family is reviewed against its guides.
 | [Fault multigrid](guides/fault-multigrid.md) | the hierarchy and the strong patch for faulted Stokes |
 | [Faults in convection](guides/faults-in-convection.md) | split-node faults in time-dependent Stokes |
 | [Free-surface convection](guides/free-surface-convection.md) | free-surface Stokes |
+| [Elasticity](guides/elasticity.md) | displacement-form solid mechanics and its laws |
 | [Visualisation](guides/uw-visualisation.md), [CeTZ figures](guides/cetz-figures.md) | figures |
 | [Line diagrams](guides/uw-line-diagrams.md) | drawn figures |
 
@@ -179,6 +180,7 @@ guides/adapt-on-top-faults
 guides/fault-multigrid
 guides/faults-in-convection
 guides/free-surface-convection
+guides/elasticity
 guides/uw-visualisation
 guides/cetz-figures
 guides/uw-line-diagrams
@@ -191,6 +193,7 @@ guides/uw-line-diagrams
 
 design/run-plan-and-transcript
 design/UNITS_SIMPLIFIED_DESIGN_2025-11
+design/ELASTIC_DISPLACEMENT_SOLVER_2026-12
 design/ND_UNITS_BOUNDARY_CONTRACT
 design/WHY_UNITS_NOT_DIMENSIONALITY
 design/SYMBOL_DISAMBIGUATION_2025-12
