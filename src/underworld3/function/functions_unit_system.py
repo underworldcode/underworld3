@@ -545,8 +545,6 @@ def _global_evaluate_impl(
     # Previously returned raw ND values when scaling was active - this was WRONG.
 
     # Step 1: Track dimensionality for re-dimensionalization (same as evaluate())
-    # Note: We pass the ORIGINAL expression to _global_evaluate_nd, not an unwrapped version,
-    # because _global_evaluate_nd expects the raw expression and handles evaluation internally.
     from .expressions import unwrap_for_evaluate
     scaling_is_active = uw.is_nondimensional_scaling_active()
     _, result_dimensionality = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)
@@ -556,18 +554,15 @@ def _global_evaluate_impl(
     if not check_extrapolated:
         _refuse_points_far_outside(expr, coords_for_cython, collective=True)
 
-    # Call the original Cython implementation with all parameters
-    # Note: Pass original expr, not unwrapped - _global_evaluate_nd handles the expression directly.
-    # An expression that reads no mesh data (named constants only) goes as its
-    # reduced form: the Cython path lambdifies it as given, and a named
-    # constant's symbol was not defined there (NameError; #1331).
-    from .expressions import mesh_vars_in_expression, unwrap
+    # The Cython path lambdifies the expression as given, so it goes unwrapped,
+    # as evaluate passes it: a named constant's symbol was undefined there
+    # (NameError; #1331), and a named expression's symbol printed its LaTeX
+    # name into the generated Python (SyntaxError; #1405).
+    from .expressions import unwrap
     # the agreed refresh of any swarm proxy read, as in evaluate
     from underworld3.swarm import _sync_swarms_read_by
     _sync_swarms_read_by(unwrap(_as_symbolic(expr)))
-    expr_for_nd = expr
-    if mesh_vars_in_expression(sympy.sympify(unwrap(_as_symbolic(expr))))[0] is None:
-        expr_for_nd = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)[0]
+    expr_for_nd = unwrap_for_evaluate(expr, scaling_active=scaling_is_active)[0]
     raw_result = _global_evaluate_nd(
         expr_for_nd,
         coords=coords_for_cython,
