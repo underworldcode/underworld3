@@ -203,7 +203,10 @@ class Micromorphic:
         The modulus :math:`H` (a viscosity). Default :math:`0.1\,\eta_0`, a tenth of
         the model's ``shear_viscosity_0``, which must then be a constant. A viscosity
         that reads a field or the coordinates is refused with the default; state
-        :math:`H` instead, e.g. ``modulus=uw.quantity(1e22, "Pa*s")``.
+        :math:`H` instead, e.g. ``modulus=uw.quantity(1e22, "Pa*s")``. On a
+        visco-elastic model the default uses the Maxwell (viscous) viscosity
+        ``shear_viscosity_0``, not the effective visco-elastic viscosity, which
+        depends on the timestep; to base :math:`H` on another viscosity, state it.
     mask : expression, optional
         The region :math:`m` where the source and the shift apply. Default 1; inside a
         :class:`MultiMaterialConstitutiveModel`, the material's own indicator, so a
