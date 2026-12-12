@@ -252,11 +252,6 @@ def test_a_band_move_that_empties_ranks_reads_the_stated_value_there(mesh):
     assert sum(wrong_far) == 0 and sum(unfitted_near) == 0, (wrong_far, unfitted_near)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "The shadow exchange reaches 2 x proxy_empty_radius, but a node's stencil (its 6 "
-    "nearest particles) can reach further, so a node near an isolated particle is "
-    "fitted from different particles at different np. Expected to pass once the "
-    "sparse fit uses only particles within the halo."))
 def test_an_isolated_particle_reads_the_same_at_every_np(mesh):
     """One particle deep inside rank 1's part of the mesh, five more in rank 0's
     part beyond rank 1's halo. One rank fits rank 1's nodes near the lone particle
