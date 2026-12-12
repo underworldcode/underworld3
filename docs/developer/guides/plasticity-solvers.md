@@ -237,6 +237,7 @@ narrows with the mesh. The micromorphic regularisation gives the yield law a len
 scale:
 
 ```python
+cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")      # residual strength, > 0
 cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
     length=uw.quantity(1, "km"))                   # modulus default 0.1 x shear_viscosity_0
 ```
@@ -248,6 +249,10 @@ no extra stiffness; a collapsing band (shorter than `l`) sees about `H`. On Visc
 VEP (the effective strain rate, elastic history included) and TI-VEP (the in-plane shear
 rate on the weak plane). In a `MultiMaterialConstitutiveModel` each material's chi
 source is masked by its own indicator; `mask=` overrides.
+
+The shift can lower the yield stress, so a floor that is not positive is refused, as
+for a yield stress that reads a field (#759): state the residual strength, or set
+`yield_stress_min = -sympy.oo` if the yield stress is known to stay positive.
 
 What comes with it, without being asked for:
 - chi is a coupled field (`add_coupled_field`), registered at the first solve and
@@ -261,7 +266,9 @@ What comes with it, without being asked for:
 - Rotated free-slip and fault contact carry chi, with the automatic warm-up; a
   rigid-rotation null mode is completed on every coupled field from the operator
   (zero for chi).
-- The adjoint (`adjoint_solve`) transposes the whole coupled operator.
+- The adjoint (`adjoint_solve`) transposes the whole coupled operator, through the
+  assembled matrix. Under rotated free-slip the adjoint with coupled fields is refused
+  until a finite-difference test covers it.
 
 The setting the shear-band campaign uses (`uw3-campaigns/notch_length_scale`): `H =
 0.1 eta_bg`, `l` physical (1 km on the 30 km Spiegelman notch), capped Eisenstat-Walker

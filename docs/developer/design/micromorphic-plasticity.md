@@ -39,6 +39,7 @@ ViscoElasticPlastic, TransverseIsotropicVEP), next to `plastic_rate_strengthenin
 ```python
 cm = uw.constitutive_models.ViscoPlasticFlowModel
 cm.Parameters.yield_stress = C + sin_phi * p
+cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")   # residual strength: p and the shift can lower tau_y (#759)
 cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
     length=uw.quantity(1, "km"))          # modulus default 0.1 x shear_viscosity_0
 stokes.solve()

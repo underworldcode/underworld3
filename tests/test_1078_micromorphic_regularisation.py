@@ -18,7 +18,8 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 ELL = 0.1
 
 
-RESIDUAL_STRENGTH = 0.1     # the stated floor of a yield stress that reads a field
+RESIDUAL_STRENGTH = 0.1     # the stated floor of a yield stress that reads a field,
+                            # or that the Micromorphic shift can lower (#759)
 
 
 def _probe():
@@ -99,6 +100,7 @@ def test_a_stated_modulus_and_the_refusals():
     stokes.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
     cm = stokes.constitutive_model
     cm.Parameters.yield_stress = tau0
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     reg = Micromorphic(length=ELL, modulus=0.5)
     cm.Parameters.plastic_regularisation = reg
     assert float(sympy.sympify(reg.modulus.sym)) == 0.5
@@ -142,11 +144,43 @@ def test_each_yielding_family_takes_the_shift():
         if family is uw.constitutive_models.TransverseIsotropicVEPFlowModel:
             cm.Parameters.director = sympy.Matrix([0.0, 1.0])
         cm.Parameters.yield_stress = 1.0
+        cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
         reg = Micromorphic(length=ELL)
         cm.Parameters.plastic_regularisation = reg
         assert _flux_has(cm, reg.chi.sym[0]), family.__name__
         (field, F0, F1), = cm._coupled_field_requests()
         assert field is reg.chi
+
+
+@pytest.mark.parametrize("family", ["ViscoPlasticFlowModel", "ViscoElasticPlasticFlowModel",
+                                    "TransverseIsotropicVEPFlowModel"])
+def test_a_zero_floor_under_the_shift_is_refused(family):
+    # The shift m H (edot - chi) reads the velocity and chi, so it can take a constant
+    # yield stress down to a floor of zero, where the plastic viscosity vanishes and
+    # the operator is singular (#759). The user's yield stress reads no field here,
+    # so only the shift can trigger the refusal.
+    mesh = uw.meshing.UnstructuredSimplexBox(cellSize=0.25)
+    stokes = uw.systems.Stokes(mesh)
+
+    def model(floor):
+        cm = getattr(uw.constitutive_models, family)(stokes.Unknowns)
+        if family != "ViscoPlasticFlowModel":
+            cm.Parameters.shear_modulus = 1.0
+            cm.Parameters.dt_elastic = 0.1
+        if family == "TransverseIsotropicVEPFlowModel":
+            cm.Parameters.director = sympy.Matrix([0.0, 1.0])
+        cm.Parameters.yield_stress = 1.0
+        if floor is not None:
+            cm.Parameters.yield_stress_min = floor
+        cm.Parameters.plastic_regularisation = Micromorphic(length=ELL)
+        return cm
+
+    with pytest.raises(ValueError, match="Micromorphic shift"):
+        model(None).flux                    # the default floor, 0
+    with pytest.raises(ValueError, match="Micromorphic shift"):
+        model(0.0).flux
+    model(RESIDUAL_STRENGTH).flux           # a stated residual strength
+    model(-sympy.oo).flux                   # the floor removed, by choice
 
 
 def test_no_field_when_the_yield_is_disabled():
@@ -194,6 +228,7 @@ def test_describe_reports_the_regularisation():
     stokes.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
     cm = stokes.constitutive_model
     cm.Parameters.yield_stress = tau0
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     cm.Parameters.plastic_regularisation = Micromorphic(length=ELL)
     d = cm.describe()
     assert "Micromorphic" in d["facts"]["plastic regularisation"]
@@ -208,6 +243,7 @@ def test_a_snapshot_carries_chi(tmp_path):
     stokes.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
     cm = stokes.constitutive_model
     cm.Parameters.yield_stress = tau0
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     reg = Micromorphic(length=ELL)
     cm.Parameters.plastic_regularisation = reg
     _solve(stokes)
@@ -230,6 +266,7 @@ def test_the_regularisation_can_be_replaced_and_removed():
     stokes.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
     cm = stokes.constitutive_model
     cm.Parameters.yield_stress = tau0
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     first = Micromorphic(length=ELL)
     cm.Parameters.plastic_regularisation = first
     _solve(stokes)
@@ -247,6 +284,7 @@ def test_the_regularisation_can_be_replaced_and_removed():
     mesh, plain, tau0 = _shear_box()
     plain.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
     plain.constitutive_model.Parameters.yield_stress = tau0
+    plain.constitutive_model.Parameters.yield_stress_min = RESIDUAL_STRENGTH   # the same law
     u_plain = _solve(plain)
     assert np.abs(u_removed - u_plain).max() < 1.0e-8 * np.abs(u_plain).max()
 
@@ -264,6 +302,7 @@ def test_cold_start_under_a_rotated_wall_takes_the_picard_step():
     stokes.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
     cm = stokes.constitutive_model
     cm.Parameters.yield_stress = 0.6 + 0.4 * sympy.exp(-((x - 1) ** 2 + y ** 2) / 0.02)
+    cm.Parameters.yield_stress_min = RESIDUAL_STRENGTH
     cm.Parameters.plastic_regularisation = Micromorphic(length=ELL)
     stokes.tolerance = 1.0e-8
     stokes.solve()

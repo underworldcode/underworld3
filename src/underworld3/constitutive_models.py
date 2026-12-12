@@ -120,7 +120,8 @@ def _require_residual_strength(constitutive_model, parameters):
     """Refuse a yield stress that reads a field (Drucker-Prager through the pressure,
     a cohesion that weakens with damage) with a floor that is not positive: where it
     reaches the floor the plastic viscosity tau_y / (2 edot_II) is zero or negative
-    and the operator singular (#759). The residual strength must be stated, > 0 in
+    and the operator singular (#759). A Micromorphic regularisation counts as reading
+    a field: its shift enters before the floor. The residual strength must be stated, > 0 in
     stress units; an explicit -oo removes the floor for a yield stress known to stay
     positive. A floor that is itself a field expression is trusted as stated."""
     floor = parameters.yield_stress_min
@@ -132,11 +133,17 @@ def _require_residual_strength(constitutive_model, parameters):
     if value is None and not _parameter_is_zero(floor):
         return                                     # a floor that is itself a field
     fields = _fields_read_by(parameters.yield_stress)
-    if fields:
+    # The micromorphic shift m H (edot_II - chi) is added before the floor and reads
+    # the velocity and chi, so a yield stress that reads no field can still fall to it.
+    shifted = isinstance(getattr(parameters, "plastic_regularisation", None), Micromorphic)
+    if fields or shifted:
         material = getattr(constitutive_model, "_material_name", None)
         where = type(constitutive_model).__name__ + (f" ({material})" if material else "")
+        reads = ([f"the yield stress reads {', '.join(fields)}"] if fields else []) + \
+                (["the Micromorphic shift m H (edot_II - chi) reads the velocity and chi"]
+                 if shifted else [])
         raise ValueError(
-            f"{where}: the yield stress reads {', '.join(fields)} and can fall to the "
+            f"{where}: {' and '.join(reads)}, so the yield stress can fall to the "
             f"floor yield_stress_min = {floor.sym}, where the plastic viscosity is zero or "
             "negative and the operator singular. Set Parameters.yield_stress_min to the "
             "residual strength (> 0, in stress units), or to -sympy.oo if the yield "
@@ -173,12 +180,15 @@ class Micromorphic:
 
     Modes longer than :math:`\ell` see no extra stiffness; modes shorter than
     :math:`\ell` (a collapsing shear band) see about :math:`H`. The shift enters the
-    yield stress before its floor (``yield_stress_min``).
+    yield stress before its floor (``yield_stress_min``), and it can lower the yield
+    stress, so the model refuses a floor that is not positive: state the residual
+    strength, or set the floor to ``-sympy.oo`` if the yield stress stays positive.
 
     Set it on a yielding model and solve; the solver registers :math:`\chi` as a
     coupled field (:meth:`SNES_Stokes.add_coupled_field`) and solves it with the flow,
     Newton only (with the automatic cold Picard warm-up)::
 
+        cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")    # residual strength
         cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
             length=uw.quantity(1, "km"))
 
