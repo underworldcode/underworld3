@@ -936,6 +936,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         name,
         *args,
         _unique_name_generation=False,
+        _library_owned=False,
         **kwargs,
     ):
         import warnings
@@ -943,9 +944,28 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
         instance_no = UWexpression._expr_count
 
-        # If the expression already exists, return it
+        # If the expression already exists, return it (and __init__ then sets its
+        # value). Underworld3's own named expressions (the model time, the
+        # regulariser) are refused to anyone else: returning one would hand a user
+        # the library's expression and let the user's value replace the library's
+        # (#1407). The check runs here, before __init__ can change anything.
         if name in UWexpression._expr_names.keys() and _unique_name_generation == False:
-            return UWexpression._expr_names[name]
+            existing = UWexpression._expr_names[name]
+            if existing._library_owned and not _library_owned:
+                raise ValueError(
+                    f"uw.expression: the name {name!r} is held by Underworld3's own "
+                    f"expression ({existing._description}); an expression created with "
+                    f"this name would replace its value. Choose another name, for "
+                    f"example {name + '_{user}'!r}."
+                )
+            if _library_owned and not existing._library_owned:
+                description = args[1] if len(args) > 1 else kwargs.get("description")
+                raise ValueError(
+                    f"uw.expression: Underworld3 needs the name {name!r} for its own "
+                    f"expression ({description}), but a user expression already has it. "
+                    f"Rename the user expression, for example to {name + '_{user}'!r}."
+                )
+            return existing
 
         # Check both dicts for name collisions
         name_exists_persistent = name in UWexpression._expr_names
@@ -976,6 +996,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         obj._unique_name = name  # Now always the clean name
         obj._given_name = name
         obj._is_ephemeral = _unique_name_generation
+        obj._library_owned = _library_owned
         obj._display_name = name  # Display name (can be changed via rename())
 
         if _unique_name_generation:

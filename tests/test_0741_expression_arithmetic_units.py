@@ -56,7 +56,7 @@ def test_expression_times_quantity_is_a_length(mantle_scaling):
 
 def test_expression_times_expression_is_a_length(mantle_scaling):
     velocity = uw.expression("v", 5, "velocity", units="cm/year")
-    interval = uw.expression("t", 1, "time", units="Myr")
+    interval = uw.expression(r"t_{now}", 1, "time", units="Myr")
     assert _is_length_in_cm(velocity * interval)
 
 
@@ -64,6 +64,6 @@ def test_the_product_carries_its_units_onto_its_symbol(mantle_scaling):
     """The units must survive the trip to ``.sym``, which is what the solvers
     and the JIT compiler actually read."""
     product = uw.quantity(5, "cm/year") * uw.expression(
-        "t", 1, "time", units="Myr")
+        r"t_{now}", 1, "time", units="Myr")
     assert hasattr(product, "sym")
     assert _is_length_in_cm(product.sym)

@@ -171,4 +171,6 @@ def L2_norm(n_s, a_s, mesh):
 
 # Definitions of expressions that are used in various places within underworld
 
-vanishing = function.expressions.UWexpression(r"\varepsilon", 1e-18, "vanishingly small value")
+vanishing = function.expressions.UWexpression(
+    r"\varepsilon", 1e-18, "vanishingly small value", _library_owned=True
+)

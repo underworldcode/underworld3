@@ -76,7 +76,7 @@ class TestSubtractionChainUnits:
         x = uw.expression("x", 100, "distance", units="km")
         x0_at_start = uw.expression("x0", 50, "distance", units="km")
         velocity_phys = uw.quantity(5, "cm/year")
-        t_now = uw.expression("t", 1, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         # This is the exact user case
         result = x - x0_at_start - velocity_phys * t_now
@@ -107,7 +107,7 @@ class TestSubtractionChainUnits:
         x = uw.expression("x", 100, "distance", units="km")
         x0 = uw.expression("x0", 50, "distance", units="m")  # Different units!
         velocity = uw.quantity(5, "cm/year")
-        t = uw.expression("t", 1, "time", units="Myr")
+        t = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         expected_length_dims = uw.scaling.units.meter.dimensionality
 
