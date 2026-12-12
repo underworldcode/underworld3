@@ -217,6 +217,45 @@ def test_cosserat_shear_layer_converges_to_the_closed_form():
     assert u_order > 2.5, f"u_x L2 errors {coarse[1]:.3e} -> {fine[1]:.3e}"
 
 
+@pytest.mark.tier_b
+def test_a_tangent_flux_keeps_the_coupled_momentum_flux():
+    # With flux_jacobian set, the u-u tangent is built from the model's tangent flux
+    # through the solver's closure (_flux_closure). The closure must add the coupled
+    # field's momentum flux, or d(momentum_flux)/d(grad u) leaves the tangent while
+    # the residual keeps it. A tangent missing that term took 33-36 iterations and
+    # stopped on the step test (reason 4); the full tangent takes 11, at np 1, 2 and 4.
+    eta_c, b_couple = 0.5, 0.01
+    mesh = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=1.0 / 12, qdegree=4)
+    x, y = mesh.X
+    stokes = uw.systems.Stokes(mesh)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    cm = stokes.constitutive_model
+    e_II = stokes.Unknowns.Einv2
+    cm.Parameters.shear_viscosity_0 = (e_II ** 2 + 1.0e-4) ** ((1.0 / 3.0 - 1.0) / 2.0)
+    omega = uw.discretisation.MeshVariable("omega_tangent", mesh, 1, degree=2)
+    spin = stokes.Unknowns.W[1, 0]
+    rotation = sympy.Matrix([[0, -1], [1, 0]])
+    stokes.add_coupled_field(
+        omega, F0=4 * eta_c * (omega.sym[0] - spin),
+        F1=b_couple * omega.sym.jacobian(mesh.CoordinateSystem.N),
+        momentum_flux=2 * eta_c * (spin - omega.sym[0]) * rotation)
+    stokes.bodyforce = sympy.Matrix([[sympy.sin(sympy.pi * y), sympy.cos(sympy.pi * x)]])
+    stokes.add_dirichlet_bc((1.0, 0.0), "Top")
+    stokes.add_dirichlet_bc((0.0, 0.0), "Bottom")
+    stokes.add_coupled_dirichlet_bc(0.0, "Top", omega)
+    stokes.add_coupled_dirichlet_bc(0.0, "Bottom", omega)
+    cm.flux_jacobian = cm.flux
+    stokes.consistent_jacobian = True
+    stokes.petsc_options["snes_rtol"] = 1.0e-10
+    stokes.petsc_options["snes_max_it"] = 60
+    stokes.solve()
+    reason = stokes.snes.getConvergedReason()
+    its = stokes.snes.getIterationNumber()
+    assert reason in (2, 3), f"reason {reason} after {its} iterations (4 = step test)"
+    assert its <= 16, f"{its} Newton iterations; the full tangent takes 11"
+
+
 # ---- refusals ---------------------------------------------------------------------
 def _scalar_field(mesh, name):
     return uw.discretisation.MeshVariable(name, mesh, 1, degree=1)

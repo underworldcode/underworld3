@@ -251,7 +251,8 @@ rate on the weak plane). In a `MultiMaterialConstitutiveModel` each material's c
 source is masked by its own indicator; `mask=` overrides.
 
 The default modulus is 0.1 x `shear_viscosity_0` and needs that viscosity to be a
-constant. With a viscosity that reads a field or the coordinates, state the modulus,
+constant. With a viscosity that reads a field, the coordinates or the model time,
+state the modulus,
 a constant: `Micromorphic(length=..., modulus=uw.quantity(1e22, "Pa*s"))`.
 
 The shift can lower the yield stress, so a floor that is not positive is refused, as

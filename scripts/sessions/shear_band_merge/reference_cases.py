@@ -42,7 +42,11 @@ run repeats bit for bit, and the printed SHA-256 prefixes of u and p compare two
 builds exactly. In parallel the hashes depend on the partition; compare the
 iteration counts, the convergence flag and the norms instead.
 
-Serial results on the merge (iterations of the rotated loop, Picard steps
+Serial results on the merge, measured on macOS (Apple silicon, conda-forge PETSc 3.25.3).
+The coulomb mesh comes from gmsh, which does not mesh identically on every
+platform: on a Linux workstation its |u| differs by about 1.3e-6 relative, so
+there compare iteration counts and agreement to that level, not digits or hashes.
+(Iterations of the rotated loop, Picard steps
 included; ``|u|`` is the serial full-array norm; hashes in the RES line):
 
     rotated              its 1 (linear)

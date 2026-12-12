@@ -140,8 +140,10 @@ def test_the_default_modulus_is_a_constant():
     from underworld3.function.expressions import unwrap
     assert float(sympy.sympify(unwrap(reg.modulus))) == pytest.approx(0.3, rel=1e-15)
 
-    # a viscosity that reads a field, or the coordinates, with the default modulus
-    for eta in (1.0 + damage.sym[0], 1.0 + 10 * y):
+    # a viscosity that reads a field, the coordinates or the model time, with the
+    # default modulus
+    # (model time counts: its value is a number, but H would change at every step)
+    for eta in (1.0 + damage.sym[0], 1.0 + 10 * y, 1.0 + mesh.t):
         cm, reg = model(eta)
         with pytest.raises(ValueError, match=r"modulus=uw\.quantity\(.*Pa\*s"):
             reg.modulus

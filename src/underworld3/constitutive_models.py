@@ -95,6 +95,27 @@ def _fields_read_by(par):
     return sorted(names)
 
 
+def _reads_model_time(par, mesh):
+    """Whether a parameter reads the model time ``mesh.t``, directly or through the
+    expressions it is built from. Unwrapping replaces the time by its current value,
+    so a time-dependent parameter looks like a number to :func:`_numeric_value`."""
+    from underworld3.function.expressions import UWexpression
+    target = mesh.t
+    stack, seen = [par], set()
+    while stack:
+        e = stack.pop()
+        if e is target:
+            return True
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, UWexpression):
+            stack.append(e.sym)
+        if isinstance(e, sympy.Basic):
+            stack.extend(a for a in e.atoms() if isinstance(a, UWexpression))
+    return False
+
+
 def _numeric_value(par):
     """A parameter's non-dimensional value as a float, or None when it is not a
     number (an expression of a field)."""
@@ -202,7 +223,8 @@ class Micromorphic:
     modulus : float, quantity or expression, optional
         The modulus :math:`H` (a viscosity). Default :math:`0.1\,\eta_0`, a tenth of
         the model's ``shear_viscosity_0``, which must then be a constant. A viscosity
-        that reads a field or the coordinates is refused with the default; state
+        that reads a field, the coordinates or the model time is refused with the
+        default; state
         :math:`H` instead, e.g. ``modulus=uw.quantity(1e22, "Pa*s")``. On a
         visco-elastic model the default uses the Maxwell (viscous) viscosity
         ``shear_viscosity_0``, not the effective visco-elastic viscosity, which
@@ -261,11 +283,13 @@ class Micromorphic:
             # Checked at every read, not only the first: the viscosity can be
             # reassigned after the regularisation is set.
             eta_0 = self._model.Parameters.shear_viscosity_0
-            if _numeric_value(eta_0) is None:
+            if (_numeric_value(eta_0) is None
+                    or _reads_model_time(eta_0, self._model.Unknowns.u.mesh)):
                 raise ValueError(
                     "Micromorphic: the default modulus is 0.1 x shear_viscosity_0, which "
                     "needs a constant viscosity; this model's shear_viscosity_0 varies "
-                    "(it reads a field or the coordinates). State the modulus H, a "
+                    "(it reads a field, the coordinates or the model time). State the "
+                    "modulus H, a "
                     "constant: Micromorphic(length=..., "
                     "modulus=uw.quantity(1e22, \"Pa*s\"))")
         if self._modulus is None:
