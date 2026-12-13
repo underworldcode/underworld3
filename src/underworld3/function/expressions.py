@@ -741,6 +741,14 @@ def live_expressions():
     return [UWexpression._expr_names[k] for k in sorted(UWexpression._expr_names)]
 
 
+def _a_delta_or_a_point(q):
+    """A temperature difference (a delta_ unit) or a point on an offset scale."""
+    pq = getattr(q, "_pint_qty", None)
+    if pq is None or pq.dimensionality != pq._REGISTRY.kelvin.dimensionality:
+        return False
+    return getattr(q, "_offset_unit", None) is not None or str(pq.units).startswith("delta_")
+
+
 def _a_lazy_sum(a, b):
     """Whether the sum of two held quantities stays symbolic (#1334): both have
     units of one dimension, and it is not a temperature. A temperature sum is
@@ -1714,6 +1722,12 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
         # Handle UWexpression - UWQuantity: Wrap in UWexpression first (LAZY)
         if isinstance(other, UWQuantity):
+            if isinstance(self._sym, UWQuantity) and getattr(self._sym, "_offset_unit", None) \
+                    is not None and _a_delta_or_a_point(other):
+                # a point less a difference or a point: the quantity arithmetic,
+                # as for +, so the result is labelled as what it is
+                return UWexpression(f"({self.name}-qty)", self._sym - other,
+                                    _unique_name_generation=True)
             return Symbol.__sub__(self, _quantity_as_expression(other))
 
         return Symbol.__sub__(self, other)

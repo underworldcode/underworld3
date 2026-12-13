@@ -423,6 +423,35 @@ def _extract_units_from_sympy_expression(expr):
         return None
 
 
+def _temperature_sum_units(expr):
+    """The units of a sum of named temperatures: kelvin, the size of
+    the value unwrap gives, whether the sum is a temperature (its absolute terms,
+    points on an offset scale and kelvin temperatures, have coefficients summing
+    to 1: T - dT) or a difference (they sum to 0: T2 - T1). None if a term is not
+    a temperature held in a named expression, or for any other sum. The first
+    term's units, used otherwise, labelled T - dT as a difference, and a
+    difference of degF points in degF, which unwrap's kelvin value is not."""
+    import sympy
+    from underworld3.function.expressions import UWexpression
+    if not isinstance(expr, sympy.Add):
+        return None
+    net, registry = sympy.S.Zero, None
+    for term in expr.args:
+        coeff, rest = term.as_coeff_Mul()
+        held = rest
+        while isinstance(held, UWexpression):
+            held = held._sym
+        pq = getattr(held, "_pint_qty", None)
+        if pq is None or pq.dimensionality != pq._REGISTRY.kelvin.dimensionality:
+            return None
+        registry = pq._REGISTRY
+        if getattr(held, "_offset_unit", None) is not None or not str(pq.units).startswith("delta_"):
+            net += coeff
+    if net in (0, 1):
+        return registry.kelvin
+    return None
+
+
 def _analyze_expression_units(expr, unit_info_list):
     """
     Analyze a SymPy expression to determine its resultant units.
@@ -505,6 +534,9 @@ def _analyze_expression_units(expr, unit_info_list):
 
         # If expression is addition/subtraction, all terms must have same units
         if isinstance(expr, sympy.Add):
+            temperature = _temperature_sum_units(expr)
+            if temperature is not None:
+                return temperature
             if len(unit_info_list) >= 1:
                 # All terms should have the same units for valid addition
                 return unit_info_list[0][0]
