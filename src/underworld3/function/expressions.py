@@ -1030,9 +1030,13 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         return base_content
 
     def __getnewargs_ex__(self):
-        """Support pickling by including _uw_id in reconstruction args."""
-        # Return args and kwargs needed to reconstruct this symbol
-        return ((self.name,), {'_uw_id': self._uw_id})
+        """Support copying and pickling by including _uw_id in reconstruction args.
+
+        A library-owned expression (the model time, the regulariser) is rebuilt as
+        library-owned, so that copying or unpickling one returns the library's own
+        expression instead of meeting the refusal of a user name that clashes."""
+        return ((self.name,), {'_uw_id': self._uw_id,
+                               '_library_owned': self._library_owned})
 
     # =========================================================================
     # Display Name Management (for customizing LaTeX/string output)
