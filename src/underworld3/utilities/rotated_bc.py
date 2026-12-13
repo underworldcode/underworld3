@@ -2515,7 +2515,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            f"comes from the wall discretisation (nodes moved along the "
                            f"wall), not from a mass-conservation violation, and falls "
                            f"with the mesh size.")
-            else:
+            elif datum_flux is not None:
                 mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
                            f"QUOTIENT space, but the projected-out gauge component "
                            f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
@@ -2524,6 +2524,34 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            f"domain cannot absorb — the velocity field violates mass "
                            f"conservation at that level. Check the datum's surface "
                            f"integral (solver._rotated_pressure_gauge_residual holds "
+                           f"this number).")
+            elif getattr(solver, "_given_normal_extra_constraint", False):
+                # no datum: a varying given normal on a closed domain makes the
+                # constant pressure no null mode of the constrained operator (#1168)
+                mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
+                           f"QUOTIENT space, but the projected-out gauge component "
+                           f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
+                           f"converged residual ({rnorm:.2e}). A rotated wall takes a "
+                           f"given normal that varies along it on a closed domain "
+                           f"(#1168), so the constant pressure is not a null mode of the "
+                           f"constrained operator and the sum of the continuity rows is "
+                           f"a real equation; the velocity field does not conserve mass "
+                           f"at that level. On the direct-LU route the pressure pin "
+                           f"replaces that equation; the iterative route solves it. Use "
+                           f"normal=None (the default, facet-weighted normal) unless the "
+                           f"given normal is needed for an exact rigid-rotation null "
+                           f"mode (solver._rotated_pressure_gauge_residual holds this "
+                           f"number).")
+            else:
+                mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
+                           f"QUOTIENT space, but the projected-out gauge component "
+                           f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
+                           f"converged residual ({rnorm:.2e}). There is no wall-normal "
+                           f"datum, so the constant pressure is not a null mode of the "
+                           f"constrained operator here (a wall that is not normal-"
+                           f"constrained, or a discretisation of the walls that leaves a "
+                           f"net flux); the velocity field does not conserve mass at "
+                           f"that level (solver._rotated_pressure_gauge_residual holds "
                            f"this number).")
 
     Fc.destroy()                     # residual output buffer (reaction persists in the result dict)
@@ -4547,10 +4575,11 @@ def _report_given_normal_extra_constraint(solver, boundaries):
             f"are unequal it can stop the velocity converging, on manufactured free-slip "
             f"solutions (#1168): 63 to 67 % error on an elliptical annulus, and 32 to 34 "
             f"% on an annulus whose wall nodes have slid along the circles, neither "
-            f"falling with refinement. Annulus and SphericalShell walls as built have "
-            f"equal facets and are not affected; the error appears once wall nodes "
-            f"slide along the wall (a mesh mover with slip, adaptation, a free "
-            f"surface). Use normal=None (the default, facet-weighted normal) unless the "
+            f"falling with refinement. Annulus walls as built have equal facets and are "
+            f"not affected. SphericalShell walls as built are close: a few percent on "
+            f"coarse meshes under a strongly hydrostatic load, falling about as h^2. "
+            f"The error appears in full once wall nodes slide along the wall (a mesh "
+            f"mover with slip, adaptation, a free surface). Use normal=None (the default, facet-weighted normal) unless the "
             f"given normal is needed for an exact rigid-rotation null mode.")
 
 
