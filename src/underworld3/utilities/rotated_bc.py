@@ -1423,9 +1423,9 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
         else:
             if any(inexact_flags):
                 # no constrained solve to hand (an exit before any operator was
-                # built, or a direct solve that cannot take exact modes as well),
-                # or (I - Mᵀ Z) too ill-conditioned to trust: the gauge is removed
-                # along the modes, as before #1338
+                # built, or a direct solve that reported failure), or (I - Mᵀ Z)
+                # too ill-conditioned to trust: the gauge is removed along the
+                # modes, as before #1338
                 gauge["along_constrained_modes_skipped"] = True
                 condition = getattr(solve_constrained, "condition", None)
                 gauge["correction_condition"] = condition
@@ -1555,9 +1555,11 @@ def _constrained_mode_solver(solver, ctx, Aop, normal_rows, use_lu, pressure_vec
     131 s per mode, with the pressure sub-solve at its cap, against about 15 s for
     the whole solve.)
 
-    Direct-LU route: no null space, and ``Â`` (pinned) is factored exactly, so
-    ``z = m - Â⁻¹ m`` by back-substitution. Where ``Â`` is singular as well (exact
-    modes admitted too) the factorisation fails and it returns None.
+    Direct-LU route: no null space, and ``Â`` (pinned: the pressure row and one
+    velocity row per exact mode) is factored exactly, so ``z = m - Â⁻¹ m`` by
+    back-substitution. The pins keep ``Â`` non-singular when exact modes are admitted
+    too, so this runs for an inexact mode in a mixed set (not yet exercised by a
+    test); it returns None only if the solve itself reports failure.
 
     Each solve's iterations, reason, wall time and sub-solve caps are kept on
     ``solve.stats``. COLLECTIVE."""
