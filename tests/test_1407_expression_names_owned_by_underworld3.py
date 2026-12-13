@@ -69,3 +69,39 @@ def test_a_user_name_registered_again_is_the_same_expression_with_its_new_value(
     k2 = uw.expression(r"k_{1407}", 2.0, "the same coefficient, set again")
     assert k2 is k1
     assert uw.unwrap(k1) == 2.0
+
+
+def _round_trips():
+    import copy
+    import pickle
+
+    return {"copy": copy.copy, "deepcopy": copy.deepcopy,
+            "pickle": lambda obj: pickle.loads(pickle.dumps(obj))}
+
+
+@pytest.mark.parametrize("how", ["copy", "deepcopy", "pickle"])
+def test_copying_or_pickling_an_owned_expression_returns_it(how):
+    """Copying or pickling the model time or the regulariser rebuilds the expression by
+    name. That rebuild is the library's own, so it returns the library's expression, as
+    it did before names were owned; it is not a user taking the name."""
+    from underworld3.maths.functions import vanishing
+
+    mesh = _box()
+    round_trip = _round_trips()[how]
+    assert round_trip(vanishing) is vanishing
+    assert round_trip(mesh.t) is mesh.t
+
+
+@pytest.mark.parametrize("how", ["copy", "deepcopy", "pickle"])
+def test_copying_or_pickling_an_expression_holding_owned_names_keeps_its_value(how):
+    """An expression that holds both (the regulariser sits in the visco-elastic
+    relaxation factor, the history weights and the coordinate transforms) copies and
+    pickles with the same value, and a user expression named t is still refused."""
+    from underworld3.maths.functions import vanishing
+
+    mesh = _box()
+    expr = 2 * vanishing + mesh.t
+    out = _round_trips()[how](expr)
+    assert float(uw.unwrap(out)) == float(uw.unwrap(expr))
+    with pytest.raises(ValueError, match=r"'t'.*model time"):
+        uw.expression(r"t", 3.0, "a user constant that happens to be called t")
