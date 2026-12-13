@@ -119,7 +119,10 @@ def _matrix_units_info(matrix):
     from underworld3.function.unit_conversion import MismatchedSumError
     seen = []
     for entry in matrix:
-        if entry in (sympy.oo, -sympy.oo, sympy.zoo) or entry == 0:
+        if entry in (sympy.oo, -sympy.oo, sympy.zoo):
+            continue
+        # a zero of any kind: sympy's Float(0.0) == 0 is False, so is_zero
+        if (entry.is_zero is True) if isinstance(entry, sympy.Basic) else entry == 0:
             continue
         info = _extract_units_info(entry)
         units = info[1] if info[0] else None

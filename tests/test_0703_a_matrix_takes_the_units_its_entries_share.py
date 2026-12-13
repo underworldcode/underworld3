@@ -92,6 +92,13 @@ def test_a_matrix_of_entries_without_units_reads_as_they_do(fields):
         assert uw.get_units(expr) == uw.get_units(expr[1])
 
 
+@pytest.mark.parametrize("zero", [0, 0.0, sympy.Float(0.0), sympy.S.Zero],
+                         ids=["int", "float", "sympy-float", "sympy-zero"])
+def test_a_zero_of_any_kind_is_skipped(fields, zero):
+    v, U, rho_g = fields
+    assert uw.get_units(sympy.Matrix([[zero, v.sym[1]]])) == uw.units("m/s").units
+
+
 def test_a_free_marker_is_not_an_entry(fields):
     """A boundary value's free component (sympy.oo) is skipped, as a zero is."""
     v, U, rho_g = fields
