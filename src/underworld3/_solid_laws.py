@@ -26,6 +26,7 @@ out-of-plane components of every deviator are minus the trace of its in-plane
 block (:math:`e_{zz} = -\operatorname{tr}\mathbf e`).
 """
 
+import numpy as np
 import sympy
 
 import underworld3 as uw
@@ -476,4 +477,174 @@ class MaxwellViscoelastic(LinearElastic):
         previous level, the viscous strain at the start of the step."""
         x = self._relaxation()
         return {"viscous_strain": (self._history() + x * _deviator(self.strain)) / (1 + x),
+                "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}
+
+
+#: Newton iterations of :class:`PowerLawRatio`'s kernel. From its starting bound
+#: the root is at round-off in 4 (n = 3) to 5 (n = 3.5, 5) over 22 decades of g
+#: (measured 2026-12-15); the rest cost nothing that matters.
+_RATIO_ITERATIONS = 8
+
+
+def _power_law_ratio_numpy(g, n):
+    g = np.asarray(g, dtype=float)
+    r = (1.0 + g) ** (-1.0 / n)
+    for _ in range(_RATIO_ITERATIONS):
+        rn1 = r ** (n - 1.0)
+        r = r - (r + g * rn1 * r - 1.0) / (1.0 + n * g * rn1)
+    return r
+
+
+class PowerLawRatio(sympy.Function):
+    r"""The root :math:`r \in (0, 1]` of :math:`r + g\,r^n = 1`, for :math:`g \ge 0`:
+    the pointwise implicit solve of a power-law radial return (decision 6 of the
+    elastic-solver design note).
+
+    In a compiled kernel it is a short Newton loop from the upper bound
+    :math:`(1 + g)^{-1/n}` (the function is increasing and convex in :math:`r`, so
+    Newton converges from above, monotonically), printed as a GNU statement
+    expression, which the C compilers the JIT uses (GCC, Clang) accept under
+    ``-std=c99``. Its derivative is the implicit function theorem's,
+    :math:`\partial r/\partial g = -r^n/(1 + n g r^{n-1})`, so the Jacobian of a
+    law built on it is consistent and compact; an unrolled Newton iteration would
+    have given a derivative of 1.5 million operations at five iterations.
+    Evaluated in numpy (``lambdify``, ``evaluate``) by the same Newton loop."""
+
+    nargs = 2
+    _imp_ = staticmethod(_power_law_ratio_numpy)
+
+    @classmethod
+    def eval(cls, g, n):
+        if g.is_zero:
+            return sympy.Integer(1)
+        if g.is_Number and n.is_Number:
+            return sympy.Float(float(_power_law_ratio_numpy(float(g), float(n))), 17)
+        return None
+
+    def fdiff(self, argindex=1):
+        g, n = self.args
+        r = self
+        denominator = 1 + n * g * r ** (n - 1)
+        if argindex == 1:
+            return -r ** n / denominator
+        if argindex == 2:
+            return -g * r ** n * sympy.log(r) / denominator
+        raise sympy.ArgumentIndexError(self, argindex)
+
+    def _ccode(self, printer):
+        g, n = (printer._print(a) for a in self.args)
+        return ("({ const double _g = (" + g + "); const double _n = (" + n + ");"
+                " double _r = pow(1.0 + _g, -1.0 / _n);"
+                f" for (int _k = 0; _k < {_RATIO_ITERATIONS}; _k++) {{"
+                " const double _rn1 = pow(_r, _n - 1.0);"
+                " _r -= (_r + _g * _rn1 * _r - 1.0) / (1.0 + _n * _g * _rn1); }"
+                " _r; })")
+
+
+class PowerLawViscoelastic(MaxwellViscoelastic):
+    r"""Maxwell viscoelasticity with a power-law dashpot.
+
+    .. math::
+
+        \boldsymbol\tau = 2\mu\left(\mathbf e - \boldsymbol\varepsilon^v\right),
+        \qquad \dot{\boldsymbol\varepsilon}^v = \frac{\boldsymbol\tau}{2\eta_0}
+            \left(\frac{\tau_{II}}{\tau_0}\right)^{n-1},
+
+    :math:`\eta_0` the viscosity at the reference stress :math:`\tau_0`,
+    :math:`n` the stress exponent, :math:`\tau_{II} = \sqrt{\tfrac12\boldsymbol\tau:
+    \boldsymbol\tau}` the 3-D invariant (in plane strain it includes
+    :math:`\tau_{zz} = -\operatorname{tr}\boldsymbol\tau`). ``n = 1`` is
+    :class:`MaxwellViscoelastic`.
+
+    **The step** is a radial return. With the trial stress
+    :math:`\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^{v*})`
+    (:math:`\boldsymbol\varepsilon^{v*}` the history of the scheme, as for Maxwell),
+    its invariant :math:`T`, and :math:`x = \beta\Delta t\,\mu/\eta_0`,
+
+    .. math::
+
+        \boldsymbol\tau = r\,\boldsymbol\tau^{\rm tr}, \qquad
+        r + g\,r^n = 1, \qquad g = x\left(\frac{T}{\tau_0}\right)^{n-1},
+
+    :math:`r` from :class:`PowerLawRatio`, the pointwise implicit solve, with its
+    consistent derivative: Newton on the displacement converges quadratically.
+    After the step :math:`\boldsymbol\varepsilon^v = \mathbf e - \boldsymbol\tau/(2\mu)`.
+    Backward Euler (``order = 1``) or BDF2 (``order = 2``), as for Maxwell. Under a
+    constant strain rate the stress levels at
+    :math:`\tau_{ss} = (2\eta_0\dot\varepsilon\,\tau_0^{n-1})^{1/n}`.
+
+    Notes
+    -----
+    Set ``Parameters.shear_modulus`` and ``Parameters.bulk_modulus`` (Pa),
+    ``Parameters.shear_viscosity`` (:math:`\eta_0`, Pa s),
+    ``Parameters.reference_stress`` (:math:`\tau_0`, Pa) and ``stress_exponent``
+    (:math:`n`, a number: 1, or 3 and above; it shapes the compiled kernel, so a
+    new value recompiles). Between 1 and 3 the derivative of
+    :math:`T^{n-1}` is singular at zero stress, where every solve starts, so
+    those exponents are refused for now.
+    """
+
+    class _Parameters(MaxwellViscoelastic._Parameters):
+        r"""The moduli, the viscosity at the reference stress and the reference
+        stress of a power-law Maxwell solid, and the step's weights."""
+
+        import underworld3.utilities._api_tools as api_tools
+
+        _positive = ("shear_viscosity", "reference_stress")
+
+        reference_stress = api_tools.Parameter(
+            r"\tau_0", lambda inner_self: 1, "Reference stress of the creep law",
+            units="Pa")
+
+    @property
+    def stress_exponent(self):
+        r"""The stress exponent :math:`n` (default 3)."""
+        return getattr(self, "_stress_exponent", 3)
+
+    @stress_exponent.setter
+    def stress_exponent(self, value):
+        if isinstance(value, bool) or not isinstance(value, (int, float, sympy.Number)):
+            raise TypeError(
+                f"PowerLawViscoelastic.stress_exponent is a number, not {value!r}: it shapes "
+                "the compiled kernel.")
+        value = float(value)
+        if not (value == 1.0 or value >= 3.0):
+            raise ValueError(
+                f"PowerLawViscoelastic.stress_exponent is 1 or at least 3, not {value:g}: "
+                "between 1 and 3 the derivative of the invariant's power is singular at "
+                "zero stress, where every solve starts.")
+        self._stress_exponent = int(value) if value.is_integer() else value
+        self._solver_is_setup = False
+
+    def _trial(self):
+        return 2 * self.Parameters.shear_modulus * (_deviator(self.strain) - self._history())
+
+    def _ratio(self):
+        r"""The ratio :math:`r` of the step (1 between steps)."""
+        P = self.Parameters
+        trial = self._trial()
+        J2 = sum(trial[i, j] ** 2 for i in range(trial.shape[0])
+                 for j in range(trial.shape[1])) / 2
+        if trial.shape[0] == 2:
+            J2 = J2 + trial.trace() ** 2 / 2            # tau_zz = -tr tau
+        n = sympy.nsimplify(self.stress_exponent)        # a number: a clean derivative at rest
+        g = self._relaxation() * (J2 / P.reference_stress ** 2) ** ((n - 1) / 2)
+        return PowerLawRatio(g, n)
+
+    @property
+    def K(self):
+        r"""The secant shear stiffness over a step, :math:`\mu r`: the shear
+        modulus between steps."""
+        return self.Parameters.shear_modulus * self._ratio()
+
+    @property
+    def flux(self):
+        r"""The deviatoric stress, :math:`r\,\boldsymbol\tau^{\rm tr}`."""
+        return self._ratio() * self._trial()
+
+    def state_update(self):
+        r"""The viscous strain at the end of the step,
+        :math:`\mathbf e - \boldsymbol\tau/(2\mu)`, and the previous level."""
+        return {"viscous_strain": _deviator(self.strain)
+                - self.flux / (2 * self.Parameters.shear_modulus),
                 "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}

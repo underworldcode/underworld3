@@ -1,0 +1,198 @@
+r"""Power-law viscoelastic creep, and the pointwise implicit solve it rests on.
+
+The dashpot creeps as :math:`\dot{\boldsymbol\varepsilon}^v = \boldsymbol\tau\,
+(\tau_{II}/\tau_0)^{n-1}/(2\eta_0)`: :math:`\eta_0` the viscosity at the reference
+stress :math:`\tau_0`, :math:`n` the stress exponent (``n = 1`` is linear
+Maxwell). A backward-Euler step is a radial return: the stress is the trial
+stress times the ratio :math:`r`, the root of :math:`r + g\,r^n = 1` with
+:math:`g = x\,(T/\tau_0)^{n-1}`, :math:`T` the trial stress's second invariant and
+:math:`x = \Delta t\,\mu/\eta_0`. ``PowerLawRatio(g, n)`` is that root, a pointwise
+implicit solve: a short Newton loop in the compiled kernel, its derivative from
+the implicit function theorem (decision 6 of the design note).
+
+Oracles: the closed form of the cubic for n = 3; the scalar recurrence of the
+step for a uniform strain (exact in the space); the steady stress of simple
+shear at a constant rate, :math:`\tau_{ss} = (2\eta_0\dot\varepsilon\,\tau_0^{n-1})^{1/n}`.
+"""
+
+import numpy as np
+import pytest
+import sympy
+
+import underworld3 as uw
+from underworld3._solid_laws import PowerLawRatio
+
+pytestmark = pytest.mark.level_2
+
+MU, K, ETA0, TAU0 = 1.0, 5.0 / 3.0, 1.0, 1.0e-2
+
+
+def _global_max(local):
+    from mpi4py import MPI
+    return uw.mpi.comm.allreduce(float(local), op=MPI.MAX)
+
+
+def _cubic_ratio(g):
+    """The root of r + g r^3 = 1 in closed form."""
+    g = np.asarray(g, dtype=float)
+    return 2 / np.sqrt(3 * g) * np.sinh(np.arcsinh(1.5 * np.sqrt(3 * g)) / 3)
+
+
+@pytest.mark.tier_b
+def test_the_ratio_is_the_root_of_its_equation():
+    """Against the cubic's closed form over 20 decades of g, its derivative
+    against the implicit function theorem's and a central difference, and r = 1
+    at g = 0."""
+    g = np.logspace(-10, 10, 81)
+    numeric = np.array([float(PowerLawRatio(sympy.Float(v), sympy.Integer(3))) for v in g])
+    assert np.abs(numeric - _cubic_ratio(g)).max() < 1.0e-14
+    assert PowerLawRatio(sympy.Integer(0), sympy.Integer(3)) == 1
+    s = sympy.Symbol("g", positive=True)
+    derivative = sympy.lambdify(s, sympy.diff(PowerLawRatio(s, sympy.Integer(3)), s), "numpy")
+    for v in (1.0e-3, 0.5, 40.0):
+        central = (_cubic_ratio(v * (1 + 1e-6)) - _cubic_ratio(v * (1 - 1e-6))) / (2e-6 * v)
+        assert abs(derivative(v) - central) < 1.0e-6 * abs(central)
+
+
+def _law(solver, n, order=1):
+    solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
+    law = solver.constitutive_model
+    law.order = order
+    law.stress_exponent = n
+    law.Parameters.shear_modulus = MU
+    law.Parameters.bulk_modulus = K
+    law.Parameters.shear_viscosity = ETA0
+    law.Parameters.reference_stress = TAU0
+    solver.tolerance = 1.0e-11
+    return law
+
+
+def _stored(var):
+    data = np.asarray(var.data).reshape(-1, var.num_components)
+    out = np.empty((data.shape[0],) + var.sym.shape)
+    for (i, j), atom in np.ndenumerate(np.array(var.sym.tolist(), dtype=object)):
+        out[:, i, j] = data[:, atom.component]
+    return out
+
+
+def _numpy_ratio(g, n):
+    r = (1 + g) ** (-1.0 / n)
+    for _ in range(60):
+        r = r - (r + g * r**n - 1) / (1 + n * g * r ** (n - 1))
+    return r
+
+
+STRAIN = {2: np.array([[0.010, 0.004], [0.004, -0.003]]),
+          3: np.array([[0.010, 0.004, -0.002], [0.004, -0.003, 0.001],
+                       [-0.002, 0.001, 0.005]])}
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form,dim,n", [("displacement", 2, 3), ("mixed", 2, 3),
+                                        ("mixed", 3, 3), ("mixed", 2, 5)])
+def test_under_fixed_strain_each_step_is_the_radial_return(form, dim, n):
+    """A uniform strain held on every wall: after each backward-Euler step the
+    viscous strain at every integration point is the scalar recurrence's, with
+    the ratio from the cubic's closed form (n = 3) or a converged Newton."""
+    dt = 0.5
+    E = STRAIN[dim]
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0,) * dim, maxCoords=(1.0,) * dim,
+                                             cellSize=0.5)
+    solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
+    _law(solver, n)
+    exact = sympy.Matrix(E) * sympy.Matrix(mesh.X).reshape(dim, 1)
+    walls = ("Left", "Right", "Bottom", "Top") + (("Front", "Back") if dim == 3 else ())
+    for wall in walls:
+        solver.add_essential_bc(exact.T, wall)
+    e = E - np.trace(E) / 3 * np.eye(dim)
+    v = np.zeros((dim, dim))
+    for _ in range(4):
+        solver.solve(timestep=dt)
+        trial = 2 * MU * (e - v)
+        J2 = 0.5 * (np.sum(trial**2) + (np.trace(trial) ** 2 if dim == 2 else 0.0))
+        g = dt * MU / ETA0 * (J2 / TAU0**2) ** ((n - 1) / 2)
+        r = _cubic_ratio(g) if n == 3 else _numpy_ratio(g, n)
+        v = e - r * trial / (2 * MU)
+        error = np.abs(_stored(solver.law_state["viscous_strain"]) - v).max(initial=0.0)
+        assert _global_max(error) < 1.0e-8 * np.abs(e).max()
+
+
+@pytest.mark.tier_b
+def test_an_exponent_of_one_is_maxwell():
+    """n = 1: the dashpot is linear, and every step is the Maxwell law's."""
+    E = STRAIN[2]
+    out = []
+    for law_name in ("PowerLawViscoelastic", "MaxwellViscoelastic"):
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.5)
+        solver = uw.systems.Elasticity_Mixed(mesh)
+        solver.constitutive_model = getattr(uw.constitutive_models.solid, law_name)
+        law = solver.constitutive_model
+        if law_name == "PowerLawViscoelastic":
+            law.stress_exponent = 1
+            law.Parameters.reference_stress = TAU0
+        law.Parameters.shear_modulus = MU
+        law.Parameters.bulk_modulus = K
+        law.Parameters.shear_viscosity = ETA0
+        solver.tolerance = 1.0e-11
+        exact = sympy.Matrix(E) * sympy.Matrix(mesh.X).reshape(2, 1)
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc(exact.T, wall)
+        for dt in (0.3, 0.7, 0.2):
+            solver.solve(timestep=dt)
+        out.append(np.array(solver.law_state["viscous_strain"].data, copy=True))
+    assert _global_max(np.abs(out[0] - out[1]).max(initial=0.0)) < 1.0e-12
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("n,order", [(3, 1), (3, 2), (5, 1)])
+def test_simple_shear_at_a_constant_rate_reaches_the_steady_stress(n, order):
+    """The shear box driven at a constant rate: the stress rises elastically and
+    levels at the steady creep stress, tau_ss = (2 eta0 eps_dot tau0^(n-1))^(1/n),
+    at either order (a fixed point of both schemes), with Newton converging as a
+    consistent tangent makes it."""
+    V0, dt, steps = 0.5, 0.25, 30
+    eps_dot = V0                                   # gamma_dot / 2 on a unit-height box
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(-1.0, -0.5),
+                                        maxCoords=(1.0, 0.5))
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    law = _law(solver, n, order=order)
+    law.Parameters.shear_viscosity = 1.0e3
+    top = uw.expression(r"d_{\rm top,pl}", 0.0, "displacement of the top")
+    solver.add_essential_bc([top, 0.0], "Top")
+    solver.add_essential_bc([-top, 0.0], "Bottom")
+    solver.add_essential_bc([None, 0.0], "Left")
+    solver.add_essential_bc([None, 0.0], "Right")
+    newton = []
+    for k in range(1, steps + 1):
+        top.sym = V0 * k * dt
+        solver.solve(timestep=dt)
+        newton.append(solver.snes.getIterationNumber())
+    # the primitive's derivative is the implicit function theorem's: 4 Newton
+    # iterations a step at n = 3 and 5 to 7 at n = 5; with it zeroed, 11 to 20
+    # and 50 to 55 (measured 2026-12-15)
+    assert max(newton) <= 9, newton
+    points = np.asarray(solver.u.coords)[:4]
+    tau = np.asarray(uw.function.evaluate(solver.stress[0, 1], points)).reshape(-1)
+    steady = (2 * 1.0e3 * eps_dot * TAU0 ** (n - 1)) ** (1.0 / n)
+    assert _global_max(np.abs(tau - steady).max(initial=0.0)) < 1.0e-6 * steady
+
+
+@pytest.mark.tier_b
+def test_what_the_power_law_refuses():
+    """The exponent is a number: 1, or 3 and above (between 1 and 3 the
+    derivative of the invariant's power is singular at rest), and the law
+    describes itself."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
+    law = solver.constitutive_model
+    for bad in (2, 0, -1, sympy.Symbol("n"), "three"):
+        with pytest.raises((ValueError, TypeError), match="exponent"):
+            law.stress_exponent = bad
+    law.stress_exponent = 3.5
+    assert law.stress_exponent == 3.5
+    with pytest.raises(ValueError, match="positive"):
+        law.Parameters.reference_stress = 0.0
+    assert "solid.PowerLawViscoelastic" in uw.utilities.capabilities.families()["constitutive_models"]
