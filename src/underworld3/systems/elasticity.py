@@ -451,10 +451,21 @@ class _SolidMechanics:
         material does: a free surface displaced by :math:`\mathbf u\cdot\hat{\mathbf n}`
         along its outward normal carries the weight of the rock above or below
         its rest position, and so does a density interface with the contrast
-        :math:`\Delta\rho` across it. This is that weight, linearised. Put the
-        lithostatic reference state in ``initial_stress`` (with the body force)
-        and this on each surface and interface: then a load relaxes to isostatic
-        support, which a fixed mesh cannot otherwise give.
+        :math:`\Delta\rho` across it. This is that weight, linearised (the
+        incompressible, Winkler form). It holds where the normal is along
+        gravity: horizontal surfaces, or concentric ones under radial gravity;
+        on a dipping interface the weight acts along gravity, not the normal.
+
+        The traction alone gives the response to a load; an initial stress and
+        a body force for the reference (lithostatic) state matter only for a law
+        that reads the total stress, and then the substrate boundary needs the
+        reference weight :math:`\rho g H` as a natural condition, or the body
+        sinks. A body that relaxes comes to isostatic support when it is nearly
+        incompressible. A compressible one comes to a nearby state: the
+        restoring traction on its top counts its own compression as material
+        displaced, which a fixed mesh cannot tell apart; for a column on a
+        substrate the relative difference is :math:`k_t k_b H/(M(k_t + k_b))`,
+        with :math:`M` its uniaxial modulus (3e-4 for a 10 km column of rock).
 
         Parameters
         ----------
@@ -475,8 +486,12 @@ class _SolidMechanics:
         Jacobian (a natural condition: ``add_natural_bc`` with the value
         :math:`\Delta\rho g(\mathbf u\cdot\hat{\mathbf n})\hat{\mathbf n}`, minus the
         traction). It also holds a body against vertical rigid motion, as an
-        inviscid substrate does. The normal is the facet's, ``mesh.Gamma``,
-        exact at each quadrature point of a curved boundary."""
+        inviscid substrate does. The normal is the facet's, ``mesh.Gamma``, at
+        each quadrature point (a flat facet's on a degree-1 mesh of a curved
+        boundary: second order). On an internal interface of the mixed form,
+        use a discontinuous pressure (``p_continuous=False``): with a continuous
+        one the interface's displacement is first order, as for any load on
+        that interface."""
         coefficient = uw.function.quantities.from_raw_pint(conds)
         _refuse_a_weight_of_another_dimension(coefficient)
         _refuse_a_plain_body_force(coefficient, self.Unknowns.u,

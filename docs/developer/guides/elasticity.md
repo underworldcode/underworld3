@@ -275,9 +275,21 @@ $\Delta\rho$ the density below the boundary less the density above it (below in 
 direction of gravity: the rock's density for a free surface, a positive contrast for
 a stable interface). The coefficient is a weight per volume, in Pa/m. It reads the
 displacement, so it is in the Jacobian too, and it holds a body against vertical
-rigid motion as an inviscid substrate does. Put the lithostatic state in
-`initial_stress` with the body force, and this on each surface and interface: a
-relaxing body then comes to isostatic support.
+rigid motion as an inviscid substrate does. It is the incompressible (Winkler)
+form, and it holds where the normal is along gravity (horizontal surfaces, or
+concentric ones under radial gravity), not on a dipping interface.
+
+The traction alone gives the response to a load. A reference (lithostatic) state
+in `initial_stress` with the body force matters only for a law that reads the
+total stress, and then the substrate boundary needs the reference weight
+$\rho g H$ as a natural condition, or the body sinks. A relaxing body that is
+nearly incompressible comes to isostatic support; a compressible one comes to a
+nearby state, because the top's restoring traction counts the body's own
+compression as material displaced: for a column on a substrate the relative
+difference is $k_t k_b H/(M(k_t + k_b))$ ($M$ its uniaxial modulus; 3e-4 for a
+10 km column of rock, 19% for the test's column at $K/\mu = 5/3$). On an internal
+interface of the mixed form, use `p_continuous=False`: with a continuous pressure
+the interface's displacement is first order.
 
 ```python
 solver.add_natural_bc([0.0, q], "Top")                        # a load
@@ -287,10 +299,11 @@ solver.add_gravity_restoring_bc((rho_mantle - rho_rock) * g, "Bottom")   # the s
 
 Validated (`tests/test_1408_gravity_restoring_traction.py`): a column on an inviscid
 substrate, restored on its top and base, at its closed form elastic (2-D and 3-D,
-both forms) and stepped by Maxwell relaxation to isostatic support, the column a
-fluid of bulk modulus $K$; and a plane-strain annulus under a pressure on its outer
-wall, against Lamé's solution with the restoring traction there (second order:
-the facet normal of the curved wall is used at each quadrature point).
+both forms) and stepped by Maxwell relaxation to its relaxed closed form, and
+nearly incompressible to isostasy; a layer sheared along its restored top (the
+traction is normal only); the same column in SI and in a scaled model; and a
+plane-strain annulus under a pressure on its outer wall, against Lamé's solution
+with the restoring traction there (second order, as the pressure alone).
 
 ## Not here yet
 
