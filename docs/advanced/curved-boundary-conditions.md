@@ -66,7 +66,10 @@ annulus of the comparison at the end of this page, rotated free slip with the el
 pressure, while the default normal is 0.19 % at both (issue #1168, open). Where
 the facets on a wall are of equal length, as on an unrefined, unadapted circle,
 the two normals give the same answer; a graded or adapted circular wall has
-unequal facets.
+unequal facets. A spherical shell's surface triangles are not all of one size, so
+there the two normals differ: within the discretisation error under weak pressure,
+but by a few percent on coarse meshes under a strongly hydrostatic load (4.3 % at
+cell 0.3, 0.6 % at cell 0.1), falling about as $h^2$.
 
 **Accuracy.** On the annulus with an exact solution (Kramer et al. 2021), the
 error of the reaction against the exact wall normal stress is 6.8e-3, 3.3e-3,
