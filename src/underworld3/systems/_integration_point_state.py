@@ -32,8 +32,33 @@ another partition by cell::
 reader refuses a file written with another quadrature degree.)
 """
 
+import collections
+
 import numpy as np
 import sympy
+
+#: The numpy functions of recent updates, by their expressions in the store's
+#: argument symbols (which hold no field and no mesh), so a law stepped at a
+#: constant step builds its update once. A change of step length or parameter
+#: is a new expression and builds again.
+_LAMBDIFIED = collections.OrderedDict()
+_LAMBDIFIED_KEPT = 16
+
+
+def _lambdified(arguments, matrices):
+    """One numpy function of ``arguments`` returning every entry of
+    ``matrices``, in order, the common subexpressions computed once."""
+    key = (len(arguments), tuple(sympy.ImmutableMatrix(m) for m in matrices))
+    function = _LAMBDIFIED.get(key)
+    if function is None:
+        entries = [entry for m in matrices for entry in m]
+        function = sympy.lambdify(arguments, entries, modules="numpy", cse=True)
+        _LAMBDIFIED[key] = function
+        while len(_LAMBDIFIED) > _LAMBDIFIED_KEPT:
+            _LAMBDIFIED.popitem(last=False)
+    else:
+        _LAMBDIFIED.move_to_end(key)
+    return function
 
 
 def integration_points(mesh):
@@ -115,7 +140,9 @@ def _evaluate(mesh, matrices):
                 "value, not its derivative.")
     coordinates = list(mesh.CoordinateSystem.N)[:mesh.cdim]
     arguments = atoms + coordinates
-    dummies = [sympy.Dummy() for _ in arguments]
+    # the same symbols at every call (a Dummy is equal to another of its name
+    # and index), so an expression seen before finds its function
+    dummies = [sympy.Dummy(f"ip{k}", dummy_index=k) for k in range(len(arguments))]
     replaced = [m.xreplace(dict(zip(arguments, dummies))) for m in matrices]
     leftover = set()
     for m in replaced:
@@ -152,11 +179,12 @@ def _evaluate(mesh, matrices):
                           else B[:, atom.component])
             values.append(np.asarray(column, dtype=float))
         values += [flat[:, i] for i in range(cdim)]
+        results = iter(_lambdified(dummies, replaced)(*values))
         for m in replaced:
             out = np.empty((n,) + m.shape, dtype=float)
-            for (i, j), entry in np.ndenumerate(np.array(m.tolist(), dtype=object)):
-                function = sympy.lambdify(dummies, entry, modules="numpy")
-                out[:, i, j] = np.broadcast_to(np.asarray(function(*values), dtype=float), (n,))
+            for i in range(m.rows):
+                for j in range(m.cols):
+                    out[:, i, j] = np.broadcast_to(np.asarray(next(results), dtype=float), (n,))
             outputs.append(out.reshape((ncells, Nq) + m.shape))
     except Exception as error:           # agreed below, then raised on every rank
         failure = error

@@ -26,6 +26,8 @@ out-of-plane components of every deviator are minus the trace of its in-plane
 block (:math:`e_{zz} = -\operatorname{tr}\mathbf e`).
 """
 
+import numbers
+
 import numpy as np
 import sympy
 
@@ -488,11 +490,12 @@ _RATIO_ITERATIONS = 8
 
 def _power_law_ratio_numpy(g, n):
     g = np.asarray(g, dtype=float)
-    r = (1.0 + g) ** (-1.0 / n)
-    for _ in range(_RATIO_ITERATIONS):
-        rn1 = r ** (n - 1.0)
-        r = r - (r + g * rn1 * r - 1.0) / (1.0 + n * g * rn1)
-    return r
+    with np.errstate(invalid="ignore"):
+        r = (1.0 + g) ** (-1.0 / n)
+        for _ in range(_RATIO_ITERATIONS):
+            rn1 = r ** (n - 1.0)
+            r = r - (r + g * rn1 * r - 1.0) / (1.0 + n * g * rn1)
+    return np.where(np.isinf(g), 0.0, r)     # the limit, where the loop meets inf * 0
 
 
 class PowerLawRatio(sympy.Function):
@@ -517,6 +520,8 @@ class PowerLawRatio(sympy.Function):
     def eval(cls, g, n):
         if g.is_zero:
             return sympy.Integer(1)
+        if g is sympy.oo:
+            return sympy.Integer(0)
         if g.is_Number and n.is_Number:
             return sympy.Float(float(_power_law_ratio_numpy(float(g), float(n))), 17)
         return None
@@ -538,7 +543,7 @@ class PowerLawRatio(sympy.Function):
                 f" for (int _k = 0; _k < {_RATIO_ITERATIONS}; _k++) {{"
                 " const double _rn1 = pow(_r, _n - 1.0);"
                 " _r -= (_r + _g * _rn1 * _r - 1.0) / (1.0 + _n * _g * _rn1); }"
-                " _r; })")
+                " isinf(_g) ? 0.0 : _r; })")
 
 
 class PowerLawViscoelastic(MaxwellViscoelastic):
@@ -571,7 +576,8 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
     After the step :math:`\boldsymbol\varepsilon^v = \mathbf e - \boldsymbol\tau/(2\mu)`.
     Backward Euler (``order = 1``) or BDF2 (``order = 2``), as for Maxwell. Under a
     constant strain rate the stress levels at
-    :math:`\tau_{ss} = (2\eta_0\dot\varepsilon\,\tau_0^{n-1})^{1/n}`.
+    :math:`\tau_{II} = (2\eta_0\dot\varepsilon_{II}\,\tau_0^{n-1})^{1/n}`,
+    :math:`\dot\varepsilon_{II}` the invariant of the deviatoric strain rate.
 
     Notes
     -----
@@ -603,11 +609,15 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
 
     @stress_exponent.setter
     def stress_exponent(self, value):
-        if isinstance(value, bool) or not isinstance(value, (int, float, sympy.Number)):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (numbers.Real, sympy.Number)):
             raise TypeError(
                 f"PowerLawViscoelastic.stress_exponent is a number, not {value!r}: it shapes "
                 "the compiled kernel.")
         value = float(value)
+        if not np.isfinite(value):
+            raise ValueError(
+                f"PowerLawViscoelastic.stress_exponent is a finite number, not {value:g}.")
         if not (value == 1.0 or value >= 3.0):
             raise ValueError(
                 f"PowerLawViscoelastic.stress_exponent is 1 or at least 3, not {value:g}: "

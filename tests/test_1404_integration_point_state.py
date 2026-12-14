@@ -250,6 +250,34 @@ def test_an_update_reads_the_start_of_step_state():
 
 
 @pytest.mark.tier_b
+def test_an_update_seen_before_reuses_its_function_on_the_new_values(monkeypatch):
+    """A law stepped at a constant step gives the same expression every step: its
+    numpy function is built once, and evaluated on each step's own values."""
+    import collections
+    import underworld3.systems._integration_point_state as store
+
+    built = []
+    lambdify = sympy.lambdify
+    monkeypatch.setattr(store, "_LAMBDIFIED", collections.OrderedDict())
+    monkeypatch.setattr(sympy, "lambdify",
+                        lambda *args, **kwargs: built.append(1) or lambdify(*args, **kwargs))
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25, qdegree=2)
+    state = IntegrationPointState(mesh, {"a": (uw.VarType.SCALAR, "a scalar")}, prefix="t9")
+    P = integration_points(mesh)
+    x = P[..., 0]
+    a = state["a"].sym[0]
+    state["a"].cell_data[...] = x[..., None]
+    for step in range(1, 4):                     # a <- 2 a + 1, a new expression each time
+        state.update({"a": 2 * state["a"].sym[0] + sympy.Integer(1)})
+        expected = 2**step * x + (2**step - 1)
+        assert np.abs(state["a"].cell_data[..., 0] - expected).max(initial=0.0) < ROUNDOFF
+    assert len(built) == 1
+    state.update({"a": 3 * a})                   # another expression builds its own
+    assert len(built) == 2
+
+
+@pytest.mark.tier_b
 def test_what_the_update_refuses():
     """A derivative of a stored state (it has none), a field of another mesh, a
     symbol that is neither a field nor a coordinate, a value of the wrong

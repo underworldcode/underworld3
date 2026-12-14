@@ -276,8 +276,11 @@ the compiled kernel). A step is a radial return: the stress is the trial stress
 times the ratio $r$, the root of $r + g r^n = 1$, which `PowerLawRatio` solves at
 each integration point by a short Newton loop in the kernel, with its derivative
 from the implicit function theorem. So the solve on the displacement converges
-as Newton should (4 iterations a step on the shear box, against 11 to 20 with the
-ratio's derivative dropped). Orders 1 and 2 as for Maxwell; `n = 1` is Maxwell.
+as Newton should: on the shear box loaded a little more at each step, 4 iterations
+a step at n = 3 and 5 to 7 at n = 5, against 11 to 20 and 50 to 55 with the ratio's
+derivative dropped. A first step that imposes a large strain from rest is farther
+from Newton's basin and takes 12 to 14. Orders 1 and 2 as for Maxwell; `n = 1` is
+Maxwell.
 
 ```python
 solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
@@ -287,14 +290,28 @@ law.Parameters.shear_viscosity = uw.quantity(1.0e19, "Pa*s")   # at tau_0
 law.Parameters.reference_stress = uw.quantity(1.0, "MPa")
 ```
 
-Validated (`tests/test_1409_power_law_creep.py`): the ratio against the cubic's
-closed form over 20 decades and its derivative against a central difference;
-fixed strain stepped against the radial-return recurrence (n = 3 and 5, both
-forms, 2-D and 3-D); `n = 1` against Maxwell; the shear box at a constant rate
-levelling at the steady stress $(2\eta_0\dot\varepsilon\,\tau_0^{n-1})^{1/n}$ at both
-orders. The kernel's Newton loop is a GNU statement expression, which the JIT's
-compilers (GCC, Clang) accept; a compiler without that extension would need the
-loop as a helper in the JIT's preamble.
+Tested so far (`tests/test_1409_power_law_creep.py`), against closed forms and
+recurrences rather than a published creep benchmark:
+- the ratio against the cubic's closed form over 20 decades, its derivative
+  against a central difference;
+- pure shear under constant tractions, creeping at the closed-form rate
+  $\tau(\tau/\tau_0)^{n-1}/2\eta_0$ (both forms, both orders, n = 3 and 3.5, the
+  step changing). Here the solution is shaped by the compiled stress; in the tests
+  below the displacement is imposed, and what is checked is the state update and,
+  through Newton's iteration count, the tangent;
+- fixed strain stepped against the radial-return recurrence (n = 3 and 5, both
+  forms, 2-D and 3-D, and BDF2);
+- `n = 1` against Maxwell;
+- the shear box at a constant rate levelling at the steady stress
+  $\tau_{II} = (2\eta_0\dot\varepsilon_{II}\,\tau_0^{n-1})^{1/n}$, with $\dot\varepsilon_{II}$
+  the invariant of the deviatoric strain rate, at both orders.
+
+The kernel's Newton loop is a GNU statement expression, which the JIT's compilers
+(GCC, Clang) accept; a compiler without that extension would need the loop as a
+helper in the JIT's preamble. The loop is printed wherever the ratio appears in a
+kernel, not computed once and shared: the 3-D mixed form's Jacobian holds 282
+copies at n = 3 and 816 at n = 3.5, and assembles in 1.1 and 1.7 times Maxwell's
+time (measured on 1597 tetrahedra).
 
 ## Gravity on a fixed mesh: the restoring traction
 

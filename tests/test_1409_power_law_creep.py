@@ -88,33 +88,72 @@ STRAIN = {2: np.array([[0.010, 0.004], [0.004, -0.003]]),
 
 
 @pytest.mark.tier_b
-@pytest.mark.parametrize("form,dim,n", [("displacement", 2, 3), ("mixed", 2, 3),
-                                        ("mixed", 3, 3), ("mixed", 2, 5)])
-def test_under_fixed_strain_each_step_is_the_radial_return(form, dim, n):
-    """A uniform strain held on every wall: after each backward-Euler step the
-    viscous strain at every integration point is the scalar recurrence's, with
-    the ratio from the cubic's closed form (n = 3) or a converged Newton."""
+@pytest.mark.parametrize("form,dim,n,order", [("displacement", 2, 3, 1), ("mixed", 2, 3, 1),
+                                              ("mixed", 3, 3, 1), ("mixed", 2, 5, 1),
+                                              ("mixed", 2, 3, 2)])
+def test_under_fixed_strain_each_step_is_the_radial_return(form, dim, n, order):
+    """A uniform strain held on every wall: after each step the viscous strain
+    at every integration point is the scalar recurrence's (backward Euler, or
+    BDF2 after a backward-Euler first step), with the ratio from the cubic's
+    closed form (n = 3) or a converged Newton."""
     dt = 0.5
     E = STRAIN[dim]
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0,) * dim, maxCoords=(1.0,) * dim,
                                              cellSize=0.5)
     solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
-    _law(solver, n)
+    _law(solver, n, order=order)
     exact = sympy.Matrix(E) * sympy.Matrix(mesh.X).reshape(dim, 1)
     walls = ("Left", "Right", "Bottom", "Top") + (("Front", "Back") if dim == 3 else ())
     for wall in walls:
         solver.add_essential_bc(exact.T, wall)
     e = E - np.trace(E) / 3 * np.eye(dim)
-    v = np.zeros((dim, dim))
-    for _ in range(4):
+    v, v_previous = np.zeros((dim, dim)), np.zeros((dim, dim))
+    for k in range(4):
         solver.solve(timestep=dt)
-        trial = 2 * MU * (e - v)
+        # BDF2 at a constant step (ratio 1) after a backward-Euler first step
+        a1, a2, beta = (4 / 3, 1 / 3, 2 / 3) if (order == 2 and k > 0) else (1.0, 0.0, 1.0)
+        trial = 2 * MU * (e - (a1 * v - a2 * v_previous))
         J2 = 0.5 * (np.sum(trial**2) + (np.trace(trial) ** 2 if dim == 2 else 0.0))
-        g = dt * MU / ETA0 * (J2 / TAU0**2) ** ((n - 1) / 2)
+        g = beta * dt * MU / ETA0 * (J2 / TAU0**2) ** ((n - 1) / 2)
         r = _cubic_ratio(g) if n == 3 else _numpy_ratio(g, n)
-        v = e - r * trial / (2 * MU)
+        v, v_previous = e - r * trial / (2 * MU), v
         error = np.abs(_stored(solver.law_state["viscous_strain"]) - v).max(initial=0.0)
         assert _global_max(error) < 1.0e-8 * np.abs(e).max()
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form,n,order", [("displacement", 3, 1), ("mixed", 3, 2),
+                                          ("mixed", 3.5, 2)])
+def test_pure_shear_under_a_constant_traction_creeps_at_the_closed_form_rate(form, n, order):
+    """Stress-controlled, so the solved displacement shows the compiled stress:
+    pure shear sigma = diag(s, -s) under constant tractions creeps at
+    rate = s (s/tau0)^(n-1)/(2 eta0), u_x = x (s/(2 mu) + rate t), u_y = -y (...),
+    linear in time and so exact for either order, with the step changing.
+    (With fixed displacements, as in the other tests, a kernel solving the wrong
+    equation was seen only through Newton's iteration count.)"""
+    stress = 0.02
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.25)
+    solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
+    _law(solver, n, order=order)
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([None, 0.0], "Bottom")
+    solver.add_natural_bc([-stress, 0.0], "Right")       # minus the traction (s, 0)
+    solver.add_natural_bc([0.0, stress], "Top")          # minus the traction (0, -s)
+    rate = stress * (stress / TAU0) ** (n - 1) / (2 * ETA0)
+    t = 0.0
+    for dt in (0.1, 0.15, 0.1, 0.2, 0.05):
+        solver.solve(timestep=dt)
+        t += dt
+        X = np.asarray(solver.u.coords)
+        U = np.asarray(solver.u.array).reshape(-1, 2)
+        strain = stress / (2 * MU) + rate * t
+        error = max(np.abs(U[:, 0] - X[:, 0] * strain).max(initial=0.0),
+                    np.abs(U[:, 1] + X[:, 1] * strain).max(initial=0.0))
+        # measured at most 3e-12 of the strain at np 1, 2 and 4 (2026-12-15); a
+        # kernel solving with the wrong exponent, one Newton iteration, or from
+        # r = 1 for two, misses by 4e-3 to 7e-2
+        assert _global_max(error) < 1.0e-9 * strain
 
 
 @pytest.mark.tier_b
@@ -188,11 +227,16 @@ def test_what_the_power_law_refuses():
     solver = uw.systems.Elasticity_Mixed(mesh)
     solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
     law = solver.constitutive_model
-    for bad in (2, 0, -1, sympy.Symbol("n"), "three"):
+    for bad in (2, 0, -1, sympy.Symbol("n"), "three", float("inf"), float("nan")):
         with pytest.raises((ValueError, TypeError), match="exponent"):
             law.stress_exponent = bad
     law.stress_exponent = 3.5
     assert law.stress_exponent == 3.5
+    law.stress_exponent = np.int64(5)                  # a numpy number is a number
+    assert law.stress_exponent == 5
+    # a ratio whose g overflows (a huge invariant at a large exponent) is the
+    # limit r = 0, not NaN
+    assert float(PowerLawRatio(sympy.oo, sympy.Integer(3))) == 0.0
     with pytest.raises(ValueError, match="positive"):
         law.Parameters.reference_stress = 0.0
     assert "solid.PowerLawViscoelastic" in uw.utilities.capabilities.families()["constitutive_models"]
