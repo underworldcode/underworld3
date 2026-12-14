@@ -102,17 +102,39 @@ def test_under_fixed_strain_the_stress_follows_the_backward_euler_recurrence(for
         assert _global_max(error) < 1.0e-7 * np.abs(expected).max()
 
 
+def _relaxed_fraction(steps, order):
+    """The fraction of e the viscous strain has taken after ``steps`` under a
+    fixed strain, from a scalar recurrence: backward Euler, or variable-step
+    BDF2 with a backward-Euler first step and a backward-Euler step wherever the
+    step ratio reaches 1 + sqrt(2)."""
+    r, r_prev, dt_prev = 0.0, 0.0, None
+    for dt in steps:
+        x = dt * MU / ETA
+        w = dt / dt_prev if dt_prev else None
+        if order == 2 and w is not None and w < 1 + np.sqrt(2):
+            a1, a2, beta = (1 + w) ** 2 / (1 + 2 * w), w ** 2 / (1 + 2 * w), (1 + w) / (1 + 2 * w)
+        else:
+            a1, a2, beta = 1.0, 0.0, 1.0
+        r, r_prev = (a1 * r - a2 * r_prev + beta * x) / (1 + beta * x), r
+        dt_prev = dt
+    return r
+
+
 @pytest.mark.tier_b
-@pytest.mark.parametrize("form,dim", [("displacement", 2), ("mixed", 2), ("mixed", 3)])
-def test_a_varying_strain_relaxes_point_by_point_with_a_varying_step(form, dim):
+@pytest.mark.parametrize("form,dim,order", [("displacement", 2, 1), ("mixed", 2, 1),
+                                            ("mixed", 3, 1), ("mixed", 2, 2),
+                                            ("mixed", 3, 2)])
+def test_a_varying_strain_relaxes_point_by_point_with_a_varying_step(form, dim, order):
     r"""An affine field plus a divergence-free harmonic quadratic,
     :math:`a(x^2 - y^2, -2xy)` (and :math:`b(yz, zx, xy)` in 3-D), held on every
     wall: its deviatoric stress is divergence-free for any shear stiffness and
     any viscous strain proportional to it, so the displacement is the same at
     every step and the strain at each integration point is known. The viscous
-    strain there is :math:`\mathbf e(\mathbf x)(1 - \prod_k (1 + x_k)^{-1})` with the
-    step changing between steps. A strain read as each cell's mean, or a step
-    length frozen at the first, fails this."""
+    strain there is :math:`\mathbf e(\mathbf x)` times the fraction a scalar
+    recurrence gives (:math:`1 - \prod_k (1 + x_k)^{-1}` for backward Euler;
+    variable-step BDF2 at order 2), with the step changing between steps. A
+    strain read as each cell's mean, a step length frozen at the first, or BDF2
+    weights that ignore the step ratio fail this."""
     from underworld3.systems._integration_point_state import integration_points
     K, a, b = 5.0 / 3.0, 0.02, 0.015
     E = STRAIN[dim]
@@ -124,7 +146,7 @@ def test_a_varying_strain_relaxes_point_by_point_with_a_varying_step(form, dim):
                     b * X[0] * X[1]]
     exact = sympy.Matrix(E) * X + sympy.Matrix(harmonic)
     solver = FORMS[form](mesh)
-    _maxwell(solver, K)
+    _maxwell(solver, K).order = order
     for wall in _walls(dim):
         solver.add_essential_bc(exact.T, wall)
     P = integration_points(mesh).reshape(-1, dim)
@@ -137,11 +159,11 @@ def test_a_varying_strain_relaxes_point_by_point_with_a_varying_step(form, dim):
         for (i, j), k in (((0, 1), 2), ((1, 2), 0), ((0, 2), 1)):
             e[:, i, j] += b * P[:, k]
             e[:, j, i] += b * P[:, k]
-    remaining = 1.0
-    for dt in (0.5, 2.0, 0.1, 10.0):
-        solver.solve(timestep=dt)
-        remaining /= 1 + dt * MU / ETA
-        error = np.abs(_stored(solver.state["viscous_strain"]) - e * (1 - remaining))
+    steps = (0.5, 1.0, 0.3, 0.6, 10.0)        # ratios 2, 0.3, 2 and 16.7 (past the bound)
+    for n in range(1, len(steps) + 1):
+        solver.solve(timestep=steps[n - 1])
+        fraction = _relaxed_fraction(steps[:n], order)
+        error = np.abs(_stored(solver.state["viscous_strain"]) - e * fraction)
         assert _global_max(error.max(initial=0.0)) < 1.0e-9 * np.abs(e).max()
 
 
@@ -213,7 +235,8 @@ def test_a_step_records_its_length_and_the_state_update():
         updates = [ev for ev in events if ev.get("kind") == "state_update"]
         assert len(updates) == 1
         assert updates[0]["adjoint"]["supported"] is False
-        assert updates[0]["state"] == ["viscous_strain"]
+        assert updates[0]["state"] == ["viscous_strain", "viscous_strain_previous"]
+        assert updates[0]["order"] == 1
         assert updates[0]["dt"] == pytest.approx(0.5)
     finally:
         uw.reset_default_model()
@@ -341,7 +364,7 @@ def test_the_law_declares_its_state_and_describes_itself():
     solver = uw.systems.Elasticity_Mixed(mesh)
     law = _maxwell(solver, 5.0 / 3.0)
     assert "viscous_strain" in type(law).state_declaration
-    assert solver.state.names == ["viscous_strain"]
+    assert solver.state.names == ["viscous_strain", "viscous_strain_previous"]
     assert solver.state["viscous_strain"].vtype == uw.VarType.SYM_TENSOR
     assert "solid.MaxwellViscoelastic" in uw.utilities.capabilities.families()["constitutive_models"]
     assert "backward Euler" in (type(law).__doc__ or "")

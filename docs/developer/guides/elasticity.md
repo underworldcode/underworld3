@@ -216,10 +216,32 @@ for step in range(n):
     solver.solve(timestep=uw.quantity(10, "year"))
 ```
 
+**Order in time.** `law.order = 1` (the default) is backward Euler: stable at
+any step and relaxing to the right state, but first order, so the transient is
+accurate only for $\Delta t \ll \tau_M$ (after one Maxwell time a fixed strain's
+stress is 0.5% off at $\Delta t = 0.01\tau_M$, 4.8% at $0.1\tau_M$, 36% in one step
+of $\tau_M$). `law.order = 2` is BDF2 on the viscous strain, with variable steps:
+second order and still stable and relaxing at any step. Its first step, and any
+step more than $1 + \sqrt2$ times the one before (where variable-step BDF2 is
+not zero-stable), is a backward-Euler step; the transcript's `state_update`
+event records the order each step took. Use order 2 for transients.
+
+**Checked against the flow solver's viscoelasticity.** The Maxwell shear box
+of `test_1051`, run by `Stokes` with `ViscoElasticPlasticFlowModel` (a velocity
+and a stress history) and by `Elasticity_Mixed` with `MaxwellViscoelastic` (a
+displacement and a viscous strain): with backward Euler the two are the same
+recurrence and agree to 2e-11. At order 2 both are second order, but the BDF2
+histories differ after the first step; this one's error is about 7 times
+smaller on the shear box.
+
 As it relaxes the material approaches a fluid of bulk modulus $K$, nearly
 incompressible: give a relaxing law to `Elasticity_Mixed`. The displacement form
-takes it with a warning. Validated (`tests/test_1405_maxwell_viscoelastic.py`)
-against the discrete recurrences, exact for a uniform strain: under a fixed
+takes it with a warning. Validated against the continuous solutions (`tests/test_1406_viscoelastic_time_accuracy.py`:
+a confined column under a constant load, whose deviatoric stress decays as
+$e^{-t/\tau_c}$ with $\tau_c = \tau_M(1 + 4\mu/3K)$, converges at order 1 and 2;
+the shear box against the flow solver's path) and against the discrete
+recurrences (`tests/test_1405_maxwell_viscoelastic.py`), exact for a uniform
+strain: under a fixed
 strain the stress decays as $(1+x)^{-n}$ in plane strain and 3-D, in both forms;
 a confined column under a constant load creeps step by step to its relaxed
 strain $-q/K$, at $K/\mu = 1000$ too; a strain that varies in space relaxes point

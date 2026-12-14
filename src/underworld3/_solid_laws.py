@@ -153,6 +153,16 @@ class SolidLaw(Constitutive_Model):
         None for a law without state."""
         return {}
 
+    def _begin_step(self, length, timestep):
+        """Called by the solver before a step's solve with the step's length (a
+        number in model units) and as given; returns the order of the step. A
+        law without state does nothing."""
+        return 1
+
+    def _end_step(self, length, completed):
+        """Called by the solver after a step, ``completed`` when its state was
+        updated, and always, so the law is left between steps."""
+
     @property
     def Unknowns(self):
         r"""The solver's unknowns; for a solid law, the displacement and its strain."""
@@ -297,22 +307,44 @@ class MaxwellViscoelastic(LinearElastic):
     :math:`\boldsymbol\varepsilon^v` the viscous strain, the law's state, stored
     at the integration points. The Maxwell time is :math:`\tau_M = \eta/\mu`.
 
-    **The step**, backward Euler, with :math:`x = \Delta t/\tau_M`:
+    **The step**, backward Euler (``order = 1``, the default), with
+    :math:`x = \Delta t/\tau_M`:
 
     .. math::
 
         \boldsymbol\tau_{n+1} = \frac{2\mu\left(\mathbf e_{n+1}
             - \boldsymbol\varepsilon^v_n\right)}{1 + x}, \qquad
         \boldsymbol\varepsilon^v_{n+1} = \boldsymbol\varepsilon^v_n
-            + \frac{x}{1+x}\left(\mathbf e_{n+1} - \boldsymbol\varepsilon^v_n\right),
+            + \frac{x}{1+x}\left(\mathbf e_{n+1} - \boldsymbol\varepsilon^v_n\right).
 
-    so the stress is linear in the displacement over a step (one Newton step
-    when the linear solve is exact), and its tangent is the elastic one with the
-    shear modulus
-    :math:`\mu/(1+x)`, :attr:`K`. Under a fixed strain the stress decays as
-    :math:`(1+x)^{-n}`; as :math:`x \to \infty` the deviatoric stress vanishes
-    and the material is a fluid of bulk modulus :math:`K`, nearly incompressible
-    when :math:`K \gg \mu/(1+x)`: use ``uw.systems.Elasticity_Mixed`` there.
+    With ``order = 2`` the step is BDF2 on the viscous strain, with variable
+    steps: for the step ratio :math:`\omega = \Delta t_n/\Delta t_{n-1}`,
+    :math:`\boldsymbol\varepsilon^v_n` is replaced by the history
+    :math:`\boldsymbol\varepsilon^{v*} = \alpha_1\boldsymbol\varepsilon^v_n
+    - \alpha_2\boldsymbol\varepsilon^v_{n-1}` and :math:`x` by :math:`\beta x`,
+
+    .. math::
+
+        \alpha_1 = \frac{(1+\omega)^2}{1+2\omega}, \quad
+        \alpha_2 = \frac{\omega^2}{1+2\omega}, \quad
+        \beta = \frac{1+\omega}{1+2\omega}, \qquad
+        \boldsymbol\varepsilon^v_{n+1} = \frac{\boldsymbol\varepsilon^{v*}
+            + \beta x\,\mathbf e_{n+1}}{1 + \beta x}.
+
+    The first step (no previous level) is a backward-Euler step, which keeps the
+    scheme second order; so is a step more than :math:`1 + \sqrt2` times the one
+    before it, the bound past which variable-step BDF2 is not zero-stable. Both
+    orders are stable at any step and decay to the relaxed state as
+    :math:`x \to \infty`. Backward Euler is first order in time: after one
+    Maxwell time a fixed strain's stress is 4.8% off at
+    :math:`\Delta t = 0.1\tau_M`. BDF2 is second order.
+
+    Either way the stress is linear in the displacement over a step (one Newton
+    step when the linear solve is exact), and its tangent is the elastic one
+    with the shear modulus :math:`\mu/(1 + \beta x)`, :attr:`K`. As
+    :math:`x \to \infty` the deviatoric stress vanishes and the material is a
+    fluid of bulk modulus :math:`K`, nearly incompressible when
+    :math:`K \gg \mu/(1+x)`: use ``uw.systems.Elasticity_Mixed`` there.
 
     Between steps (and in a solve with no time step) the step length is zero and
     the stress is the elastic stress of the current state,
@@ -323,16 +355,25 @@ class MaxwellViscoelastic(LinearElastic):
     Notes
     -----
     Set ``Parameters.shear_modulus`` and ``Parameters.bulk_modulus`` (Pa) and
-    ``Parameters.shear_viscosity`` (Pa s). ``Parameters.time_step`` is set by
-    the solver, ``solver.solve(timestep=dt)``, and is zero between steps.
+    ``Parameters.shear_viscosity`` (Pa s), and ``order`` (1 or 2). The step
+    length ``Parameters.time_step`` and the BDF weights (``rate_weight``,
+    ``history_weight``, ``history_weight_previous``) are set by the solver,
+    ``solver.solve(timestep=dt)``, and are those of backward Euler with a zero
+    step between steps.
     """
 
     state_declaration = {
         "viscous_strain": ("SYM_TENSOR",
                            "viscous strain: the 3-D deviatoric strain the dashpot has "
                            "taken (its in-plane block in plane strain)"),
+        "viscous_strain_previous": ("SYM_TENSOR",
+                                    "the viscous strain one step earlier, BDF2's "
+                                    "second level"),
     }
     relaxes = True
+
+    #: Variable-step BDF2 is zero-stable for step ratios below 1 + sqrt(2).
+    BDF2_STEP_RATIO_LIMIT = 1.0 + 2.0 ** 0.5
 
     class _Parameters(LinearElastic._Parameters):
         r"""The moduli and the viscosity of a Maxwell solid, and the step length."""
@@ -346,27 +387,91 @@ class MaxwellViscoelastic(LinearElastic):
         time_step = api_tools.Parameter(
             r"\Delta t", lambda inner_self: 0,
             "Step length, set by the solver; zero between steps", units="s")
+        rate_weight = api_tools.Parameter(
+            r"\beta_{\rm BDF}", lambda inner_self: 1,
+            "BDF weight of the step's rate, set by the solver (1 for backward Euler)")
+        history_weight = api_tools.Parameter(
+            r"\alpha_{1,\rm BDF}", lambda inner_self: 1,
+            "BDF weight of the viscous strain at the start of the step, set by the solver")
+        history_weight_previous = api_tools.Parameter(
+            r"\alpha_{2,\rm BDF}", lambda inner_self: 0,
+            "BDF weight of the viscous strain a step earlier, set by the solver")
+
+    @property
+    def order(self):
+        r"""The order of the step in time: 1, backward Euler (the default), or
+        2, BDF2."""
+        return getattr(self, "_order", 1)
+
+    @order.setter
+    def order(self, value):
+        if value not in (1, 2):
+            raise ValueError(f"MaxwellViscoelastic.order is 1 (backward Euler) or 2 (BDF2), "
+                             f"not {value!r}.")
+        self._order = int(value)
+
+    def _begin_step(self, length, timestep):
+        """Set the step length and the weights of the order this step can take:
+        BDF2 when asked for, with a previous step to read, and a step ratio
+        below the stability bound; otherwise backward Euler."""
+        previous = getattr(self, "_previous_step", None)
+        ratio = length / previous if previous else None
+        order = 2 if (self.order == 2 and ratio is not None
+                      and ratio < self.BDF2_STEP_RATIO_LIMIT) else 1
+        if order == 2:
+            beta = (1 + ratio) / (1 + 2 * ratio)
+            alpha1 = (1 + ratio) ** 2 / (1 + 2 * ratio)
+            alpha2 = ratio ** 2 / (1 + 2 * ratio)
+        else:
+            beta, alpha1, alpha2 = 1.0, 1.0, 0.0
+        P = self.Parameters
+        P.time_step = timestep
+        P.rate_weight = beta
+        P.history_weight = alpha1
+        P.history_weight_previous = alpha2
+        return order
+
+    def _end_step(self, length, completed):
+        """Back to between steps (a zero step, backward-Euler weights); a
+        completed step's length is the next one's previous."""
+        P = self.Parameters
+        P.time_step = 0
+        P.rate_weight = 1.0
+        P.history_weight = 1.0
+        P.history_weight_previous = 0.0
+        if completed:
+            self._previous_step = float(length)
+
+    def _history(self):
+        r"""The viscous strain the step starts from,
+        :math:`\alpha_1\boldsymbol\varepsilon^v_n - \alpha_2\boldsymbol\varepsilon^v_{n-1}`
+        (:math:`\boldsymbol\varepsilon^v_n` for backward Euler and between steps)."""
+        P = self.Parameters
+        return (P.history_weight * sympy.Matrix(self.state["viscous_strain"].sym)
+                - P.history_weight_previous
+                * sympy.Matrix(self.state["viscous_strain_previous"].sym))
 
     def _relaxation(self):
-        r""":math:`x = \Delta t\,\mu/\eta`."""
+        r""":math:`\beta x = \beta\,\Delta t\,\mu/\eta`."""
         P = self.Parameters
-        return P.time_step * P.shear_modulus / P.shear_viscosity
+        return P.rate_weight * P.time_step * P.shear_modulus / P.shear_viscosity
 
     @property
     def K(self):
-        r"""The shear stiffness over a step, :math:`\mu/(1 + \Delta t/\tau_M)`: the
-        shear modulus between steps."""
+        r"""The shear stiffness over a step, :math:`\mu/(1 + \beta\Delta t/\tau_M)`:
+        the shear modulus between steps."""
         return self.Parameters.shear_modulus / (1 + self._relaxation())
 
     @property
     def flux(self):
-        r"""The deviatoric stress, :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)/(1 + x)`."""
-        viscous = sympy.Matrix(self.state["viscous_strain"].sym)
-        return 2 * self.K * (_deviator(self.strain) - viscous)
+        r"""The deviatoric stress,
+        :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^{v*})/(1 + \beta x)`."""
+        return 2 * self.K * (_deviator(self.strain) - self._history())
 
     def state_update(self):
         r"""The viscous strain at the end of the step,
-        :math:`\boldsymbol\varepsilon^v_n + \tfrac{x}{1+x}(\mathbf e - \boldsymbol\varepsilon^v_n)`."""
-        viscous = sympy.Matrix(self.state["viscous_strain"].sym)
+        :math:`(\boldsymbol\varepsilon^{v*} + \beta x\,\mathbf e)/(1 + \beta x)`, and the
+        previous level, the viscous strain at the start of the step."""
         x = self._relaxation()
-        return {"viscous_strain": viscous + x / (1 + x) * (_deviator(self.strain) - viscous)}
+        return {"viscous_strain": (self._history() + x * _deviator(self.strain)) / (1 + x),
+                "viscous_strain_previous": sympy.Matrix(self.state["viscous_strain"].sym)}

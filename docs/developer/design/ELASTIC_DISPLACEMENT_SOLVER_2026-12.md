@@ -138,7 +138,7 @@ derivative *is* the consistent algorithmic tangent: no hand-derived tangent.
 | Stage | Law | Stored state | Update in a step |
 |---|---|---|---|
 | 1 | `LinearElastic` ($\mu$, $K$; or $E$, $\nu$) | none | none |
-| 3 | `MaxwellViscoelastic` ($\eta$), built | viscous strain $\boldsymbol\varepsilon^v$ | closed form: $\boldsymbol\tau = \boldsymbol\tau^{\rm tr}/(1 + \Delta t/\tau_M)$, $\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)$ |
+| 3 | `MaxwellViscoelastic` ($\eta$), built, order 1 or 2 | viscous strain $\boldsymbol\varepsilon^v$ (and the previous level for BDF2) | closed form: $\boldsymbol\tau = \boldsymbol\tau^{\rm tr}/(1 + \Delta t/\tau_M)$, $\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)$ |
 | 3 | power-law creep ($A$, $n$) | $\boldsymbol\varepsilon^v$ | the scalar equation $\tau_{II} + 2\mu\Delta t A\,\tau_{II}^n = \tau^{\rm tr}_{II}$ per point, by a pointwise implicit-solve primitive (decision 6) |
 | 4 | J2 / Drucker–Prager ($C$, $\phi$, hardening $H$) | plastic strain $\boldsymbol\varepsilon^p$, accumulated $\bar\varepsilon^p$ | closed-form radial return, $\boldsymbol\tau = \min(1, \tau_y/\tau^{\rm tr}_{II})\,\boldsymbol\tau^{\rm tr}$ (perfect plasticity; linear hardening also closed form), with $\tau_y = C\cos\phi + p\sin\phi$ reading the pressure unknown |
 | 3–4 | Maxwell with a yield cap | $\boldsymbol\varepsilon^v$, $\boldsymbol\varepsilon^p$ | closed form: both returns are radial in deviatoric space |
@@ -550,7 +550,10 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
    fault, surface displacement. No antiplane screw dislocation (decision 5).
 3. **Viscoelastic relaxation.** Maxwell relaxation under fixed strain, in plane strain and
    3-D (closed form in $K$ and $\mu$; the plane-strain case checks section 1's 3-D deviator),
-   into the relaxed, near-incompressible limit. A surface load on a Maxwell layer over an
+   into the relaxed, near-incompressible limit. Built (2026-12-14): backward Euler and BDF2
+   with variable steps, against the discrete recurrences point by point, against the
+   continuous solution of a confined column (orders 1 and 2), and against the flow solver's
+   viscoelastic path on the shear box (the same recurrence at order 1: 2e-11). A surface load on a Maxwell layer over an
    inviscid substrate relaxes to isostatic support, $\Delta\rho\,g\,w = q$ (closed form for
    the final state; checks the gravity restoring traction). Power-law creep against the
    $n = 3$ closed form of the update (decision 6). Savage–Prescott over a Maxwell half-space,

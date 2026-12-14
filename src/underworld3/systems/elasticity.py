@@ -272,12 +272,14 @@ class _SolidMechanics:
         Without a time step the solve is elastic: a law with state answers with
         its current state, which it keeps. With ``timestep`` (a positive, finite
         quantity of time; a plain number is taken in model units, and only in a
-        model without reference quantities) the law's step length is set for the
-        solve (backward Euler, so the stress over the step is the law's
-        :meth:`flux` at the step's end), then its state is set to its
+        model without reference quantities) the law sets its step length and the
+        weights of its scheme for the solve (backward Euler or BDF2: the stress
+        over the step is the law's ``flux`` at the step's end), then its state is
+        set to its
         :meth:`state_update`, evaluated with each cell's own fields at the
-        integration points, and the step length goes back to zero. A step that
-        does not converge leaves the state as it was and raises. A law with no
+        integration points, and the law goes back to between steps (a zero
+        step). A step that does not converge leaves the state as it was and
+        raises. A law with no
         state takes a step as an elastic solve.
 
         A problem whose rigid-body motions nothing fixes is refused: with no
@@ -301,8 +303,9 @@ class _SolidMechanics:
             timestep = uw.function.quantities.from_raw_pint(timestep)
             length = _refuse_a_step_that_is_not_one(timestep)
         steps_state = stepping and law is not None and bool(type(law).state_declaration)
+        completed = False
         if steps_state:
-            law.Parameters.time_step = timestep
+            order = law._begin_step(length, timestep)
         try:
             result = super().solve(*args, **kwargs)
             if stepping:
@@ -314,10 +317,11 @@ class _SolidMechanics:
                         f"{self.snes.getConvergedReason()}); the law's state is as it was "
                         "at the start of the step.")
                 self.state.update(law.state_update())
-                self._record_state_update(length)
+                completed = True
+                self._record_state_update(length, order)
         finally:
             if steps_state:
-                law.Parameters.time_step = 0
+                law._end_step(length, completed)
         return result
 
     def _annotate_the_solve_event(self, **detail):
@@ -338,7 +342,7 @@ class _SolidMechanics:
             # takes part in it; a missing detail is a gap in the record.
             pass
 
-    def _record_state_update(self, length):
+    def _record_state_update(self, length, order):
         """Record the law's state update as an operator of the step, with its
         adjoint verdict. A no-op outside ``model.step``; a failure to record
         never stops the solve."""
@@ -348,7 +352,7 @@ class _SolidMechanics:
             law = self.constitutive_model
             model._record_step_event(
                 "state_update", f"{type(law).__name__}({', '.join(self.state.names)})",
-                part=part, dt=float(length), state=list(self.state.names),
+                part=part, dt=float(length), order=int(order), state=list(self.state.names),
                 adjoint={"supported": False,
                          "reason": "the solid law's state update at the integration "
                                    "points is not differentiated by the transcript walk"})
