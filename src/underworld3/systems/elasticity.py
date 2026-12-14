@@ -442,6 +442,53 @@ class _SolidMechanics:
         if law is not None:
             law._bind_state(self._law_state)
 
+    def add_gravity_restoring_bc(self, conds, boundary):
+        r"""Add the gravity restoring traction of a displaced surface or density
+        interface, :math:`\mathbf t = -\Delta\rho\,g\,(\mathbf u\cdot\hat{\mathbf n})
+        \hat{\mathbf n}`, on ``boundary``.
+
+        On a fixed mesh in small strain the boundary does not move, but the
+        material does: a free surface displaced by :math:`\mathbf u\cdot\hat{\mathbf n}`
+        along its outward normal carries the weight of the rock above or below
+        its rest position, and so does a density interface with the contrast
+        :math:`\Delta\rho` across it. This is that weight, linearised. Put the
+        lithostatic reference state in ``initial_stress`` (with the body force)
+        and this on each surface and interface: then a load relaxes to isostatic
+        support, which a fixed mesh cannot otherwise give.
+
+        Parameters
+        ----------
+        conds : number, quantity or expression
+            :math:`\Delta\rho\,g`, a weight per unit volume (Pa/m), with
+            :math:`\Delta\rho` the density below the boundary less the density
+            above it, "below" meaning in the direction of gravity: for a free
+            surface the density of the rock, for a stably stratified interface a
+            positive contrast. (The traction does not depend on which way
+            :math:`\hat{\mathbf n}` points.) A field or an expression is taken as
+            given.
+        boundary : str
+            The boundary label.
+
+        Notes
+        -----
+        The traction reads the displacement, so it enters the residual and the
+        Jacobian (a natural condition: ``add_natural_bc`` with the value
+        :math:`\Delta\rho g(\mathbf u\cdot\hat{\mathbf n})\hat{\mathbf n}`, minus the
+        traction). It also holds a body against vertical rigid motion, as an
+        inviscid substrate does. The normal is the facet's, ``mesh.Gamma``,
+        exact at each quadrature point of a curved boundary."""
+        coefficient = uw.function.quantities.from_raw_pint(conds)
+        _refuse_a_weight_of_another_dimension(coefficient)
+        _refuse_a_plain_body_force(coefficient, self.Unknowns.u,
+                                   owner=f"{type(self).__name__.removeprefix('SNES_')}"
+                                         ".add_gravity_restoring_bc",
+                                   unknown="displacement", example_units="Pa/m")
+        coefficient = _nondimensional_row([coefficient], 1)[0, 0]
+        normal = sympy.Matrix(self.mesh.Gamma).reshape(1, self.mesh.cdim)
+        displacement = sympy.Matrix(self.Unknowns.u.sym).reshape(1, self.mesh.cdim)
+        along_the_normal = (displacement * normal.T)[0, 0]
+        self.add_natural_bc(coefficient * along_the_normal * normal, boundary)
+
     def add_nitsche_bc(self, *args, **kwargs):
         r"""Not available on the elasticity solvers: refused.
 
@@ -881,6 +928,19 @@ def _solver_displacement(mesh, degree, owner):
         varsymbol=r"\mathbf{u}")
     _mark_made_by(displacement, owner)
     return displacement
+
+
+def _refuse_a_weight_of_another_dimension(value):
+    """Raise if ``value``, a gravity restoring coefficient, carries units that
+    are not a weight per unit volume (Pa/m)."""
+    dimensionality = _constant_dimensionality(value)
+    expected = uw.units("Pa/m").dimensionality
+    if dimensionality is None or dimensionality == expected:
+        return
+    raise ValueError(
+        f"add_gravity_restoring_bc: {value} has the dimension {dimensionality}; the "
+        f"coefficient is a weight per unit volume, {expected} (Pa/m): a density "
+        "(contrast) times gravity, in kg/m**3 * m/s**2.")
 
 
 def _refuse_a_step_that_is_not_one(timestep):

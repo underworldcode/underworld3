@@ -1,6 +1,6 @@
 ---
 name: elasticity
-description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), and what is not there yet (power-law creep, plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), and what is not there yet (power-law creep, plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
 families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic]
 kind: guide
 ---
@@ -265,6 +265,33 @@ strain $-q/K$, at $K/\mu = 1000$ too; a strain that varies in space relaxes poin
 by point with the step length changing between steps; a step in years with a
 viscosity in Pa s gives the same relaxation.
 
+## Gravity on a fixed mesh: the restoring traction
+
+In small strain the mesh does not move, but a displaced free surface or density
+interface still carries the weight of the material moved across it.
+`solver.add_gravity_restoring_bc(drho_g, boundary)` adds that weight, linearised:
+$\mathbf t = -\Delta\rho\,g\,(\mathbf u\cdot\hat{\mathbf n})\hat{\mathbf n}$, with
+$\Delta\rho$ the density below the boundary less the density above it (below in the
+direction of gravity: the rock's density for a free surface, a positive contrast for
+a stable interface). The coefficient is a weight per volume, in Pa/m. It reads the
+displacement, so it is in the Jacobian too, and it holds a body against vertical
+rigid motion as an inviscid substrate does. Put the lithostatic state in
+`initial_stress` with the body force, and this on each surface and interface: a
+relaxing body then comes to isostatic support.
+
+```python
+solver.add_natural_bc([0.0, q], "Top")                        # a load
+solver.add_gravity_restoring_bc(rho_rock * g, "Top")          # the free surface
+solver.add_gravity_restoring_bc((rho_mantle - rho_rock) * g, "Bottom")   # the substrate
+```
+
+Validated (`tests/test_1408_gravity_restoring_traction.py`): a column on an inviscid
+substrate, restored on its top and base, at its closed form elastic (2-D and 3-D,
+both forms) and stepped by Maxwell relaxation to isostatic support, the column a
+fluid of bulk modulus $K$; and a plane-strain annulus under a pressure on its outer
+wall, against Lamé's solution with the restoring traction there (second order:
+the facet normal of the curved wall is used at each quadrature point).
+
 ## Not here yet
 
 - **More laws with state**: power-law creep (a pointwise implicit solve) and
@@ -276,8 +303,8 @@ viscosity in Pa s gives the same relaxation.
   `write_timestep(..., petsc_reload=True, create_xdmf=False)` and read back with
   the store's `read_checkpoint` on another partition (another quadrature degree
   is refused).
-- **The gravity restoring traction** and the other stage-3 benchmarks
-  (isostatic relaxation of a loaded layer, Savage-Prescott).
+- **The other stage-3 benchmarks**: the flexure of a loaded elastic layer over a
+  relaxing one, Savage-Prescott in 3-D.
 - **Faults**: prescribed slip and friction on split-node faults.
 
 The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,
