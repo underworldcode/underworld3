@@ -263,13 +263,16 @@ def _boundary_velocity_nodes(solver, boundary, normal=None):
     the wall's constraint is imposed along: the facet-weighted geometric normal
     (the derivation is in :func:`_wall_nodes_and_normals`). Dimension-general.
 
-    A given ``normal`` (a sympy ``1×dim`` Matrix or a constant vector) does not change
-    the direction of the constraint (#1168). It sets only the normal's SENSE: where
+    On a free-slip wall a given ``normal`` (a sympy ``1×dim`` Matrix or a constant
+    vector) does not change the direction of the constraint (#1168). It sets only
+    the normal's SENSE: where
     the given normal points against the domain-outward facet normal (``X/|X|`` on an
     inner arc), the facet normal is reversed, so a wall-normal datum ``u·n̂ = g`` and
     the traction read from the reaction keep the orientation the caller chose. The
     given normal itself is used for the declared rigid-rotation modes, which are
-    tested against it (:func:`_constraint_and_given_normals`).
+    tested against it (:func:`_constraint_and_given_normals`). A wall carrying a
+    prescribed wall-normal datum is constrained along its given normal, the datum's
+    direction.
 
     Why not constrain along the given normal: on a faceted curved wall the given
     normal differs from the facet-weighted one at each node, so the continuity row
@@ -288,11 +291,20 @@ def _boundary_velocity_nodes(solver, boundary, normal=None):
 def _constraint_and_given_normals(solver, boundary, normal=None):
     """``(nodes, given)`` for `boundary`: ``nodes`` as :func:`_boundary_velocity_nodes`
     returns them, and ``given`` mapping each of those points to the given ``normal``
-    there (empty when ``normal`` is None). COLLECTIVE: every rank makes the same calls."""
-    facet = _wall_nodes_and_normals(solver, boundary, None)
+    there (empty when ``normal`` is None). COLLECTIVE: every rank makes the same calls.
+
+    A wall that carries a prescribed wall-normal datum (``solver._rotated_freeslip_datum``,
+    a free surface's ``ũ_n`` for example) is constrained along its given normal: the
+    datum is a velocity along that direction (``u . ẑ = ḣ`` for a surface moving
+    vertically), and the caller's flux gauge is taken along it. Only a free-slip wall
+    (no datum) is constrained along the facet normal (#1168)."""
     if normal is None:
-        return facet, {}
-    given = dict(_wall_nodes_and_normals(solver, boundary, normal))
+        return _wall_nodes_and_normals(solver, boundary, None), {}
+    given_nodes = _wall_nodes_and_normals(solver, boundary, normal)
+    given = dict(given_nodes)
+    if boundary in (getattr(solver, "_rotated_freeslip_datum", None) or {}):
+        return given_nodes, given
+    facet = _wall_nodes_and_normals(solver, boundary, None)
     nodes = []
     for q, n in facet:
         g = given.get(q)

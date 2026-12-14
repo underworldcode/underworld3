@@ -139,9 +139,11 @@ def test_the_shell_returns_no_rigid_rotation(radial, capsys):
     assert "net torque" not in capsys.readouterr().out
     info = stokes._rotated_freeslip_info
     assert info["converged"] and info["velocity_pc"] == "custom-FMG", info
-    # exempt from the constraint test under the facet-averaged normal; a given normal
-    # is tested, and the exact radial one passes
-    assert info["declared_modes_exempt"] == [not radial] * 3
+    # exempt from the constraint test: since #1168 every wall is constrained along the
+    # facet-averaged normal, a given one too (before, a given normal made the modes
+    # [False] * 3, tested on the constraint rows). A given normal still tests them at
+    # its walls, and the exact radial one passes
+    assert info["declared_modes_exempt"] == [True] * 3
     assert info["rotation_gauge"]["orthonormal"] == 3, info["rotation_gauge"]
     assert stokes._rotated_velocity_null_modes == 3
     # the gauge removes the rotation to round-off; without the declared modes the
@@ -149,18 +151,16 @@ def test_the_shell_returns_no_rigid_rotation(radial, capsys):
     assert np.abs(_rotation_rates(v)).max() < 1.0e-10 * _v_rms(v)
     # the admitted modes were zeroed on the constrained rows, so v.n stays exact
     assert _normal_velocity(info) < 1.0e-12
-    if radial:
-        assert max(m["viol"] for m in info["rotation_gauge"]["modes"]) < 1.0e-14
-        assert stokes._rotated_null_mode_slack == 0.0
-        # exact modes of the velocity block: projected out of the multigrid (#963)
-        assert info["projected_null_modes"] == 3, info["null_mode_ratios"]
-        assert max(info["null_mode_ratios"]) < 1.0e-13
-    else:
-        assert 1.0e-3 < stokes._rotated_null_mode_slack < 0.05    # near-null, not null
-        # near-null on the faceted walls (Jacobi-scaled residuals 6e-3 to 1.7e-2): left
-        # to the multigrid, far above the 1e-6 at which a mode is projected (#963)
-        assert info["projected_null_modes"] == 0, info["null_mode_ratios"]
-        assert min(info["null_mode_ratios"]) > 1.0e-3, info["null_mode_ratios"]
+    # Under either normal the walls are constrained along the facet-averaged normal
+    # (#1168), so the modes are near-null, not null. Before, the given radial normal
+    # set the constraint and made them exact: violation under 1e-14, slack 0, all
+    # three projected out of the multigrid; now its violation is 4.5e-3, as under
+    # the default normal.
+    assert 1.0e-3 < stokes._rotated_null_mode_slack < 0.05    # near-null, not null
+    # near-null on the faceted walls (Jacobi-scaled residuals 6e-3 to 1.7e-2): left
+    # to the multigrid, far above the 1e-6 at which a mode is projected (#963)
+    assert info["projected_null_modes"] == 0, info["null_mode_ratios"]
+    assert min(info["null_mode_ratios"]) > 1.0e-3, info["null_mode_ratios"]
 
 
 def test_a_net_torque_still_warns_under_the_default_normal(capsys):
@@ -594,8 +594,10 @@ def test_a_given_normal_is_tested_not_exempt():
     stokes.solve()
     info = stokes._rotated_freeslip_info
     assert info["converged"], info
-    assert info["declared_modes_exempt"] == [False]
-    # every wall takes a given normal: tested on all of them, with the constraint rows
+    # exempt from the constraint-row test, since #1168 the facet-averaged rows on every
+    # wall (before: [False], tested on the rows, which then carried the given normal);
+    # tested instead against the given normal at both walls, where it fails
+    assert info["declared_modes_exempt"] == [True]
     assert info["declared_modes_tested_walls"] == ["Lower", "Upper"]
     assert info["rotation_gauge"]["orthonormal"] == 0, info["rotation_gauge"]
     assert _normal_velocity(info) < 1.0e-12
