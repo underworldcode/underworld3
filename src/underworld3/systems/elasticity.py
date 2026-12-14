@@ -308,6 +308,12 @@ class _SolidMechanics:
                 "are undetermined: add an essential condition (fix a point or a side) "
                 "or rotated free slip on enough walls to fix them.")
         law = self.constitutive_model
+        if (getattr(type(law), "yields", False)
+                and sympy.Matrix(self.initial_stress.sym).is_zero_matrix is not True):
+            raise ValueError(
+                f"{type(law).__name__} does not read the initial stress in its yield yet: "
+                "the yield would be tested on the stress the law carries, without it. Set "
+                "the initial stress to zero, or load the body to its initial state.")
         stepping = timestep is not None
         if stepping:
             timestep = uw.function.quantities.from_raw_pint(timestep)
@@ -833,6 +839,13 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         moduli now in force (they, or a named penalty, can change after the
         penalty was set)."""
         self._refuse_a_penalty_out_of_range(self.penalty)
+        law = self.constitutive_model
+        if (getattr(type(law), "yields", False) and law.reads_pressure
+                and _numeric_value(self.penalty) != 0.0):
+            raise ValueError(
+                f"{type(law).__name__}'s yield reads the solved pressure, which the penalty "
+                "moves away from the mechanical pressure: a pressure-dependent yield (a "
+                "friction angle) needs Elasticity_Mixed.penalty = 0.")
         return super().solve(*args, **kwargs)
 
     def set_pressure_gauge(self, boundary, reference=0.0):

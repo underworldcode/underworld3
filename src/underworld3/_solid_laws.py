@@ -658,3 +658,221 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
         return {"viscous_strain": _deviator(self.strain)
                 - self.flux / (2 * self.Parameters.shear_modulus),
                 "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}
+
+
+def _refuse_an_angle_out_of_range(value):
+    """A friction angle is a number of radians in [0, pi/2); a quantity (an
+    angle in degrees) is refused, since it would reach the kernel as its
+    magnitude. An expression or a field is not checked."""
+    from underworld3.function.expressions import unwrap_expression
+    value = uw.function.quantities.from_raw_pint(value)
+    if isinstance(value, uw.function.quantities.UWQuantity):
+        raise ValueError(
+            f"Parameters.friction_angle is a number in radians (np.radians(30.0)), not the "
+            f"quantity {value!r}: its magnitude would reach the kernel as radians.")
+    try:
+        number = float(unwrap_expression(value, mode="nondimensional"))
+    except (TypeError, ValueError):
+        return                       # an expression or a field: not a number to check
+    if not 0.0 <= number < np.pi / 2:
+        raise ValueError(
+            f"Parameters.friction_angle is in [0, pi/2) radians; {number:g} is not.")
+
+
+def _refuse_what_is_negative(name, value):
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        number = float(getattr(unwrap_expression(value, mode="nondimensional"),
+                               "magnitude", unwrap_expression(value, mode="nondimensional")))
+    except (TypeError, ValueError):
+        return                       # an expression or a field: not a number to check
+    if not number >= 0:
+        raise ValueError(f"Parameters.{name} must not be negative; {value!r} is.")
+
+
+class ElastoPlastic(LinearElastic):
+    r"""Elastoplasticity: J2 (von Mises) or Drucker-Prager, with linear
+    isotropic hardening, in total form.
+
+    .. math::
+
+        \boldsymbol\tau = 2\mu\left(\mathbf e - \boldsymbol\varepsilon^p\right),
+        \qquad \tau_{II} \le \tau_y = C\cos\phi + P\sin\phi + H\bar\varepsilon^p,
+        \qquad p = -K\operatorname{tr}\boldsymbol\varepsilon ,
+
+    with :math:`\mathbf e` the 3-D deviator of the strain, :math:`\boldsymbol\varepsilon^p`
+    the plastic strain (deviatoric: the flow is isochoric, so the pressure does
+    not change as the material yields), :math:`\tau_{II} =
+    \sqrt{\tfrac12\boldsymbol\tau:\boldsymbol\tau}` the 3-D invariant (in plane strain
+    it includes :math:`\tau_{zz} = -\operatorname{tr}\boldsymbol\tau`), :math:`P` the
+    pressure, positive in compression (the displacement form's :math:`-K\operatorname{tr}
+    \boldsymbol\varepsilon`; the mixed form's solved pressure), and
+    :math:`\bar\varepsilon^p` the accumulated plastic strain, the sum of each step's
+    :math:`(\Delta\boldsymbol\varepsilon^p)_{II}`. ``friction_angle = 0`` (the default)
+    is J2; above it, Drucker-Prager with no dilatancy (the flow is deviatoric,
+    non-associated). In tension beyond :math:`P = -C\cot\phi` the yield stress is
+    zero.
+
+    **The step** is a radial return, in closed form. With the trial stress
+    :math:`\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^p_n)`, its
+    invariant :math:`T` and :math:`\tau_y` at the start of the step: if
+    :math:`T \le \tau_y` the step is elastic; otherwise
+
+    .. math::
+
+        \Delta\bar\varepsilon^p = \frac{T - \tau_y}{2\mu + H}, \qquad
+        \boldsymbol\tau = \left(1 - \frac{2\mu\,\Delta\bar\varepsilon^p}{T}\right)
+            \boldsymbol\tau^{\rm tr}, \qquad
+        \boldsymbol\varepsilon^p_{n+1} = \mathbf e - \frac{\boldsymbol\tau}{2\mu},
+
+    so that :math:`\tau_{II} = \tau_y + H\Delta\bar\varepsilon^p`. The pressure is
+    that of the end of the step (it is the solve's), so a Drucker-Prager step is
+    implicit in it. The JIT differentiates the return, and that derivative is the
+    consistent tangent: Newton converges quadratically once the set of points that
+    yield settles. The law has no rate: the step's length is not read, and any
+    positive step does.
+
+    Between steps (and in a solve with no time step) the law is elastic about its
+    current state, :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^p)`, and does not
+    yield; after a step that is the stress the step returned to.
+
+    Notes
+    -----
+    Set ``Parameters.shear_modulus`` and ``Parameters.bulk_modulus`` (Pa),
+    ``Parameters.cohesion`` (:math:`C`, Pa, positive), ``Parameters.friction_angle``
+    (:math:`\phi`, a number of radians in :math:`[0, \pi/2)`; a quantity in degrees
+    is refused) and ``Parameters.hardening_modulus`` (:math:`H`, Pa, not negative).
+    :math:`H` is the slope of :math:`\tau_{II}` against :math:`\bar\varepsilon^p`; in
+    simple shear :math:`\bar\varepsilon^p` is half the plastic engineering shear
+    strain. ``Parameters.in_step`` is set by the solver.
+
+    :attr:`K`, the stiffness the solver scales its preconditioner and penalty by,
+    is the elastic shear modulus: the stiffness over a step falls to zero where a
+    perfectly plastic material flows. A yielding material is nearly incompressible
+    in its flow: use ``uw.systems.Elasticity_Mixed``. Not yet: an initial stress
+    (the yield would not see it) and, for a pressure-dependent yield, the mixed
+    form's penalty (the yield reads the solved pressure, which the penalty moves);
+    the solvers refuse both.
+    """
+
+    state_declaration = {
+        "plastic_strain": ("SYM_TENSOR",
+                           "plastic strain: the 3-D deviatoric strain the yield has taken "
+                           "(its in-plane block in plane strain)"),
+        "accumulated_plastic_strain": ("SCALAR",
+                                       "accumulated plastic strain: the sum of each step's "
+                                       "plastic strain invariant"),
+    }
+    relaxes = True
+
+    #: The law yields: the solvers refuse what its yield cannot yet read.
+    yields = True
+
+    class _Parameters(LinearElastic._Parameters):
+        r"""The moduli, the yield's cohesion, friction angle and hardening of an
+        elastoplastic solid, and whether a step is under way."""
+
+        import underworld3.utilities._api_tools as api_tools
+
+        _positive = ("cohesion",)
+
+        cohesion = api_tools.Parameter(
+            r"C", lambda inner_self: 1, "Cohesion", units="Pa")
+        friction_angle = api_tools.Parameter(
+            r"\phi", lambda inner_self: 0, "Friction angle, in radians")
+        hardening_modulus = api_tools.Parameter(
+            r"H", lambda inner_self: 0, "Hardening modulus", units="Pa")
+        in_step = api_tools.Parameter(
+            r"s_{\rm step}", lambda inner_self: 0,
+            "1 in a step (the return applies), 0 between steps; set by the solver")
+
+        def __setattr__(inner_self, name, value):
+            if name == "friction_angle":
+                _refuse_an_angle_out_of_range(value)
+            elif name == "hardening_modulus":
+                _refuse_what_is_negative(name, value)
+            super().__setattr__(name, value)
+
+    def _begin_step(self, length, timestep, previous):
+        """A step: the return applies. The step's length is not read."""
+        self.Parameters.in_step = 1
+        return 1
+
+    def _end_step(self):
+        """Back to between steps: elastic about the state."""
+        self.Parameters.in_step = 0
+
+    @property
+    def reads_pressure(self):
+        r"""Whether the yield reads the pressure: a friction angle that is not
+        the number zero."""
+        from underworld3.function.expressions import unwrap_expression
+        try:
+            return float(unwrap_expression(self.Parameters.friction_angle,
+                                           mode="nondimensional")) != 0.0
+        except (TypeError, ValueError):
+            return True
+
+    def _pressure(self):
+        r"""The pressure the yield reads, positive in compression: the mixed
+        form's solved pressure, or the displacement form's
+        :math:`-K\operatorname{tr}\boldsymbol\varepsilon`."""
+        p = getattr(self.Unknowns, "p", None)
+        if p is not None:
+            return p.sym[0]
+        return -self.Parameters.bulk_modulus * self.volumetric_strain
+
+    def _trial(self):
+        return 2 * self.Parameters.shear_modulus * (
+            _deviator(self.strain) - sympy.Matrix(self.law_state["plastic_strain"].sym))
+
+    def _yield_stress(self):
+        r""":math:`C\cos\phi + P\sin\phi + H\bar\varepsilon^p_n`, the yield stress
+        at the start of the step before it is floored at zero."""
+        P = self.Parameters
+        accumulated = self.law_state["accumulated_plastic_strain"].sym[0]
+        return (P.cohesion * sympy.cos(P.friction_angle)
+                + self._pressure() * sympy.sin(P.friction_angle)
+                + P.hardening_modulus * accumulated)
+
+    def _return(self):
+        r"""The step's ratio :math:`\boldsymbol\tau/\boldsymbol\tau^{\rm tr}` and its
+        :math:`\Delta\bar\varepsilon^p` (1 and 0 between steps)."""
+        P = self.Parameters
+        trial = self._trial()
+        J2 = sum(trial[i, j] ** 2 for i in range(trial.shape[0])
+                 for j in range(trial.shape[1])) / 2
+        if trial.shape[0] == 2:
+            J2 = J2 + trial.trace() ** 2 / 2            # tau_zz = -tr tau
+        stress = self._yield_stress()
+        yield_stress = sympy.Piecewise((stress, stress > 0), (0, True))
+        T = sympy.sqrt(J2)
+        increment = (T - yield_stress) / (2 * P.shear_modulus + P.hardening_modulus)
+        # T <= max(stress, 0), in relations of the unknowns alone: a Piecewise in
+        # the condition is folded into a condition that is not a boolean
+        elastic = sympy.Or(sympy.And(stress >= 0, J2 <= stress ** 2), J2 <= 0)
+        ratio = sympy.Piecewise((1, elastic), (1 - 2 * P.shear_modulus * increment / T, True))
+        plastic = sympy.Piecewise((0, elastic), (increment, True))
+        return 1 - P.in_step * (1 - ratio), P.in_step * plastic
+
+    @property
+    def K(self):
+        r"""The solver-facing stiffness scale: the elastic shear modulus."""
+        return self.Parameters.shear_modulus
+
+    @property
+    def flux(self):
+        r"""The deviatoric stress, the trial stress returned to the yield surface
+        in a step, :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^p)` between steps."""
+        ratio, _ = self._return()
+        return ratio * self._trial()
+
+    def state_update(self):
+        r"""The plastic strain at the end of the step, :math:`\mathbf e -
+        \boldsymbol\tau/(2\mu)`, and the accumulated plastic strain,
+        :math:`\bar\varepsilon^p_n + \Delta\bar\varepsilon^p`."""
+        _, increment = self._return()
+        accumulated = self.law_state["accumulated_plastic_strain"].sym[0]
+        return {"plastic_strain": _deviator(self.strain)
+                - self.flux / (2 * self.Parameters.shear_modulus),
+                "accumulated_plastic_strain": accumulated + increment}

@@ -1,7 +1,7 @@
 ---
 name: elasticity
-description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), power-law creep (PowerLawViscoelastic, on a pointwise implicit solve), and what is not there yet (plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
-families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic, PowerLawViscoelastic]
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), power-law creep (PowerLawViscoelastic, on a pointwise implicit solve), elastoplasticity (ElastoPlastic: J2 or Drucker-Prager with hardening, a closed-form radial return), and what is not there yet (faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic, PowerLawViscoelastic, ElastoPlastic]
 kind: guide
 ---
 
@@ -353,10 +353,80 @@ traction is normal only); the same column in SI and in a scaled model; and a
 plane-strain annulus under a pressure on its outer wall, against Lamé's solution
 with the restoring traction there (second order, as the pressure alone).
 
+## Elastoplasticity
+
+`uw.constitutive_models.solid.ElastoPlastic` is J2 (von Mises) plasticity, or
+Drucker-Prager with a friction angle, with linear isotropic hardening:
+$\tau_{II} \le \tau_y = C\cos\phi + P\sin\phi + H\bar\varepsilon^p$, with
+$\tau_{II}$ the 3-D invariant (in plane strain it includes $\tau_{zz}$), $P$ the
+pressure, positive in compression, and $\bar\varepsilon^p$ the accumulated plastic
+strain. The plastic flow is deviatoric (isochoric; for Drucker-Prager, no
+dilatancy), so the pressure is not changed by yielding. A step is a radial return
+in closed form, $\Delta\bar\varepsilon^p = (T - \tau_y)/(2\mu + H)$ and
+$\boldsymbol\tau = (1 - 2\mu\Delta\bar\varepsilon^p/T)\,\boldsymbol\tau^{\rm tr}$, and
+its derivative, which the JIT takes, is the consistent tangent.
+
+```python
+solver = uw.systems.Elasticity_Mixed(mesh)
+solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+law = solver.constitutive_model
+law.Parameters.shear_modulus = uw.quantity(30.0, "GPa")
+law.Parameters.bulk_modulus = uw.quantity(50.0, "GPa")
+law.Parameters.cohesion = uw.quantity(20.0, "MPa")
+law.Parameters.friction_angle = np.radians(30.0)   # a number of radians
+law.Parameters.hardening_modulus = 0.0
+for load in loads:
+    ...                                             # set the step's load
+    solver.solve(timestep=dt)                       # a step: the law yields
+```
+
+- **Steps.** The law has no rate: `solve(timestep=...)` takes a step (any
+  positive length; it is not read), and only a step yields and updates the state
+  (`plastic_strain`, `accumulated_plastic_strain`). Between steps, and in a
+  `solve()` with no time step, the law is elastic about its current state, so
+  after a step `solver.stress` is the stress the step returned to.
+- **Pressure.** The displacement form's yield reads $-K\operatorname{tr}\boldsymbol\varepsilon$;
+  the mixed form's reads the solved pressure, and its tangent couples the two
+  fields. With a friction angle the mixed form's penalty must be zero (the penalty
+  moves the solved pressure off the mechanical one); this is refused. In tension
+  past $P = -C\cot\phi$ the yield stress is zero.
+- **Newton.** A step that yields takes 2 to 6 iterations (measured on a hardening
+  box in both forms, J2 and Drucker-Prager): the first iterate is elastic, since
+  the state starts on the yield surface, and then the convergence is quadratic.
+  With the elastic tangent such a step does not converge in 50.
+- **Use the mixed form.** Plastic flow is isochoric, and the displacement form
+  locks as a region flows; the solver warns. Prandtl's strip footing (a smooth
+  rigid footing of half-width $b$ pushed into a weightless J2 half-space, limit
+  pressure $(2+\pi)C$), on a coarse mesh (five elements across the half-footing,
+  a $5b \times 5b$ half model): the mixed form levels at $5.23\,C$, 1.7% above,
+  the displacement form at $5.39\,C$, 4.7% above
+  (measured with a probe; not yet a test).
+- **Not yet**: an initial stress with this law (the yield would not see it;
+  refused), the strip-footing limit load (the design note's stage-4 benchmark),
+  and Maxwell with a yield cap.
+
+`K`, the stiffness the solver scales its preconditioner and penalty by, is the
+elastic shear modulus: over a step the stiffness falls to zero where a perfectly
+plastic material flows.
+
+Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
+- a uniform strain loaded past yield, unloaded, and reloaded in another
+  direction, against the scalar return at every integration point (J2,
+  Drucker-Prager, hardening; both forms; plane strain and 3-D);
+- pure shear under constant tractions with hardening, whose displacement is
+  affine and in closed form, so the solution shows the compiled stress, through
+  loading and an elastic unloading;
+- below yield, the linear elastic law's solution; between steps, elastic about
+  the state; Newton's iteration count; the refusals.
+
+The tests fail on each of these mutants of the law: no hardening in the return's
+denominator, the 2-D invariant, no $\cos\phi$, the pressure's sign flipped or
+dropped, nothing accumulated, the plastic strain not stored, and the return
+applied between steps.
+
 ## Not here yet
 
-- **More laws with state**: plasticity (stage 4), on the same store and the same
-  pointwise implicit solve where a return map needs one. They keep their state in the same store
+- **More laws with state** keep their state in the same store
   (`underworld3.systems._integration_point_state`): named integration-point
   variables, updated from each cell's own field values and gradients at the
   points (no point location, no projection; exact to round-off on simplices,
@@ -365,7 +435,8 @@ with the restoring traction there (second order, as the pressure alone).
   the store's `read_checkpoint` on another partition (another quadrature degree
   is refused).
 - **The other stage-3 benchmarks**: the flexure of a loaded elastic layer over a
-  relaxing one, Savage-Prescott in 3-D.
+  relaxing one, Savage-Prescott in 3-D. **Stage 4's**: the strip-footing limit
+  load (Prandtl).
 - **Faults**: prescribed slip and friction on split-node faults.
 
 The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,

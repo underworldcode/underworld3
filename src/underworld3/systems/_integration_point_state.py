@@ -179,7 +179,9 @@ def _evaluate(mesh, matrices):
                           else B[:, atom.component])
             values.append(np.asarray(column, dtype=float))
         values += [flat[:, i] for i in range(cdim)]
-        results = iter(_lambdified(dummies, replaced)(*values))
+        # numpy evaluates every branch of a Piecewise: one not taken may divide by zero
+        with np.errstate(divide="ignore", invalid="ignore"):
+            results = iter(_lambdified(dummies, replaced)(*values))
         for m in replaced:
             out = np.empty((n,) + m.shape, dtype=float)
             for i in range(m.rows):
