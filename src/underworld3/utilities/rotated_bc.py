@@ -326,10 +326,12 @@ def _wall_nodes_and_normals(solver, boundary, normal=None):
       * sympy 1×dim Matrix — an analytic normal (function of mesh.X); evaluated
                     at each node's coordinate (radial ``X/|X|`` on a spherical
                     cap; a constant on a planar side of a regional spherical
-                    box). Exact for the TRUE surface, which is a different thing
-                    from being consistent with the straight-facet assembly — see
-                    "Which normal to use" in
-                    ``docs/developer/subsystems/rotated-freeslip.md``.
+                    box). Exact for the true surface, which is a different thing
+                    from being consistent with the straight-facet assembly, so
+                    since #1168 it is the constraint direction only on a wall
+                    with a datum; a free-slip wall takes the facet normal and
+                    the given one sets its sense — see "What a given normal
+                    does" in ``docs/developer/subsystems/rotated-freeslip.md``.
       * (dim,) array — a constant normal vector.
     Returns ``[(point, n̂), ...]``.
 

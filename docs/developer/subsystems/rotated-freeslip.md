@@ -141,7 +141,7 @@ relative L2 velocity error, modulo a rigid rotation on the annulus:
 | | `X/|X|`, now | 1.434e-2 | 2.502e-3 | |
 | | `X/|X|`, constrained along it (before) | 32 % | 34 % | 34 % |
 | same, nodes slid by θ → θ + 0.1 cos 3θ, slip ~ cos 3θ | default and `X/|X|` now (identical) | 1.714e-2 | 3.197e-3 | 5.850e-4 |
-| elliptical annulus (outer semi-axes 1.5 and 1, inner circle 0.5), slip odd in x and y | default and the exact normal now (identical) | ELL_10 | ELL_05 | |
+| elliptical annulus (outer semi-axes 1.5 and 1, inner circle 0.5), slip odd in x and y | default and the exact normal now (identical) | 2.066e-2 | 5.113e-3 | |
 | | exact normal, constrained along it (before) | 63 % | 66 % | 67 % |
 
 With a given normal on a free-slip wall the answer is now the default normal's to
