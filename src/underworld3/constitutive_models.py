@@ -1067,7 +1067,9 @@ class ViscousFlowModel(Constitutive_Model):
         bulk viscosity :math:`\eta_0` from the fault-plane shear viscosity
         :math:`\eta_1`, the viscoelastic-plastic one reports :math:`\eta_1`
         from :attr:`viscosity`, and the divergence correction needs
-        :math:`\eta_0`.
+        :math:`\eta_0`. The director's orientation does not enter: the
+        anisotropic correction is trace-free, so the volumetric response is
+        :math:`2\eta_0` at any angle, for the unit director the tensor assumes.
         """
         if getattr(self, "_integrator", "bdf") == "etd" and hasattr(self, "_exp_phi"):
             return (1 - self._exp_phi) * self.viscosity

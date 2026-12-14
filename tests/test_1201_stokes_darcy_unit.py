@@ -178,12 +178,14 @@ def test_random_state_residual_matches_prototype(compaction_law):
     assert solver.fluid_model.Unknowns.u is solver.p_f
 
 
-def _anisotropic_solver(mesh, mode):
+def _anisotropic_solver(mesh, mode, director):
     """TwoPhaseStokesDarcy on a TI-VEP solid whose two viscosities differ.
 
     ``eta_0 = 6`` and ``eta_1 = 2``, so the residual's divergence coefficient
     says which of the two it is: 6 for the bulk viscosity the volumetric term
-    needs, 2 for the fault-plane shear viscosity ``.viscosity`` reports.
+    needs, 2 for the fault-plane shear viscosity ``.viscosity`` reports. The
+    director is passed in so the caller can rotate it: it must be a unit
+    vector, which the tensor and the divergence coefficient both assume.
     """
     u_s = uw.discretisation.MeshVariable(
         f"u_s_ti_{mode}", mesh, mesh.dim, degree=2, continuous=True
@@ -209,15 +211,25 @@ def _anisotropic_solver(mesh, mode):
     parameters.shear_viscosity_0 = sympy.Integer(6)
     parameters.shear_viscosity_1 = sympy.Integer(2)
     parameters.shear_modulus = sympy.Integer(10)
-    parameters.director = sympy.Matrix([sympy.Rational(3, 5), sympy.Rational(4, 5)])
+    parameters.director = director
     solver.fluid_model.Parameters.permeability = sympy.Integer(1)
     return solver
 
 
 @pytest.mark.parametrize("mode", ("total", "compaction"))
+@pytest.mark.parametrize(
+    "director",
+    (
+        sympy.Matrix([sympy.Integer(1), sympy.Integer(0)]),
+        sympy.Matrix([sympy.Rational(3, 5), sympy.Rational(4, 5)]),
+        sympy.Matrix([sympy.Rational(-4, 5), sympy.Rational(3, 5)]),
+    ),
+    ids=("0deg", "53deg", "143deg"),
+)
 @pytest.mark.tier_b
 def test_the_divergence_term_carries_the_bulk_viscosity_of_a_transverse_isotropic_solid(
     mode,
+    director,
 ):
     r"""The momentum row's :math:`\nabla\cdot u_s` coefficient is
     :math:`\eta_0`, not the fault-plane :math:`\eta_1`.
@@ -233,12 +245,18 @@ def test_the_divergence_term_carries_the_bulk_viscosity_of_a_transverse_isotropi
     With no timestep the model is in the viscous limit, where BDF's
     :math:`\eta_0` is the parameter itself, so the coefficient is a plain
     number and the assertion is exact.
+
+    The director is rotated over three unit orientations -- 0, 53 and 143
+    degrees -- because the anisotropic correction is trace-free for a unit
+    director, so the volumetric coefficient must not move with it. A director
+    that was not unit would break the tensor as well as this coefficient, which
+    is why the vector is unit here and not an arbitrary pair.
     """
     uw.reset_default_model()
     mesh = uw.meshing.StructuredQuadBox(
         elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
     )
-    solver = _anisotropic_solver(mesh, mode)
+    solver = _anisotropic_solver(mesh, mode, director)
     parameters = solver.solid_model.Parameters
     eta_0 = sympy.Integer(6)
     eta_1 = sympy.Integer(2)
