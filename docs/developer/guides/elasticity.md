@@ -186,7 +186,7 @@ term and is refused where the moduli are numbers.
 with the shear spring: $\boldsymbol\tau = 2\mu(\mathbf e - \boldsymbol\varepsilon^v)$,
 $\dot{\boldsymbol\varepsilon}^v = \boldsymbol\tau/2\eta$, the bulk elastic. The viscous
 strain is the law's state, which the solver keeps at the integration points
-(`solver.state["viscous_strain"]`). A step is `solver.solve(timestep=dt)`:
+(`solver.law_state["viscous_strain"]`). A step is `solver.solve(timestep=dt)`:
 backward Euler, with $x = \Delta t\,\mu/\eta$, the stress over the step is
 $2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)/(1 + x)$, linear in the displacement (one
 Newton step when the linear solve is exact), and after it the viscous strain is
@@ -221,18 +221,35 @@ any step and relaxing to the right state, but first order, so the transient is
 accurate only for $\Delta t \ll \tau_M$ (after one Maxwell time a fixed strain's
 stress is 0.5% off at $\Delta t = 0.01\tau_M$, 4.8% at $0.1\tau_M$, 36% in one step
 of $\tau_M$). `law.order = 2` is BDF2 on the viscous strain, with variable steps:
-second order and still stable and relaxing at any step. Its first step, and any
-step more than $1 + \sqrt2$ times the one before (where variable-step BDF2 is
-not zero-stable), is a backward-Euler step; the transcript's `state_update`
-event records the order each step took. Use order 2 for transients.
+second order for a load that is smooth in time, and stable at any step. Its
+first step, and any step $1 + \sqrt2$ or more times the one before (where
+variable-step BDF2 is not zero-stable), is a backward-Euler step; the
+transcript's `state_update` event records the order each step took. A run whose
+step ratio keeps crossing that bound falls back to first order; near the bound
+the scheme is stable but amplifies a disturbance of its history for a while
+(27 times at a ratio of 2.41, against 5 at 2). Use order 2 for transients, and:
+
+- **where the load jumps or its rate changes**, call `solver.reset_step_history()`
+  before the next step. BDF2's history carries the old rate: after a jump the run
+  drops to first order (measured 1.03 to 1.20) unless the step after it is a
+  backward-Euler step, which the reset makes it (back to 2.0); and in the stiff
+  limit ($x \gg 1$) a change of rate makes the stress overshoot for one step, to
+  minus half the previous viscous stress.
+- **after a restart from a checkpoint**, set `solver.previous_time_step` to the
+  last step's length, which the files do not hold; left unset, the first step
+  is backward Euler (3.7% off the uninterrupted run, measured). An in-memory
+  snapshot (`model.save_state`) carries it with the solver's step state.
 
 **Checked against the flow solver's viscoelasticity.** The Maxwell shear box
 of `test_1051`, run by `Stokes` with `ViscoElasticPlasticFlowModel` (a velocity
 and a stress history) and by `Elasticity_Mixed` with `MaxwellViscoelastic` (a
 displacement and a viscous strain): with backward Euler the two are the same
-recurrence and agree to 2e-11. At order 2 both are second order, but the BDF2
-histories differ after the first step; this one's error is about 7 times
-smaller on the shear box.
+recurrence and agree to 2e-11. At order 2 this path is the textbook variable-step
+BDF2 recurrence at every step (to 1e-9). The flow path agrees on the first,
+backward-Euler, step and leaves the recurrence at its first BDF2 step (its second
+step's stress is 21/121 against 31/176); it is still second order, but its error
+on the shear box is about 7 times this one's. That is a question for the flow
+path, reported separately.
 
 As it relaxes the material approaches a fluid of bulk modulus $K$, nearly
 incompressible: give a relaxing law to `Elasticity_Mixed`. The displacement form

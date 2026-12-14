@@ -138,7 +138,7 @@ derivative *is* the consistent algorithmic tangent: no hand-derived tangent.
 | Stage | Law | Stored state | Update in a step |
 |---|---|---|---|
 | 1 | `LinearElastic` ($\mu$, $K$; or $E$, $\nu$) | none | none |
-| 3 | `MaxwellViscoelastic` ($\eta$), built, order 1 or 2 | viscous strain $\boldsymbol\varepsilon^v$ (and the previous level for BDF2) | closed form: $\boldsymbol\tau = \boldsymbol\tau^{\rm tr}/(1 + \Delta t/\tau_M)$, $\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^v_n)$ |
+| 3 | `MaxwellViscoelastic` ($\eta$), built, order 1 or 2 | viscous strain $\boldsymbol\varepsilon^v$ (and the previous level for BDF2) | closed form: $\boldsymbol\tau = 2\mu(\mathbf e - \boldsymbol\varepsilon^{v*})/(1 + \beta\Delta t/\tau_M)$, with $\boldsymbol\varepsilon^{v*} = \boldsymbol\varepsilon^v_n$, $\beta = 1$ for backward Euler and $\boldsymbol\varepsilon^{v*} = \alpha_1\boldsymbol\varepsilon^v_n - \alpha_2\boldsymbol\varepsilon^v_{n-1}$, $\beta = (1+\omega)/(1+2\omega)$ for variable-step BDF2 |
 | 3 | power-law creep ($A$, $n$) | $\boldsymbol\varepsilon^v$ | the scalar equation $\tau_{II} + 2\mu\Delta t A\,\tau_{II}^n = \tau^{\rm tr}_{II}$ per point, by a pointwise implicit-solve primitive (decision 6) |
 | 4 | J2 / Drucker–Prager ($C$, $\phi$, hardening $H$) | plastic strain $\boldsymbol\varepsilon^p$, accumulated $\bar\varepsilon^p$ | closed-form radial return, $\boldsymbol\tau = \min(1, \tau_y/\tau^{\rm tr}_{II})\,\boldsymbol\tau^{\rm tr}$ (perfect plasticity; linear hardening also closed form), with $\tau_y = C\cos\phi + p\sin\phi$ reading the pressure unknown |
 | 3–4 | Maxwell with a yield cap | $\boldsymbol\varepsilon^v$, $\boldsymbol\varepsilon^p$ | closed form: both returns are radial in deviatoric space |

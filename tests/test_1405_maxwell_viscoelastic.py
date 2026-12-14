@@ -93,7 +93,7 @@ def test_under_fixed_strain_the_stress_follows_the_backward_euler_recurrence(for
     for n in range(1, 6):
         solver.solve(timestep=dt)
         assert solver.snes.getConvergedReason() > 0
-        viscous = _stored(solver.state["viscous_strain"])
+        viscous = _stored(solver.law_state["viscous_strain"])
         error = np.abs(viscous - e * (1 - (1 + x) ** -n)).max(initial=0.0)
         assert _global_max(error) < TIGHT * np.abs(e).max()
         sigma = np.asarray(uw.function.evaluate(solver.stress, points)).reshape(-1, dim, dim)
@@ -163,7 +163,7 @@ def test_a_varying_strain_relaxes_point_by_point_with_a_varying_step(form, dim, 
     for n in range(1, len(steps) + 1):
         solver.solve(timestep=steps[n - 1])
         fraction = _relaxed_fraction(steps[:n], order)
-        error = np.abs(_stored(solver.state["viscous_strain"]) - e * fraction)
+        error = np.abs(_stored(solver.law_state["viscous_strain"]) - e * fraction)
         assert _global_max(error.max(initial=0.0)) < 1.0e-9 * np.abs(e).max()
 
 
@@ -183,22 +183,22 @@ def test_the_state_survives_what_should_not_touch_it():
     solver.add_natural_bc([0.0, 1.0e-3], "Top")
     solver.solve()
     solver.solve(timestep=0.5)
-    held = np.array(solver.state["viscous_strain"].data, copy=True)
+    held = np.array(solver.law_state["viscous_strain"].data, copy=True)
     assert np.abs(held).max() > 0
 
     solver.constitutive_model = law
-    assert np.array_equal(np.asarray(solver.state["viscous_strain"].data), held)
+    assert np.array_equal(np.asarray(solver.law_state["viscous_strain"].data), held)
 
     def fails():
         raise RuntimeError("an update that fails")
 
-    original = solver.state.update
-    solver.state.update = lambda values: fails()
+    original = solver.law_state.update
+    solver.law_state.update = lambda values: fails()
     with pytest.raises(RuntimeError, match="an update that fails"):
         solver.solve(timestep=0.5)
-    solver.state.update = original
+    solver.law_state.update = original
     assert float(law.Parameters.time_step.sym) == 0.0
-    assert np.array_equal(np.asarray(solver.state["viscous_strain"].data), held)
+    assert np.array_equal(np.asarray(solver.law_state["viscous_strain"].data), held)
 
     # another step length: the failed update left the displacement at the
     # solution of a 0.5 step from this same state, so that step has nothing to do
@@ -206,7 +206,7 @@ def test_the_state_survives_what_should_not_touch_it():
     with pytest.raises(RuntimeError, match="did not converge"):
         solver.solve(timestep=2.0)
     assert float(law.Parameters.time_step.sym) == 0.0
-    assert np.array_equal(np.asarray(solver.state["viscous_strain"].data), held)
+    assert np.array_equal(np.asarray(solver.law_state["viscous_strain"].data), held)
 
     other = uw.systems.Elasticity_Mixed(mesh)
     with pytest.raises(TypeError, match="another solver"):
@@ -214,13 +214,14 @@ def test_the_state_survives_what_should_not_touch_it():
 
 
 @pytest.mark.tier_b
-def test_a_step_records_its_length_and_the_state_update():
+def test_a_step_records_its_length_and_the_state_update(tmp_path):
     """Inside ``model.step`` the solve event carries the step length, and the
     state update is an event of its own with its adjoint verdict (the
     transcript walk does not differentiate it)."""
     uw.reset_default_model()
     try:
         model = uw.get_default_model()
+        model.transcript_file = str(tmp_path / "run.log")
         mesh = _box(2)
         solver = uw.systems.Elasticity_Mixed(mesh)
         _maxwell(solver, 5.0 / 3.0)
@@ -313,7 +314,7 @@ def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
         x = 30.0e9 * dt_years * 365.25 * 86400.0 / 1.0e19
         for n in range(1, 4):
             solver.solve(timestep=uw.quantity(dt_years, "year"))
-            viscous = _stored(solver.state["viscous_strain"])
+            viscous = _stored(solver.law_state["viscous_strain"])
             e = _deviator(E)
             assert np.abs(viscous - e * (1 - (1 + x) ** -n)).max() < 1.0e-8 * np.abs(e).max()
     finally:
@@ -364,7 +365,7 @@ def test_the_law_declares_its_state_and_describes_itself():
     solver = uw.systems.Elasticity_Mixed(mesh)
     law = _maxwell(solver, 5.0 / 3.0)
     assert "viscous_strain" in type(law).state_declaration
-    assert solver.state.names == ["viscous_strain", "viscous_strain_previous"]
-    assert solver.state["viscous_strain"].vtype == uw.VarType.SYM_TENSOR
+    assert solver.law_state.names == ["viscous_strain", "viscous_strain_previous"]
+    assert solver.law_state["viscous_strain"].vtype == uw.VarType.SYM_TENSOR
     assert "solid.MaxwellViscoelastic" in uw.utilities.capabilities.families()["constitutive_models"]
     assert "backward Euler" in (type(law).__doc__ or "")

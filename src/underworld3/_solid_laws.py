@@ -118,9 +118,9 @@ class SolidLaw(Constitutive_Model):
     A law with memory declares its state, ``state_declaration``, as ``{name:
     (type, description)}`` with the type an integration-point variable type
     (``"SCALAR"``, ``"VECTOR"``, ``"TENSOR"``, ``"SYM_TENSOR"``). The solver
-    allocates it at the integration points (``solver.state``), binds it to the
-    law, and at the end of each step sets it to :meth:`state_update`, evaluated
-    with each cell's own fields at the points.
+    allocates it at the integration points (``solver.law_state``), binds it to
+    the law, and at the end of each step sets it to :meth:`state_update`,
+    evaluated with each cell's own fields at the points.
     """
 
     #: The state the law stores at the integration points, ``{name: (type,
@@ -133,14 +133,14 @@ class SolidLaw(Constitutive_Model):
 
     def _bind_state(self, state):
         """Called by the solver with the state it allocated from the declaration."""
-        self._state = state
+        self._law_state = state
         self._solver_is_setup = False
 
     @property
-    def state(self):
+    def law_state(self):
         r"""The law's state at the integration points, allocated and bound by the
         solver that holds the law."""
-        state = getattr(self, "_state", None)
+        state = getattr(self, "_law_state", None)
         if state is None and self.state_declaration:
             raise RuntimeError(
                 f"{type(self).__name__} keeps state at the integration points, which the "
@@ -153,15 +153,16 @@ class SolidLaw(Constitutive_Model):
         None for a law without state."""
         return {}
 
-    def _begin_step(self, length, timestep):
+    def _begin_step(self, length, timestep, previous):
         """Called by the solver before a step's solve with the step's length (a
-        number in model units) and as given; returns the order of the step. A
-        law without state does nothing."""
+        number in model units), the step as given, and the length of the last
+        step that completed (``None`` if none, or after a reset); returns the
+        order of the step. A law without state does nothing."""
         return 1
 
-    def _end_step(self, length, completed):
-        """Called by the solver after a step, ``completed`` when its state was
-        updated, and always, so the law is left between steps."""
+    def _end_step(self):
+        """Called by the solver after every step, whatever happened, so the law
+        is left between steps."""
 
     @property
     def Unknowns(self):
@@ -332,12 +333,16 @@ class MaxwellViscoelastic(LinearElastic):
             + \beta x\,\mathbf e_{n+1}}{1 + \beta x}.
 
     The first step (no previous level) is a backward-Euler step, which keeps the
-    scheme second order; so is a step more than :math:`1 + \sqrt2` times the one
-    before it, the bound past which variable-step BDF2 is not zero-stable. Both
-    orders are stable at any step and decay to the relaxed state as
-    :math:`x \to \infty`. Backward Euler is first order in time: after one
-    Maxwell time a fixed strain's stress is 4.8% off at
-    :math:`\Delta t = 0.1\tau_M`. BDF2 is second order.
+    scheme second order; so is a step :math:`1 + \sqrt2` or more times the one
+    before it, the bound past which variable-step BDF2 is not zero-stable, and the
+    step after the solver's ``reset_step_history()``. Both orders are stable at
+    any step. Backward Euler is first order in time: after one Maxwell time a
+    fixed strain's stress is 4.8% off at :math:`\Delta t = 0.1\tau_M`. BDF2 is
+    second order for a load that is smooth in time; where the load jumps or its
+    rate changes, its history carries the old rate (first order after a jump; in
+    the stiff limit a one-step overshoot of the stress), so a reset at the change
+    is what keeps it second order. The solver holds the previous step's length,
+    with its step state, not the law.
 
     Either way the stress is linear in the displacement over a step (one Newton
     step when the linear solve is exact), and its tangent is the elastic one
@@ -410,11 +415,11 @@ class MaxwellViscoelastic(LinearElastic):
                              f"not {value!r}.")
         self._order = int(value)
 
-    def _begin_step(self, length, timestep):
+    def _begin_step(self, length, timestep, previous):
         """Set the step length and the weights of the order this step can take:
-        BDF2 when asked for, with a previous step to read, and a step ratio
-        below the stability bound; otherwise backward Euler."""
-        previous = getattr(self, "_previous_step", None)
+        BDF2 when asked for, with a previous step to read (the solver's record of
+        the last step that completed), and a step ratio below the stability
+        bound; otherwise backward Euler."""
         ratio = length / previous if previous else None
         order = 2 if (self.order == 2 and ratio is not None
                       and ratio < self.BDF2_STEP_RATIO_LIMIT) else 1
@@ -431,25 +436,22 @@ class MaxwellViscoelastic(LinearElastic):
         P.history_weight_previous = alpha2
         return order
 
-    def _end_step(self, length, completed):
-        """Back to between steps (a zero step, backward-Euler weights); a
-        completed step's length is the next one's previous."""
+    def _end_step(self):
+        """Back to between steps: a zero step, backward-Euler weights."""
         P = self.Parameters
         P.time_step = 0
         P.rate_weight = 1.0
         P.history_weight = 1.0
         P.history_weight_previous = 0.0
-        if completed:
-            self._previous_step = float(length)
 
     def _history(self):
         r"""The viscous strain the step starts from,
         :math:`\alpha_1\boldsymbol\varepsilon^v_n - \alpha_2\boldsymbol\varepsilon^v_{n-1}`
         (:math:`\boldsymbol\varepsilon^v_n` for backward Euler and between steps)."""
         P = self.Parameters
-        return (P.history_weight * sympy.Matrix(self.state["viscous_strain"].sym)
+        return (P.history_weight * sympy.Matrix(self.law_state["viscous_strain"].sym)
                 - P.history_weight_previous
-                * sympy.Matrix(self.state["viscous_strain_previous"].sym))
+                * sympy.Matrix(self.law_state["viscous_strain_previous"].sym))
 
     def _relaxation(self):
         r""":math:`\beta x = \beta\,\Delta t\,\mu/\eta`."""
@@ -474,4 +476,4 @@ class MaxwellViscoelastic(LinearElastic):
         previous level, the viscous strain at the start of the step."""
         x = self._relaxation()
         return {"viscous_strain": (self._history() + x * _deviator(self.strain)) / (1 + x),
-                "viscous_strain_previous": sympy.Matrix(self.state["viscous_strain"].sym)}
+                "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}

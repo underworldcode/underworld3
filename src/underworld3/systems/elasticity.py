@@ -36,6 +36,7 @@ with :math:`\hat{\mathbf n}` the outward normal; a pressure :math:`p` acting on 
 boundary is therefore :math:`p\,\hat{\mathbf n}`.
 """
 
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
@@ -43,12 +44,21 @@ import sympy
 
 import underworld3 as uw
 import underworld3.timing as timing
+from underworld3.checkpoint.state import SolverStepState
 from underworld3.systems import SNES_Vector
 from underworld3.utilities._api_tools import Template
 
 from .solvers import (SNES_Stokes, _ConstitutiveModelStateMixin, _constant_dimensionality,
                       _nondimensional_row, _refuse_a_body_force_of_another_dimension,
                       _refuse_a_plain_body_force, expression)
+
+
+@dataclass
+class ElasticityStepState(SolverStepState):
+    """:class:`~underworld3.checkpoint.state.SolverStepState` plus the length of
+    the last step that completed, which a BDF2 step reads."""
+
+    previous_time_step: Optional[float] = None
 
 
 class _SolidMechanics:
@@ -303,9 +313,8 @@ class _SolidMechanics:
             timestep = uw.function.quantities.from_raw_pint(timestep)
             length = _refuse_a_step_that_is_not_one(timestep)
         steps_state = stepping and law is not None and bool(type(law).state_declaration)
-        completed = False
         if steps_state:
-            order = law._begin_step(length, timestep)
+            order = law._begin_step(length, timestep, self.previous_time_step)
         try:
             result = super().solve(*args, **kwargs)
             if stepping:
@@ -316,12 +325,12 @@ class _SolidMechanics:
                         f"the step did not converge (reason "
                         f"{self.snes.getConvergedReason()}); the law's state is as it was "
                         "at the start of the step.")
-                self.state.update(law.state_update())
-                completed = True
+                self.law_state.update(law.state_update())
+                self._previous_time_step = float(length)
                 self._record_state_update(length, order)
         finally:
             if steps_state:
-                law._end_step(length, completed)
+                law._end_step()
         return result
 
     def _annotate_the_solve_event(self, **detail):
@@ -351,8 +360,8 @@ class _SolidMechanics:
             part, _label = self._transcript_identity()
             law = self.constitutive_model
             model._record_step_event(
-                "state_update", f"{type(law).__name__}({', '.join(self.state.names)})",
-                part=part, dt=float(length), order=int(order), state=list(self.state.names),
+                "state_update", f"{type(law).__name__}({', '.join(self.law_state.names)})",
+                part=part, dt=float(length), order=int(order), state=list(self.law_state.names),
                 adjoint={"supported": False,
                          "reason": "the solid law's state update at the integration "
                                    "points is not differentiated by the transcript walk"})
@@ -362,17 +371,55 @@ class _SolidMechanics:
             pass
 
     @property
-    def state(self):
+    def law_state(self):
         r"""The law's state at the integration points
         (:class:`~underworld3.systems._integration_point_state.IntegrationPointState`),
         allocated from the law's ``state_declaration`` when the law is given;
         empty for a law without state."""
-        return getattr(self, "_state", None)
+        return getattr(self, "_law_state", None)
+
+    @property
+    def state(self):
+        r"""What the last solve left on this solver that steers the next one
+        (:class:`ElasticityStepState`): the base solver's, and the length of the
+        last step that completed, which a BDF2 step reads. A snapshot
+        (``model.save_state``) carries it and ``load_state`` puts it back."""
+        base = super().state
+        return ElasticityStepState(has_solution=base.has_solution,
+                                   previous_time_step=self.previous_time_step)
+
+    @state.setter
+    def state(self, s):
+        super(_SolidMechanics, type(self)).state.fset(self, s)
+        self._previous_time_step = getattr(s, "previous_time_step", None)
+
+    @property
+    def previous_time_step(self):
+        r"""The length of the last step that completed, in model units, or
+        ``None`` (no step yet, a new law, or after :meth:`reset_step_history`): a
+        BDF2 step reads it for its step ratio. After reading a law's state back
+        from a checkpoint on a new solver, set it to the last step's length (a
+        quantity of time, or a number in model units) to continue at order 2; left
+        ``None``, the next step is a backward-Euler step."""
+        return getattr(self, "_previous_time_step", None)
+
+    @previous_time_step.setter
+    def previous_time_step(self, value):
+        self._previous_time_step = (None if value is None else _refuse_a_step_that_is_not_one(
+            uw.function.quantities.from_raw_pint(value)))
+
+    def reset_step_history(self):
+        r"""Make the next step a backward-Euler step, as the first step is.
+        Call it where the load jumps or its rate changes: BDF2's history carries
+        the rate before the change, which drops the run to first order and, in
+        the stiff limit, overshoots the stress for a step. The stored state is
+        kept."""
+        self._previous_time_step = None
 
     def _refuse_a_law_held_elsewhere(self, model_or_class):
         """A law instance whose state another solver holds would rebind its
         state here and leave the other solver reading this one's: refused."""
-        held = getattr(model_or_class, "_state", None)
+        held = getattr(model_or_class, "_law_state", None)
         owner = held.owner if held is not None else None
         if owner is not None and owner is not self:
             raise TypeError(
@@ -385,13 +432,15 @@ class _SolidMechanics:
         starts from zero."""
         from ._integration_point_state import IntegrationPointState
         law = self.constitutive_model
-        if law is not None and self.state is not None and getattr(law, "_state", None) is self.state:
+        if (law is not None and self.law_state is not None
+                and getattr(law, "_law_state", None) is self.law_state):
             return
         declared = dict(type(law).state_declaration) if law is not None else {}
-        self._state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
-                                            owner=self)
+        self._law_state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
+                                                owner=self)
+        self._previous_time_step = None              # a new law's history starts here
         if law is not None:
-            law._bind_state(self._state)
+            law._bind_state(self._law_state)
 
     def add_nitsche_bc(self, *args, **kwargs):
         r"""Not available on the elasticity solvers: refused.
