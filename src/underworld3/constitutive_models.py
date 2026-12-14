@@ -1048,6 +1048,32 @@ class ViscousFlowModel(Constitutive_Model):
         return self.Parameters.shear_viscosity_0
 
     @property
+    def divergence_viscosity(self):
+        r"""The viscosity the divergence correction applies to
+        :math:`\nabla\cdot u`, :math:`\eta_{\mathrm{div}}`.
+
+        A Stokes--Darcy momentum row carries the correction
+        :math:`-c\,\eta_{\mathrm{div}}\,(\nabla\cdot u)\,\boldsymbol{I}`, the
+        volumetric part of the stress, and this property is its coefficient.
+        For an isotropic model the bulk viscosity is :attr:`viscosity`, so the
+        two agree. An exponential (ETD) integrator carries the time-integration
+        factor :math:`1-\varphi` in the strain rate rather than in the
+        viscosity, so the coefficient is scaled by it here, as the stress is.
+        That factor is this integrator's, read from the model's own
+        ``_exp_phi``; an exponential model whose stress carries a different
+        factor must override this property rather than rely on the default.
+
+        The transverse-isotropic models override this. Their tensor separates a
+        bulk viscosity :math:`\eta_0` from the fault-plane shear viscosity
+        :math:`\eta_1`, the viscoelastic-plastic one reports :math:`\eta_1`
+        from :attr:`viscosity`, and the divergence correction needs
+        :math:`\eta_0`.
+        """
+        if getattr(self, "_integrator", "bdf") == "etd" and hasattr(self, "_exp_phi"):
+            return (1 - self._exp_phi) * self.viscosity
+        return self.viscosity
+
+    @property
     def K(self):
         """Effective stiffness parameter (viscosity for viscous flow)"""
         return self.viscosity
@@ -3933,6 +3959,22 @@ class TransverseIsotropicFlowModel(ViscousFlowModel):
         return self.Parameters.shear_viscosity_0
 
     @property
+    def divergence_viscosity(self):
+        r"""Bulk viscosity :math:`\eta_0`, the coefficient of the divergence
+        correction.
+
+        The momentum row's volumetric correction is
+        :math:`-c\,\eta_0\,(\nabla\cdot u)\,\boldsymbol{I}`, and
+        :math:`\eta_0` is the viscosity this model's tensor applies to every
+        strain rate except the fault-plane shear. :attr:`viscosity` reports
+        :math:`\eta_0` here too, but they are different quantities: the
+        viscoelastic-plastic counterpart reports the fault-plane shear
+        viscosity :math:`\eta_1` from :attr:`viscosity` and :math:`\eta_0`
+        from this property.
+        """
+        return self.Parameters.shear_viscosity_0
+
+    @property
     def K(self):
         """Whatever the consistutive model defines as the effective value of viscosity
         in the form of an uw.expression"""
@@ -4564,6 +4606,30 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
         mode = "etd" if self._integrator == "etd" else "bdf"
         _, eta_1_eff = self._eta_for_tensor(mode, apply_yield=True)
         return eta_1_eff
+
+    @property
+    def divergence_viscosity(self):
+        r"""Bulk viscosity :math:`\eta_0`, the coefficient of the divergence
+        correction.
+
+        The momentum row's volumetric correction is
+        :math:`-c\,\eta_0\,(\nabla\cdot u)\,\boldsymbol{I}`, so it takes the
+        same :math:`\eta_0` this model's tensor is built from: the
+        visco-elastic value :math:`\eta_0\mu\Delta t/(c_0\eta_0+\mu\Delta t)`
+        under BDF, and the raw parameter under ETD, which carries the
+        time-integration factor :math:`1-\varphi` here because the ETD stress
+        keeps it in the strain rate. Yield clips :math:`\eta_1` alone, so it is
+        not applied.
+
+        This is not :attr:`viscosity`, which is the fault-plane shear
+        viscosity :math:`\eta_1` for this model: using that here would scale
+        the volumetric term by the weak-plane value.
+        """
+        mode = "etd" if self._integrator == "etd" else "bdf"
+        eta_0, _ = self._eta_for_tensor(mode, apply_yield=False)
+        if mode == "etd":
+            return (1 - self._exp_phi) * eta_0
+        return eta_0
 
     @property
     def K(self):

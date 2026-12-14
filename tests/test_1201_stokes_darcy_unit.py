@@ -178,6 +178,104 @@ def test_random_state_residual_matches_prototype(compaction_law):
     assert solver.fluid_model.Unknowns.u is solver.p_f
 
 
+def _anisotropic_solver(mesh, mode):
+    """TwoPhaseStokesDarcy on a TI-VEP solid whose two viscosities differ.
+
+    ``eta_0 = 6`` and ``eta_1 = 2``, so the residual's divergence coefficient
+    says which of the two it is: 6 for the bulk viscosity the volumetric term
+    needs, 2 for the fault-plane shear viscosity ``.viscosity`` reports.
+    """
+    u_s = uw.discretisation.MeshVariable(
+        f"u_s_ti_{mode}", mesh, mesh.dim, degree=2, continuous=True
+    )
+    p_t = uw.discretisation.MeshVariable(
+        f"p_t_ti_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    p_f = uw.discretisation.MeshVariable(
+        f"p_f_ti_{mode}", mesh, 1, degree=1, continuous=True
+    )
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=sympy.Integer(1),
+        lambda_inv=sympy.Integer(1),
+        c=sympy.Rational(2, 3),
+        pressure_mode=mode,
+    )
+    solver.solid_model = uw.constitutive_models.TransverseIsotropicVEPFlowModel
+    parameters = solver.solid_model.Parameters
+    parameters.shear_viscosity_0 = sympy.Integer(6)
+    parameters.shear_viscosity_1 = sympy.Integer(2)
+    parameters.shear_modulus = sympy.Integer(10)
+    parameters.director = sympy.Matrix([sympy.Rational(3, 5), sympy.Rational(4, 5)])
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    return solver
+
+
+@pytest.mark.parametrize("mode", ("total", "compaction"))
+@pytest.mark.tier_b
+def test_the_divergence_term_carries_the_bulk_viscosity_of_a_transverse_isotropic_solid(
+    mode,
+):
+    r"""The momentum row's :math:`\nabla\cdot u_s` coefficient is
+    :math:`\eta_0`, not the fault-plane :math:`\eta_1`.
+
+    ``TransverseIsotropicVEPFlowModel.viscosity`` is the fault-plane shear
+    viscosity :math:`\eta_1`, and the solver used it for the divergence
+    correction, which is the volumetric part of the stress and belongs to the
+    bulk viscosity :math:`\eta_0`. Reading the coefficient back out of
+    ``_row_residuals[0]`` gives exactly 6 with the model's two viscosities at
+    6 and 2: the response to a volumetric strain rate was a third of what the
+    tensor gives it.
+
+    With no timestep the model is in the viscous limit, where BDF's
+    :math:`\eta_0` is the parameter itself, so the coefficient is a plain
+    number and the assertion is exact.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    solver = _anisotropic_solver(mesh, mode)
+    parameters = solver.solid_model.Parameters
+    eta_0 = sympy.Integer(6)
+    eta_1 = sympy.Integer(2)
+    parameter_values = {
+        parameter: parameter.sym
+        for parameter in (
+            parameters.shear_viscosity_0,
+            parameters.shear_viscosity_1,
+        )
+    }
+    bulk = sympy.simplify(
+        sympy.sympify(solver.solid_model.divergence_viscosity).xreplace(
+            parameter_values
+        )
+    )
+    assert bulk == eta_0, "the model is not in the viscous limit this test reads"
+
+    # Reading the residuals refreshes `_row_residuals` from the stock models.
+    solver.residuals
+    _momentum_f0, momentum_f1 = solver._row_residuals[0]
+    momentum_f1 = sympy.Matrix(momentum_f1)
+    divergence = sympy.trace(sympy.Matrix(solver.Unknowns.L))
+    if mode == "total":
+        pressure = solver.p_t.sym[0]
+    else:
+        pressure = solver.p_t.sym[0] + solver.p_f.sym[0]
+    stress = sympy.Matrix(solver.solid_model.flux).T
+
+    # f1 = stress - pressure*I - c*eta_div*div(u_s)*I. Everything but the
+    # divergence term cancels, leaving its coefficient.
+    volumetric = sympy.simplify(momentum_f1[0, 0] - stress[0, 0] + pressure)
+    coefficient = sympy.simplify(-volumetric / (solver.c * divergence))
+    coefficient = coefficient.xreplace(parameter_values)
+    assert coefficient == eta_0
+    assert coefficient != eta_1
+
+
 @pytest.mark.parametrize(
     ("argument_name", "invalid_value"),
     (

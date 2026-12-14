@@ -1179,16 +1179,17 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         div_u_s = sympy.trace(grad_u_s)
 
         momentum_f0 = -sympy.Matrix(self.bodyforce).reshape(dim, 1)
-        # `Parameters.viscosity` / `Parameters.shear_viscosity_0` is the
-        # *undeformed* parameter. For a yielding (ViscoPlastic) solid the
-        # constructed value is the effective viscosity, which only the model
-        # property returns; the two coincide for ViscousFlowModel.
-        eta_eff = self.solid_model.viscosity
+        # Two viscosities, and they are different for the transverse-isotropic
+        # models: `.viscosity` is the fault-plane shear value (eta_1, yield
+        # clipped), while the volumetric term of the stress needs the bulk
+        # viscosity eta_0. `.divergence_viscosity` reports the latter, and the
+        # two agree for every isotropic model.
+        eta_div = self.solid_model.divergence_viscosity
         if self.pressure_mode == "total":
             momentum_f1 = (
                 self.solid_model.flux.T
                 - p_t * sympy.eye(dim)
-                - self.c * eta_eff * div_u_s * sympy.eye(dim)
+                - self.c * eta_div * div_u_s * sympy.eye(dim)
             )
             continuity_f0 = (
                 div_u_s
@@ -1204,7 +1205,7 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         else:
             momentum_f1 = (
                 self.solid_model.flux.T
-                - self.c * eta_eff * div_u_s * sympy.eye(dim)
+                - self.c * eta_div * div_u_s * sympy.eye(dim)
                 - (p_t + p_f) * sympy.eye(dim)
             )
             continuity_f0 = (
