@@ -3,8 +3,8 @@ r"""Elastoplasticity: J2 (von Mises) and Drucker-Prager, with linear hardening.
 The law is a closed-form radial return on the trial stress
 :math:`\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^p_n)`, whose
 3-D invariant is :math:`T`: with the yield stress
-:math:`\tau_y = C\cos\phi + P\sin\phi + H\bar\varepsilon^p_n` (:math:`P` the pressure,
-positive in compression), a point that yields takes
+:math:`\tau_y = \max(C\cos\phi + P\sin\phi, 0) + H\bar\varepsilon^p_n` (:math:`P` the
+pressure, positive in compression), a point that yields takes
 :math:`\Delta\bar\varepsilon^p = (T - \tau_y)/(2\mu + H)` and
 :math:`\boldsymbol\tau = (1 - 2\mu\Delta\bar\varepsilon^p/T)\,\boldsymbol\tau^{\rm tr}`.
 
@@ -74,8 +74,9 @@ def _return(E, plastic, accumulated, friction_angle, hardening):
     pressure = -K * np.trace(E)
     trial = 2 * MU * (e - plastic)
     T = _invariant(trial)
-    yield_stress = max(COHESION * np.cos(friction_angle) + pressure * np.sin(friction_angle)
-                       + hardening * accumulated, 0.0)
+    # past the apex the cohesion-and-pressure part is zero; the hardening stands
+    yield_stress = (max(COHESION * np.cos(friction_angle) + pressure * np.sin(friction_angle), 0.0)
+                    + hardening * accumulated)
     if T <= yield_stress:
         return plastic, accumulated
     step = (T - yield_stress) / (2 * MU + hardening)
@@ -87,8 +88,19 @@ def _return(E, plastic, accumulated, friction_angle, hardening):
 STRAIN = {2: np.array([[0.004, 0.009], [0.009, -0.010]]),
           3: np.array([[0.004, 0.009, -0.003], [0.009, -0.010, 0.002],
                        [-0.003, 0.002, 0.001]])}
-# loading past yield, unloading, and loading again in another direction
-PATH = (0.3, 1.0, 2.0, 1.5, -0.5, 2.5)
+# another shape of strain, for a leg that turns the strain's direction
+TURN = {2: np.array([[0.010, -0.006], [-0.006, -0.012]]),
+        3: np.array([[0.010, -0.006, 0.002], [-0.006, -0.012, 0.003],
+                     [0.002, 0.003, 0.000]])}
+# (STRAIN, TURN) scales: loading past yield, unloading, yielding again in the
+# opposite direction, then legs that turn while yielding. The pressure stays
+# above the apex of phi = 0.5 (with no hardening a point past it has no shear
+# stiffness): test_past_the_apex_the_yield_stress_is_the_hardening goes there.
+# The turn is taken in three steps: in one, perfectly plastic Drucker-Prager in
+# the mixed form failed Newton's line search (each step that converges ends
+# quadratically; measured 2026-12-15).
+PATH = ((0.3, 0.0), (1.0, 0.0), (2.0, 0.0), (1.5, 0.0), (-0.5, 0.0), (-1.2, 0.0),
+        (-1.2, 0.5), (-1.2, 1.0), (-1.2, 1.5), (-0.5, 2.0), (-0.5, 2.5))
 
 
 def _traction(solver, name):
@@ -111,19 +123,22 @@ def _traction(solver, name):
                           ("displacement", 2, 0.5, 0.3), ("mixed", 3, 0.5, 0.3)])
 def test_along_a_strain_path_each_step_is_the_radial_return(form, dim, friction_angle,
                                                             hardening):
-    """A uniform strain held on every wall, loaded past yield, unloaded and
-    reloaded: after each step the plastic strain and the accumulated plastic
+    """A uniform strain held on every wall, loaded past yield, unloaded,
+    reloaded, then turned while yielding (so the flow direction is not the
+    strain's): after each step the plastic strain and the accumulated plastic
     strain at every integration point are the scalar return's."""
     mesh, solver = _solver(form, dim)
     law = _law(solver, friction_angle, hardening)
     scale = uw.function.expression(r"s_{\rm path}", 0.0, "the strain path's scale")
-    exact = scale * sympy.Matrix(STRAIN[dim]) * sympy.Matrix(mesh.X).reshape(dim, 1)
+    turn = uw.function.expression(r"t_{\rm path}", 0.0, "the turning strain's scale")
+    exact = ((scale * sympy.Matrix(STRAIN[dim]) + turn * sympy.Matrix(TURN[dim]))
+             * sympy.Matrix(mesh.X).reshape(dim, 1))
     for wall in ("Left", "Right", "Bottom", "Top") + (("Front", "Back") if dim == 3 else ()):
         solver.add_essential_bc(exact.T, wall)
     plastic, accumulated = np.zeros((dim, dim)), 0.0
-    for s in PATH:
-        E = s * STRAIN[dim]
-        scale.sym = s
+    for s, t in PATH:
+        E = s * STRAIN[dim] + t * TURN[dim]
+        scale.sym, turn.sym = s, t
         solver.solve(timestep=1.0)
         plastic, accumulated = _return(E, plastic, accumulated, friction_angle, hardening)
         size = np.abs(STRAIN[dim]).max()
@@ -132,6 +147,39 @@ def test_along_a_strain_path_each_step_is_the_radial_return(form, dim, friction_
         stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
         assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) < 1.0e-8 * size
     assert accumulated > 0.0                     # the path yields
+
+
+# a dilation with shear: the pressure is past the apex at phi = 0.5
+# (P = -K tr E = -0.0367 against -C cot(phi) = -0.0183)
+APEX = np.array([[0.012, 0.003], [0.003, 0.010]])
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_past_the_apex_the_yield_stress_is_the_hardening(form):
+    """Past the apex the cohesion-and-pressure part of the yield stress is zero
+    and the hardening stands: the step returns onto H epsbar_p (consistent with
+    the law's own yield stress at the end of the step), and a second step at the
+    same strain is elastic."""
+    friction_angle, hardening = 0.5, 0.3
+    mesh, solver = _solver(form, 2)
+    law = _law(solver, friction_angle, hardening)
+    scale = uw.function.expression(r"s_{\rm apex}", 0.0, "the strain's scale")
+    exact = scale * sympy.Matrix(APEX) * sympy.Matrix(mesh.X).reshape(2, 1)
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc(exact.T, wall)
+    plastic, accumulated = np.zeros((2, 2)), 0.0
+    for s in (0.25, 1.0, 1.0, 1.0, 1.3):
+        scale.sym = s
+        solver.solve(timestep=1.0)
+        plastic, accumulated = _return(s * APEX, plastic, accumulated, friction_angle, hardening)
+        size = np.abs(APEX).max()
+        error = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
+        assert _global_max(error) < 1.0e-8 * size
+        stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
+        assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) < 1.0e-8 * size
+    assert -K * np.trace(APEX) < -COHESION / np.tan(friction_angle)      # past the apex
+    assert accumulated > 0.0
 
 
 @pytest.mark.tier_b
@@ -212,8 +260,9 @@ def test_between_steps_a_solve_is_elastic_about_the_state():
     E = 3.0 * STRAIN[2]
     e = E - np.trace(E) / 3 * np.eye(2)
     tau = evaluate_at_integration_points(solver.stress_deviator, mesh).reshape(-1, 2, 2)
-    expected = 2 * MU * (e - plastic)
-    assert _invariant(expected[0]) > 1.2 * COHESION          # past the yield stress
+    after_the_step, _ = _return(2.0 * STRAIN[2], np.zeros((2, 2)), 0.0, 0.0, 0.0)
+    expected = 2 * MU * (e - after_the_step)
+    assert _invariant(expected) > 1.2 * COHESION             # past the yield stress
     assert _global_max(np.abs(tau - expected).max(initial=0.0)) < 1.0e-9 * COHESION
 
 
@@ -247,13 +296,17 @@ def test_what_the_plastic_law_refuses():
     for bad in (0.0, -1.0):
         with pytest.raises(ValueError, match="cohesion"):
             law.Parameters.cohesion = bad
-    for bad in (-0.1, np.pi / 2, 2.0):
+    for bad in (-0.1, np.pi / 2, 2.0, float("nan")):
         with pytest.raises(ValueError, match="friction_angle"):
             law.Parameters.friction_angle = bad
-    with pytest.raises(ValueError, match="radians"):
-        law.Parameters.friction_angle = uw.quantity(30.0, "degree")
-    with pytest.raises(ValueError, match="hardening_modulus"):
-        law.Parameters.hardening_modulus = -0.1
+    law.Parameters.friction_angle = uw.quantity(30.0, "degree")      # an angle, in radians
+    assert abs(float(law.Parameters.friction_angle.sym) - np.radians(30.0)) < 1.0e-12
+    with pytest.raises(ValueError, match="friction_angle"):
+        law.Parameters.friction_angle = uw.quantity(30.0, "Pa")       # not an angle
+    law.Parameters.friction_angle = 0.0
+    for bad in (-0.1, float("inf")):
+        with pytest.raises(ValueError, match="hardening_modulus"):
+            law.Parameters.hardening_modulus = bad
     # a small strain, not rest: a solve at rest is a separate case (the zero
     # residual), not this test's
     exact = sympy.Matrix(0.1 * STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
@@ -271,3 +324,59 @@ def test_what_the_plastic_law_refuses():
         solver.solve(timestep=1.0)
     law.Parameters.friction_angle = 0.0          # J2 reads no pressure: allowed
     solver.solve(timestep=1.0)
+    solver.penalty = 0.0
+
+    # a value set through its expression is checked again at the solve
+    for name, bad in (("friction_angle", 2.0), ("cohesion", -1.0), ("hardening_modulus", -0.5)):
+        good = getattr(law.Parameters, name).sym
+        getattr(law.Parameters, name).sym = bad
+        with pytest.raises(ValueError, match=name):
+            solver.solve(timestep=1.0)
+        getattr(law.Parameters, name).sym = good
+    solver.solve(timestep=1.0)
+
+
+def _footing(form, cell):
+    """Prandtl's strip footing, half model: a smooth rigid footing on
+    0 <= x <= b of the top of [0, 4b] x [-4b, 0], a stiff spring on u_y (a
+    natural condition that reads the displacement), rollers on the sides, the
+    base fixed. Returns the solver, the settlement to set and the footing's
+    pressure."""
+    b = 1.0
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, -4.0 * b), maxCoords=(4.0 * b, 0.0),
+                                             cellSize=cell)
+    solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+    law = solver.constitutive_model
+    law.Parameters.shear_modulus = MU
+    law.Parameters.bulk_modulus = 10.0 * MU
+    law.Parameters.cohesion = COHESION
+    solver.tolerance = 1.0e-8
+    solver.add_essential_bc([0.0, None], "Left")
+    solver.add_essential_bc([0.0, None], "Right")
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    settlement = uw.function.expression(r"\delta_{\rm footing}", 0.0, "the footing's settlement")
+    under = sympy.Piecewise((1, mesh.X[0] <= b + 1.0e-9), (0, True))
+    pressure = 100.0 * MU / cell * (solver.u.sym[1] + settlement) * under
+    solver.add_natural_bc(sympy.Matrix([[0, 1]]) * pressure, "Top")   # minus the traction
+    return mesh, solver, settlement, pressure
+
+
+@pytest.mark.tier_b
+def test_the_strip_footing_levels_near_prandtls_limit_load():
+    """Prandtl: a smooth rigid footing of half-width b pushed into a weightless
+    J2 half-space levels at (2 + pi) C. On this coarse mesh (h = b/2) the mixed
+    form levels 3.7% above it, measured; the error falls as h (5.255 at b/4,
+    5.230 at b/5, 5.217 at b/6). The displacement form, at the same mesh, is
+    farther off: 10.7% above (2.9 times the mixed form's excess; 2.5 times at
+    b/4 and b/5), the stiffness of isochoric flow on its unknown alone."""
+    levels = {}
+    for form in ("mixed", "displacement"):
+        mesh, solver, settlement, pressure = _footing(form, 0.5)
+        for depth in (0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.16):
+            settlement.sym = depth
+            solver.solve(timestep=1.0)
+        levels[form] = uw.maths.BdIntegral(mesh, pressure, "Top").evaluate() / COHESION
+    prandtl = 2.0 + np.pi
+    assert prandtl < levels["mixed"] < 1.05 * prandtl, levels
+    assert levels["displacement"] - prandtl > 2.0 * (levels["mixed"] - prandtl), levels

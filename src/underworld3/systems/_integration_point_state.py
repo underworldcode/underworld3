@@ -187,6 +187,13 @@ def _evaluate(mesh, matrices):
             for i in range(m.rows):
                 for j in range(m.cols):
                     out[:, i, j] = np.broadcast_to(np.asarray(next(results), dtype=float), (n,))
+            # numpy's warnings are off above, so a NaN or an infinity in a value
+            # (not in a branch not taken) is caught here, before any is written
+            bad = int(np.count_nonzero(~np.isfinite(out)))
+            if bad:
+                raise FloatingPointError(
+                    f"evaluate_at_integration_points: the value is not finite (NaN or "
+                    f"infinite) in {bad} of {out.size} entries on this rank.")
             outputs.append(out.reshape((ncells, Nq) + m.shape))
     except Exception as error:           # agreed below, then raised on every rank
         failure = error

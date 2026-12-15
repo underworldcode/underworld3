@@ -163,6 +163,15 @@ class SolidLaw(Constitutive_Model):
         order of the step. A law without state does nothing."""
         return 1
 
+    def _refuse_parameters_out_of_range(self):
+        """The parameters' checks again, called by the solver before each solve:
+        a value set through its expression (``Parameters.shear_viscosity.sym =
+        -1``), or a named value changed after it was given, never met the
+        setter's."""
+        P = self.Parameters
+        for name in type(P)._positive:
+            _refuse_what_is_not_positive(name, getattr(P, name))
+
     def _end_step(self):
         """Called by the solver after every step, whatever happened, so the law
         is left between steps."""
@@ -660,16 +669,26 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
                 "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}
 
 
-def _refuse_an_angle_out_of_range(value):
-    """A friction angle is a number of radians in [0, pi/2); a quantity (an
-    angle in degrees) is refused, since it would reach the kernel as its
-    magnitude. An expression or a field is not checked."""
-    from underworld3.function.expressions import unwrap_expression
+def _friction_angle(value):
+    """A friction angle as the kernel reads it: a number of radians, or an
+    angle quantity (degrees) in radians. A quantity of another dimension is
+    refused; an expression or a field is passed on."""
     value = uw.function.quantities.from_raw_pint(value)
     if isinstance(value, uw.function.quantities.UWQuantity):
-        raise ValueError(
-            f"Parameters.friction_angle is a number in radians (np.radians(30.0)), not the "
-            f"quantity {value!r}: its magnitude would reach the kernel as radians.")
+        units = uw.get_units(value)
+        if units is not None and uw.units(str(units)).dimensionality != uw.units("").dimensionality:
+            raise ValueError(
+                f"Parameters.friction_angle is an angle (a number of radians, or a quantity in "
+                f"degrees); a value in {units} is not.")
+        from underworld3.function.expressions import unwrap_expression
+        return float(unwrap_expression(value, mode="nondimensional"))     # in radians
+    return value
+
+
+def _refuse_an_angle_out_of_range(value):
+    """A friction angle is in [0, pi/2) radians. An expression or a field is
+    not checked."""
+    from underworld3.function.expressions import unwrap_expression
     try:
         number = float(unwrap_expression(value, mode="nondimensional"))
     except (TypeError, ValueError):
@@ -686,8 +705,8 @@ def _refuse_what_is_negative(name, value):
                                "magnitude", unwrap_expression(value, mode="nondimensional")))
     except (TypeError, ValueError):
         return                       # an expression or a field: not a number to check
-    if not number >= 0:
-        raise ValueError(f"Parameters.{name} must not be negative; {value!r} is.")
+    if not (number >= 0 and np.isfinite(number)):
+        raise ValueError(f"Parameters.{name} must be finite and not negative; {value!r} is not.")
 
 
 class ElastoPlastic(LinearElastic):
@@ -697,7 +716,8 @@ class ElastoPlastic(LinearElastic):
     .. math::
 
         \boldsymbol\tau = 2\mu\left(\mathbf e - \boldsymbol\varepsilon^p\right),
-        \qquad \tau_{II} \le \tau_y = C\cos\phi + P\sin\phi + H\bar\varepsilon^p,
+        \qquad \tau_{II} \le \tau_y = \max(C\cos\phi + P\sin\phi,\ 0)
+            + H\bar\varepsilon^p,
         \qquad p = -K\operatorname{tr}\boldsymbol\varepsilon ,
 
     with :math:`\mathbf e` the 3-D deviator of the strain, :math:`\boldsymbol\varepsilon^p`
@@ -710,8 +730,12 @@ class ElastoPlastic(LinearElastic):
     :math:`\bar\varepsilon^p` the accumulated plastic strain, the sum of each step's
     :math:`(\Delta\boldsymbol\varepsilon^p)_{II}`. ``friction_angle = 0`` (the default)
     is J2; above it, Drucker-Prager with no dilatancy (the flow is deviatoric,
-    non-associated). In tension beyond :math:`P = -C\cot\phi` the yield stress is
-    zero.
+    non-associated). In tension beyond the apex, :math:`P = -C\cot\phi`, the
+    cohesion-and-pressure part is zero and the hardening alone holds the stress.
+    With no hardening a point there carries no deviatoric stress and has no shear
+    stiffness: the tangent is singular (measured: the displacement form converged
+    to a solution that is not unique, the mixed form's linear solve failed). Keep
+    the pressure above the apex, or give a hardening modulus.
 
     **The step** is a radial return, in closed form. With the trial stress
     :math:`\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^p_n)`, its
@@ -740,8 +764,10 @@ class ElastoPlastic(LinearElastic):
     -----
     Set ``Parameters.shear_modulus`` and ``Parameters.bulk_modulus`` (Pa),
     ``Parameters.cohesion`` (:math:`C`, Pa, positive), ``Parameters.friction_angle``
-    (:math:`\phi`, a number of radians in :math:`[0, \pi/2)`; a quantity in degrees
-    is refused) and ``Parameters.hardening_modulus`` (:math:`H`, Pa, not negative).
+    (:math:`\phi`, in :math:`[0, \pi/2)`: a number of radians, or an angle quantity,
+    ``uw.quantity(30, "degree")``) and ``Parameters.hardening_modulus`` (:math:`H`,
+    Pa, not negative). The ranges are checked when a parameter is set and again at
+    every solve.
     :math:`H` is the slope of :math:`\tau_{II}` against :math:`\bar\varepsilon^p`; in
     simple shear :math:`\bar\varepsilon^p` is half the plastic engineering shear
     strain. ``Parameters.in_step`` is set by the solver.
@@ -788,10 +814,16 @@ class ElastoPlastic(LinearElastic):
 
         def __setattr__(inner_self, name, value):
             if name == "friction_angle":
+                value = _friction_angle(value)
                 _refuse_an_angle_out_of_range(value)
             elif name == "hardening_modulus":
                 _refuse_what_is_negative(name, value)
             super().__setattr__(name, value)
+
+    def _refuse_parameters_out_of_range(self):
+        super()._refuse_parameters_out_of_range()
+        _refuse_an_angle_out_of_range(self.Parameters.friction_angle)
+        _refuse_what_is_negative("hardening_modulus", self.Parameters.hardening_modulus)
 
     def _begin_step(self, length, timestep, previous):
         """A step: the return applies. The step's length is not read."""
@@ -826,14 +858,15 @@ class ElastoPlastic(LinearElastic):
         return 2 * self.Parameters.shear_modulus * (
             _deviator(self.strain) - sympy.Matrix(self.law_state["plastic_strain"].sym))
 
-    def _yield_stress(self):
-        r""":math:`C\cos\phi + P\sin\phi + H\bar\varepsilon^p_n`, the yield stress
-        at the start of the step before it is floored at zero."""
+    def _strength(self):
+        r""":math:`C\cos\phi + P\sin\phi`, the yield stress's cohesion-and-pressure
+        part, before it is floored at zero, and :math:`H\bar\varepsilon^p_n`, its
+        hardening."""
         P = self.Parameters
         accumulated = self.law_state["accumulated_plastic_strain"].sym[0]
         return (P.cohesion * sympy.cos(P.friction_angle)
-                + self._pressure() * sympy.sin(P.friction_angle)
-                + P.hardening_modulus * accumulated)
+                + self._pressure() * sympy.sin(P.friction_angle),
+                P.hardening_modulus * accumulated)
 
     def _return(self):
         r"""The step's ratio :math:`\boldsymbol\tau/\boldsymbol\tau^{\rm tr}` and its
@@ -844,13 +877,14 @@ class ElastoPlastic(LinearElastic):
                  for j in range(trial.shape[1])) / 2
         if trial.shape[0] == 2:
             J2 = J2 + trial.trace() ** 2 / 2            # tau_zz = -tr tau
-        stress = self._yield_stress()
-        yield_stress = sympy.Piecewise((stress, stress > 0), (0, True))
+        strength, hardening = self._strength()
+        yield_stress = sympy.Piecewise((strength, strength > 0), (0, True)) + hardening
         T = sympy.sqrt(J2)
         increment = (T - yield_stress) / (2 * P.shear_modulus + P.hardening_modulus)
-        # T <= max(stress, 0), in relations of the unknowns alone: a Piecewise in
-        # the condition is folded into a condition that is not a boolean
-        elastic = sympy.Or(sympy.And(stress >= 0, J2 <= stress ** 2), J2 <= 0)
+        # T <= max(strength, 0) + hardening, in relations of the unknowns alone: a
+        # Piecewise in the condition is folded into a condition that is not a boolean
+        elastic = sympy.Or(sympy.And(strength >= 0, J2 <= (strength + hardening) ** 2),
+                           sympy.And(strength < 0, J2 <= hardening ** 2))
         ratio = sympy.Piecewise((1, elastic), (1 - 2 * P.shear_modulus * increment / T, True))
         plastic = sympy.Piecewise((0, elastic), (increment, True))
         return 1 - P.in_step * (1 - ratio), P.in_step * plastic

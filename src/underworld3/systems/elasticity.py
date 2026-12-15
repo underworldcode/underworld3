@@ -308,6 +308,8 @@ class _SolidMechanics:
                 "are undetermined: add an essential condition (fix a point or a side) "
                 "or rotated free slip on enough walls to fix them.")
         law = self.constitutive_model
+        if law is not None:
+            law._refuse_parameters_out_of_range()
         if (getattr(type(law), "yields", False)
                 and sympy.Matrix(self.initial_stress.sym).is_zero_matrix is not True):
             raise ValueError(

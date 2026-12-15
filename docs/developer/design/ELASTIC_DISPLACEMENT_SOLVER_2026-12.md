@@ -142,7 +142,7 @@ derivative *is* the consistent algorithmic tangent: no hand-derived tangent.
 | 1 | `LinearElastic` ($\mu$, $K$; or $E$, $\nu$) | none | none |
 | 3 | `MaxwellViscoelastic` ($\eta$), built, order 1 or 2 | viscous strain $\boldsymbol\varepsilon^v$ (and the previous level for BDF2) | closed form: $\boldsymbol\tau = 2\mu(\mathbf e - \boldsymbol\varepsilon^{v*})/(1 + \beta\Delta t/\tau_M)$, with $\boldsymbol\varepsilon^{v*} = \boldsymbol\varepsilon^v_n$, $\beta = 1$ for backward Euler and $\boldsymbol\varepsilon^{v*} = \alpha_1\boldsymbol\varepsilon^v_n - \alpha_2\boldsymbol\varepsilon^v_{n-1}$, $\beta = (1+\omega)/(1+2\omega)$ for variable-step BDF2 |
 | 3 | power-law creep ($\eta_0$ at $\tau_0$, $n$), built | $\boldsymbol\varepsilon^v$ | the radial return $r + g\,r^n = 1$, $g = \beta\Delta t\,\mu/\eta_0\,(T/\tau_0)^{n-1}$, per point by the pointwise implicit-solve primitive (decision 6): `PowerLawRatio`, a Newton loop in the kernel (a GNU statement expression, no change to the JIT) with the implicit function theorem's derivative. The unrolled fallback was measured and set aside: its derivative is 1.5 million operations at the five iterations it needs; the first solve did not finish in ten minutes at five iterations, nor in 25 at three |
-| 4 | `ElastoPlastic`: J2 / Drucker–Prager ($C$, $\phi$, hardening $H$), built | plastic strain $\boldsymbol\varepsilon^p$, accumulated $\bar\varepsilon^p$ | closed-form radial return, $\Delta\bar\varepsilon^p = (T - \tau_y)/(2\mu + H)$, $\boldsymbol\tau = (1 - 2\mu\Delta\bar\varepsilon^p/T)\,\boldsymbol\tau^{\rm tr}$ ($\min(1, \tau_y/T)\,\boldsymbol\tau^{\rm tr}$ for perfect plasticity), with $\tau_y = C\cos\phi + P\sin\phi + H\bar\varepsilon^p_n$ reading the pressure unknown (the mixed form) or $-K\operatorname{tr}\boldsymbol\varepsilon$; deviatoric flow, no dilatancy. Not yet with an initial stress |
+| 4 | `ElastoPlastic`: J2 / Drucker–Prager ($C$, $\phi$, hardening $H$), built | plastic strain $\boldsymbol\varepsilon^p$, accumulated $\bar\varepsilon^p$ | closed-form radial return, $\Delta\bar\varepsilon^p = (T - \tau_y)/(2\mu + H)$, $\boldsymbol\tau = (1 - 2\mu\Delta\bar\varepsilon^p/T)\,\boldsymbol\tau^{\rm tr}$ ($\min(1, \tau_y/T)\,\boldsymbol\tau^{\rm tr}$ for perfect plasticity), with $\tau_y = \max(C\cos\phi + P\sin\phi, 0) + H\bar\varepsilon^p_n$ reading the pressure unknown (the mixed form) or $-K\operatorname{tr}\boldsymbol\varepsilon$; deviatoric flow, no dilatancy. Not yet with an initial stress |
 | 3–4 | Maxwell with a yield cap | $\boldsymbol\varepsilon^v$, $\boldsymbol\varepsilon^p$ | closed form: both returns are radial in deviatoric space |
 
 **The documentation and introspection contract.** Each law:
@@ -563,9 +563,12 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
 4. **Elastoplasticity.** J2 and Drucker–Prager under uniaxial and biaxial loading against the
    return-map closed form, in plane strain and 3-D; the strip-footing limit load (Prandtl),
    which checks both the yield surface and the absence of locking. Built (2026-12-15): a
-   uniform strain loaded, unloaded and reloaded against the scalar return at every
-   integration point (J2, Drucker–Prager, hardening; both forms; plane strain and 3-D), and
-   pure shear under tractions with hardening in closed form. The strip footing is next.
+   uniform strain loaded, unloaded, reversed and turned against the scalar return at every
+   integration point (J2, Drucker–Prager, hardening; both forms in plane strain, the mixed
+   form in 3-D), past the apex, and pure shear under tractions with hardening in closed
+   form. The strip footing converges at first order in both forms, the displacement form's
+   excess 2.5 to 3 times the mixed form's on the same mesh (1.7% and 4.7% above Prandtl's
+   load at five elements across the half-footing); a coarse case is a test.
 5. **Quasi-static friction.** A block slider with rate-and-state friction (closed-form steady
    state and the velocity-step response). Then the SEAS community cycle benchmark, as the
    bridge to stage 6: BP3 (plane strain, dipping fault, quasi-dynamic with radiation damping,

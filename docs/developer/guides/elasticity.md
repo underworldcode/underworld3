@@ -357,7 +357,7 @@ with the restoring traction there (second order, as the pressure alone).
 
 `uw.constitutive_models.solid.ElastoPlastic` is J2 (von Mises) plasticity, or
 Drucker-Prager with a friction angle, with linear isotropic hardening:
-$\tau_{II} \le \tau_y = C\cos\phi + P\sin\phi + H\bar\varepsilon^p$, with
+$\tau_{II} \le \tau_y = \max(C\cos\phi + P\sin\phi,\ 0) + H\bar\varepsilon^p$, with
 $\tau_{II}$ the 3-D invariant (in plane strain it includes $\tau_{zz}$), $P$ the
 pressure, positive in compression, and $\bar\varepsilon^p$ the accumulated plastic
 strain. The plastic flow is deviatoric (isochoric; for Drucker-Prager, no
@@ -373,7 +373,7 @@ law = solver.constitutive_model
 law.Parameters.shear_modulus = uw.quantity(30.0, "GPa")
 law.Parameters.bulk_modulus = uw.quantity(50.0, "GPa")
 law.Parameters.cohesion = uw.quantity(20.0, "MPa")
-law.Parameters.friction_angle = np.radians(30.0)   # a number of radians
+law.Parameters.friction_angle = uw.quantity(30.0, "degree")   # or a number of radians
 law.Parameters.hardening_modulus = 0.0
 for load in loads:
     ...                                             # set the step's load
@@ -388,41 +388,68 @@ for load in loads:
 - **Pressure.** The displacement form's yield reads $-K\operatorname{tr}\boldsymbol\varepsilon$;
   the mixed form's reads the solved pressure, and its tangent couples the two
   fields. With a friction angle the mixed form's penalty must be zero (the penalty
-  moves the solved pressure off the mechanical one); this is refused. In tension
-  past $P = -C\cot\phi$ the yield stress is zero.
-- **Newton.** A step that yields takes 2 to 6 iterations (measured on a hardening
-  box in both forms, J2 and Drucker-Prager): the first iterate is elastic, since
-  the state starts on the yield surface, and then the convergence is quadratic.
-  With the elastic tangent such a step does not converge in 50.
-- **Use the mixed form.** Plastic flow is isochoric, and the displacement form
-  locks as a region flows; the solver warns. Prandtl's strip footing (a smooth
-  rigid footing of half-width $b$ pushed into a weightless J2 half-space, limit
-  pressure $(2+\pi)C$), on a coarse mesh (five elements across the half-footing,
-  a $5b \times 5b$ half model): the mixed form levels at $5.23\,C$, 1.7% above,
-  the displacement form at $5.39\,C$, 4.7% above
-  (measured with a probe; not yet a test).
+  moves the solved pressure off the mechanical one); this is refused.
+- **The apex.** In tension past $P = -C\cot\phi$ the cohesion-and-pressure part
+  of the yield stress is zero and the hardening alone holds the stress. With no
+  hardening a point there carries no deviatoric stress and has no shear stiffness,
+  so the tangent is singular: the displacement form converged to a solution that
+  is not unique, the mixed form's linear solve failed. Keep the pressure above the
+  apex, or give a hardening modulus.
+- **Newton.** On a box loaded a little past yield at each step, a step that yields
+  takes 2 to 6 iterations (both forms, J2 and Drucker-Prager): the first iterate
+  is elastic, since the state starts on the yield surface, and then the
+  convergence is quadratic. With the elastic tangent such a step does not converge
+  in 50. Near a limit load, where the tangent becomes singular, it takes more: 6
+  to 14 a step on the strip footing below with small steps, and up to 28 with
+  large ones at collapse.
+- **Use the mixed form.** Prandtl's strip footing (a smooth rigid footing of
+  half-width $b$ pushed into a weightless J2 half-space, limit pressure
+  $(2+\pi)C = 5.142\,C$) levels, in a half model:
+
+  | mesh, across the half-footing | mixed form | displacement form |
+  |---|---|---|
+  | 2 elements ($4b \times 4b$) | $5.331\,C$ (3.7% above) | $5.690\,C$ (10.7%) |
+  | 4 elements ($5b \times 5b$) | $5.255\,C$ (2.2%) | $5.431\,C$ (5.6%) |
+  | 5 elements ($5b \times 5b$) | $5.230\,C$ (1.7%) | $5.385\,C$ (4.7%) |
+  | 6 elements ($4b \times 4b$) | $5.217\,C$ (1.5%) | |
+  | 10 elements ($5b \times 5b$) | | $5.268\,C$ (2.4%) |
+
+  Both converge, at about first order in the element size (the stress is singular
+  at the footing's edge); the displacement form's excess is 2.5 to 3 times the
+  mixed form's on the same mesh, the stiffness of isochoric flow carried by the
+  displacement alone. The solver warns when a yielding law is given to the
+  displacement form.
 - **Not yet**: an initial stress with this law (the yield would not see it;
-  refused), the strip-footing limit load (the design note's stage-4 benchmark),
-  and Maxwell with a yield cap.
+  refused), and Maxwell with a yield cap.
 
 `K`, the stiffness the solver scales its preconditioner and penalty by, is the
 elastic shear modulus: over a step the stiffness falls to zero where a perfectly
-plastic material flows.
+plastic material flows. The parameters' ranges are checked when they are set and
+again at every solve (a value set through `.sym`, or a named value changed later,
+does not pass the setter).
 
 Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
-- a uniform strain loaded past yield, unloaded, and reloaded in another
-  direction, against the scalar return at every integration point (J2,
-  Drucker-Prager, hardening; both forms; plane strain and 3-D);
+- a uniform strain loaded past yield, unloaded, yielding in the opposite
+  direction, then turned while yielding, against the scalar return at every
+  integration point (J2, Drucker-Prager, hardening; both forms in plane strain,
+  the mixed form in 3-D);
+- past the apex with hardening, against the same return, with a second step at
+  the same strain elastic;
 - pure shear under constant tractions with hardening, whose displacement is
   affine and in closed form, so the solution shows the compiled stress, through
   loading and an elastic unloading;
+- the strip footing at two elements across the half-footing: the mixed form
+  within 5% above Prandtl's load, the displacement form's excess at least twice
+  the mixed form's;
 - below yield, the linear elastic law's solution; between steps, elastic about
-  the state; Newton's iteration count; the refusals.
+  the state; Newton's iteration count; the refusals, at the setter and at the
+  solve.
 
 The tests fail on each of these mutants of the law: no hardening in the return's
 denominator, the 2-D invariant, no $\cos\phi$, the pressure's sign flipped or
-dropped, nothing accumulated, the plastic strain not stored, and the return
-applied between steps.
+dropped, nothing accumulated, the plastic strain not stored, the return applied
+between steps, and, at the apex, no floor, the floor's sign guard dropped, and the
+hardening inside the floor.
 
 ## Not here yet
 
@@ -435,8 +462,7 @@ applied between steps.
   the store's `read_checkpoint` on another partition (another quadrature degree
   is refused).
 - **The other stage-3 benchmarks**: the flexure of a loaded elastic layer over a
-  relaxing one, Savage-Prescott in 3-D. **Stage 4's**: the strip-footing limit
-  load (Prandtl).
+  relaxing one, Savage-Prescott in 3-D.
 - **Faults**: prescribed slip and friction on split-node faults.
 
 The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,
