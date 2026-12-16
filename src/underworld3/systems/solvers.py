@@ -105,13 +105,17 @@ def _nondimensional_row(value, cdim):
     return sympy.Matrix(row).reshape(1, cdim)
 
 
-def _history_record(constitutive_model):
+def _history_record(constitutive_model, flux=None):
     """What a stress history stores: the model's memory part of the flux when
     it separates one out (a solvent viscosity is rebuilt each step), else the
-    whole flux, in the model's encoding of it (:meth:`encode_history`)."""
-    flux = getattr(constitutive_model, "history_flux", None)
+    whole flux, in the model's encoding of it (:meth:`encode_history`).
+
+    ``flux`` replaces the stress read from the model before it is encoded: a
+    solver whose momentum row corrects that stress passes the corrected one."""
     if flux is None:
-        flux = constitutive_model.flux
+        flux = getattr(constitutive_model, "history_flux", None)
+        if flux is None:
+            flux = constitutive_model.flux
     encode = getattr(constitutive_model, "encode_history", None)
     return flux if encode is None else encode(flux)
 
@@ -637,6 +641,10 @@ class _StressHistoryMixin:
         self._stress_transport = value
 
 
+    def _stress_history_record(self, constitutive_model):
+        """The stress this solver commits to, and carries in, its history."""
+        return _history_record(constitutive_model)
+
     def _stress_history_prepare(self, timestep, _force_setup=False):
         """Set the elastic timestep and the flags a rebuild depends on.
 
@@ -672,7 +680,7 @@ class _StressHistoryMixin:
 
         if not self.constitutive_model._solver_is_setup:
             self._needs_function_rewire = True
-            self.DFDt.psi_fn = _history_psi_fn(self.constitutive_model)
+            self.DFDt.psi_fn = self._stress_history_record(self.constitutive_model).T
             # D starts from the velocity as it is now, so the DEVSS pair
             # cancels on the first step as it does on every later one.
             self._devss_refresh()
@@ -700,7 +708,7 @@ class _StressHistoryMixin:
         # levels. A particle-carried history does that itself in its post-solve,
         # by evaluating the new stress at its own particles.
         if not self.DFDt.commits_flux_in_post_solve:
-            self.DFDt.commit_flux_to_history(_history_record(self.constitutive_model), verbose=verbose)
+            self.DFDt.commit_flux_to_history(self._stress_history_record(self.constitutive_model), verbose=verbose)
 
         self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=evalf)
         self._devss_refresh(verbose=verbose)

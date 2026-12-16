@@ -36,11 +36,11 @@ solver's own defaults, both the reference problem from
 np = 2 (relative L2 ~1e-12).
 
 Verified on `SNES_MixedField` at np = 2: global max|T + x| = 3.0e-12, and
-every rank agrees. Encoded as `tests/parallel/ptest_1212_parallel_natural_bc.py`.
+every rank agrees. Encoded as `tests/parallel/test_1212_parallel_natural_bc.py`.
 
 The one deliberate exception to "do not override the factorisation" is the point
 pin on a degenerate `xi_inv = 0` system: the operator keeps its constant null
-space, so `ptest_1211_parallel_pin.py` uses a `pc_factor_shift` to make it
+space, so `tests/parallel/test_1211_parallel_pin.py` uses a `pc_factor_shift` to make it
 factorisable. That test only asserts the collective vertex selection and the
 pinned value, both of which are unaffected by the factorisation choice; it passes
 at np = 2, 4 and 6.
@@ -62,8 +62,11 @@ boundary residual/Jacobian path was added.
 
 ## 2. Point pins: enforced, but not structurally complete
 
-`pin_field_at_point(field_id, value, at=(x, y))` finds the nearest vertex,
-creates a label, and registers a Dirichlet BC there.
+`pin_field_at_point(field_id=None, value, at=(x, y))` finds the nearest vertex,
+creates a label, and registers a Dirichlet BC there. With the default
+`field_id=None` the pin goes on field 1 (`p_t`) in `total` mode and field 2
+(`p_f`) in `compaction` mode, which is the field whose constant null space the
+pin removes. An explicit `field_id` selects that field in either mode.
 
 **What works:** the pinned value is reproduced exactly, because the residual row
 is constrained by the BC.
@@ -103,7 +106,7 @@ Verified with `mpirun -np 2` and `-np 4` on the `xi_inv = 0` case. The pin at
 `(0.5, 0.5)` is the cross-point where all four subdomains meet, so every rank
 holds it as a ghost: each reports one labelled point, the gathered coordinate
 union contains exactly one vertex, and every rank converges with the pinned dof
-equal to 5.0. `tests/parallel/ptest_1211_parallel_pin.py` encodes this.
+equal to 5.0. `tests/parallel/test_1211_parallel_pin.py` encodes this.
 
 Collectives are `allgather` plus an integer `SUM`. Predefined numpy reductions
 must not be used here — mpi4py's operators compare the Python objects, so

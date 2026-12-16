@@ -61,6 +61,12 @@ The two are algebraically equivalent at `lambda_inv = 0, e = 0` with
 ## Parameters
 
 - `uw_resolution`: mesh resolution (default 16, i.e. 16x16 elements)
+
+Override from the command line:
+
+```bash
+python Ex_TwoPhase_Stokes_Darcy.py -uw_resolution 24
+```
 """
 
 # %% [markdown]
@@ -76,11 +82,13 @@ import numpy as np
 import sympy
 import underworld3 as uw
 
-uw_resolution = 16
+params = uw.Params(
+    uw_resolution=16,  # Mesh resolution: 16 gives 16x16 elements
+)
 
 uw.reset_default_model()
 mesh = uw.meshing.StructuredQuadBox(
-    elementRes=(uw_resolution, uw_resolution),
+    elementRes=(params.uw_resolution, params.uw_resolution),
     minCoords=(0.0, 0.0),
     maxCoords=(1.0, 1.0),
     qdegree=8,

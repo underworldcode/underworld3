@@ -1,6 +1,6 @@
 """The two-phase MMS reproduces its serial answer in parallel, under an iterative preset.
 
-The serial MMS file (``test_1143``) reaches the exact discrete solution in one
+The serial MMS file (``test_1202``) reaches the exact discrete solution in one
 Newton step with a direct factorisation: ``pc_type=lu`` plus
 ``pc_factor_mat_solver_type=mumps``. Neither half of that is addressable beyond
 one rank everywhere. MUMPS is correct only where it was built with MPI, and a

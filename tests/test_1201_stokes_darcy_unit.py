@@ -17,7 +17,7 @@ pytestmark = pytest.mark.level_1
 PRESET_EQUIVALENCE_TOLERANCE = 1.0e-8
 
 
-def _solver(mesh, compaction_law, nonlinear=True):
+def _solver(mesh, compaction_law, nonlinear=True, **solver_parameters):
     u_s = uw.discretisation.MeshVariable(
         f"u_s_{compaction_law}", mesh, mesh.dim, degree=2, continuous=True
     )
@@ -48,6 +48,7 @@ def _solver(mesh, compaction_law, nonlinear=True):
         xi_inv=xi_inv,
         lambda_inv=lambda_inv,
         e=sympy.Float("1e-10"),
+        **solver_parameters,
     )
     solver.solid_model.Parameters.shear_viscosity_0 = eta_phi
     solver.fluid_model.Parameters.permeability = (
@@ -1024,7 +1025,7 @@ def test_preset_prefixes_follow_dm_field_names(preset, expected):
 
 
 def _hydrostatic_column(model_class=None, stress_transport=None, units=None,
-                        scales=None, **parameters):
+                        scales=None, plane_strain=True, c=None, **parameters):
     """Hydrostatic column with a chosen solid model; return the solver.
 
     The fluid weight is left in ``darcy_source`` so the solid carries the column
@@ -1057,13 +1058,30 @@ def _hydrostatic_column(model_class=None, stress_transport=None, units=None,
     u_s = variable("u_s_model", mesh, mesh.dim, degree=2, continuous=True, units=units[0])
     p_t = variable("p_t_model", mesh, 1, degree=1, continuous=True, units=units[1])
     p_f = variable("p_f_model", mesh, 1, degree=1, continuous=True, units=units[2])
+    if units[0] is None:
+        xi_inv = lambda_inv = sympy.Integer(1)
+    else:
+        # A dimensional coefficient needs units in a model with reference
+        # quantities. One model unit of 1/(Pa s) is the model's own scale for
+        # that dimension, which keeps the column's numbers the same whatever
+        # the reference quantities are.
+        coupling_scale = uw.get_default_model().get_scale_for_dimensionality(
+            uw.units("1/(Pa*s)").dimensionality
+        )
+        xi_inv = lambda_inv = uw.quantity(
+            coupling_scale.magnitude, str(coupling_scale.units)
+        )
+    solver_parameters = {"plane_strain": plane_strain}
+    if c is not None:
+        solver_parameters["c"] = c
     solver = uw.systems.TwoPhaseStokesDarcy(
         mesh,
         u_s,
         p_t,
         p_f,
-        xi_inv=sympy.Integer(1),
-        lambda_inv=sympy.Integer(1),
+        xi_inv=xi_inv,
+        lambda_inv=lambda_inv,
+        **solver_parameters,
     )
     if stress_transport is not None:
         solver.stress_transport = stress_transport
@@ -1114,8 +1132,11 @@ def test_viscoplastic_solid_model_yields_and_speeds_the_flow():
     The Stokes--Darcy rows pass the constitutive model's effective viscosity
     through unchanged, so the yield reaches the solution rather than being
     carried as a parameter. Measured: unyielded 9.338408e-04, the same value as
-    the viscous solve to six figures; yielded 9.352177e-04, 0.15% faster, in
-    three Newton iterations against one.
+    the viscous solve to six figures; yielded 9.348333e-04, 0.106% faster, in
+    three Newton iterations against one. The yield invariant is the
+    plane-strain deviatoric one, so the small volumetric part of the column does
+    not inflate it; the speed-up is a little larger than the in-plane deviatoric
+    invariant gave, and below what the full contraction gave.
     """
     _, viscous = _settle_with_solid_model()
     _, unyielded = _settle_with_solid_model(
@@ -1128,7 +1149,8 @@ def test_viscoplastic_solid_model_yields_and_speeds_the_flow():
         uw.constitutive_models.ViscoPlasticFlowModel,
         yield_stress=sympy.Integer(1),
     )
-    assert yielded > 1.001 * viscous
+    assert yielded == pytest.approx(9.348333e-4, rel=1.0e-5)
+    assert yielded > 1.0008 * viscous
     assert int(solver.snes.getIterationNumber()) > 1
 
 
@@ -1157,11 +1179,14 @@ def test_maxwell_stress_history_is_carried_between_steps():
     step and the elastic memory matters; ``1e12`` relaxes within a step and the
     history cannot matter. Measured at mu = 100: a fresh column's first step
     gives 1.860420e-03 (twice the viscous 9.338408e-04, as the first step starts
-    from zero history), the same column's second step gives 4.759160e-04, a
-    relative difference of 7.44e-01. At mu = 1e12 the two steps agree to 1.49e-10.
-    The comparison assumes the BDF coefficients are step-invariant:
-    ``ViscoElasticPlasticFlowModel`` defaults to order 1, so they are, and the
-    stiff-modulus pair is a genuine control rather than a second moving part.
+    from zero history), the same column's second step gives 9.374190e-04, a
+    relative difference of 4.96e-01, and the third step is 9.338512e-04, so the
+    transient settles at the viscous rate rather than the 7.477e-04 the
+    uncorrected history left it oscillating around. At mu = 1e12 the two steps
+    agree to 1.49e-10. The comparison assumes the BDF coefficients are
+    step-invariant: ``ViscoElasticPlasticFlowModel`` defaults to order 1, so
+    they are, and the stiff-modulus pair is a genuine control rather than a
+    second moving part.
     """
     solver, first = _settle_with_solid_model(
         uw.constitutive_models.ViscoElasticPlasticFlowModel,
@@ -1191,7 +1216,7 @@ def test_maxwell_stress_history_is_carried_between_steps():
     )
     relative_change = abs(second - first) / abs(first)
     print(f"second-step velocity: {second:.6e}, relative change: {relative_change:.6e}")
-    assert relative_change > 0.3
+    assert 0.4 < relative_change < 0.6
 
     # A modulus far above eta/dt relaxes inside one step: two identical steps
     # then agree, which is the check that the history is not merely noise.
@@ -1208,6 +1233,79 @@ def test_maxwell_stress_history_is_carried_between_steps():
     )
     print(f"stiff one step: {stiff_one:.6e}, two steps: {stiff_two:.6e}")
     assert stiff_two == pytest.approx(stiff_one, rel=1.0e-8)
+
+
+@pytest.mark.tier_b
+def test_changing_c_after_a_history_solve_re_records_the_history_source():
+    """Changing ``c`` after a history-bearing solve re-records ``DFDt.psi_fn``.
+
+    The history source bakes the divergence correction
+    ``c * eta_div * div(u_s) * I`` into ``DFDt.psi_fn`` when the history is
+    prepared. A solve leaves the constitutive model marked set up, so the
+    ``c`` setter must clear that flag for the next prepare to record the new
+    correction.
+    """
+    solver, _ = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        shear_modulus=sympy.Integer(100),
+    )
+    history = solver.Unknowns.DFDt
+    assert history is not None
+    before = sympy.Matrix(history.psi_fn)
+    solver.c = sympy.Integer(1)
+    assert solver.constitutive_model._solver_is_setup is False
+    solver.solve(zero_init_guess=True, timestep=sympy.Integer(1))
+    assert int(solver.snes.getConvergedReason()) > 0
+    after = sympy.Matrix(history.psi_fn)
+    expected = sympy.Matrix(solver._stress_history_record(solver.constitutive_model).T)
+    assert after != before
+    assert after == expected
+
+
+@pytest.mark.tier_b
+def test_maxwell_steady_creep_is_the_viscous_rate_at_any_modulus():
+    """A Maxwell body under constant load creeps at the viscous rate whatever mu is.
+
+    The momentum row subtracts the divergence correction
+    ``-c * eta_div * div(u) * I`` from the solid flux, so the stress history
+    has to commit the memory part of the corrected stress. If it stores the
+    uncorrected constitutive flux the volumetric part never relaxes and the
+    steady creep rate depends on the elastic modulus. Measured on the column at
+    eta = 100, dt = 1 against the viscous 9.338408e-04: at mu = 10, 30 steps
+    give 9.337559e-04 (ratio 0.9999, gap 9.1e-5, asserted at 2e-4); at
+    mu = 100, 14 steps give 9.338413e-04 (ratio 1.000000); before the fix the
+    ratios were 0.6883 and 0.8006. At mu * dt = eta (mu = 100) the first step
+    starts from zero history at twice the viscous rate and the second step is
+    within 1% of it, 9.374190e-04 (ratio 1.0038), instead of the 4.759160e-04
+    the uncorrected history gave. The viscous column is also pinned to its
+    fixed baseline 9.338408e-04, so a change to both paths cannot pass.
+    """
+    _, viscous = _settle_with_solid_model()
+    assert viscous == pytest.approx(9.338408e-4, rel=1.0e-5)
+    _, soft = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        steps=30,
+        shear_modulus=sympy.Integer(10),
+    )
+    assert soft == pytest.approx(viscous, rel=2.0e-4)
+
+    _, stiffer = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        steps=14,
+        shear_modulus=sympy.Integer(100),
+    )
+    assert stiffer == pytest.approx(viscous, rel=1.0e-4)
+
+    _, second = _settle_with_solid_model(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        timestep=sympy.Integer(1),
+        steps=2,
+        shear_modulus=sympy.Integer(100),
+    )
+    assert second == pytest.approx(viscous, rel=0.01)
 
 
 def _field_dofs(mesh, field_id):
@@ -1393,17 +1491,114 @@ def test_viscoelastic_solid_model_approaches_viscous_as_the_modulus_grows():
 
 @pytest.mark.tier_b
 def test_describe_reports_a_mixed_solver_without_templates():
-    """``describe`` reports a solver whose rows are pairs, not F0/F1 templates.
+    """``describe`` reports one F0/F1 form per field, not the templates.
 
     The description contract asks a solver to declare the terms it was given,
     and ``describe`` is what reads them. ``SolverBaseClass.F0``/``F1`` are
-    guards that raise, and a mixed-field solver has no templates, so the
-    description reports the rows as terms and no forms.
+    guards that raise, and a mixed-field solver has no templates: each field
+    has its own ``(F0, F1)`` row in ``_row_residuals``. ``describe`` reports
+    those rows as one F0 and one F1 form per field, keyed by field name.
     """
     description = _hydrostatic_column().describe()
     assert description["terms_declared"] is True
-    assert description["forms"] == {}
+    field_names = ("u_s_model", "p_t_model", "p_f_model")
+    assert set(description["forms"]) == {
+        f"{label}[{name}]" for name in field_names for label in ("F0", "F1")
+    }
+    for form in description["forms"].values():
+        assert form["text"]
+        assert form["latex"]
+        assert form["description"]
+        assert isinstance(form["where"], list)
     assert "_row_residuals" in [term["name"] for term in description["terms"]]
+
+
+@pytest.mark.tier_b
+def test_describe_refreshes_the_rows_before_and_after_a_bodyforce_change():
+    """The description reads the live rows, not the constructor's placeholders.
+
+    ``TwoPhaseStokesDarcy`` starts with placeholder zero residuals until its
+    first build. ``describe()`` refreshes them from the configured body force
+    and constitutive models, so before any solve the momentum F0 is the
+    negative of ``bodyforce``, and changing ``bodyforce`` without solving
+    updates the described row at once. Measured on the standard column with
+    ``bodyforce = (0, -1)`` then ``(0, -7)``: momentum F0 is ``(0, 1)`` and
+    then ``(0, 7)``.
+    """
+    solver = _hydrostatic_column()
+    first = solver.describe()["forms"]["F0[u_s_model]"]
+    assert first["text"] == str(sympy.Matrix([0, 1]))
+    assert first["latex"] == sympy.latex(sympy.Matrix([0, 1]))
+
+    solver.bodyforce = (0, -7)
+    changed = solver.describe()["forms"]["F0[u_s_model]"]
+    assert changed["text"] == str(sympy.Matrix([0, 7]))
+    assert changed["latex"] == sympy.latex(sympy.Matrix([0, 7]))
+
+
+@pytest.mark.tier_b
+def test_a_stepped_run_transcript_records_the_two_phase_solver_forms():
+    """The transcript holds the two-phase part's forms, not only its solves.
+
+    ``_describe_part`` writes a part record only when ``describe()`` reports
+    forms. A stepped viscoelastic column records the projections and the solve
+    event; the ``TwoPhaseStokesDarcy`` part itself must also appear, with one
+    F0/F1 form per field and the configured body force in the momentum row.
+    """
+    solver = _hydrostatic_column(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(100),
+    )
+    orchestration_model = uw.get_default_model()
+    orchestration_model.transcript_file = None
+    with orchestration_model.step(sympy.Integer(1)):
+        solver.solve(zero_init_guess=True, timestep=sympy.Integer(1))
+
+    transcript = uw.Transcript(orchestration_model)
+    parts = [name for name in transcript.part_names() if name.startswith("TwoPhaseStokesDarcy")]
+    assert parts, transcript.part_names()
+    record = transcript.part(parts[0])
+    field_names = ("u_s_model", "p_t_model", "p_f_model")
+    assert set(record["forms"]) == {
+        f"{label}[{name}]" for name in field_names for label in ("F0", "F1")
+    }
+    assert record["forms"]["F0[u_s_model]"]["text"] == str(sympy.Matrix([0, 1]))
+
+
+@pytest.mark.tier_b
+def test_a_viscoelastic_step_records_the_history_transport_before_the_solve():
+    """The transport hook runs before the solve is recorded in the transcript.
+
+    ``SNES_MixedField.solve`` records the solve event through
+    ``_update_constants(record=True)``. The two-phase solver advances its
+    stress history in ``_before_snes_solve``, which runs a projection; moving
+    the hook ahead of the recording puts that transport event before the
+    two-phase solve event, as the Stokes family orders them. Measured on the
+    viscoelastic column, step 0: before the fix the event order was
+    ``[TwoPhaseStokesDarcy, projection]``; after it is
+    ``[projection, TwoPhaseStokesDarcy]``.
+    """
+    solver = _hydrostatic_column(
+        uw.constitutive_models.ViscoElasticPlasticFlowModel,
+        shear_modulus=sympy.Integer(100),
+    )
+    orchestration_model = uw.get_default_model()
+    orchestration_model.transcript_file = None
+    with orchestration_model.step(sympy.Integer(1)):
+        solver.solve(zero_init_guess=True, timestep=sympy.Integer(1))
+
+    events = orchestration_model.transcript[0].events
+    solve_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["kind"] == "solve" and event.get("name", "").startswith("TwoPhaseStokesDarcy")
+    )
+    assert solve_index > 0, [event.get("name") for event in events]
+    transport = events[:solve_index]
+    assert all(
+        event["kind"] == "solve" and "Projection" in event.get("name", "")
+        for event in transport
+    ), [(event["kind"], event.get("name")) for event in transport]
 
 
 @pytest.mark.parametrize("field_id", (1, 2))
@@ -1774,6 +1969,247 @@ def test_a_plain_body_force_matrix_is_still_taken():
     assert int(solver.snes.getConvergedReason()) > 0
 
 
+def _coefficient_units_solver(xi_inv=None, lambda_inv=None, **coefficients):
+    """Two-phase solver in a model whose reference quantities are not one.
+
+    The references are the review probe's: length 1000 m, viscosity
+    1e20 Pa*s and time 1e12 s. Their derived scale for 1/(Pa s) is
+    1e-20 m s/kg, so 1e-20 1/(Pa s) is one model unit, and the time scale for
+    1/s is 1e-12 s. A coefficient left at None is one model unit of its own
+    dimension, so the defaults solve the same numbers as the dimensionless
+    column.
+    """
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        length=uw.quantity(1000, "m"),
+        viscosity=uw.quantity(1e20, "Pa*s"),
+        time=uw.quantity(1e12, "s"),
+    )
+    coupling_scale = uw.get_default_model().get_scale_for_dimensionality(
+        uw.units("1/(Pa*s)").dimensionality
+    )
+    model_unit = uw.quantity(coupling_scale.magnitude, str(coupling_scale.units))
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), qdegree=3
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable(
+        "coefficient_units_u_s", mesh, mesh.dim, degree=2, continuous=True,
+        units="m/s",
+    )
+    p_t = variable(
+        "coefficient_units_p_t", mesh, 1, degree=1, continuous=True, units="Pa"
+    )
+    p_f = variable(
+        "coefficient_units_p_f", mesh, 1, degree=1, continuous=True, units="Pa"
+    )
+    return uw.systems.TwoPhaseStokesDarcy(
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=model_unit if xi_inv is None else xi_inv,
+        lambda_inv=model_unit if lambda_inv is None else lambda_inv,
+        **coefficients,
+    )
+
+
+@pytest.mark.tier_b
+def test_a_coefficient_quantity_is_non_dimensionalised_by_its_own_dimension():
+    """A dimensional coefficient given as a quantity enters at its model value.
+
+    The reference scales here are not one: 1e-20 1/(Pa s) is one model unit of
+    compaction-viscosity inverse and 1e-12 1/s is one model unit of source.
+    A setter that used the raw magnitude would store 1e-20 or 1e-12 instead.
+    """
+    solver = _coefficient_units_solver()
+    assert float(solver.xi_inv) == pytest.approx(1.0, rel=1.0e-12)
+    assert float(solver.lambda_inv) == pytest.approx(1.0, rel=1.0e-12)
+
+    solver.xi_inv = uw.quantity(1e-20, "1/(Pa*s)")
+    solver.lambda_inv = uw.quantity(1e-20, "1/(Pa*s)")
+    solver.e = uw.quantity(1e-20, "1/(Pa*s)")
+    solver.continuity_source = uw.quantity(1e-12, "1/s")
+    solver.darcy_source = uw.quantity(1e-12, "1/s")
+
+    assert float(solver.xi_inv) == pytest.approx(1.0, rel=1.0e-12)
+    assert float(solver.lambda_inv) == pytest.approx(1.0, rel=1.0e-12)
+    assert float(solver.e) == pytest.approx(1.0, rel=1.0e-12)
+    assert float(solver.continuity_source) == pytest.approx(1.0, rel=1.0e-12)
+    assert float(solver.darcy_source) == pytest.approx(1.0, rel=1.0e-12)
+    # The stored values are the converted ones, not the given magnitudes.
+    assert float(solver.xi_inv) != pytest.approx(1e-20)
+    assert float(solver.continuity_source) != pytest.approx(1e-12)
+
+    # A raw pint quantity takes the same path as a uw.quantity.
+    solver.xi_inv = 1e-20 * uw.units("1/(Pa*s)")
+    assert float(solver.xi_inv) == pytest.approx(1.0, rel=1.0e-12)
+
+
+@pytest.mark.tier_b
+def test_a_coefficient_quantity_with_a_symbolic_magnitude_is_converted():
+    """A quantity whose magnitude holds a field keeps the field and converts its constants.
+
+    A porosity-dependent coefficient is a quantity whose magnitude is a SymPy
+    expression. The field's symbol is already a model-unit value; the
+    quantity's constant is divided by the scale of the coefficient's dimension,
+    as the body-force setter does for a buoyancy quantity.
+    """
+    solver = _coefficient_units_solver()
+    porosity = uw.discretisation.MeshVariable(
+        "coefficient_symbolic_porosity", solver.mesh, 1, degree=1, continuous=True
+    )
+    solver.xi_inv = uw.quantity(1e-20 * (1 + porosity.sym[0]), "1/(Pa*s)")
+    stored = sympy.sympify(solver.xi_inv)
+    assert stored.has(porosity.sym[0])
+    assert float(stored.subs(porosity.sym[0], 0.0)) == pytest.approx(
+        1.0, rel=1.0e-12
+    )
+    assert float(stored.subs(porosity.sym[0], 1.0)) == pytest.approx(
+        2.0, rel=1.0e-12
+    )
+
+
+@pytest.mark.tier_b
+def test_a_mixed_unit_coefficient_quantity_is_converted():
+    """A quantity in a prefixed unit converts through its SI value.
+
+    1e-17 1/(kPa s) is 1e-20 1/(Pa s), which is one model unit in the probe's
+    model. A converter that took the magnitude before converting units would
+    store 1e-17 / 1e-20 = 1e3, or leave 1e-17.
+    """
+    solver = _coefficient_units_solver()
+    solver.xi_inv = uw.quantity(1e-17, "1/(kPa*s)")
+    assert float(solver.xi_inv) == pytest.approx(1.0, rel=1.0e-12)
+
+
+@pytest.mark.parametrize(
+    "coefficient, value, expected_text",
+    [
+        ("xi_inv", uw.quantity(1.0, "m"), "1/(Pa*s)"),
+        ("lambda_inv", uw.quantity(1.0, "m"), "1/(Pa*s)"),
+        ("e", uw.quantity(1.0, "m"), "1/(Pa*s)"),
+        ("continuity_source", uw.quantity(1.0, "Pa"), "1/s"),
+        ("darcy_source", uw.quantity(1.0, "Pa"), "1/s"),
+        ("c", uw.quantity(1.0, "m"), "dimensionless"),
+    ],
+)
+@pytest.mark.tier_b
+def test_a_coefficient_of_the_wrong_dimension_is_refused_by_name(
+    coefficient, value, expected_text
+):
+    """A quantity of another dimension is refused, naming both dimensions.
+
+    The message names the coefficient, the dimension found and the dimension
+    the coefficient has; a raw SympifyError says none of these.
+    """
+    solver = _coefficient_units_solver()
+    with pytest.raises(ValueError) as refused:
+        setattr(solver, coefficient, value)
+    message = str(refused.value)
+    assert coefficient in message
+    assert "has the dimension" in message
+    assert expected_text in message
+    assert "must have the dimension" in message
+    if expected_text == "dimensionless":
+        assert "dimensionless" in message
+    else:
+        expected_dim = str(uw.units(expected_text).dimensionality)
+        assert str(value.dimensionality) != expected_dim
+        assert expected_dim in message
+
+
+@pytest.mark.parametrize(
+    "coefficient, units",
+    [
+        ("xi_inv", "1/(Pa*s)"),
+        ("lambda_inv", "1/(Pa*s)"),
+        ("e", "1/(Pa*s)"),
+        ("continuity_source", "1/s"),
+        ("darcy_source", "1/s"),
+    ],
+)
+@pytest.mark.tier_b
+def test_a_bare_number_for_a_dimensional_coefficient_is_refused_in_a_units_model(
+    coefficient, units
+):
+    """A bare number of a dimensional coefficient is ambiguous: 1e-20 of what?
+
+    The stock parameter setter's wording is reused, naming the coefficient,
+    its units and the fix. Zero is the same in any units, so it stays accepted.
+    """
+    solver = _coefficient_units_solver()
+    with pytest.raises(ValueError) as refused:
+        setattr(solver, coefficient, 1e-20)
+    message = str(refused.value)
+    assert "bare number is ambiguous" in message
+    assert coefficient in message
+    assert units in message
+    setattr(solver, coefficient, 0.0)
+    assert float(getattr(solver, coefficient)) == 0.0
+
+
+@pytest.mark.tier_b
+def test_a_bare_number_for_a_dimensional_coefficient_is_ambiguous_at_construction():
+    """The constructor refuses a bare number as the setters do.
+
+    Only the library default ``e`` bypasses the check: an explicit ``e`` is
+    caller input and is refused like the other dimensional coefficients.
+    """
+    with pytest.raises(ValueError, match="bare number is ambiguous") as refused:
+        _coefficient_units_solver(xi_inv=1e-20)
+    assert "xi_inv" in str(refused.value)
+    with pytest.raises(ValueError, match="bare number is ambiguous") as refused:
+        _coefficient_units_solver(e=1e-10)
+    assert "'e'" in str(refused.value)
+
+
+@pytest.mark.tier_b
+def test_a_bare_number_without_reference_quantities_is_still_taken():
+    """Without reference quantities every number is SI and a bare number is a value.
+
+    The bare-number refusal belongs to a model with reference quantities; the
+    no-units column still takes its coefficients as plain model numbers, and a
+    quantity given there is its SI magnitude.
+    """
+    solver = _hydrostatic_column()
+    assert not uw.get_default_model().has_units()
+    solver.xi_inv = 1e-20
+    solver.continuity_source = 1e-3
+    assert float(solver.xi_inv) == 1e-20
+    assert float(solver.continuity_source) == 1e-3
+
+    solver.xi_inv = uw.quantity(1e-20, "1/(Pa*s)")
+    solver.continuity_source = uw.quantity(1e-12, "1/s")
+    assert float(solver.xi_inv) == pytest.approx(1e-20, rel=1.0e-12)
+    assert float(solver.continuity_source) == pytest.approx(1e-12, rel=1.0e-12)
+
+
+@pytest.mark.tier_b
+def test_the_default_e_constructs_in_a_units_model():
+    """The default ``e`` is a library model-unit constant, not a bare number.
+
+    A units model must still construct with its default; the explicit bare
+    number is refused by the test above, so this pins the sentinel default.
+    """
+    solver = _coefficient_units_solver()
+    assert solver.e == sympy.Float("1e-10")
+    assert float(solver.e) == pytest.approx(1e-10)
+    assert float(solver.c) == pytest.approx(2 / 3)
+
+
+@pytest.mark.tier_b
+def test_a_bare_dimensionless_c_is_accepted_in_a_units_model():
+    """``c`` is dimensionless, so a bare number for it is not ambiguous."""
+    solver = _coefficient_units_solver()
+    solver.c = sympy.Rational(2, 3)
+    assert solver.c == sympy.Rational(2, 3)
+    solver.c = 2 / 3
+    assert float(solver.c) == pytest.approx(2 / 3)
+    solver.c = uw.quantity(0.5, "")
+    assert float(solver.c) == pytest.approx(0.5)
+
+
 @pytest.mark.tier_b
 def test_solve_takes_every_argument_after_the_first_by_keyword():
     """``solve`` refuses a positional second argument.
@@ -1843,6 +2279,113 @@ def test_a_degree_0_fluid_pressure_with_an_explicit_projection_field_solves():
     np.testing.assert_allclose(
         projected[:, 0, 1], -1.0, rtol=0.0, atol=1.0e-10
     )
+
+
+def _compaction_pin_solver(resolution=4):
+    """Compaction-mode solver with no fluid-pressure Dirichlet condition.
+
+    The drive is a unit downward body force, so ``p_f`` is not constant; its
+    level is free until a pin fixes it. The pins are the only gauge condition.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(resolution, resolution),
+        minCoords=(0.0, 0.0),
+        maxCoords=(1.0, 1.0),
+        qdegree=4,
+    )
+    variable = uw.discretisation.MeshVariable
+    u_s = variable("pin_comp_u_s", mesh, mesh.dim, degree=2, continuous=True)
+    p_c = variable("pin_comp_p_c", mesh, 1, degree=1, continuous=True)
+    p_f = variable("pin_comp_p_f", mesh, 1, degree=1, continuous=True)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_c, p_f, xi_inv=1.0, pressure_mode="compaction"
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = 1.0
+    solver.fluid_model.Parameters.permeability = 1.0
+    solver.bodyforce = sympy.Matrix([0.0, -1.0])
+    solver.fluid_model.Parameters.s = sympy.Matrix([[0.0, -1.0]])
+    solver.petsc_options["ksp_type"] = "preonly"
+    solver.petsc_options["pc_type"] = "lu"
+    solver.add_dirichlet_bc(sympy.Matrix([1.0, 0.0]), "Top", field_id=0)
+    for boundary in ("Bottom", "Left", "Right"):
+        solver.add_dirichlet_bc(sympy.Matrix([0.0, 0.0]), boundary, field_id=0)
+    return solver, p_c, p_f
+
+
+def _vertex_value(field, at):
+    coordinates = np.asarray(field.coords)
+    values = np.asarray(field.array)[:, 0, 0]
+    nearest = np.argmin(
+        np.sum((coordinates - np.array(at, dtype=float)) ** 2, axis=1)
+    )
+    return float(values[nearest])
+
+
+@pytest.mark.tier_b
+def test_default_pin_in_compaction_mode_pins_the_fluid_pressure():
+    """The default pin must be the field whose null space it removes.
+
+    In compaction mode the fluid pressure enters only through its gradient, so
+    a pin on the solid (compaction) pressure leaves the fluid-pressure constant
+    free and the solve diverges. With ``field_id=None`` the default resolves to
+    the fluid pressure (field 2) and the solve is well posed.
+    """
+    solver, _p_c, p_f = _compaction_pin_solver()
+    pinned_value = 5.0
+    name = solver.pin_field_at_point(value=pinned_value, at=(0.0, 0.0))
+
+    assert name == "pin_field_2"
+    assert solver.mesh.boundaries[name].value == 1202
+    assert solver.essential_bcs[-1].f_id == 2
+
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert int(solver.snes.getIterationNumber()) == 1
+    assert np.all(np.isfinite(p_f.array))
+    assert _vertex_value(p_f, (0.0, 0.0)) == pytest.approx(pinned_value, abs=1.0e-8)
+
+
+@pytest.mark.tier_b
+def test_explicit_pin_field_id_keeps_its_meaning_in_compaction_mode():
+    """An explicit field id still selects that field, including the old default.
+
+    Both explicit pins keep their labels and values. Pinning the compaction
+    pressure (field 1) in compaction mode is valid once a Dirichlet datum on
+    the fluid pressure fixes its gauge; it pins ``p_c`` and the solve converges.
+    Non-integer explicit ids, including whole-number floats, ``bool`` values
+    and ``float("inf")``, are refused rather than coerced.
+    """
+    solver, _p_c, p_f = _compaction_pin_solver()
+    assert solver.pin_field_at_point(
+        field_id=np.int64(2), value=5.0, at=(0.0, 0.0)
+    ) == "pin_field_2"
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert _vertex_value(p_f, (0.0, 0.0)) == pytest.approx(5.0, abs=1.0e-8)
+
+    solver, p_c, _p_f = _compaction_pin_solver()
+    name = solver.pin_field_at_point(field_id=1, value=5.0, at=(0.0, 0.0))
+    assert name == "pin_field_1"
+    assert solver.mesh.boundaries[name].value == 1201
+    solver.add_dirichlet_bc(sympy.Matrix([0.0]), "Top", field_id=2)
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert _vertex_value(p_c, (0.0, 0.0)) == pytest.approx(5.0, abs=1.0e-8)
+
+    for bad_id in ("p_f", 1.0, 1.5, True, float("inf")):
+        with pytest.raises(ValueError, match="integer or None"):
+            solver.pin_field_at_point(field_id=bad_id, value=0.0, at=(0.0, 0.0))
+
+
+@pytest.mark.tier_b
+def test_default_pin_in_total_mode_still_pins_field_1():
+    """The mode-dependent default leaves total mode on the solid pressure."""
+    solver = _hydrostatic_column()
+    name = solver.pin_field_at_point(value=0.0, at=(0.0, 0.0))
+    assert name == "pin_field_1"
+    assert solver.mesh.boundaries[name].value == 1201
+    assert solver.essential_bcs[-1].f_id == 1
 
 
 @pytest.mark.tier_b
@@ -1970,3 +2513,145 @@ def test_an_update_callback_on_a_mixed_solver_sees_the_iterate():
     np.testing.assert_allclose(
         vertical[~off_the_walls], 0.0, rtol=0.0, atol=1.0e-12
     )
+
+
+@pytest.mark.parametrize(
+    "plane_strain", (True, False), ids=("plane_strain", "two_dimensional")
+)
+@pytest.mark.tier_b
+def test_the_second_invariant_is_taken_on_the_deviatoric_part(plane_strain):
+    r"""The solid of a compacting mixture is not divergence-free, so its
+    strain rate and stresses carry a volumetric part and the yield invariant
+    must remove it.
+
+    In plane strain (``plane_strain=True``) a 2-D tensor is the in-plane block
+    of a 3-D plane-strain tensor with zero out-of-plane component. For
+    ``M = diag(1, 0)`` the 3-D deviatoric part is ``diag(2/3, -1/3, -1/3)``,
+    with invariant ``1/sqrt(3)``; the full contraction gives ``1/sqrt(2)``,
+    about 22% high. An in-plane isotropic tensor ``I_2`` embedded with zero
+    out-of-plane component has deviatoric part ``diag(2/3, 2/3, -2/3)`` and
+    invariant ``1/sqrt(3)``, not zero, where the full contraction gives ``1``.
+
+    With ``plane_strain=False`` the 2-D tensor is genuinely two-dimensional:
+    ``diag(1, 0)`` has deviatoric invariant ``1/2``, ``I_2`` is already
+    deviatoric and has invariant zero, and ``[[3, 1], [1, 5]]`` has invariant
+    ``sqrt(2)``. The constitutive model routes through the solver's hook, and
+    the solver's diagnostic ``Einv2`` uses it too. The scalar fallback is the
+    same under both conventions.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2), minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0)
+    )
+    solver = _solver(mesh, "reference", plane_strain=plane_strain)
+    assert solver.plane_strain is plane_strain
+    unknowns = solver.Unknowns
+
+    M = sympy.Matrix([[1, 0], [0, 0]])
+    deviatoric = unknowns.second_invariant(M)
+    full = sympy.sqrt((M**2).trace() / 2)
+    expected_M = 1 / sympy.sqrt(3) if plane_strain else sympy.Rational(1, 2)
+    expected_I2 = 1 / sympy.sqrt(3) if plane_strain else sympy.Integer(0)
+    expected_anisotropic = (
+        sympy.sqrt(sympy.Rational(22, 3)) if plane_strain else sympy.sqrt(2)
+    )
+    assert sympy.simplify(deviatoric - expected_M) == 0
+    if plane_strain:
+        assert sympy.simplify(full - sympy.sqrt(2) / 2) == 0
+        assert sympy.simplify(deviatoric - full) != 0
+    assert sympy.simplify(solver.solid_model._second_invariant(M) - deviatoric) == 0
+
+    assert sympy.simplify(
+        unknowns.second_invariant(sympy.eye(2)) - expected_I2
+    ) == 0
+    assert sympy.simplify(
+        unknowns.second_invariant(sympy.Matrix([[3, 1], [1, 5]]))
+        - expected_anisotropic
+    ) == 0
+    assert unknowns.second_invariant(None) is None
+    assert sympy.simplify(
+        unknowns.second_invariant(sympy.Integer(1)) - sympy.sqrt(2) / 2
+    ) == 0
+    assert sympy.simplify(
+        unknowns.Einv2 - unknowns.second_invariant(unknowns.E)
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    "plane_strain, expected",
+    ((True, 25 * np.sqrt(3.0)), (False, 50.0)),
+    ids=("plane_strain", "two_dimensional"),
+)
+@pytest.mark.tier_b
+def test_a_compacting_solids_yield_viscosity_uses_the_deviatoric_rate(
+    plane_strain, expected
+):
+    r"""The plastic viscosity is ``tau_y / (2 edot_II')`` of the deviatoric
+    rate, not of the full one.
+
+    A prescribed solid velocity ``u_s = (eps x, 0)`` on a 2-D mesh gives
+    ``E = diag(eps, 0)``. In plane strain its deviatoric invariant is
+    ``eps/sqrt(3)`` and its full invariant is ``eps/sqrt(2)``; with
+    ``tau_y = 1``, ``eta_0 = 100`` and ``eps = 0.02`` the yielded viscosity is
+    ``sqrt(3)/(2 eps) = 25*sqrt(3) = 43.3013``, where the full invariant gives
+    ``1/(sqrt(2) eps) = 35.36``.
+
+    In a genuinely 2-D domain (``plane_strain=False``, with the consistent
+    ``c = 1``) its deviatoric invariant is ``eps/2``, so the yielded viscosity
+    is ``1/(2 eps/2) = 1/eps = 50``.
+    """
+    solver_parameters = {"plane_strain": plane_strain}
+    if not plane_strain:
+        solver_parameters["c"] = sympy.Integer(1)
+    solver = _hydrostatic_column(
+        uw.constitutive_models.ViscoPlasticFlowModel,
+        yield_stress=sympy.Integer(1),
+        **solver_parameters,
+    )
+    constitutive_model = solver.solid_model
+    constitutive_model.yield_mode = "min"
+
+    eps = 0.02
+    coords = np.asarray(solver.u_s.coords)
+    velocity = np.zeros_like(solver.u_s.array)
+    velocity[:, 0, 0] = eps * coords[:, 0]
+    solver.u_s.array[:] = velocity
+    points = np.array([[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]])
+
+    viscosity = uw.function.evaluate(constitutive_model.viscosity.sym, points)
+    np.testing.assert_allclose(viscosity, expected, rtol=1.0e-12)
+
+
+@pytest.mark.tier_b
+def test_a_three_dimensional_mesh_is_always_three_dimensional():
+    r"""A 3-D mesh has three-dimensional invariants under the default
+    ``plane_strain=True``, and refuses ``plane_strain=False`` because the
+    flag is defined only for a 2-D mesh.
+    """
+    uw.reset_default_model()
+    mesh = uw.meshing.StructuredQuadBox(
+        elementRes=(2, 2, 2),
+        minCoords=(0.0, 0.0, 0.0),
+        maxCoords=(1.0, 1.0, 1.0),
+        degree=1,
+        qdegree=1,
+    )
+    solver = _solver(mesh, "reference")
+    assert solver.plane_strain is True
+    unknowns = solver.Unknowns
+
+    M = sympy.Matrix.diag(1, 0, 0)
+    assert sympy.simplify(
+        unknowns.second_invariant(M) - 1 / sympy.sqrt(3)
+    ) == 0
+    assert unknowns.second_invariant(sympy.eye(3)) == 0
+    assert sympy.simplify(
+        solver.solid_model._second_invariant(M)
+        - unknowns.second_invariant(M)
+    ) == 0
+    assert sympy.simplify(
+        unknowns.Einv2 - unknowns.second_invariant(unknowns.E)
+    ) == 0
+
+    with pytest.raises(ValueError, match="plane_strain=False is only defined for a 2-D mesh"):
+        _solver(mesh, "reference", plane_strain=False)

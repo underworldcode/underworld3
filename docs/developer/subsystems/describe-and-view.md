@@ -35,7 +35,7 @@ The kinds and what they contain:
 
 | kind | children | facts worth knowing |
 |---|---|---|
-| `solver` | its constitutive model and its histories | `unknown`, `dim`; `forms` are `F0`, `F1`, `PF0` as implemented |
+| `solver` | its constitutive model and its histories | `unknown`, `dim`; `forms` are `F0`, `F1`, `PF0` for the template solvers, and one `F0[field]`/`F1[field]` pair per field for a mixed solver (`SNES_MixedField`, `TwoPhaseStokesDarcy`) |
 | `constitutive_model` | none | parameters as terms; the flux as a form |
 | `history` | none | `scheme`, `order`, `theta`: the time integrator a part used |
 | `mesh` | its variables | dimension, cells, coordinate system, units, boundaries, cell quality |
@@ -73,7 +73,8 @@ uw.systems.ddt.SemiLagrangian.describe_class()                  # the scheme and
 ```
 
 `describe_class()` reads what the class declares: the residual templates
-(`F0`, `F1`, `PF0`) with their symbols and descriptions, `_solver_terms`,
+(`F0`, `F1`, `PF0`, or the per-field `F0[field]`/`F1[field]` rows a mixed
+solver reports) with their symbols and descriptions, `_solver_terms`,
 the `add_*_bc` methods, the parameter descriptors of a constitutive
 model's `_Parameters`, and the docstring, which becomes `documentation`.
 `view()` on a class renders it, and `view(class_documentation=True)` on an

@@ -12,20 +12,125 @@ import underworld3 as uw
 from underworld3.cython.generic_solvers import SNES_MixedField, _refuse_on_every_rank
 from underworld3.systems.solvers import (
     _StressHistoryMixin,
+    _history_record,
     _refuse_a_body_force_of_another_dimension,
     _refuse_a_plain_body_force,
 )
 from underworld3.utilities import multigrid_options
+from underworld3.utilities._api_tools import _bare_number_message, _is_bare_number
 
 
-def _symbolic_value(value, name="a coefficient"):
+#: Units of the two-phase coefficients, by the coefficient name. A quantity
+#: given for a coefficient is checked against its dimension and converted to
+#: the model's value by ``_symbolic_value``. ``c`` is the deviatoric
+#: correction, a pure number.
+_COEFFICIENT_UNITS = {
+    "xi_inv": "1/(Pa*s)",
+    "lambda_inv": "1/(Pa*s)",
+    "e": "1/(Pa*s)",
+    "continuity_source": "1/s",
+    "darcy_source": "1/s",
+    "c": "",
+}
+
+#: Default regularisation of the inverse compaction coupling, in model units.
+#: It enters ``xi_e_inv = sqrt(xi_inv**2 + e**2)`` beside ``xi_inv``, so it is
+#: a value of ``xi_inv`` after non-dimensionalisation and scales with the
+#: model's compaction-viscosity reference, not with the mesh. It bounds the
+#: fluid-pressure diagonal where ``xi_inv`` vanishes; a model whose reference
+#: viscosity is far from one must scale it with the model, or pass ``e`` as a
+#: quantity.
+_MODEL_UNIT_REGULARISATION = sympy.Float("1e-10")
+
+#: Default smoothing length squared of the projected Darcy velocity, in model
+#: mesh units (the mesh length unit squared). It sets the projection's filter
+#: width and suits a domain of order one; scale it with the model.
+_MODEL_UNIT_PROJECTION_SMOOTHING = 1.0e-6
+
+
+class _DefaultE:
+    """Sentinel default for the constructor's ``e`` argument.
+
+    The library default is the model-unit constant, not a bare number the
+    caller gave, so it bypasses the bare-number refusal an explicit
+    ``e=1e-10`` meets in a units model. Its repr is the value it stands for.
+    """
+
+    def __repr__(self):
+        return "1e-10 (model units)"
+
+
+_USE_DEFAULT_E = _DefaultE()
+
+
+def _symbolic_value(value, name):
     """Convert a supported coefficient input to its symbolic representation.
 
     A scalar ``MeshVariable`` sympifies through its ``_sympy_`` to a 1x1
     matrix, so it is unwrapped to its single entry: a coefficient given as a
     field is that field's value, not a matrix. Any other matrix shape has no
     scalar meaning here and is refused by the argument's name.
+
+    The declared dimension of each coefficient is in ``_COEFFICIENT_UNITS``. A
+    quantity (``uw.quantity`` or a raw pint quantity) is checked against it and
+    converted to the value the solver uses: non-dimensionalised by the model's
+    scale for that dimension when the model has reference quantities and
+    scaling is active, and its SI magnitude otherwise. A quantity whose
+    magnitude is symbolic is converted as in
+    ``_symbolic_body_force_in_model_units``. A bare number for a dimensional
+    coefficient is refused when the model has reference quantities, as the
+    stock parameter setters refuse one; zero is the same in any units. SymPy
+    expressions of fields and numbers are taken as written in model units.
     """
+    from underworld3.function import functions_unit_system as _fus
+    from underworld3.function.quantities import UWQuantity, from_raw_pint
+
+    value = from_raw_pint(value)
+    units = _COEFFICIENT_UNITS[name]
+    expected = uw.units(units).dimensionality
+    dimensional = bool(expected)
+    orchestration_model = uw.get_default_model()
+
+    if isinstance(value, UWQuantity):
+        given = value.dimensionality
+        if given != expected:
+            expected_text = f"{expected} ({units})" if dimensional else "dimensionless"
+            raise ValueError(
+                f"{name} {value} has the dimension {given}; {name} must have "
+                f"the dimension {expected_text}."
+            )
+        if value._pint_qty is None:
+            return sympy.sympify(value.value)
+        raw_magnitude = value._pint_qty.magnitude
+        if not isinstance(raw_magnitude, sympy.Basic) and numpy.ndim(raw_magnitude) != 0:
+            raise ValueError(
+                f"{name} must be a scalar or a scalar field, not a quantity "
+                f"with {numpy.ndim(raw_magnitude)} dimensions"
+            )
+        symbolic = _symbolic_body_force_in_model_units(value)
+        if symbolic is not None:
+            return symbolic
+        if not orchestration_model.has_units() or not uw.is_nondimensional_scaling_active():
+            # Without reference quantities, or with scaling switched off, the
+            # fields run unscaled in SI, so the SI magnitude is the model value.
+            return float(value._pint_qty.to_base_units().magnitude)
+        try:
+            orchestration_model.get_scale_for_dimensionality(expected)
+        except ValueError:
+            # The model has no reference scale for this dimension, so its
+            # fields run in SI: the SI magnitude is the model value.
+            return float(value._pint_qty.to_base_units().magnitude)
+        nd = uw.non_dimensionalise(value)
+        return float(nd.magnitude if hasattr(nd, "magnitude") else nd)
+
+    if (
+        dimensional
+        and _is_bare_number(value)
+        and not _fus._internal_resampling_depth
+        and orchestration_model.has_units()
+    ):
+        raise ValueError(_bare_number_message(name, units, value))
+
     if hasattr(value, "_sympify_"):
         value = value._sympify_()
     value = sympy.sympify(value)
@@ -83,12 +188,14 @@ def _symbolic_body_force_in_model_units(quantity):
     magnitude = pint_value.to_base_units().magnitude
     if not isinstance(magnitude, sympy.Basic) or magnitude.is_number:
         return None
-    model = uw.get_default_model()
-    if not model.has_units() or not uw.is_nondimensional_scaling_active():
+    orchestration_model = uw.get_default_model()
+    if not orchestration_model.has_units() or not uw.is_nondimensional_scaling_active():
         return magnitude
     try:
-        scale = model.get_scale_for_dimensionality(quantity.dimensionality)
+        scale = orchestration_model.get_scale_for_dimensionality(quantity.dimensionality)
     except ValueError:
+        # The model has no reference scale for this dimension, so its fields
+        # run in SI and the SI magnitude is the model value.
         return magnitude
     return magnitude / sympy.Float(float(scale.magnitude))
 
@@ -100,6 +207,26 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     constitutive model supplies the viscous stress, and the solver adds the
     divergence correction :math:`-c\eta\nabla\cdot\mathbf{u}_s\,\mathbf{I}`
     to momentum.
+
+    The mixture compacts, so :math:`\nabla\cdot\mathbf{u}_s` need not vanish
+    and the solid strain rate and stresses are not deviatoric. The yield and
+    plasticity second invariants are taken on the deviatoric part of the
+    tensor in the modelled space. With ``plane_strain=True`` (the default), a
+    tensor on a 2-D mesh is read as the in-plane block of a 3-D plane-strain
+    tensor with zero out-of-plane components, so the effective mechanics
+    dimension is :math:`d=3` and the deviatoric part is
+    :math:`M' = M - (\operatorname{tr}M/3)\,\mathbf{I}_3`. With
+    ``plane_strain=False``, a 2-D mesh is a genuinely two-dimensional domain,
+    :math:`d=2`, and :math:`M' = M - (\operatorname{tr}M/2)\,\mathbf{I}_2`.
+    A 3-D mesh is always :math:`d=3` and refuses ``plane_strain=False``.
+
+    The invariant is :math:`\sqrt{(\operatorname{tr}(M^2) -
+    \operatorname{tr}(M)^2/d)/2}`. The volumetric rate or stress therefore
+    does not inflate the invariant. The matching momentum divergence correction
+    is :math:`c=2/d`: :math:`2/3` for a 3-D domain or a 2-D plane-strain model
+    (the default) and :math:`1` for a genuinely 2-D domain. The solver keeps
+    the user-supplied ``c`` unchanged; choosing :math:`c` to match
+    ``plane_strain`` is the user's responsibility.
 
     ``p_t`` is the **total pressure** when ``pressure_mode="total"`` and the
     **compaction pressure** :math:`p_c` when ``pressure_mode="compaction"``.
@@ -146,8 +273,8 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     For **absolute** rather than deviation pressures, the static overburden
     :math:`S=(\rho_{\rm bulk}-\rho_f)g\,d` must be removed inside both scalar
     rows, with opposite signs in ``continuity_source`` and ``darcy_source`` so
-    that the mixture balance above is preserved. ``tests/test_1151`` shows the
-    corrected state and what the uncorrected one does.
+    that the mixture balance above is preserved. ``tests/test_1205_absolute_pressure_hydrostatic.py``
+    shows the corrected state and what the uncorrected one does.
 
     For pressure-dependent viscoplastic (Drucker--Prager / Terzaghi) solid
     rheologies, ``pressure_mode="compaction"`` is strongly preferred whenever a
@@ -194,36 +321,124 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         pressure. ``p_t`` is total pressure or compaction pressure according
         to ``pressure_mode``. Their degree and continuity flags define the
         finite-element spaces.
-    xi_inv : scalar, SymPy expression, or MeshVariable
-        Inverse compaction-viscosity coupling coefficient. No default is
-        provided so the user must select the compaction law.
+    xi_inv : scalar, SymPy expression, MeshVariable, or quantity
+        Inverse compaction-viscosity coupling coefficient, dimension
+        1/(Pa*s). A quantity is checked against that dimension and converted
+        to model units in a model with reference quantities; a bare number is
+        refused there. No default is provided so the user must select the
+        compaction law.
     lambda_inv : scalar, SymPy expression, or None, optional
-        Pressure-level (gauge) term used only in total mode. It removes the
+        Pressure-level (gauge) term used only in total mode, dimension
+        1/(Pa*s), converted as ``xi_inv`` is. It removes the
         common-mode null space of the two pressure rows at the cost of a
         mixture-divergence residual :math:`\lambda^{-1}p_t`; see the class
         docstring. Required in total mode and ignored in compaction mode.
     v_Field : MeshVariable, optional
         Target field for the projected physical Darcy velocity. If omitted,
         a vector field is created at degree ``p_f.degree - 1``.
-    e : scalar, default=1e-10
+    e : scalar or quantity, default=1e-10 (model units)
         Regularisation in :math:`\xi_e^{-1}=\sqrt{(\xi^{-1})^2+e^2}`. It also
         perturbs the mixture balance, by
         :math:`(\xi_e^{-1}-\xi^{-1})p_f`, and is ignored in compaction mode.
-    c : scalar or SymPy expression, default=2/3
-        Divergence correction in the momentum stress.
+        It has dimension 1/(Pa*s). The default is the library model-unit
+        constant, 1e-10, taken directly in the solver's model units; it scales
+        with the model's compaction viscosity, so a model whose physical
+        viscosity reference is far from one should pass a quantity, e.g.
+        ``uw.quantity(1e-20, "1/(Pa*s)")``. An explicit bare number is refused
+        when the model has reference quantities.
+    c : scalar, SymPy expression or quantity, default=2/3
+        Divergence correction in the momentum stress. Dimensionless, so a bare
+        number is accepted in a units model. It is used exactly as supplied.
+        The consistent choice is :math:`c=2/d`, which makes the momentum
+        stress the deviatoric stress in :math:`d` dimensions: :math:`2/3` for
+        a 3-D domain or a 2-D plane-strain model (the default,
+        ``plane_strain=True``), and :math:`1` for a genuinely 2-D domain
+        (``plane_strain=False``). The solver does not infer ``c`` from
+        ``plane_strain``.
+    plane_strain : bool, default=True
+        How tensors on a 2-D mesh are interpreted. ``True`` reads a 2-D
+        tensor as the in-plane block of a 3-D plane-strain tensor with zero
+        out-of-plane components, so the second invariant uses :math:`d=3`
+        (matching the default ``c=2/3``). ``False`` reads it as a genuinely
+        two-dimensional tensor, so the invariant uses :math:`d=2` (matching
+        ``c=1``). A 3-D mesh is always three-dimensional; ``plane_strain=False``
+        on a 3-D mesh raises ``ValueError``.
     pressure_mode : {"total", "compaction"}, default="total"
         Meaning of the solid-pressure field and choice of pressure residuals.
     verbose : bool, default=False
         Enable solver setup and solve messages.
-    smoothing : float, default=1e-6
+    smoothing : float, default=1e-6 (model units)
         Smoothing length squared for the projection of the physical Darcy
-        velocity onto ``v_Field``. It is in mesh units, so it has to be scaled
-        with the model: the default suits a domain of order one.
+        velocity onto ``v_Field``. It is the library model-unit constant, in
+        the mesh's model coordinates squared rather than in physical units, so
+        it scales with the mesh and has to be set with it: the default suits a
+        domain of order one.
     solver_preset : {"mumps", "phys_schur_mumps", "phys_mult_a11", "vel_schur_a11_mumps", "vel_schur_a11", "gmres_ilu"}, default="mumps"
         Named linear solver / fieldsplit preconditioner configuration applied
         at construction (see :attr:`solver_preset` for benchmark-derived
         selection notes across linear MMS and Drucker--Prager plasticity).
     """
+
+    class _Unknowns(SNES_MixedField._Unknowns):
+        """Kinematics of a compacting mixture: invariants of the deviatoric part.
+
+        The solid velocity is not constrained to be divergence-free, so ``E``
+        and the stresses built from it carry a volumetric part. Constitutive
+        models take their yield and plasticity invariants through
+        :meth:`second_invariant`, which removes the volumetric part of the
+        tensor in the effective mechanics dimension ``d`` before contracting.
+        A 2-D mesh uses the plane-strain convention (``d = 3``) when the
+        solver's ``plane_strain`` flag is true, matching the default
+        ``c = 2/3`` divergence correction; with ``plane_strain=False`` the
+        domain is genuinely two-dimensional (``d = 2``), matching ``c = 1``.
+        A 3-D mesh is always ``d = 3``.
+        """
+
+        @SNES_MixedField._Unknowns.u.setter
+        def u(inner_self, new_u):
+            SNES_MixedField._Unknowns.u.fset(inner_self, new_u)
+            if inner_self._E is not None:
+                inner_self._Einv2 = inner_self.second_invariant(inner_self._E)
+
+        def second_invariant(inner_self, M):
+            r"""Second invariant :math:`\sqrt{\tfrac12 M'_{ij}M'_{ij}}` of the
+            deviatoric part :math:`M' = M - \tfrac1d\operatorname{tr}(M)\,I_d`
+            in the effective mechanics dimension :math:`d`.
+
+            On a 3-D mesh :math:`d=3`. On a 2-D mesh, ``plane_strain=True``
+            (the default) reads the tensor as the in-plane block of a 3-D
+            plane-strain tensor with zero out-of-plane components, so
+            :math:`d=3` and the out-of-plane part is
+            :math:`M'_{zz} = -\tfrac13\operatorname{tr}(M)` rather than zero.
+            The invariant is then
+            :math:`\sqrt{(\operatorname{tr}(M^2) - \operatorname{tr}(M)^2/3)/2}`,
+            the same expression as a 3-D mesh's deviatoric invariant. For
+            example ``diag(eps, 0)`` has invariant :math:`\epsilon/\sqrt3` and
+            the in-plane isotropic tensor :math:`I_2` embedded with zero
+            out-of-plane component has invariant :math:`1/\sqrt3`, not zero.
+            This matches the momentum row's default ``c = 2/3`` correction:
+            the in-plane part of :math:`2\eta(E - \operatorname{tr}(E)/3\,I_3)`
+            is :math:`2\eta E - \tfrac23\eta\operatorname{tr}(E)\,I_2`.
+
+            With ``plane_strain=False`` a 2-D tensor is genuinely
+            two-dimensional, :math:`d=2`, and the invariant is
+            :math:`\sqrt{(\operatorname{tr}(M^2) - \operatorname{tr}(M)^2/2)/2}`:
+            ``diag(eps, 0)`` has invariant :math:`\epsilon/2` and the
+            in-plane isotropic tensor :math:`I_2` has invariant zero. This
+            matches the momentum row's ``c = 1`` correction, the in-plane part
+            of :math:`2\eta(E - \operatorname{tr}(E)/2\,I_2)`.
+
+            ``None`` is returned unchanged. A scalar is not a tensor and is
+            returned as its plain contraction :math:`|s|/\sqrt2`.
+            """
+            if M is None:
+                return None
+            if not isinstance(M, sympy.MatrixBase):
+                scalar = sympy.sympify(M)
+                return sympy.sqrt(scalar**2 / 2)
+            solver = inner_self._owning_solver
+            d = 2 if solver.mesh.dim == 2 and not solver._plane_strain else 3
+            return sympy.sqrt(((M**2).trace() - M.trace()**2 / d) / 2)
 
     SOLVER_PRESETS = (
         "mumps",
@@ -249,13 +464,19 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         xi_inv,
         lambda_inv=None,
         v_Field=None,
-        e=sympy.Float("1e-10"),
+        e=_USE_DEFAULT_E,
         c=sympy.Rational(2, 3),
+        plane_strain=True,
         verbose=False,
         pressure_mode="total",
-        smoothing=1.0e-6,
+        smoothing=_MODEL_UNIT_PROJECTION_SMOOTHING,
         solver_preset="mumps",
     ):
+        if not plane_strain and mesh.dim != 2:
+            raise ValueError(
+                "plane_strain=False is only defined for a 2-D mesh; "
+                f"this mesh has dimension {mesh.dim}"
+            )
         if pressure_mode not in ("total", "compaction"):
             raise ValueError("pressure_mode must be 'total' or 'compaction'")
         for argument_name, field in (("u_s", u_s), ("p_t", p_t), ("p_f", p_f)):
@@ -307,13 +528,22 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         self.p_t = p_t
         self.p_f = p_f
         self._pressure_mode = pressure_mode
+        # Stored before super().__init__, which creates the Unknowns whose
+        # second_invariant reads it.
+        self._plane_strain = bool(plane_strain)
         self._xi_inv = _symbolic_value(xi_inv, name="xi_inv")
         self._lambda_inv = (
             None
             if lambda_inv is None
             else _symbolic_value(lambda_inv, name="lambda_inv")
         )
-        self._e = _symbolic_value(e, name="e")
+        # The library default is a model-unit constant, not caller input, so it
+        # does not pass through the bare-number refusal an explicit e meets.
+        self._e = (
+            _MODEL_UNIT_REGULARISATION
+            if e is _USE_DEFAULT_E
+            else _symbolic_value(e, name="e")
+        )
         self._divergence_coefficient = _symbolic_value(c, name="c")
         self._fluid_unknowns = SimpleNamespace(u=p_f, DuDt=None, DFDt=None)
         self._solid_model = None
@@ -467,6 +697,11 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         self.is_setup = False
 
     @property
+    def plane_strain(self):
+        """Whether a 2-D mesh is read as a plane-strain block of a 3-D tensor."""
+        return self._plane_strain
+
+    @property
     def pressure_mode(self):
         """Pressure interpretation used by the mixed residual rows."""
         return self._pressure_mode
@@ -512,6 +747,9 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
     @c.setter
     def c(self, value):
         self._divergence_coefficient = _symbolic_value(value, name="c")
+        # The history source bakes in the divergence correction, so a new c
+        # must rebuild the solver's pointwise functions and re-record it.
+        self.constitutive_model._solver_is_setup = False
         self.is_setup = False
 
     @property
@@ -620,7 +858,11 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @property
     def continuity_source(self):
-        """Source added to the UW3-native total-pressure row."""
+        """Source added to the UW3-native total-pressure row.
+
+        Dimension 1/s: a quantity is checked and converted to model units in a
+        model with reference quantities, where a bare number is refused.
+        """
         return self._continuity_source
 
     @continuity_source.setter
@@ -630,7 +872,11 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
     @property
     def darcy_source(self):
-        """Source in the fluid-pressure row."""
+        """Source in the fluid-pressure row.
+
+        Dimension 1/s: a quantity is checked and converted to model units in a
+        model with reference quantities, where a bare number is refused.
+        """
         return self._darcy_source
 
     @darcy_source.setter
@@ -644,22 +890,32 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         self._update_residuals()
         return self._residual_forms
 
-    def pin_field_at_point(self, field_id=1, value=0.0, at=None, label_name=None,
+    def pin_field_at_point(self, field_id=None, value=0.0, at=None, label_name=None,
                            tolerance=None):
         r"""Pin a single scalar dof at the mesh vertex nearest ``at``.
 
         A field that enters the equations only through its gradient is determined
         only up to an additive constant. Pinning one vertex fixes that level
         without over-constraining the field. Which field carries the null space
-        depends on the mode. In ``total`` mode the two pressures appear only as
-        ``grad(p_t + p_f)``, so a common shift of both is free and a pin on
-        either field fixes it; the default ``field_id=1`` pins the solid
-        pressure. In ``compaction`` mode the mass row ties the solid pressure to
-        ``div(u_s)`` and the free mode is a shift of the fluid pressure alone, so
-        the pin belongs on ``field_id=2`` -- on the default the system stays
-        singular and the solve fails. The pin fixes the level, not the
-        factorisation's rank: a direct solve may still want a small
-        ``pc_factor_shift_type`` (``test_1148`` uses one).
+        depends on the mode, and the default ``field_id=None`` picks the field
+        that removes it. In ``total`` mode the pressures enter momentum only as
+        ``grad(p_t + p_f)``. In the algebraically equivalent limit
+        ``lambda_inv = 0, e = 0`` (where ``xi_e_inv = xi_inv``) a common shift
+        of both pressures is the free mode and a pin on either field fixes it.
+        With nonzero ``lambda_inv`` or the ``xi_e_inv - xi_inv`` regularisation
+        term the scalar rows already anchor the pressure level, so a pin is an
+        extra constraint rather than the gauge fix. The default resolves to
+        ``field_id=1``, the solid pressure. In ``compaction`` mode the mass row
+        ties the solid pressure
+        (compaction pressure ``p_c``) to ``div(u_s)``, so pinning it fixes that
+        field alone, while the fluid pressure still enters only through its
+        gradient: a constant shift of ``p_f`` alone leaves the system singular.
+        The default therefore resolves to ``field_id=2``, the fluid pressure.
+        An explicit ``field_id`` keeps its meaning in both modes; pinning
+        ``p_c`` in compaction mode is valid when another condition, such as a
+        Dirichlet datum on ``p_f``, fixes the fluid-pressure gauge. The pin
+        fixes the level, not the factorisation's rank: a direct solve may still
+        want a small ``pc_factor_shift_type`` (``test_1204`` uses one).
 
         This method is collective: it gathers candidate vertices from every rank,
         so it must be called by all of them. Calling it under ``if rank == 0``
@@ -675,8 +931,12 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
 
         Parameters
         ----------
-        field_id : int, default=1
-            Index into the solver's ordered ``fields``. Must be a continuous
+        field_id : int or None, default=None
+            Index into the solver's ordered ``fields``. ``None`` selects ``1``
+            (``p_t``) in ``total`` mode and ``2`` (``p_f``) in ``compaction``
+            mode, the field that carries the null space in that mode. Must be
+            an integer; a ``bool`` or a float, even a whole-number one, is
+            refused rather than coerced. The chosen field must be a continuous
             scalar field: a discontinuous field's dofs are inside the cells, so
             a vertex label would constrain none of them.
         value : float or SymPy expression, default=0.0
@@ -707,6 +967,12 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
         if at is None:
             raise ValueError("pin_field_at_point requires at=(x, y, ...) coordinates")
 
+        if field_id is None:
+            field_id = 2 if self.pressure_mode == "compaction" else 1
+        if isinstance(field_id, bool) or not isinstance(field_id, (int, numpy.integer)):
+            raise ValueError(
+                f"field_id must be an integer or None; got {field_id!r}"
+            )
         field_id = int(field_id)
         if field_id < 0 or field_id >= self.n_fields:
             raise ValueError(f"field_id {field_id} is outside 0..{self.n_fields - 1}")
@@ -1237,6 +1503,30 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
             self.solid_model, "requires_stress_history", False
         )
 
+    def _stress_history_record(self, constitutive_model):
+        """The memory stress the momentum row carries, in the history encoding.
+
+        The momentum row subtracts ``c * eta_div * div(u_s) * I`` from the
+        constitutive flux, so the history commits the memory part of that
+        corrected stress: a model that separates a solvent keeps it out of the
+        history, as :attr:`history_flux` requires. If the uncorrected flux
+        were committed the volumetric stress would never relax and steady
+        creep would depend on the elastic modulus.
+        """
+        flux = getattr(constitutive_model, "history_flux", None)
+        if flux is None:
+            flux = constitutive_model.flux
+        # Same divergence expression as the momentum row in _update_residuals;
+        # the two must stay in step.
+        div_u_s = sympy.trace(sympy.Matrix(self.Unknowns.L))
+        corrected = flux - (
+            self.c
+            * constitutive_model.divergence_viscosity
+            * div_u_s
+            * sympy.eye(self.mesh.dim)
+        )
+        return _history_record(constitutive_model, flux=corrected)
+
     def _before_snes_solve(self, verbose=False):
         """Advance the stress history to the state the momentum solve reads."""
         if not self._stress_history_active():
@@ -1246,10 +1536,12 @@ class TwoPhaseStokesDarcy(_StressHistoryMixin, SNES_MixedField):
             verbose=verbose,
             evalf=self._stress_history_evalf,
         )
-        # The advance refreshes the model's BDF coefficients, and the solve
-        # pushed the constants to the DS before this hook ran, so they are
-        # pushed again here rather than arriving a step late at order 2 or
-        # with a varying timestep.
+        # The advance refreshes the model's BDF coefficients. This hook runs
+        # before the solve's _update_constants(record=True), so the refreshed
+        # coefficients are pushed to the DS here before the auxiliary vector
+        # is repacked and the solve runs; _update_constants(record=True) then
+        # records the solve and pushes the same constants again. The push here
+        # keeps the DS current at the order the history just advanced to.
         self._update_constants(record=False)
 
     def solve(

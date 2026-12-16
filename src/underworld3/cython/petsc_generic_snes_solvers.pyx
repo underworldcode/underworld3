@@ -3693,64 +3693,57 @@ class SolverBaseClass(uw_object):
                       facts=facts, forms=forms or None, terms=terms or None,
                       conditions=conditions or None, terms_declared=bool(terms))
 
-    def describe(self, depth=4):
-        """What this solver solves, as data.
+    def _unpack_named_expressions(self, expression, level, depth, seen):
+        """Named expressions inside ``expression``, and inside those.
 
-        The residual templates with their symbols and descriptions, the named
-        expressions they contain — expanded RECURSIVELY, so a constitutive
-        model written in terms of further named quantities is followed rather
-        than printed as one opaque value — and the boundary conditions.
-
-        One description, two consumers. :meth:`view` renders it for a reader
-        and the run transcript serialises it, so the equation a note quotes and
-        the equation the run recorded cannot drift apart.
-
-        Parameters
-        ----------
-        depth : int, default 4
-            How far to follow named expressions into each other. A cycle stops
-            at the symbol that repeats, whatever the depth.
-
-        Returns
-        -------
-        dict
+        ``seen`` is shared across one description's expressions so a name met
+        more than once is listed once.
         """
         import sympy
 
-        def unpack(expression, level, seen):
-            """Named expressions inside ``expression``, and inside those."""
-            out = []
-            if level > depth:
-                return out
-            try:
-                found = list(uw.function.fn_extract_expressions(expression))
-            except Exception:
-                return out
-            # A value that IS a named expression — Parameters.diffusivity set
-            # to the user's own uw.expression — contains no sub-expressions,
-            # so extraction returns nothing and the user's name, units and
-            # description would never appear. It is the child.
-            if (hasattr(expression, "symbol") and hasattr(expression, "sym")
-                    and not any(e is expression for e in found)):
-                found.append(expression)
-            for named in sorted(found, key=lambda e: str(getattr(e, "symbol", e))):
-                symbol = str(getattr(named, "symbol", named))
-                if symbol in seen:
-                    continue
-                seen.add(symbol)
-                value = getattr(named, "sym", None)
-                description = str(getattr(named, "description", "") or "")
-                out.append({
-                    "symbol": symbol,
-                    "latex": sympy.latex(value) if value is not None else None,
-                    "value": str(value) if value is not None else None,
-                    "units": (str(named.units)
-                              if getattr(named, "units", None) else None),
-                    "description": ("" if description == "No description provided"
-                                    else description),
-                    "where": unpack(value, level + 1, seen) if value is not None else [],
-                })
+        out = []
+        if level > depth:
             return out
+        try:
+            found = list(uw.function.fn_extract_expressions(expression))
+        except Exception:
+            # A value that is not an expression (a record, a number) has no
+            # named sub-expressions to follow.
+            return out
+        # A value that IS a named expression — Parameters.diffusivity set
+        # to the user's own uw.expression — contains no sub-expressions,
+        # so extraction returns nothing and the user's name, units and
+        # description would never appear. It is the child.
+        if (hasattr(expression, "symbol") and hasattr(expression, "sym")
+                and not any(e is expression for e in found)):
+            found.append(expression)
+        for named in sorted(found, key=lambda e: str(getattr(e, "symbol", e))):
+            symbol = str(getattr(named, "symbol", named))
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            value = getattr(named, "sym", None)
+            description = str(getattr(named, "description", "") or "")
+            out.append({
+                "symbol": symbol,
+                "latex": sympy.latex(value) if value is not None else None,
+                "value": str(value) if value is not None else None,
+                "units": (str(named.units)
+                          if getattr(named, "units", None) else None),
+                "description": ("" if description == "No description provided"
+                                else description),
+                "where": (self._unpack_named_expressions(value, level + 1, depth, seen)
+                          if value is not None else []),
+            })
+        return out
+
+    def _describe_forms(self, depth=4):
+        """The residual forms this solver assembles, as ``{name: record}``.
+
+        ``SolverBaseClass``'s ``F0``/``F1`` are guards that raise; a solver
+        whose rows are not templates overrides this method to report them.
+        """
+        import sympy
 
         forms, seen = {}, set()
         # SolverBaseClass's F0/F1 are guards that raise. A solver that declares
@@ -3783,7 +3776,34 @@ class SolverBaseClass(uw_object):
                 "latex": sympy.latex(expression),
                 "text": str(expression),
             }
-            forms[name]["where"] = unpack(expression, 1, seen)
+            forms[name]["where"] = self._unpack_named_expressions(expression, 1, depth, seen)
+        return forms
+
+    def describe(self, depth=4):
+        """What this solver solves, as data.
+
+        The residual templates with their symbols and descriptions, the named
+        expressions they contain — expanded RECURSIVELY, so a constitutive
+        model written in terms of further named quantities is followed rather
+        than printed as one opaque value — and the boundary conditions.
+
+        One description, two consumers. :meth:`view` renders it for a reader
+        and the run transcript serialises it, so the equation a note quotes and
+        the equation the run recorded cannot drift apart.
+
+        Parameters
+        ----------
+        depth : int, default 4
+            How far to follow named expressions into each other. A cycle stops
+            at the symbol that repeats, whatever the depth.
+
+        Returns
+        -------
+        dict
+        """
+        import sympy
+
+        forms = self._describe_forms(depth)
 
         mechanisms = self._constraint_mechanisms()
         conditions = []
@@ -3841,7 +3861,8 @@ class SolverBaseClass(uw_object):
                     "description": term.get("description", ""),
                     "latex": sympy.latex(value) if symbolic else None,
                     "text": str(value) if value is not None else None,
-                    "where": unpack(value, 1, set()) if value is not None else [],
+                    "where": (self._unpack_named_expressions(value, 1, depth, set())
+                              if value is not None else []),
                 })
 
         unknown = getattr(getattr(self, "u", None), "name", None)
@@ -14799,6 +14820,54 @@ class SNES_MixedField(SolverBaseClass):
         ("natural_bcs", "flux or traction conditions added by add_natural_bc"),
     )
 
+    def _describe_forms(self, depth=4):
+        """One F0/F1 form per field, read from the solver's current rows.
+
+        A mixed solver has no residual templates: every row is a ``(F0, F1)``
+        pair in ``_row_residuals``, which a subclass rebuilds from its
+        constitutive models, body force and sources. Refresh those rows first,
+        as :meth:`_check_expression_meshes` does, so a description taken
+        before the first solve (or after the body force changed) reports the
+        equation the next solve would assemble rather than the constructor's
+        zero placeholders or the previous build's rows.
+        """
+        import sympy
+
+        refresh = getattr(self, "_update_residuals", None)
+        if refresh is not None:
+            refresh()
+        # A subclass that could not build its rows (no constitutive model yet)
+        # reports no forms rather than stale placeholder zeros.
+        if getattr(self, "_residual_forms", ()) is None:
+            return {}
+
+        forms, seen = {}, set()
+        for field_id, pair in enumerate(getattr(self, "_row_residuals", ())):
+            name = self._field_names[field_id]
+            for label, expression in zip(("F0", "F1"), pair):
+                expression = getattr(expression, "sym", expression)
+                symbolic = isinstance(expression, (sympy.Basic, sympy.MatrixBase))
+                if expression is None:
+                    latex, text, where = None, None, []
+                elif symbolic:
+                    latex = sympy.latex(expression)
+                    text = str(expression)
+                    where = self._unpack_named_expressions(expression, 1, depth, seen)
+                else:
+                    latex, text, where = None, str(expression), []
+                if label == "F0":
+                    description = f"field '{name}': value term F0 of its weak-form row"
+                else:
+                    description = f"field '{name}': flux term F1 of its weak-form row"
+                forms[f"{label}[{name}]"] = {
+                    "symbol": f"{label}({name})",
+                    "description": description,
+                    "latex": latex,
+                    "text": text,
+                    "where": where,
+                }
+        return forms
+
     def __init__(self, mesh, fields, residuals, jacobian_blocks=None,
                  field_names=None, verbose=False, preconditioner_blocks=None):
         super().__init__(mesh)
@@ -15392,19 +15461,22 @@ class SNES_MixedField(SolverBaseClass):
         self._build(verbose=verbose, debug=debug, debug_name=debug_name)
         self.mesh.update_lvec()
         self.dm.setAuxiliaryVec(self.mesh.lvec, None)
+        # Advance any state the solve reads before recording the solve in the
+        # step transcript, as the Stokes family does: the two-phase hook
+        # advances the stress history here, so the transcript orders the
+        # history transport before the solve event.
+        self._before_snes_solve(verbose=verbose)
+        # The hook may write fields -- the two-phase solver advances the stress
+        # history there -- so repack and re-attach the auxiliary vector, as the
+        # SNES update dispatcher does after a callback, and the first residual
+        # is assembled from the values the hook left behind.
+        self._refresh_auxiliary_vec()
         self._update_constants(record=True)
         global_vector = self.dm.getGlobalVec()
         global_vector.set(0.0)
         if not zero_init_guess:
             self._gather_fields_to_global(global_vector)
         self.snes.setFromOptions()
-        self._before_snes_solve(verbose=verbose)
-        # The hook may write fields -- the two-phase solver advances the stress
-        # history there -- and those writes land after the local vector was
-        # packed and attached above. Repack and re-attach, as the SNES update
-        # dispatcher does after a callback, so the first residual is assembled
-        # from the values the hook left behind.
-        self._refresh_auxiliary_vec()
         self._snes_solve_with_retries(global_vector, divergence_retries, verbose)
         self._scatter_global_to_fields(global_vector)
         self.dm.restoreGlobalVec(global_vector)

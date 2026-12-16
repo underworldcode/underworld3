@@ -65,6 +65,12 @@ is why an interpolating history that would be too diffusive for temperature or
 velocity is acceptable for stress. Where it fails is where the projection itself
 is wrong: sub-cell layers and no-slip walls.
 
+A solver whose momentum row corrects the constitutive flux commits the corrected
+memory stress rather than the raw flux. `TwoPhaseStokesDarcy` subtracts the
+divergence correction `c * divergence_viscosity * div(u_s) * I` before the
+model's history encoding, and a model that separates a solvent stores only the
+memory part (`history_flux`, solvent excluded).
+
 ### Units
 
 Every history store holds non-dimensional values in `.data`, whichever flavour

@@ -1,9 +1,9 @@
 """Buoyant melt segregation: the solved Darcy flux is McKenzie's ``C``.
 
 This is the only test in which the *mixture* body force of
-``TwoPhaseStokesDarcy`` produces flow. ``test_1143``'s manufactured problems
+``TwoPhaseStokesDarcy`` produces flow. ``test_1202``'s manufactured problems
 cancel that force by construction (its buoyancy reaches only Darcy's ``s``
-term), and ``test_1142`` pins the momentum row's sign symbolically on a state
+term), and ``test_1201`` pins the momentum row's sign symbolically on a state
 that is never solved. A density contrast moving melt is the physical core of
 the two-phase formulation, so it needs one solved check against a closed form.
 

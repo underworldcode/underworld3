@@ -301,8 +301,7 @@ def _key_for_part(record, mode):
         out.append(meta)
         out.append("")
         out.append("Residual $\\int F_0\\,\\phi + F_1 \\cdot \\nabla\\phi = 0$ with")
-        for name in ("F0", "F1", "PF0"):
-            form = record.get("forms", {}).get(name)
+        for name, form in record.get("forms", {}).items():
             if not form:
                 continue
             sym = form.get("symbol") or name
@@ -319,8 +318,7 @@ def _key_for_part(record, mode):
     else:
         out.append(f"{label}  ({solver}" + (f", unknown {unknown}" if unknown else "")
                    + (f", {dim}-D" if dim else "") + (f"; recorded at step {step}" if step is not None else "") + ")")
-        for name in ("F0", "F1", "PF0"):
-            form = record.get("forms", {}).get(name)
+        for name, form in record.get("forms", {}).items():
             if not form:
                 continue
             what = form.get("description") or ""

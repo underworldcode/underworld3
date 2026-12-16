@@ -844,7 +844,7 @@ def test_stationary_wave_keeps_the_reference_amplitude():
     Same run as the shape test.  The peak drifts by 1.0e-3 at ``h = 0.5`` and
     2.6e-4 at ``h = 0.25``: the discrete steady state of the three-field system
     sits that far from the analytic profile, quadratically in ``h``.  The 3e-3
-    tolerance is three times the measured drift; test_1152's fully coupled
+    tolerance is three times the measured drift; test_1206's fully coupled
     two-field scheme holds 2e-8 at the same instant, so what this test measures
     is the price of the P1 pressure space, not a formulation gap.
     """

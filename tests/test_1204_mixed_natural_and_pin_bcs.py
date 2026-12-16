@@ -82,6 +82,78 @@ def test_natural_bc_matches_equivalent_dirichlet():
     np.testing.assert_allclose(natural_values, dirichlet_values, atol=1.0e-10)
 
 
+@pytest.mark.tier_b
+@pytest.mark.parametrize("alpha", (1.0, 3.0))
+def test_robin_natural_bc_uses_its_boundary_jacobian(alpha):
+    """``T'(1) = -alpha T(1)`` beside ``T(0) = 1`` gives ``T = 1 + beta x``.
+
+    The condition is linear in the unknown, so a consistent boundary Jacobian
+    solves the discrete system in one Newton step. The natural value is
+    ``-F1 . n = -T' = alpha T``. With ``F0 = 0`` and ``F1 = grad(T)`` the
+    boundary residual depends on the field value, and its ``G0`` block is the
+    only place alpha enters the Jacobian: zeroing ``_boundary_jacobian_block``
+    makes the iteration take 2 steps at alpha = 1 and 34 at alpha = 3, while
+    the converged profile still matches the exact one.
+    """
+    solver, T = _laplace_solver()
+    # _laplace_solver already constructs a fresh mesh and solver; the boundary
+    # condition is the only addition needed here.
+    solver.add_dirichlet_bc(1.0, "Left", field_id=0)
+    solver.add_natural_bc(alpha * T.sym[0], "Right", field_id=0)
+
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert int(solver.snes.getIterationNumber()) == 1
+
+    beta = -alpha / (1.0 + alpha)
+    coordinates = np.asarray(T.coords)
+    exact = 1.0 + beta * coordinates[:, 0]
+    values = np.asarray(solver.mixed_fields[0].array)[:, 0, 0]
+    np.testing.assert_allclose(values, exact, atol=1.0e-10)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("alpha", (3.0,))
+def test_robin_natural_bc_without_boundary_jacobian_needs_more_newton_steps(
+    alpha, monkeypatch
+):
+    """Zeroing the Robin boundary Jacobian makes Newton take more than one step.
+
+    The condition is linear in the unknown, so the consistent boundary Jacobian
+    converges in one Newton step; without it the boundary residual is lagged and
+    Newton needs 34 iterations at alpha = 3, although it still converges to the
+    exact profile ``T = 1 - alpha/(1 + alpha) x`` within the solver tolerance.
+    This is the paired guard against the boundary-Jacobian block being silently
+    dropped.
+    """
+    solver, T = _laplace_solver()
+    solver.add_dirichlet_bc(1.0, "Left", field_id=0)
+    solver.add_natural_bc(alpha * T.sym[0], "Right", field_id=0)
+
+    original = solver._boundary_jacobian_block
+
+    def zeroed_boundary_jacobian_block(boundary_residual, row, column):
+        G0, G1 = original(boundary_residual, row, column)
+        return (
+            sympy.ImmutableDenseMatrix(sympy.zeros(*G0.shape)),
+            sympy.ImmutableDenseMatrix(sympy.zeros(*G1.shape)),
+        )
+
+    monkeypatch.setattr(
+        solver, "_boundary_jacobian_block", zeroed_boundary_jacobian_block
+    )
+    solver.solve(zero_init_guess=True)
+    assert int(solver.snes.getConvergedReason()) > 0
+    assert int(solver.snes.getIterationNumber()) > 1
+
+    beta = -alpha / (1.0 + alpha)
+    coordinates = np.asarray(T.coords)
+    exact = 1.0 + beta * coordinates[:, 0]
+    values = np.asarray(solver.mixed_fields[0].array)[:, 0, 0]
+    # Measured max error 3.6e-8, set by the solver's stopping tolerance.
+    np.testing.assert_allclose(values, exact, atol=1.0e-7)
+
+
 @pytest.mark.tier_a
 def test_unconstrained_boundaries_are_flux_free():
     """With only one Dirichlet side, every other boundary is implicitly no-flow."""
@@ -180,7 +252,13 @@ def test_pressure_dirichlet_values_are_scaled_by_their_own_field():
     assert p_t.scaling_coefficient != 1.0
 
     solver = uw.systems.TwoPhaseStokesDarcy(
-        mesh, u_s, p_t, p_f, xi_inv=1.0, lambda_inv=1.0, pressure_mode="total"
+        mesh,
+        u_s,
+        p_t,
+        p_f,
+        xi_inv=uw.quantity(1.0, "1/(Pa*s)"),
+        lambda_inv=uw.quantity(1.0, "1/(Pa*s)"),
+        pressure_mode="total",
     )
     solver.add_dirichlet_bc((uw.quantity(5, "mm/year"), 0.0), "Top", field_id=0)
     solver.add_dirichlet_bc(uw.quantity(2, "MPa"), "Top", field_id=2)
