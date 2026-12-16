@@ -13,7 +13,8 @@ plasticity guides could not reach a nonlinear sheet. And a manifold sheet refuse
   ``field_id=0`` for Stokes and without it for a sheet, and following it builds
   the multigrid (#887);
 - an explicit picard stages on a fault contact, for a sheet and for Stokes, where
-  it raised; a cold picard=0 solve there compiles no blended Jacobian;
+  it raised; a cold picard=0 sheet solve there compiles no blended Jacobian, and a
+  cold Stokes solve takes the cold start's one automatic step;
 - ``stress_transport="none"`` is taken on a manifold and agrees with the grid
   history on a slow flow; the flavours that move points off the surface are
   still refused.
@@ -210,7 +211,10 @@ def test_picard_stages_on_a_fault_contact_stokes_solve():
         return s
     plain = build()
     plain.solve()
-    assert plain._rotated_freeslip_info["converged"] and not plain._picard_blend
+    # a cold nonlinear Stokes solve takes the cold start's one automatic Picard step
+    # in its own loop too (the sheet above does not), so its blend is compiled
+    assert plain._rotated_freeslip_info["converged"] and plain._picard_blend
+    assert plain._rotated_freeslip_info["picard_steps"] == 1
     u_plain = np.asarray(plain.u.array).copy()
     staged = build()
     staged.solve(picard=2)
