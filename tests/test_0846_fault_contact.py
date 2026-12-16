@@ -294,6 +294,37 @@ def test_coulomb_fault_slides_and_sticks():
     assert its_stick < 40, f"stick solve took {its_stick} Newton iterations"
 
 
+def test_cold_coulomb_fault_in_a_yielding_matrix_converges():
+    # A viscoplastic matrix makes the flux nonlinear, so a cold start takes one
+    # Picard step in the rotated loop before Newton. Without it the line search
+    # stalled: 13 iterations, residual 0.37 -> 0.21, not converged. With it: 13
+    # iterations, converged, at this tolerance. The step's label alone
+    # (picard_steps) would also pass a Newton step, so the verdict is asserted.
+    mesh = _split_box()
+    x, y = mesh.X
+    d = (TIP_B - TIP_A) / np.linalg.norm(TIP_B - TIP_A)
+    tau_inf = float(d[0] ** 2 - d[1] ** 2)
+    v = uw.discretisation.MeshVariable("v", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("p", mesh, 1, degree=0, continuous=False)
+    stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    stokes.constitutive_model = uw.constitutive_models.ViscoPlasticFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    stokes.constitutive_model.Parameters.yield_stress = 0.6
+    stokes.constitutive_model.Parameters.strainrate_inv_II_min = 1.0e-4
+    stokes.tolerance = 1.0e-10
+    stokes.petsc_use_pressure_nullspace = True
+    for side in ("Top", "Bottom", "Left", "Right"):
+        stokes.add_dirichlet_bc((y - 0.5, 0.0), side)
+    add_coulomb_fault_bc(stokes, 1.0, "Flt", sigma_n=0.5 * tau_inf, V0=1e-5)
+    stokes.solve()
+    info = stokes._rotated_freeslip_info
+    verdict = (f"converged={info['converged']} after {info['nonlinear_iterations']} "
+               f"iterations, picard_steps={info.get('picard_steps')}")
+    assert info["converged"], verdict
+    assert info["nonlinear_iterations"] <= 20, verdict
+    assert info.get("picard_steps") == 1, verdict
+
+
 def test_reaction_fed_normal_stress():
     """sigma_n from the no-opening constraint's reaction, not prescribed.
 
