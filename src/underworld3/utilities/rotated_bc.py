@@ -1660,11 +1660,11 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
       given) to enter Newton's basin; phase 2 sets α=1 (consistent Newton tangent) and
       drives to the requested tolerance. α is restored to 0 afterwards.
     * ``consistent_jacobian is True`` (the default, consistent Newton) with
-      ``picard > 0`` — the same two-phase solve on the blended Jacobian that
-      ``solve()`` compiles for an explicit warm-up. A cold start takes NO automatic
-      Picard step on this path (pure Newton from rest converges here). Called directly,
-      without that compile, a nonlinear residual **raises** ``NotImplementedError``
-      rather than silently ignoring the request.
+      ``picard > 0`` — exactly ``picard`` Picard steps, then Newton, on the blended
+      Jacobian ``solve()`` compiles for the warm-up; ``solve()`` passes the cold start's
+      automatic step as ``picard=1`` (``_plan_picard_warmup``). Called directly, without
+      that compile, a nonlinear residual **raises** ``NotImplementedError`` rather than
+      silently ignoring the request.
     * ``consistent_jacobian is False`` (frozen/Picard) — the whole solve is already the
       frozen tangent, so ``picard`` is inherently satisfied.
 
@@ -1717,6 +1717,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
           when no increment was solved: a warm start that converges at
           iteration 0, or a cold start with zero residual and no datum;
         * ``"continuation_switched"`` — whether the Picard→Newton tangent switch fired;
+        * ``"picard_steps"`` — the Picard (frozen-tangent) iterations taken first;
         * ``"continuation_switch_iteration"`` — the iteration it fired at (``None``
           if it did not);
         * ``"rotation_reused"`` — the GEOMETRY tier (Q/Qt/constrained rows/
@@ -1776,11 +1777,10 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         max_it = 50
 
     # Resolve the tangent / warmup policy (see the docstring). ``continuation`` runs a
-    # staged α=0 → α=1 solve. Under the consistent tangent (the default) an explicit
-    # picard>0 runs the same staging on the blended Jacobian that solve() compiled for
-    # it (_plan_picard_warmup, staged_loop); the frozen tangent already satisfies a
-    # warmup. No automatic cold-start step is taken here: from rest, pure Newton on
-    # this path converges (measured 8-9 its against 27-29 frozen on a VP box).
+    # staged α=0 → α=1 solve. Under the consistent tangent (the default) picard>0 runs
+    # the same staging on the blended Jacobian that solve() compiled for it
+    # (_plan_picard_warmup, staged_loop), including the cold start's automatic step;
+    # the frozen tangent already satisfies a warmup.
     mode = getattr(solver, "consistent_jacobian", False)
     continuation = (mode == "continuation"
                     or (mode is True and bool(picard) and picard > 0
@@ -1791,6 +1791,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         # Picard warmup is meaningless for a linear residual, so ignore it there;
         # for a genuinely nonlinear model pure Newton has no frozen tangent
         # compiled in to warm up with, so fail loudly.
+        # Reached only when the blended Jacobian was not compiled for the warm-up,
+        # i.e. by calling this function directly without solve()'s planning
+        # (_plan_picard_warmup compiles it whenever it plans a step).
         if solver._residual_is_nonlinear():
             raise NotImplementedError(
                 f"rotated loop (rotated free slip or a fault contact): a Picard->Newton "
@@ -2169,6 +2172,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     failed_hard = False
     phase = "picard" if continuation else "newton"
     switch_iteration = None
+    picard_steps = 0                     # Picard (frozen-tangent) iterations taken
     # max_it increments, then one more pass that only measures the residual,
     # as PETSc's SNES tests after its max_it-th update: a cap of N then
     # reports a solve that converged in N as converged, and a cap of 0 is one
@@ -2202,17 +2206,22 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         if iters == max_it:
             Fhat.destroy()
             break
-        # Continuation: switch the frozen (Picard, α=0) tangent to the consistent
-        # (Newton, α=1) tangent once the residual has dropped into Newton's basin (the
-        # loose newton_switch_rtol) and at least `picard` Picard iterations have run.
-        # Measured against the convergence reference, not r0: a warm start is already
-        # in the basin, and against its own residual it had to shrink that a
-        # hundredfold under Picard first (12 of 13 iterations on the power-law box).
-        if (continuation and phase == "picard" and rnorm <= switch_rtol * ref
+        # Switch the frozen (Picard, α=0) tangent to the consistent (Newton, α=1) one.
+        # Under consistent_jacobian=True, `picard` means what it means on the standard
+        # path: exactly that many Picard steps, then Newton (the cold start's automatic
+        # one is picard=1). Under "continuation", once the residual has dropped into
+        # Newton's basin (the loose newton_switch_rtol) and at least `picard` Picard
+        # iterations have run. The basin is measured against the convergence
+        # reference, not r0: a warm start is already in the basin, and against its
+        # own residual it had to shrink that a hundredfold under Picard first (12 of
+        # 13 iterations on the power-law box).
+        in_basin = mode is True or rnorm <= switch_rtol * ref
+        if (continuation and phase == "picard" and in_basin
                 and iters >= picard and not (lift_datum and iters == 0)):
             solver._set_newton_alpha(1.0)
             phase = "newton"
             switch_iteration = iters
+            picard_steps = iters
             if verbose:
                 mpi.pprint(f"[rotated_bc] continuation: Picard→Newton at iter {iters} "
                            f"(rel |F̂| {rnorm/(ref+1e-300):.2e})")
@@ -2522,7 +2531,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            f"comes from the wall discretisation (nodes moved along the "
                            f"wall), not from a mass-conservation violation, and falls "
                            f"with the mesh size.")
-            else:
+            elif datum_flux is not None:
                 mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
                            f"QUOTIENT space, but the projected-out gauge component "
                            f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
@@ -2531,6 +2540,34 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            f"domain cannot absorb — the velocity field violates mass "
                            f"conservation at that level. Check the datum's surface "
                            f"integral (solver._rotated_pressure_gauge_residual holds "
+                           f"this number).")
+            elif getattr(solver, "_given_normal_extra_constraint", False):
+                # no datum: a varying given normal on a closed domain makes the
+                # constant pressure no null mode of the constrained operator (#1168)
+                mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
+                           f"QUOTIENT space, but the projected-out gauge component "
+                           f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
+                           f"converged residual ({rnorm:.2e}). A rotated wall takes a "
+                           f"given normal that varies along it on a closed domain "
+                           f"(#1168), so the constant pressure is not a null mode of the "
+                           f"constrained operator and the sum of the continuity rows is "
+                           f"a real equation; the velocity field does not conserve mass "
+                           f"at that level. On the direct-LU route the pressure pin "
+                           f"replaces that equation; the iterative route solves it. Use "
+                           f"normal=None (the default, facet-weighted normal) unless the "
+                           f"given normal is needed for an exact rigid-rotation null "
+                           f"mode (solver._rotated_pressure_gauge_residual holds this "
+                           f"number).")
+            else:
+                mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
+                           f"QUOTIENT space, but the projected-out gauge component "
+                           f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
+                           f"converged residual ({rnorm:.2e}). There is no wall-normal "
+                           f"datum, so the constant pressure is not a null mode of the "
+                           f"constrained operator here (a wall that is not normal-"
+                           f"constrained, or a discretisation of the walls that leaves a "
+                           f"net flux); the velocity field does not conserve mass at "
+                           f"that level (solver._rotated_pressure_gauge_residual holds "
                            f"this number).")
 
     Fc.destroy()                     # residual output buffer (reaction persists in the result dict)
@@ -2641,6 +2678,10 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             # zero-pivot shift) or the asked-for "gamg" (None without one)
             "coarse_solve": None if use_lu else (ctx or {}).get("coarse_solve"),
             "continuation_switched": continuation and phase == "newton",
+            # the Picard increments taken: those before the switch, or every
+            # increment when the loop ended still in the Picard phase
+            "picard_steps": picard_steps if phase == "newton" else (
+                len(lin_its) if continuation else 0),
             "continuation_switch_iteration": switch_iteration,
             "rotation_reused": rotation_reused,
             "workspace_reused": workspace_reused,
@@ -2954,8 +2995,13 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
             solver._rotated_gamg_fallback_warned = True
         return None
     walls = bool(getattr(solver, "_rotated_freeslip_bcs", None))
-    if getattr(h, "has_split_levels", False) or \
-            (walls and getattr(h, "drop_orphans", False)):
+    coupled = bool(getattr(solver, "_coupled_fields", None))
+    # TODO(BUG): the per-level rotation below numbers the velocity alone, and a
+    # split holding coupled fields has a multi-field transfer
+    # (CustomMGHierarchy._build_multifield); with coupled fields the coarse levels
+    # stay Cartesian, as before the per-level rotation existed.
+    if not coupled and (getattr(h, "has_split_levels", False) or
+                        (walls and getattr(h, "drop_orphans", False))):
         # Per-level rotation: a split coarse level takes its own pair
         # rotation and loses its opening rows; under rotated free-slip walls
         # every coarse level takes the wall rotation and loses its normal
@@ -2970,7 +3016,9 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
             solver._custom_mg = {"mode": "hierarchy", "hierarchy": h,
                                  "verbose": False}
         return Pl
-    vel_is = solver._subdict["velocity"][0]
+    # split 0: velocity plus any coupled fields, in the numbering the multi-field
+    # transfer was built in; Q is the identity on the coupled rows
+    vel_is = _velocity_split_is(solver)
     vis = np.asarray(vel_is.getIndices())
     g2blk = {int(g): k for k, g in enumerate(vis)}
     Qv = Q.createSubMatrix(vel_is, vel_is)
@@ -3107,6 +3155,34 @@ def _destroy_rotated_ksp_ctx(ctx):
         ctx["cns"] = None
 
 
+def _velocity_split_is(solver):
+    """Global index set of split 0 of the rotated saddle: the velocity, plus every
+    coupled volume field (``add_coupled_field``), as the native grouped split has
+    it (``pc_fieldsplit_0_fields = 0,<coupled ids>``). A coupled field outside both
+    splits would leave part of the operator unsolved.
+
+    With coupled fields it is the index set of ``dm.createSubDM([0, ids...])``, the
+    numbering the multi-field custom-MG transfer is built in
+    (``CustomMGHierarchy._build_multifield``), so the split block, its rotation and
+    its prolongation all agree. Collective."""
+    coupled = getattr(solver, "_coupled_fields", None) or []
+    if not coupled:
+        return solver._subdict["velocity"][0]
+    fields = tuple([0] + [int(c.field._solver_field_id) for c in coupled])
+    # Built once per DM and field set: createSubDM is collective and the loop asks
+    # for this every Newton iteration. The cache is tied to the solver's _subdict,
+    # which every rank rebuilds with the DM (a field added or removed), so the
+    # "still valid?" test is the same on every rank; holding the dict keeps its
+    # identity from being reused.
+    cached = getattr(solver, "_rotated_split_is", None)
+    if cached is not None and cached[0] is solver._subdict and cached[1] == fields:
+        return cached[2]
+    if cached is not None:
+        cached[2].destroy()
+    split_is, subdm = solver.dm.createSubDM(list(fields))
+    subdm.destroy()
+    solver._rotated_split_is = (solver._subdict, fields, split_is)
+    return split_is
 # A Schur right-hand side within this many machine epsilons of the round-off of its own
 # terms carries nothing to solve for (#910). Measured as r0 / (eps ||A10| |x_u||) at
 # pressure iteration 0 (833 decisions over two machines):
@@ -3434,7 +3510,7 @@ def _solve_rotated_iterative(solver, Ahat, bhat, Q, Qt, normal_rows, verbose=Fal
     right-hand side changes."""
     from underworld3.utilities import custom_mg
     dm = solver.dm
-    vel_is = solver._subdict["velocity"][0]
+    vel_is = _velocity_split_is(solver)
     pres_is = solver._subdict["pressure"][0]
 
     if ctx is None:
@@ -4554,10 +4630,11 @@ def _report_given_normal_extra_constraint(solver, boundaries):
             f"are unequal it can stop the velocity converging, on manufactured free-slip "
             f"solutions (#1168): 63 to 67 % error on an elliptical annulus, and 32 to 34 "
             f"% on an annulus whose wall nodes have slid along the circles, neither "
-            f"falling with refinement. Annulus and SphericalShell walls as built have "
-            f"equal facets and are not affected; the error appears once wall nodes "
-            f"slide along the wall (a mesh mover with slip, adaptation, a free "
-            f"surface). Use normal=None (the default, facet-weighted normal) unless the "
+            f"falling with refinement. Annulus walls as built have equal facets and are "
+            f"not affected. SphericalShell walls as built are close: a few percent on "
+            f"coarse meshes under a strongly hydrostatic load, falling about as h^2. "
+            f"The error appears in full once wall nodes slide along the wall (a mesh "
+            f"mover with slip, adaptation, a free surface). Use normal=None (the default, facet-weighted normal) unless the "
             f"given normal is needed for an exact rigid-rotation null mode.")
 
 
@@ -4693,6 +4770,55 @@ def _velocity_field_modes(solver, fields):
         sg = tg.getSubVector(vis)
         sub.localToGlobal(local, sg)
         tg.restoreSubVector(vis, sg)
+        _complete_mode_on_coupled_fields(solver, tg)
         modes.append(tg)
     local.destroy()
     return modes
+
+
+def _complete_mode_on_coupled_fields(solver, tg):
+    """Give a rigid-rotation mode its coupled-field part, in place.
+
+    The rotation fixes only the velocity; a coupled field takes the values that make
+    its own rows of the operator vanish on the mode, ``c = -A_cc^-1 A_cu u_rot``,
+    from the assembled Jacobian. A field a rotation leaves unchanged (a scalar
+    invariant such as the micromorphic chi) gets zero, since ``A_cu u_rot = 0``; a
+    Cosserat micro-rotation gets the rotation rate. No per-model knowledge is
+    needed. Collective; a no-op without coupled fields."""
+    coupled = getattr(solver, "_coupled_fields", None) or []
+    if not coupled:
+        return
+    J = solver.snes.getJacobian()[0]
+    if J is None or not J.assembled:
+        raise RuntimeError(
+            "rigid-rotation mode with coupled fields: the Jacobian must be assembled "
+            "before the mode is built")
+    uis = solver._subdict["velocity"][0]
+    # every coupled field together, in the DM's own numbering (one index set for
+    # the sub-matrix and the sub-vector alike)
+    cis, cdm = solver.dm.createSubDM([int(c.field._solver_field_id) for c in coupled])
+    cdm.destroy()
+    A_cu = J.createSubMatrix(cis, uis)
+    ur = tg.getSubVector(uis)
+    rhs = A_cu.createVecLeft()
+    A_cu.mult(ur, rhs)
+    tg.restoreSubVector(uis, ur)
+    A_cu.destroy()
+    if rhs.norm(PETSc.NormType.NORM_INFINITY) > 0.0:     # a global norm: rank-uniform
+        rhs.scale(-1.0)
+        A_cc = J.createSubMatrix(cis, cis)
+        ksp = PETSc.KSP().create(comm=A_cc.getComm())
+        ksp.setOperators(A_cc)
+        ksp.setType("gmres")
+        ksp.getPC().setType("gamg")
+        ksp.setTolerances(rtol=1.0e-12, atol=0.0, max_it=500)
+        c = A_cc.createVecRight()
+        c.set(0.0)
+        ksp.solve(rhs, c)
+        _warn_if_ksp_diverged(ksp, "rigid-rotation mode, coupled-field part")
+        sub = tg.getSubVector(cis)
+        c.copy(sub)
+        tg.restoreSubVector(cis, sub)
+        ksp.destroy(); A_cc.destroy(); c.destroy()
+    rhs.destroy()
+    cis.destroy()

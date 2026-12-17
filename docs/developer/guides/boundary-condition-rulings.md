@@ -45,7 +45,22 @@ Governing document: [rotated free-slip](../subsystems/rotated-freeslip.md).
 
 A hard rotated constraint cannot morph. A condition that changes character
 in time, a Dirichlet-to-Neumann ramp or a traction that switches on, is a
-Nitsche condition (`add_nitsche_bc`). Two rulings come with it:
+Nitsche condition (`add_nitsche_bc`). These rulings come with it:
+
+- The condition's traction and penalty read the constitutive model when
+  the solver builds its kernels, not when `add_nitsche_bc` is called. A
+  viscoelastic model is elastic only once a solve sets its step, so a
+  condition added before that now carries the elastic stress and its
+  history, as the volume does. Before #1391 it kept the viscous stress: on
+  an 8 x 8 box with a body force it was 29-80 % off rotated free slip after
+  one step. The traction is the model's flux only; a grad-div penalty or a
+  DEVSS term in the volume flux is not in it.
+- A transversely isotropic model stays further from rotated free slip
+  than an isotropic one (about 1 % at $\eta_1/\eta_0 = 0.1$ on that box,
+  viscous or viscoelastic) and converges more slowly. The viscous one is
+  1.1e-2, 3.5e-3 and 1.0e-3 at 8, 16 and 32 cells a side, about
+  $h^{1.8}$; an isotropic viscoelastic one converges at about $h^3$. The
+  cause is not settled (that part of #1391 is open).
 
 - The penalty scale must be recalibrated whenever the cell size is
   redefined (#734). A value of 10 was a cliff, a hundred times worse than
