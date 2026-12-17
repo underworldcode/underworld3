@@ -4403,8 +4403,9 @@ def boundary_normal_traction(solver, boundary, solve_result, mass="auto"):
     DOMAIN's outward normal everywhere, which on a concave boundary (an annulus or
     shell inner arc) points toward the centre of curvature — the opposite of what UW3
     produced before #560, so σ_nn and the dynamic topography built on it reverse sign
-    there against earlier releases. An analytic ``normal=`` is used exactly as given
-    and is not reoriented, so ``X/|X|`` on an inner arc yields the other sign. See
+    there against earlier releases. With a given ``normal=``, σ_nn is read along the
+    facet normal (the direction the free-slip constraint holds, #1168) with the given
+    normal's sense, so ``X/|X|`` on an inner arc yields the other sign. See
     "Which way is outward" in ``docs/developer/subsystems/rotated-freeslip.md``.
     Projecting the Cartesian reaction onto the boundary normal (rather than reading the
     rotated frame's normal row) is corner-correct — at a node shared with another
