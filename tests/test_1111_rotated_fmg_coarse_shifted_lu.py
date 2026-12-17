@@ -55,9 +55,16 @@ pytestmark = [pytest.mark.level_2, pytest.mark.tier_b]
 CASES = {
     "annulus": {"vrms": 4.7900648439, "rtol": 1.0e-9, "modes": 1, "its": (4, 7),
                 "fingerprint": (640, 2.3561872025)},
-    "shell": {"vrms": 1.7753740524, "rtol": 1.0e-8, "modes": 3, "its": (5, 17),
+    "shell": {"vrms": 1.7758481447, "rtol": 1.0e-8, "modes": 3, "its": (12, 9),
               "fingerprint": (4904, 3.6466889256)},
 }
+# The shell was re-recorded for #1168 (on the fingerprint above, serial): with the
+# constraint along the facet normal, the given radial normal gives exactly the
+# default normal's answer (vrms 1.7758481447, its (12, 9) with normal=None on
+# development). Before, it was vrms 1.7753740524, its (5, 17). The velocity
+# iterations rise because the three rotations are no longer exact null modes of the
+# constrained operator (they are removed by the gauge correction): the trade the
+# #1168 ruling accepted.
 # The forced-singular annulus (cell 0.25, the coarse level a copy of the mesh):
 # the SVD path's answer (development fc67b650, np 1).
 SINGULAR_VRMS = 4.7839629565
@@ -129,7 +136,10 @@ def _stokes(mesh, name):
     radial = sympy.sin(sympy.pi * (r - 0.5) / 0.5)
     shape = sympy.cos(4 * th) * (1 if dim == 2 else X[2] / r)
     stokes.bodyforce = 1.0e3 * shape * radial * sympy.Matrix([xi / r for xi in X])
-    # the shell's three rotations are null modes only under the analytic normal (#906)
+    # The shell keeps a given radial normal: it no longer changes the constraint (that
+    # is along the facet normal, #1168), but it is still the direction the three
+    # declared rotations are tested against, so this case exercises the given-normal
+    # path through the gauge correction of near-null rotations.
     normal = None if dim == 2 else mesh.CoordinateSystem.unit_e_0
     for wall in ("Lower", "Upper"):
         stokes.add_rotated_freeslip_bc(0, wall, normal=normal)
