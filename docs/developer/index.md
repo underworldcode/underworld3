@@ -44,6 +44,7 @@ same topic are reference or historical material subordinate to the governing doc
 | The add-on's partition in parallel (one partition for the add-on hierarchy) | [design/parallel-addon-distribution-2026-10.md](design/parallel-addon-distribution-2026-10.md) |
 | Analytic & benchmark solutions | [subsystems/analytic-solutions.md](subsystems/analytic-solutions.md) |
 | Units | [design/UNITS_SIMPLIFIED_DESIGN_2025-11.md](design/UNITS_SIMPLIFIED_DESIGN_2025-11.md) |
+| What a law reads from its solver (strain, strain rate) | [design/KINEMATIC_DECLARATIONS_2026-12.md](design/KINEMATIC_DECLARATIONS_2026-12.md) (proposed; the interim `_refuse_unknowns` hook) |
 | Testing tiers | [TESTING-RELIABILITY-SYSTEM.md](TESTING-RELIABILITY-SYSTEM.md) |
 | Branching & releases | [guides/branching-strategy.md](guides/branching-strategy.md) |
 | Planning (GitHub Project, issues, discussions, wiki) | [guides/planning-on-github.md](guides/planning-on-github.md) |
@@ -196,6 +197,7 @@ design/run-plan-and-transcript
 design/micromorphic-plasticity
 design/UNITS_SIMPLIFIED_DESIGN_2025-11
 design/ELASTIC_DISPLACEMENT_SOLVER_2026-12
+design/KINEMATIC_DECLARATIONS_2026-12
 design/ND_UNITS_BOUNDARY_CONTRACT
 design/WHY_UNITS_NOT_DIMENSIONALITY
 design/SYMBOL_DISAMBIGUATION_2025-12

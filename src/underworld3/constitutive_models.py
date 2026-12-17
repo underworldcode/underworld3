@@ -763,7 +763,14 @@ class Constitutive_Model(uw_object):
     def _refuse_unknowns(self, unknowns):
         """Raise if this model cannot read ``unknowns``. A solver calls it before
         it sets anything on the model, so that a model it refuses is left as it
-        was. A model that reads any solver's unknowns refuses none."""
+        was. A model that reads any solver's unknowns refuses none.
+
+        Interim. Today a family overrides this with its own check (the solid
+        laws refuse unknowns whose ``kinematics`` is not ``"displacement"``).
+        The plan is for the solver's unknowns to declare what they supply
+        (``strain``, ``strain_rate``, ...) and each model what it reads, and for
+        this base method to compare the two for every model. The overrides then
+        go. See ``docs/developer/design/KINEMATIC_DECLARATIONS_2026-12.md``."""
         return
 
     def _second_invariant(self, M):
