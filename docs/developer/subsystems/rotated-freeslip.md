@@ -121,8 +121,17 @@ constraint. The weights shrink like $h^2$, but their pattern along the wall
 does not, so any slip that lines up with that pattern is removed at every
 resolution. At a wall node of a circle the weight is
 $(|f_1|^2 - |f_2|^2)/12R$, for the lengths of the two facets that meet there, so
-it vanishes where the facets are equal: `Annulus` and `SphericalShell` walls as
-built are unaffected, which is why the shell and annulus cases above are. Once
+it vanishes where the facets are equal. `Annulus` walls as built have chords of
+one length and are unaffected: on an annulus at cell 0.1, the default and the radial
+normal give velocities within 1e-10 of each other. `SphericalShell` walls as built
+are close to that but not exact, because the surface triangles are not all of one
+size. Under weak pressure the two normals agree within the discretisation error
+(the manufactured shell solutions behind #1168). Under a strongly hydrostatic load,
+a radial body force balanced almost entirely by pressure, with a velocity about
+1e-3 of its viscous scale, the radial normal's velocity differs from the default's
+by 4.3 %, 4.4 %, 1.3 % and 0.6 % at cells 0.3, 0.2, 0.15 and 0.1. It converges to
+the default's answer, falling about as $h^2$ once the mesh is fine enough, but sits
+a few percent off on coarse meshes. Once
 the wall nodes slide along the wall (a mesh mover with slip, adaptation, a free
 surface) the facets are unequal and the circle is affected too (below). On a
 wall that is not a circle it can be ruinous. A manufactured Stokes solution on an elliptical
