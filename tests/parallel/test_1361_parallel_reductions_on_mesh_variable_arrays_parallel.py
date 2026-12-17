@@ -264,3 +264,50 @@ def test_a_join_of_a_variables_values_refuses_a_counting_reduction(fields, join)
     with pytest.raises(ValueError, match=r"\.array"):
         joined.global_sum()
     uw.mpi.comm.barrier()
+
+
+# --- a row tag that can no longer be used -------------------------------------------
+# An array tagged with a mesh's or a variable's rows whose owner no longer exists,
+# or whose rows no longer match the owner's ownership mask, was counted with its
+# ghosts at more than one rank. Without its ownership it cannot count each node
+# once, so its counting global reductions refuse; min / max stay.
+
+class _GoneOwner:
+    def _owned_row_mask(self):
+        return np.ones(3, dtype=bool)
+
+
+def test_values_whose_owner_is_gone_refuse_a_counting_reduction():
+    import gc
+    import weakref
+    from underworld3.utilities import NDArray_With_Callback
+    owner = _GoneOwner()
+    values = NDArray_With_Callback(np.ones(3))
+    values._row_owner = (weakref.ref(owner), (slice(None),))
+    del owner
+    gc.collect()
+    if size == 1:
+        assert float(values.global_sum()) == pytest.approx(3.0)
+        return
+    with pytest.raises(ValueError, match="no longer"):
+        values.global_sum()
+    assert float(values.global_max()) == pytest.approx(1.0)
+    uw.mpi.comm.barrier()
+
+
+def test_values_whose_rows_do_not_match_the_owner_refuse_a_counting_reduction(fields):
+    import weakref
+    from underworld3.utilities import NDArray_With_Callback
+    T, ONE, V = fields
+    held = ONE.mesh.vars[ONE.name]
+    rows = np.asarray(held._owned_row_mask()).shape[0]
+    values = NDArray_With_Callback(np.ones(rows + 1))          # one row too many
+    values._row_owner = (weakref.ref(held), (slice(None),))
+    if size == 1:
+        assert float(values.global_sum()) == pytest.approx(rows + 1)
+        return
+    with pytest.raises(ValueError, match="rows"):
+        values.global_sum()
+    with pytest.raises(ValueError, match="rows"):
+        values.global_mean()
+    uw.mpi.comm.barrier()

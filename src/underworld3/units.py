@@ -105,6 +105,9 @@ def _owning_meshvar(symbol):
     return ref() if callable(ref) else ref
 
 
+from underworld3.function.unit_conversion import MismatchedSumError  # noqa: E402
+
+
 def _extract_units_info(obj):
     """
     Extract units information from various object types.
@@ -191,11 +194,21 @@ def _extract_units_info(obj):
         # where th1.has_units=False but th1.sym contains unit-aware atoms
         try:
             import sympy
-            if hasattr(obj, 'sym') and isinstance(obj.sym, sympy.Basic) and not isinstance(obj.sym, sympy.Number):
+            # a named expression's matrix value (2*v.sym, a mutable Matrix, is
+            # not a sympy Basic) is looked into as well: a named vector or
+            # tensor dropped its units, and evaluate gave its non-dimensional
+            # numbers (#1408). A variable's own .sym matrix is not: a variable
+            # without units has none.
+            from underworld3.function.expressions import UWexpression
+            held = getattr(obj, 'sym', None)
+            if ((isinstance(held, sympy.Basic) and not isinstance(held, sympy.Number))
+                    or (isinstance(obj, UWexpression) and isinstance(held, sympy.MatrixBase))):
                 # Recursively check the wrapped expression for units
                 sym_units_info = _extract_units_info(obj.sym)
                 if sym_units_info[0]:  # If .sym has units, return them
                     return sym_units_info
+        except MismatchedSumError:
+            raise                   # a mismatched sum inside is refused, not unread
         except Exception:
             pass
         return False, None, None
@@ -321,6 +334,12 @@ def _extract_units_info(obj):
                 backend = _get_pint_helper()
                 # compute_expression_units returns pint.Unit objects - keep as Pint object
                 return True, units_result, backend
+            if isinstance(obj, (sympy.Add, sympy.Piecewise)) or type(obj).__name__ in ("Min", "Max"):
+                # A sum (or Min, Max, Piecewise) has the units its terms give
+                # it, worked out above; when they give none it has none. It does
+                # not take the units of the first field in it (T/T0 + k, or
+                # Max(T, x*U) with U a field without units, read as kelvin).
+                return False, None, None
 
             # Third try: extract unit-aware variables from the expression
             units_from_variables = _extract_units_from_sympy_expression(obj)
