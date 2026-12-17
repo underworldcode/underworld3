@@ -760,6 +760,12 @@ class Constitutive_Model(uw_object):
         self._solver_is_setup = False
         return
 
+    def _refuse_unknowns(self, unknowns):
+        """Raise if this model cannot read ``unknowns``. A solver calls it before
+        it sets anything on the model, so that a model it refuses is left as it
+        was. A model that reads any solver's unknowns refuses none."""
+        return
+
     def _second_invariant(self, M):
         r"""Second invariant of a deviatoric tensor of this model (a strain
         rate, a stress), as the solver's kinematics define it.
