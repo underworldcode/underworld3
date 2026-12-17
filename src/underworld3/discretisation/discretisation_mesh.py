@@ -2089,7 +2089,8 @@ class Mesh(Stateful, uw_object):
         # ``_sync_time_from_model`` repacks it before each solve, from the
         # solver's ``_update_constants``, so no kernel is recompiled per step.
         self._t = uw.expression(
-            r"t", 0.0, "model time — the clock on uw.get_default_model().tracker"
+            r"t", 0.0, "model time — the clock on uw.get_default_model().tracker",
+            _library_owned=True,
         )
 
         # Add unit awareness to coordinate symbols if mesh has units or model has scales

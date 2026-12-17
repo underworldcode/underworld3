@@ -74,7 +74,7 @@ class TestUnitAwareInterfaceContract:
     def test_units_property_returns_pint_unit_arithmetic_result(self):
         """Arithmetic results must return Pint Unit object, not string."""
         qty = uw.quantity(5, "cm/year")
-        expr = uw.expression("t", 1, "time", units="Myr")
+        expr = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         result = qty * expr
 
@@ -117,7 +117,7 @@ class TestUnitAwareInterfaceContract:
     def test_conversion_methods_present_arithmetic_result(self):
         """Arithmetic results must have all conversion methods."""
         qty = uw.quantity(5, "cm/year")
-        expr = uw.expression("t", 1, "time", units="Myr")
+        expr = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         result = qty * expr
 
@@ -133,7 +133,7 @@ class TestUnitAwareInterfaceContract:
 
     def test_lazy_evaluation_uwexpression_basic(self):
         """UWexpression must support lazy evaluation via .sym setter."""
-        t_now = uw.expression("t", 0.0, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 0.0, "time", units="Myr")
 
         # Initial value - check the symbolic value
         initial_sym = t_now._sym
@@ -153,7 +153,7 @@ class TestUnitAwareInterfaceContract:
     def test_lazy_evaluation_preserves_symbolic_structure(self):
         """Arithmetic with UWexpression must preserve symbolic structure, not evaluate."""
         velocity = uw.quantity(5, "cm/year")
-        t_now = uw.expression("t", 1, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         # Multiply - should create symbolic expression, not evaluate
         distance = velocity * t_now
@@ -176,7 +176,7 @@ class TestUnitAwareInterfaceContract:
 
     def test_lazy_evaluation_updates_propagate(self):
         """Updating UWexpression.sym should affect arithmetic results when evaluated."""
-        t_now = uw.expression("t", 1.0, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 1.0, "time", units="Myr")
         velocity = uw.quantity(5, "cm/year")
 
         # Create symbolic expression
@@ -197,7 +197,7 @@ class TestUnitAwareInterfaceContract:
         """Subtraction with compatible units should preserve lazy evaluation and correct units."""
         x = uw.expression("x", 100, "distance", units="km")
         velocity = uw.quantity(5, "cm/year")
-        t_now = uw.expression("t", 1, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         # Create compound expression: x - velocity * t_now
         # Units: km - (cm/year * Myr) = km - cm = km (with conversion)
@@ -234,7 +234,7 @@ class TestUnitAwareInterfaceContract:
     def test_multiplication_closure_quantity_expression(self):
         """UWQuantity * UWexpression should return object with full interface."""
         qty = uw.quantity(5, "cm/year")
-        expr = uw.expression("t", 1, "time", units="Myr")
+        expr = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         result = qty * expr
 
@@ -250,7 +250,7 @@ class TestUnitAwareInterfaceContract:
     def test_multiplication_closure_expression_expression(self):
         """UWexpression * UWexpression should return object with full interface."""
         expr1 = uw.expression("v", 5, "velocity", units="cm/year")
-        expr2 = uw.expression("t", 1, "time", units="Myr")
+        expr2 = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         result = expr1 * expr2
 
@@ -289,7 +289,7 @@ class TestUnitAwareInterfaceContract:
     def test_get_units_consistency(self):
         """uw.get_units() should return Pint Unit objects consistently."""
         qty = uw.quantity(5, "cm/year")
-        expr = uw.expression("t", 1, "time", units="Myr")
+        expr = uw.expression(r"t_{now}", 1, "time", units="Myr")
         result = qty * expr
 
         units = uw.get_units(result)
@@ -319,7 +319,7 @@ class TestUnitAwareInterfaceTimeSteppingPattern:
     def test_time_stepping_lazy_update_pattern(self):
         """Test the canonical time-stepping pattern: define once, update many times."""
         # Define time variable once
-        t_now = uw.expression("t", 0.0, "current time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 0.0, "current time", units="Myr")
 
         # Define expression using t_now
         velocity = uw.quantity(5, "cm/year")
@@ -346,7 +346,7 @@ class TestUnitAwareInterfaceTimeSteppingPattern:
 
     def test_multiple_expressions_share_updated_variable(self):
         """Multiple expressions referencing same variable should see updates."""
-        t_now = uw.expression("t", 1.0, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 1.0, "time", units="Myr")
 
         # Create two different expressions using t_now
         distance1 = uw.quantity(5, "cm/year") * t_now

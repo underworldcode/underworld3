@@ -98,7 +98,7 @@ class TestScaleFactorPreservation:
         x = uw.expression("x", 100, "distance", units="km")
         x0 = uw.expression("x0", 0, "distance", units="km")
         velocity_phys = uw.quantity(5, "cm/year")
-        t_now = uw.expression("t", 1, "time", units="Myr")
+        t_now = uw.expression(r"t_{now}", 1, "time", units="Myr")
 
         # This creates: x - x0 - velocity*time
         # At t=1 Myr: 100 km - 0 km - (5 cm/year * 1 Myr)
