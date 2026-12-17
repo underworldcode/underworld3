@@ -321,6 +321,22 @@ def test_rotated_freeslip_carries_a_coupled_field(fmg):
     assert np.abs(c_r - c_d).max() < 1.0e-6 * np.abs(c_d).max()
 
 
+
+def _constrained_leak(info):
+    """The largest |v.n| on the rotated constraint's own rows (rows of Q.U) over
+    max |U|, over ranks: the leak along the normal the constraint actually holds."""
+    from mpi4py import MPI
+    from petsc4py import PETSc
+    Q, U, rows = info["Q"], info["U"], info["normal_rows"]
+    Uhat = U.duplicate()
+    Q.mult(U, Uhat)
+    rs, re = Uhat.getOwnershipRange()
+    a = Uhat.getArray()
+    local = [g - rs for g in rows if rs <= g < re]
+    vn = float(np.abs(a[local]).max()) if local else 0.0
+    Uhat.destroy()
+    return uw.mpi.comm.allreduce(vn, op=MPI.MAX) / U.norm(PETSc.NormType.NORM_INFINITY)
+
 @pytest.mark.tier_b
 def test_rotated_freeslip_on_a_curved_wall_with_a_coupled_field():
     # Annulus, free-slip on both arcs: the rotation is non-trivial and a rigid
@@ -355,7 +371,8 @@ def test_rotated_freeslip_on_a_curved_wall_with_a_coupled_field():
         rr = np.hypot(v.coords[:, 0], v.coords[:, 1])
         on_wall = (np.abs(rr - RI) < 1e-4) | (np.abs(rr - RO) < 1e-4)
         vr = np.einsum("ij,ij->i", v.array[:, 0, :], v.coords / rr[:, None])
-        leak = uw.mpi.comm.allreduce(float(np.abs(vr[on_wall]).max(initial=0.0)), op=uw.MPI.MAX)
+        radial = uw.mpi.comm.allreduce(float(np.abs(vr[on_wall]).max(initial=0.0)), op=uw.MPI.MAX)
+        leak = (_constrained_leak(stokes._rotated_freeslip_info), radial)
         pts = np.array([[0.75 * np.cos(t), 0.75 * np.sin(t)] for t in np.linspace(0, 6, 13)])
         chi_error = None
         if chi is not None:
@@ -376,7 +393,15 @@ def test_rotated_freeslip_on_a_curved_wall_with_a_coupled_field():
     u1, leak1, (chi_diff, chi_scale) = solve(True)
     assert chi_scale > 0.01                  # driven (the flow is weak: max chi 0.05)
     assert chi_diff < 1.0e-6 * chi_scale
-    assert leak1 < 1.0e-10 * np.abs(u1).max()
+    # The constraint holds along the facet-averaged normal, a given one too (#1168):
+    # machine-zero there (measured 1.9e-17 of max|U|). The radial component at the
+    # wall vertices is the faceting difference between that normal and the circle's
+    # (measured 1.9e-10 of max|u| at cellSize 0.15: the as-built annulus's chords are
+    # equal to round-off, so the two normals nearly coincide at its vertices), bounded
+    # at 1e-8 so the check still sees the curved wall.
+    constrained1, radial1 = leak1
+    assert constrained1 < 1.0e-12, f"leak along the constrained normal {constrained1:.2e}"
+    assert radial1 < 1.0e-8 * np.abs(u1).max(), f"radial leak at the wall vertices {radial1:.2e}"
     assert np.abs(u1 - u0).max() < 1.0e-6 * np.abs(u0).max()
 
 
