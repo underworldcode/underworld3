@@ -142,10 +142,22 @@ def test_the_projection_releases_the_multigrid_it_wraps():
     # hierarchy outlived every solve, 19 MB an adjoint solve (a Linux workstation)
     _info, _L2, s = _annulus_fmg("1142r", declared=True)
     ctx = s._rotated_linear_cache["ctx"]
-    inner = ctx["pc"].getFieldSplitSubKSP()[0].getPC().getPythonContext().inner
+    inner = _projected_multigrid(ctx)
     assert inner.handle
     rotated_bc._destroy_rotated_ksp_ctx(ctx)
     assert not inner.handle
+
+
+def _projected_multigrid(ctx):
+    """The multigrid the velocity projection wraps. The velocity sub-PC is asserted to
+    be the python projection first, so a solve that installed none fails here, not in
+    getPythonContext(). No reference to the sub-PC is kept: it would keep the multigrid
+    alive past the workspace's destruction."""
+    pc = ctx["pc"].getFieldSplitSubKSP()[0].getPC()
+    assert pc.getType() == "python", (
+        f"the velocity sub-PC is {pc.getType()!r}, not the python projection: "
+        "no exact mode was projected")
+    return pc.getPythonContext().inner
 
 
 def _slid_annulus_fmg(name, slide, contrast, tolerance=1.0e-5, solve=True):
