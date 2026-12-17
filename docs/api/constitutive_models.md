@@ -48,3 +48,14 @@ Set on a yielding model as ``cm.Parameters.plastic_regularisation``.
 ```{eval-rst}
 .. autoclass:: underworld3.constitutive_models.DarcyFlowModel
 ```
+
+## Solid-Mechanics Laws
+
+The laws of the elasticity solvers, written in strain, exported as
+`uw.constitutive_models.solid`.
+
+### LinearElastic
+
+```{eval-rst}
+.. autoclass:: underworld3._solid_laws.LinearElastic
+```

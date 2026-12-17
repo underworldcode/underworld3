@@ -34,6 +34,13 @@ def families():
     for name, obj in vars(uw.constitutive_models).items():
         if inspect.isclass(obj) and issubclass(obj, base) and obj is not base:
             out["constitutive_models"][name] = obj
+    # the solid-mechanics laws, a family of their own under
+    # uw.constitutive_models.solid, listed by that public name
+    solid = uw.constitutive_models.solid
+    for name, obj in vars(solid).items():
+        if (inspect.isclass(obj) and issubclass(obj, solid.SolidLaw)
+                and obj is not solid.SolidLaw):
+            out["constitutive_models"][f"solid.{name}"] = obj
     for name, obj in vars(uw.systems.ddt).items():
         if inspect.isclass(obj) and issubclass(obj, uw.systems.ddt._DDtBase) and not name.startswith("_"):
             out["histories"][name] = obj
