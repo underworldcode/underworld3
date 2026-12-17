@@ -95,6 +95,27 @@ def _fields_read_by(par):
     return sorted(names)
 
 
+def _reads_model_time(par, mesh):
+    """Whether a parameter reads the model time ``mesh.t``, directly or through the
+    expressions it is built from. Unwrapping replaces the time by its current value,
+    so a time-dependent parameter looks like a number to :func:`_numeric_value`."""
+    from underworld3.function.expressions import UWexpression
+    target = mesh.t
+    stack, seen = [par], set()
+    while stack:
+        e = stack.pop()
+        if e is target:
+            return True
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, UWexpression):
+            stack.append(e.sym)
+        if isinstance(e, sympy.Basic):
+            stack.extend(a for a in e.atoms() if isinstance(a, UWexpression))
+    return False
+
+
 def _numeric_value(par):
     """A parameter's non-dimensional value as a float, or None when it is not a
     number (an expression of a field)."""
@@ -120,7 +141,8 @@ def _require_residual_strength(constitutive_model, parameters):
     """Refuse a yield stress that reads a field (Drucker-Prager through the pressure,
     a cohesion that weakens with damage) with a floor that is not positive: where it
     reaches the floor the plastic viscosity tau_y / (2 edot_II) is zero or negative
-    and the operator singular (#759). The residual strength must be stated, > 0 in
+    and the operator singular (#759). A Micromorphic regularisation counts as reading
+    a field: its shift enters before the floor. The residual strength must be stated, > 0 in
     stress units; an explicit -oo removes the floor for a yield stress known to stay
     positive. A floor that is itself a field expression is trusted as stated."""
     floor = parameters.yield_stress_min
@@ -132,11 +154,17 @@ def _require_residual_strength(constitutive_model, parameters):
     if value is None and not _parameter_is_zero(floor):
         return                                     # a floor that is itself a field
     fields = _fields_read_by(parameters.yield_stress)
-    if fields:
+    # The micromorphic shift m H (edot_II - chi) is added before the floor and reads
+    # the velocity and chi, so a yield stress that reads no field can still fall to it.
+    shifted = isinstance(getattr(parameters, "plastic_regularisation", None), Micromorphic)
+    if fields or shifted:
         material = getattr(constitutive_model, "_material_name", None)
         where = type(constitutive_model).__name__ + (f" ({material})" if material else "")
+        reads = ([f"the yield stress reads {', '.join(fields)}"] if fields else []) + \
+                (["the Micromorphic shift m H (edot_II - chi) reads the velocity and chi"]
+                 if shifted else [])
         raise ValueError(
-            f"{where}: the yield stress reads {', '.join(fields)} and can fall to the "
+            f"{where}: {' and '.join(reads)}, so the yield stress can fall to the "
             f"floor yield_stress_min = {floor.sym}, where the plastic viscosity is zero or "
             "negative and the operator singular. Set Parameters.yield_stress_min to the "
             "residual strength (> 0, in stress units), or to -sympy.oo if the yield "
@@ -156,6 +184,191 @@ def _plastic_rate_strengthening_parameter():
     )
 
 expression = lambda *x, **X: public_expression(*x, _unique_name_generation=True, **X)
+
+
+class Micromorphic:
+    r"""Micromorphic (gradient-plasticity) regularisation of a yield law.
+
+    Gives the yield law a length scale :math:`\ell` through an extra field
+    :math:`\chi`, the strain-rate invariant smoothed over :math:`\ell`, solved in the
+    same Newton system as the flow:
+
+    .. math::
+
+        H\,(\chi - m\,\dot\varepsilon_{II}) - \nabla\cdot(H\ell^2\nabla\chi) = 0,
+        \qquad
+        \tau_y \rightarrow \tau_y + m\,H\,(\dot\varepsilon_{II} - \chi).
+
+    The field :math:`\chi` carries the natural boundary condition, zero flux
+    (:math:`H\ell^2\,\nabla\chi\cdot\mathbf{n} = 0`), on the whole boundary.
+
+    Modes longer than :math:`\ell` see no extra stiffness; modes shorter than
+    :math:`\ell` (a collapsing shear band) see about :math:`H`. The shift enters the
+    yield stress before its floor (``yield_stress_min``), and it can lower the yield
+    stress, so the model refuses a floor that is not positive: state the residual
+    strength, or set the floor to ``-sympy.oo`` if the yield stress stays positive.
+
+    Set it on a yielding model and solve; the solver registers :math:`\chi` as a
+    coupled field (:meth:`SNES_Stokes.add_coupled_field`) and solves it with the flow,
+    Newton only (with the automatic cold Picard warm-up)::
+
+        cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")    # residual strength
+        cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
+            length=uw.quantity(1, "km"))
+
+    Parameters
+    ----------
+    length : float, quantity or expression
+        The length scale :math:`\ell` (a length).
+    modulus : float, quantity or expression, optional
+        The modulus :math:`H` (a viscosity). Default :math:`0.1\,\eta_0`, a tenth of
+        the model's ``shear_viscosity_0``, which must then be a constant. A viscosity
+        that reads a field, the coordinates or the model time is refused with the
+        default; state
+        :math:`H` instead, e.g. ``modulus=uw.quantity(1e22, "Pa*s")``. On a
+        visco-elastic model the default uses the Maxwell (viscous) viscosity
+        ``shear_viscosity_0``, not the effective visco-elastic viscosity, which
+        depends on the timestep; to base :math:`H` on another viscosity, state it.
+    mask : expression, optional
+        The region :math:`m` where the source and the shift apply. Default 1; inside a
+        :class:`MultiMaterialConstitutiveModel`, the material's own indicator, so a
+        neighbouring material's strain rate does not enter :math:`\chi`.
+    degree : int, optional
+        Polynomial degree of :math:`\chi` (continuous). Default 1.
+    """
+
+    _instances = 0               # names each chi field uniquely (rank-uniform order)
+
+    def __init__(self, length, modulus=None, mask=None, degree=1):
+        self._length_value = length
+        self._modulus_value = modulus
+        self._mask = mask
+        self._degree = int(degree)
+        self._model = None
+        self._chi = None
+        self._length = None
+        self._modulus = None
+        self._material_indicator = None
+
+    def _bind(self, model):
+        """Attach to the model that owns this regularisation (one model each: the
+        field chi belongs to it)."""
+        if self._model is not None and self._model is not model:
+            raise ValueError(
+                "Micromorphic: this regularisation already belongs to another model; "
+                "create one per model (each owns its own chi field)")
+        self._model = model
+        # chi is created here, where the setter runs on every rank: creating a
+        # MeshVariable is collective, so it must not wait for the first (possibly
+        # rank-gated) read.
+        self.chi
+
+    @property
+    def length(self):
+        r"""The length scale :math:`\ell` as an expression."""
+        if self._length is None:
+            self._length = expression(r"\ell_{\chi}", self._length_value,
+                                      "micromorphic length scale")
+        return self._length
+
+    @property
+    def modulus(self):
+        r"""The modulus :math:`H` as an expression (default :math:`0.1\,\eta_0`, which
+        needs a constant ``shear_viscosity_0``)."""
+        if self._modulus_value is None:
+            if self._model is None:
+                raise RuntimeError(
+                    "Micromorphic: the default modulus is 0.1 x the model's "
+                    "shear_viscosity_0; set the regularisation on a model first")
+            # Checked at every read, not only the first: the viscosity can be
+            # reassigned after the regularisation is set.
+            eta_0 = self._model.Parameters.shear_viscosity_0
+            if (_numeric_value(eta_0) is None
+                    or _reads_model_time(eta_0, self._model.Unknowns.u.mesh)):
+                raise ValueError(
+                    "Micromorphic: the default modulus is 0.1 x shear_viscosity_0, which "
+                    "needs a constant viscosity; this model's shear_viscosity_0 varies "
+                    "(it reads a field, the coordinates or the model time). State the "
+                    "modulus H, a "
+                    "constant: Micromorphic(length=..., "
+                    "modulus=uw.quantity(1e22, \"Pa*s\"))")
+        if self._modulus is None:
+            value = self._modulus_value
+            if value is None:
+                value = sympy.Rational(1, 10) * self._model.Parameters.shear_viscosity_0
+            self._modulus = expression(r"H_{\chi}", value, "micromorphic modulus")
+        return self._modulus
+
+    @property
+    def mask(self):
+        """The region where the source and the shift apply."""
+        if self._mask is not None:
+            return self._mask
+        if self._material_indicator is not None:
+            return self._material_indicator
+        return sympy.Integer(1)
+
+    @property
+    def chi(self):
+        r"""The field :math:`\chi` (a continuous scalar ``MeshVariable``), created on
+        first use on the model's mesh."""
+        if self._chi is None:
+            if self._model is None:
+                raise RuntimeError("Micromorphic: set it on a model before using chi")
+            mesh = self._model.Unknowns.u.mesh
+            units = "1/s" if uw.get_default_model().has_units() else None
+            Micromorphic._instances += 1
+            self._chi = uw.discretisation.MeshVariable(
+                f"chi_micromorphic_{Micromorphic._instances}", mesh, 1,
+                degree=self._degree, continuous=True, varsymbol=r"\chi", units=units)
+        return self._chi
+
+    def _strain_rate(self):
+        return self._model._regularisation_strain_rate()
+
+    def shift(self):
+        r"""The yield-stress shift :math:`m\,H\,(\dot\varepsilon_{II} - \chi)`."""
+        return self.mask * self.modulus * (self._strain_rate() - self.chi.sym[0])
+
+    def coupled_field_request(self):
+        """The field and its equation, for :meth:`SNES_Stokes.add_coupled_field`.
+
+        Returns
+        -------
+        tuple
+            ``(chi, F0, F1)``.
+        """
+        chi = self.chi
+        mesh = chi.mesh
+        H = self.modulus
+        F0 = H * (chi.sym[0] - self.mask * self._strain_rate())
+        F1 = H * self.length ** 2 * chi.sym.jacobian(mesh.CoordinateSystem.N)
+        return chi, F0, F1
+
+
+class _PlasticRegularisationSlot:
+    """``plastic_regularisation`` on a yielding model's Parameters: None (default)
+    or a regularisation object (:class:`Micromorphic`)."""
+
+    @property
+    def plastic_regularisation(self):
+        """The yield law's regularisation (:class:`Micromorphic`), or None."""
+        return getattr(self, "_plastic_regularisation", None)
+
+    @plastic_regularisation.setter
+    def plastic_regularisation(self, value):
+        if value is not None and not isinstance(value, Micromorphic):
+            raise TypeError(
+                f"plastic_regularisation must be a Micromorphic regularisation or None, "
+                f"not {type(value).__name__}")
+        # A replaced or removed regularisation's field leaves the solver at its next
+        # solve (SNES_Stokes._register_model_coupled_fields).
+        if value is not None:
+            value._bind(self._owning_model)
+        object.__setattr__(self, "_plastic_regularisation", value)
+        model = self._owning_model
+        if hasattr(model, "_reset"):
+            model._reset()
 
 
 class _ParameterBase:
@@ -766,6 +979,48 @@ class Constitutive_Model(uw_object):
         # else triggers a re-setup.
         self._solver_is_setup = False
 
+    def _coupled_field_requests(self, material_indicator=None):
+        """Coupled volume fields this model needs solved with the flow, as
+        ``(field, F0, F1)`` tuples for :meth:`SNES_Stokes.add_coupled_field`. The
+        solver registers them before it is set up, and refreshes them at every
+        solve. None for most models; a yielding model with a :class:`Micromorphic`
+        regularisation asks for its chi, unless its yield is disabled.
+
+        Parameters
+        ----------
+        material_indicator : expression, optional
+            The model's material indicator when it is a constituent of a
+            :class:`MultiMaterialConstitutiveModel` (the default mask of its
+            regularisation); None for a model used on its own.
+
+        Returns
+        -------
+        list of tuple
+        """
+        params = getattr(self, "Parameters", None)
+        reg = getattr(params, "plastic_regularisation", None) if params is not None else None
+        if reg is None:
+            return []
+        if reg._material_indicator is not material_indicator:
+            reg._material_indicator = material_indicator
+            self._reset()                       # its law reads the mask
+        tau_y = getattr(params, "yield_stress", None)
+        if tau_y is not None and getattr(tau_y, "sym", tau_y) == sympy.oo:
+            return []                           # no yield law to regularise
+        return [reg.coupled_field_request()]
+
+    def _regularisation_strain_rate(self):
+        """The strain-rate invariant a yield-law regularisation reads: the one the
+        model's own yield law compares against."""
+        return self._strainrate_inv_II
+
+    def _regularised_yield_stress(self, tau_y):
+        """``tau_y`` plus the regularisation's shift (none without one). Applied
+        before the floor, wherever the model's yield law reads its yield stress."""
+        params = getattr(self, "Parameters", None)
+        reg = getattr(params, "plastic_regularisation", None) if params is not None else None
+        return tau_y if reg is None else tau_y + reg.shift()
+
     def _reset(self):
         """Flags that the expressions in the consitutive tensor need to be refreshed and also that the
         solver will need to rebuild the stiffness matrix and jacobians"""
@@ -928,6 +1183,17 @@ class Constitutive_Model(uw_object):
                 entry = term(name, value)
                 entry["where"] = unpack(value.sym, 1, set())
                 terms.append(entry)
+        facts = {"dimension": getattr(self, "dim", None)}
+        reg = getattr(params, "plastic_regularisation", None) if params is not None else None
+        if reg is not None:
+            facts["plastic regularisation"] = (
+                f"{type(reg).__name__}: field {reg.chi.clean_name} solved with the flow; "
+                f"yield stress + mask H (edot_II - chi)")
+            for name, value in (("plastic_regularisation.length", reg.length),
+                                ("plastic_regularisation.modulus", reg.modulus)):
+                entry = term(name, value)
+                entry["where"] = unpack(value.sym, 1, set())
+                terms.append(entry)
         forms = {}
         try:
             flux = self.flux
@@ -937,8 +1203,7 @@ class Constitutive_Model(uw_object):
             pass
         doc = (type(self).__doc__ or "").strip().split("\n")[0]
         return record("constitutive_model", type(self).__name__, doc,
-                      facts={"dimension": getattr(self, "dim", None)},
-                      terms=terms, forms=forms or None)
+                      facts=facts, terms=terms, forms=forms or None)
 
 
 
@@ -1742,7 +2007,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         self._yield_offset_expr = None    # onset-offset atom (created lazily)
         self._yield_sharpness_expr = None  # power-mean sharpness atom (created lazily)
 
-    class _Parameters(_ParameterBase, _ViscousParameterAlias):
+    class _Parameters(_ParameterBase, _ViscousParameterAlias, _PlasticRegularisationSlot):
         """Any material properties that are defined by a constitutive relationship are
         collected in the parameters which can then be defined/accessed by name in
         individual instances of the class.
@@ -1828,13 +2093,13 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         # wrong here, so this one defaults to 0 — maintainer ruling 2026-07-26.)
         # An explicit -oo still disables the floor. A yield stress that reads a field
         # needs a stated, positive floor (_require_residual_strength).
+        # A regularisation's shift (Micromorphic) enters before the floor.
         _require_residual_strength(self, inner_self)
+        tau_y = self._regularised_yield_stress(inner_self.yield_stress)
         if not _floor_is_off(inner_self.yield_stress_min):
-            yield_stress = self._apply_floor(
-                inner_self.yield_stress, inner_self.yield_stress_min
-            )
+            yield_stress = self._apply_floor(tau_y, inner_self.yield_stress_min)
         else:
-            yield_stress = inner_self.yield_stress
+            yield_stress = tau_y
 
         # Rate regularisation. eta_pl = tau_y / (2 edot_II) is unbounded as edot -> 0;
         # adding a floor to the strain rate caps it at tau_y/(2 edot_min) and so bounds
@@ -1888,7 +2153,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         # See ViscousFlowModel._rate_strengthening_probe_terms: the same floors as
         # the viscosity above, so the ladder reads the law the solve runs.
         inner_self = self.Parameters
-        tau = inner_self.yield_stress
+        tau = self._regularised_yield_stress(inner_self.yield_stress)
         if not _floor_is_off(inner_self.yield_stress_min):
             tau = self._apply_floor(tau, inner_self.yield_stress_min)
         edot = self._strainrate_inv_II
@@ -1962,7 +2227,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
 
         stress_II = self._second_invariant(stress)
 
-        correction = parameters.yield_stress / stress_II
+        correction = self._regularised_yield_stress(parameters.yield_stress) / stress_II
 
         return correction
 
@@ -2319,7 +2584,7 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
 
         return
 
-    class _Parameters(_ParameterBase, _ViscousParameterAlias):
+    class _Parameters(_ParameterBase, _ViscousParameterAlias, _PlasticRegularisationSlot):
         """Any material properties that are defined by a constitutive relationship are
         collected in the parameters which can then be defined/accessed by name in
         individual instances of the class.
@@ -3110,6 +3375,12 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
     # docs/developer/design/jacobian-consistent-tangent.md. The generic
     # Constitutive_Model.flux_jacobian hook (default None) remains available.
 
+    def _regularisation_strain_rate(self):
+        """The effective strain-rate invariant (elastic history included), the one
+        the yield criterion compares against."""
+        Edot = self.E_eff.sym
+        return sympy.sqrt((Edot ** 2).trace() / 2)
+
     @property
     def _plastic_effective_viscosity(self):
         parameters = self.Parameters
@@ -3141,10 +3412,11 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
             # through constants[]) and needs no ordering test, which sympy cannot
             # resolve against an opaque UWexpression. eps = 0 makes it exactly Max.
             yield_stress = uw.maths.smooth_max(
-                parameters.yield_stress, parameters.yield_stress_min, 0
+                self._regularised_yield_stress(parameters.yield_stress),
+                parameters.yield_stress_min, 0
             )
         else:
-            yield_stress = parameters.yield_stress
+            yield_stress = self._regularised_yield_stress(parameters.yield_stress)
 
         if parameters.strainrate_inv_II_min.sym != 0:
             viscosity_yield = yield_stress / (
@@ -3167,7 +3439,7 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
 
         # The yield criterion in this case is assumed to be a bound on the second invariant of the stress
         stress_inv_II = self._second_invariant(stress)
-        correction = parameters.yield_stress / stress_inv_II
+        correction = self._regularised_yield_stress(parameters.yield_stress) / stress_inv_II
 
         return correction
         # return sympy.Min(1, correction)
@@ -4195,7 +4467,7 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
 
         return
 
-    class _Parameters(_ParameterBase, _ViscousParameterAlias):
+    class _Parameters(_ParameterBase, _ViscousParameterAlias, _PlasticRegularisationSlot):
         """Parameters for transverse isotropic VEP model.
 
         Combines anisotropic parameters (η₀, η₁, director) with VEP
@@ -4570,6 +4842,18 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
         """Effective stiffness for preconditioner."""
         return self.Parameters.shear_viscosity_0
 
+    def _regularisation_strain_rate(self):
+        """The in-plane shear rate on the weak plane, the measure the plane's yield
+        law compares against: the effective strain rate resolved onto the director
+        by Pythagoras."""
+        Edot = self.E_eff.sym
+        n = self.Parameters.director.sym
+        T = Edot * n                        # "traction" vector on fault
+        edot_n = (n.T * T)[0, 0]            # normal component
+        T_sq = (T.T * T)[0, 0]              # |T|²
+        gamma_dot_sq = T_sq - edot_n**2     # in-plane shear²
+        return sympy.sqrt(sympy.Max(gamma_dot_sq, 0))
+
     @property
     def _plastic_effective_viscosity(self):
         """Plastic viscosity from resolved fault-plane shear strain rate.
@@ -4589,17 +4873,9 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
         if ty_val is sympy.oo:
             return sympy.oo
 
-        Edot = self.E_eff.sym
+        gamma_dot_abs = self._regularisation_strain_rate()
 
-        # Resolve strain rate onto fault plane via Pythagoras
-        n = parameters.director.sym
-        T = Edot * n                        # "traction" vector on fault
-        edot_n = (n.T * T)[0, 0]            # normal component
-        T_sq = (T.T * T)[0, 0]              # |T|²
-        gamma_dot_sq = T_sq - edot_n**2     # in-plane shear²
-        gamma_dot_abs = sympy.sqrt(sympy.Max(gamma_dot_sq, 0))
-
-        tau_y = parameters.yield_stress
+        tau_y = self._regularised_yield_stress(parameters.yield_stress)
         # Guard on the DISABLING sentinel, not on zero — zero is the default and a
         # real floor (a negative yield stress is meaningless against an invariant).
         # A yield stress that reads a field needs a stated, positive floor.
@@ -5117,9 +5393,11 @@ class TransverseIsotropicVEPSplitFlowModel(TransverseIsotropicVEPFlowModel):
             except (TypeError, ValueError):
                 edot_min_val = 1.0e-6
 
+        # the regularisation's shift, as on the current-state path (_eta_par_eff)
         # TODO(BUG): the lagged estimate uses the unfloored yield stress, so it ignores
         # yield_stress_min and the residual-strength rule (#759); see _require_residual_strength.
-        tau_y_sym = params.yield_stress.sym
+        tau_y = self._regularised_yield_stress(params.yield_stress)
+        tau_y_sym = getattr(tau_y, "sym", tau_y)
         vp_eff_lag = tau_y_sym / (
             2 * (gamma_dot_abs_lag + sympy.Float(edot_min_val))
         )
@@ -5474,6 +5752,39 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
 
         return True
 
+    def _material_indicator(self, i):
+        """Material ``i``'s indicator, the weight of its flux in
+        :meth:`_level_set_weighted` (normalised when the level sets are). The same
+        object on every call, so a constituent's mask is compared by identity.
+
+        The cache holds expressions in the level-set variable's symbols, whose
+        values are read from the field at assembly, so a level-set update (new
+        values) leaves it valid. It is rebuilt when the variable, its number of
+        materials or the normalisation changes."""
+        key = (id(self._material_var), self._material_var.indices,
+               bool(self._normalize_levelsets))
+        cache = getattr(self, "_material_indicators", None)
+        if cache is None or cache[0] != key:
+            phi = [self._material_var.sym[j] for j in range(self._material_var.indices)]
+            if self._normalize_levelsets:
+                total = sum(phi)
+                phi = [p / total for p in phi]
+            cache = self._material_indicators = (key, phi)
+        return cache[1][i]
+
+    def _coupled_field_requests(self, material_indicator=None):
+        """The constituents' coupled-field requests. A constituent's yield-law
+        regularisation that states no mask takes its material's indicator (the same
+        level set that weights its flux), so a neighbouring material's strain rate
+        does not enter its field."""
+        requests = []
+        for i, model in enumerate(self._constitutive_models):
+            reg = getattr(getattr(model, "Parameters", None), "plastic_regularisation", None)
+            if reg is None:
+                continue
+            fraction = self._material_indicator(i)
+            requests.extend(model._coupled_field_requests(material_indicator=fraction))
+        return requests
     # ----- the stress-history interface, forwarded to the constituents -----
 
     def _viscoelastic_constituents(self):
@@ -5627,3 +5938,10 @@ class MultiMaterialConstitutiveModel(Constitutive_Model):
         # Return harmonic average
         return 1 / combined_inv_K
 
+
+
+# The solid-mechanics laws (written in strain, for the displacement-form
+# elasticity solvers) are a family of their own, kept apart from the flow laws
+# above: uw.constitutive_models.solid. Imported last, as it builds on the base
+# classes defined here.
+from underworld3 import _solid_laws as solid  # noqa: E402
