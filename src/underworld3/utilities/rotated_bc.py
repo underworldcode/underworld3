@@ -1235,6 +1235,80 @@ def _global_pressure_pin(dm):
     return (row if row == lowest else None), True
 
 
+def _exact_mode_velocity_pins(modes):
+    """The velocity rows the direct-LU route pins to fix exact rotation modes, one
+    per mode, as a list of global rows that is the same on every rank.
+
+    Where the admitted rotations are exact null vectors of the constrained operator
+    (an annulus as built), the direct factorisation is singular along them and
+    returns them with an arbitrary amplitude (about 1e10 on an annulus at cell 0.1),
+    which costs about ten digits when the gauge is removed at the end. With the
+    modes projected out of the right-hand side, so that it is consistent, the
+    equation at a row where a mode is nonzero is implied by the others; replacing it
+    with ``u_i = 0`` (and the right-hand side there with zero) makes the operator
+    nonsingular without changing the solution, and the gauge removal then takes the
+    mode out exactly. The rows are chosen by greedy pivoting on the mode vectors:
+    for each mode, after eliminating it at the rows already chosen, the row of its
+    largest entry, ties to the lowest global row. Chosen by value and index, not by
+    position. COLLECTIVE: every rank calls it with the same modes."""
+    from mpi4py import MPI
+
+    def entry(vec, row):
+        # the owner reads the entry, every rank gets it
+        rs, re = vec.getOwnershipRange()
+        local = float(vec.getArray(readonly=True)[row - rs]) if rs <= row < re else 0.0
+        return mpi.comm.allreduce(local, op=MPI.SUM)
+
+    pins, eliminated = [], []
+    none = np.iinfo(np.int64).max
+    for m in modes:
+        w = m.copy()
+        for row, prev in eliminated:
+            w.axpy(-entry(w, row) / entry(prev, row), prev)
+        rs, _re = w.getOwnershipRange()
+        a = np.abs(w.getArray(readonly=True))
+        local_max = float(a.max()) if a.size else 0.0
+        global_max = mpi.comm.allreduce(local_max, op=MPI.MAX)
+        if global_max <= 0.0:
+            w.destroy()
+            continue
+        local_row = (rs + int(np.flatnonzero(a == global_max)[0])
+                     if a.size and local_max == global_max else none)
+        row = int(mpi.comm.allreduce(local_row, op=MPI.MIN))
+        pins.append(row)
+        eliminated.append((row, w))
+    for _row, w in eliminated:
+        w.destroy()
+    return pins
+
+
+def _exact_rotated_modes(solver, Q, normal_rows):
+    """The admitted rotation modes that are exact null vectors of the constrained
+    operator, orthonormal, in the rotated frame (owned vectors). The direct-LU route
+    projects these out of its right-hand side and pins one row per mode
+    (:func:`_exact_mode_velocity_pins`); inexact modes (a faceted shell) are left to
+    the gauge correction after the solve. Leaves the solver's mode records and the
+    direct route's warnings to the gauge removal at the end. COLLECTIVE."""
+    gauge = {"offered": 0, "modes": [], "declared": None}
+    ortho, inexact_flags = _admitted_gauge_modes(solver, Q, normal_rows, gauge,
+                                                 forward=False)
+    modes = []
+    for w, inexact in zip(ortho, inexact_flags):
+        if not inexact:
+            r = w.duplicate()
+            Q.mult(w, r)
+            modes.append(r)
+        w.destroy()
+    return modes
+
+
+def _owned_rows(vec, rows):
+    """The rows of ``rows`` this rank owns in ``vec``'s layout: each rank passes its
+    own to a collective ``zeroRows``."""
+    rs, re = vec.getOwnershipRange()
+    return [g for g in rows if rs <= g < re]
+
+
 def _admitted_gauge_modes(solver, Q, normal_rows, gauge, forward=True):
     """The rigid-rotation modes the constrained problem admits as its gauge, as an
     orthonormal list (physical frame, owned vectors) with, for each, whether it is
@@ -1349,9 +1423,9 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
         else:
             if any(inexact_flags):
                 # no constrained solve to hand (an exit before any operator was
-                # built, or a direct solve that cannot take exact modes as well),
-                # or (I - Mᵀ Z) too ill-conditioned to trust: the gauge is removed
-                # along the modes, as before #1338
+                # built, or a direct solve that reported failure), or (I - Mᵀ Z)
+                # too ill-conditioned to trust: the gauge is removed along the
+                # modes, as before #1338
                 gauge["along_constrained_modes_skipped"] = True
                 condition = getattr(solve_constrained, "condition", None)
                 gauge["correction_condition"] = condition
@@ -1481,9 +1555,11 @@ def _constrained_mode_solver(solver, ctx, Aop, normal_rows, use_lu, pressure_vec
     131 s per mode, with the pressure sub-solve at its cap, against about 15 s for
     the whole solve.)
 
-    Direct-LU route: no null space, and ``Â`` (pinned) is factored exactly, so
-    ``z = m - Â⁻¹ m`` by back-substitution. Where ``Â`` is singular as well (exact
-    modes admitted too) the factorisation fails and it returns None.
+    Direct-LU route: no null space, and ``Â`` (pinned: the pressure row and one
+    velocity row per exact mode) is factored exactly, so ``z = m - Â⁻¹ m`` by
+    back-substitution. The pins keep ``Â`` non-singular when exact modes are admitted
+    too, so this runs for an inexact mode in a mixed set (not yet exercised by a
+    test); it returns None only if the solve itself reports failure.
 
     Each solve's iterations, reason, wall time and sub-solve caps are kept on
     ``solve.stats``. COLLECTIVE."""
@@ -1829,6 +1905,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # the pinned DOF alone, bit-identical for eight further no-op iterations.
     lu_pin, lu_pinned = (_global_pressure_pin(dm) if (use_lu and "pressure" in solver._subdict)
                          else (None, False))
+    # the velocity rows pinned to fix exact rotation modes on the direct route, the
+    # same list on every rank (set with the modes, on the first Newton step)
+    lu_velocity_pins = []
     interface_laws = bool(getattr(solver, "_fault_interface_laws", {}))
 
     # ---- cross-solve workspace cache (issue #417; see the block comment
@@ -2274,37 +2353,54 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             Aop = Atot
         else:
             Aop = Ahat
+        modes_new = False
         if not use_lu:
             if ctx is None:
                 Mp = _pressure_mass_schur_pmat(solver) if has_pressure else None
                 nsp = _rotated_nullspace(solver, Q, normal_rows)   # J assembled above
                 _collect_rotation_modes(nsp)
-                if rot_modes and iters == 0:
-                    # The modes exist only from here on an uncached solve (#884):
-                    # iteration 0's residual, r0 and the rest-state residual were
-                    # measured with the component the solve cannot reduce, which
-                    # every later residual, and a cached re-solve's, leave out. They
-                    # are measured in the same quotient space now, before the line
-                    # search starts from rnorm. Every rank holds the same modes.
-                    for m in rot_modes:
-                        Fhat.axpy(-Fhat.dot(m), m)
-                    rnorm = Fhat.norm()
-                    rnorm_history[-1] = float(rnorm)
-                    r0 = rnorm
-                    if fnorm_rest is not None:
-                        z = dm.getGlobalVec()
-                        z.set(0.0)
-                        Fz = rotated_residual(z)
-                        fnorm_rest = Fz.norm()
-                        Fz.destroy()
-                        dm.restoreGlobalVec(z)
-                    ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
+                modes_new = True
             else:
                 # a cached workspace keeps its null space, and the verdict on the
                 # declared modes it was built with
                 solver._rotated_declared_modes_exempt = ctx.get("declared_exempt")
                 if assemble and Mp is not None:
                     Jp.createSubMatrix(pres_is, pres_is, submat=Mp)   # viscosity may be u-dependent
+        elif ctx is None and remove_rotation_gauge:
+            # The direct route's operator is singular along an exact rotation mode
+            # (an annulus): the factorisation returned the mode at an arbitrary
+            # amplitude, about 1e10, and removing it at the end cost about ten digits
+            # (the forward stalled at 7e-10 against 1e-10; the adjoint's multiplier
+            # came back 4e10 along the rotation). The exact modes are projected out of
+            # the residual, as on the iterative route, which makes the right-hand side
+            # consistent, and one row per mode is pinned below.
+            for m in rot_modes:
+                m.destroy()
+            rot_modes.clear()
+            rot_modes.extend(_exact_rotated_modes(solver, Q, normal_rows))
+            lu_velocity_pins = _exact_mode_velocity_pins(rot_modes)
+            modes_new = True
+        if modes_new:
+            if rot_modes and iters == 0:
+                # The modes exist only from here on an uncached solve (#884):
+                # iteration 0's residual, r0 and the rest-state residual were
+                # measured with the component the solve cannot reduce, which
+                # every later residual, and a cached re-solve's, leave out. They
+                # are measured in the same quotient space now, before the line
+                # search starts from rnorm. Every rank holds the same modes.
+                for m in rot_modes:
+                    Fhat.axpy(-Fhat.dot(m), m)
+                rnorm = Fhat.norm()
+                rnorm_history[-1] = float(rnorm)
+                r0 = rnorm
+                if fnorm_rest is not None:
+                    z = dm.getGlobalVec()
+                    z.set(0.0)
+                    Fz = rotated_residual(z)
+                    fnorm_rest = Fz.norm()
+                    Fz.destroy()
+                    dm.restoreGlobalVec(z)
+                ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
         if diag_scale is None:
             diag_scale = _velocity_diag_scale(Aop, solver)
         bhat = Fhat.copy()
@@ -2363,16 +2459,18 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                 # The SAME pin the residual excludes — one decision, not two.
                 ctx = {"ksp": ksp_lu, "Mp": None, "pin": lu_pin, "pinned": lu_pinned}
             pin = ctx["pin"]
-            if ctx["pinned"]:
+            if ctx["pinned"] or lu_velocity_pins:
                 # Without KEEP_NONZERO_PATTERN zeroRows compresses the pinned row
                 # out of Ahat's pattern, and the next increment's in-place
                 # ptap(result=Ahat) then writes into it: a malloc error on the
                 # owning rank at np > 1 while the others wait in a collective.
                 Aop.setOption(PETSc.Mat.Option.KEEP_NONZERO_PATTERN, True)
-                # collective: every rank calls it, the owner with the one row
-                Aop.zeroRows([] if pin is None else [pin], diag=1.0)
-                if pin is not None:
-                    _zero_rows_local(bhat, [pin])
+                # collective: every rank calls it, each with the pinned rows it owns
+                # (the pressure pin, and one velocity row per exact rotation mode,
+                # whose equation the consistent right-hand side makes redundant)
+                rows = ([] if pin is None else [pin]) + _owned_rows(bhat, lu_velocity_pins)
+                Aop.zeroRows(rows, diag=1.0)
+                _zero_rows_local(bhat, rows)
             ctx["ksp"].setOperators(Aop)      # values changed in place → refactor
             dhat = Aop.createVecRight()
             dhat.set(0.0)
@@ -2800,9 +2898,16 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
     diag_scale = _velocity_diag_scale(Ahat, solver)
     Ahat.zeroRowsColumns(normal_rows, diag=diag_scale)
     pin, pinned = _global_pressure_pin(dm) if use_lu else (None, False)
-    if pinned:
-        # the forward solve's pin, and collective like it
-        Ahat.zeroRows([] if pin is None else [pin], diag=1.0)
+    # the forward solve's exact rotation modes and their pinned rows (direct route
+    # only): the same vectors, so the same rows
+    exact_modes = _exact_rotated_modes(solver, Q, normal_rows) if use_lu else []
+    velocity_pins = _exact_mode_velocity_pins(exact_modes)
+    if pinned or velocity_pins:
+        # the forward solve's pins, and collective like them
+        layout = Ahat.createVecLeft()
+        rows = ([] if pin is None else [pin]) + _owned_rows(layout, velocity_pins)
+        layout.destroy()
+        Ahat.zeroRows(rows, diag=1.0)
     AhatT = Ahat.transpose(PETSc.Mat())
     Ahat.destroy()
 
@@ -2820,11 +2925,21 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         pc.setType("lu")
         pc.setFactorSolverType("mumps")
         ksp.setOperators(AhatT)
+        # The forward answer is the solution orthogonal to the exact modes of the
+        # equations that remain once the modes are projected out of the right-hand
+        # side: the bordered problem. Its adjoint projects the misfit gradient the
+        # same way, solves the pinned transpose (whose pinned columns make it
+        # nonsingular, and whose solution is then exactly that of the transpose
+        # equations), and keeps the multiplier orthogonal to the modes.
+        for m in exact_modes:
+            bhat.axpy(-bhat.dot(m), m)
         muhat = AhatT.createVecRight()
         muhat.set(0.0)
         ksp.solve(bhat, muhat)
         reason = int(ksp.getConvergedReason())
         _warn_if_ksp_diverged(ksp, kind="rotated adjoint direct-LU")
+        for m in exact_modes:
+            muhat.axpy(-muhat.dot(m), m)
         _zero_rows_local(muhat, normal_rows)
         _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, _constrained_mode_solver(
             solver, {"ksp": ksp}, AhatT, normal_rows, True, None, None))
@@ -2890,6 +3005,8 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
             elif hasattr(solver, name):
                 delattr(solver, name)
 
+    for m in exact_modes:
+        m.destroy()
     mu = dm.createGlobalVec()
     Qt.mult(muhat, mu)
 
