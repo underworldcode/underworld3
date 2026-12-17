@@ -2092,6 +2092,11 @@ class Mesh(Stateful, uw_object):
             r"t", 0.0, "model time — the clock on uw.get_default_model().tracker",
             _library_owned=True,
         )
+        # ``t`` is one expression shared by every mesh, so registering it again
+        # above set it to 0 for all of them. Take it from the model clock, as a
+        # solve does: building a mesh leaves the model time where it is, and a
+        # new model's clock starts at 0 (#1420).
+        self._sync_time_from_model()
 
         # Add unit awareness to coordinate symbols if mesh has units or model has scales
         from ..utilities.unit_aware_coordinates import patch_coordinate_units
