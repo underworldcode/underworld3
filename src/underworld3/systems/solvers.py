@@ -972,13 +972,17 @@ def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
             f"or check the parameters' units if the flux's are not what you meant.")
 
 
-def _refuse_a_plain_body_force(value, velocity):
+def _refuse_a_plain_body_force(value, velocity, owner="Stokes.bodyforce", unknown="velocity",
+                               example_units="Pa/m"):
     """Raise if ``value``, a body force component, is a plain nonzero constant
     (a number, a SymPy number, or a named expression holding one without units)
     while the model has reference quantities and ``velocity`` has units: it is
     ambiguous (Pa/m, or model units?), as a plain nonzero boundary value is.
     Zero, an expression of a field or coordinate, and any plain constant without
-    reference quantities (SI) are taken."""
+    reference quantities (SI) are taken. ``owner``, ``unknown`` and
+    ``example_units`` name the setting, its solver's unknown and the units a
+    value should carry, for the message (another load of another solver uses
+    the same rule)."""
     field_units = getattr(velocity, "units", None)
     if field_units is None or not uw.get_default_model().has_units():
         return
@@ -996,10 +1000,30 @@ def _refuse_a_plain_body_force(value, velocity):
         return
     if float(val) != 0.0:
         raise ValueError(
-            f"Stokes.bodyforce: the plain number {float(val):g}, with the velocity "
+            f"{owner}: the plain number {float(val):g}, with the {unknown} "
             f"'{getattr(velocity, 'name', velocity)}' in {field_units}, in a model "
             f"with reference quantities, is ambiguous: {float(val):g} of what? Give "
-            f"it units, e.g. uw.quantity({float(val):g}, \"Pa/m\"). Zero needs none.")
+            f"it units, e.g. uw.quantity({float(val):g}, \"{example_units}\"). Zero needs none.")
+
+
+def _constant_dimensionality(value):
+    """The dimension of ``value`` when it is a constant that carries units: a
+    quantity of a number, a named constant, or a sum of named quantities.
+    ``None`` for anything else (a plain number, an expression of a field or a
+    coordinate, which reads without the field's units)."""
+    if isinstance(value, uw.function.expressions.UWexpression):
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        return None if units is None else uw.units(str(units)).dimensionality
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None
+            and isinstance(value.value, numbers.Number)):
+        return value._pint_qty.dimensionality
+    if isinstance(value, uw.function.expressions._LazySum):
+        # a sum of named quantities of one dimension, kept symbolic: compared
+        # by its terms' units, as the folded sum was by its own
+        units = value._sum_units()
+        return None if units is None else (1 * units).dimensionality
+    return None
 
 
 def _refuse_a_body_force_of_another_dimension(value):
@@ -1011,23 +1035,8 @@ def _refuse_a_body_force_of_another_dimension(value):
     is not; nor is a dimensionless one, a plain number or any other expression.
     With reference quantities a plain constant is taken in model units, unlike
     a plain boundary value: a test relies on it."""
-    if isinstance(value, uw.function.expressions.UWexpression):
-        units = uw.get_units(value) if _a_named_constant(value) else None
-        if units is None:
-            return
-        dimensionality = uw.units(str(units)).dimensionality
-    elif (isinstance(value, uw.function.quantities.UWQuantity)
-            and getattr(value, "_pint_qty", None) is not None
-            and isinstance(value.value, numbers.Number)):
-        dimensionality = value._pint_qty.dimensionality
-    elif isinstance(value, uw.function.expressions._LazySum):
-        # a sum of named quantities of one dimension, kept symbolic: compared
-        # by its terms' units, as the folded sum was by its own
-        units = value._sum_units()
-        if units is None:
-            return
-        dimensionality = (1 * units).dimensionality
-    else:
+    dimensionality = _constant_dimensionality(value)
+    if dimensionality is None:
         return
     expected = uw.units("Pa/m").dimensionality
     if dimensionality == uw.units("").dimensionality or dimensionality == expected:
@@ -2539,7 +2548,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         picard: int = 0,
         divergence_retries: int = 0,
         _skip_stress_history: bool = False,
-        homotopy=False,
+        homotopy: bool = False,
         homotopy_options: dict = None,
     ):
         """Solve the Stokes system, with optional viscoelastic stress history.
@@ -2642,6 +2651,11 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return self._solve_yield_homotopy(
                 homotopy_options, verbose=verbose, solve_kwargs=inner
             )
+
+        # A constitutive model that needs a field solved with the flow (a
+        # Micromorphic yield-law regularisation) asks for it; it must be part of
+        # the DM before setup.
+        self._register_model_coupled_fields()
 
         # The penalty enters the compiled weak form, so it must be decided
         # BEFORE setup -- and it depends on which velocity preconditioner
@@ -2767,6 +2781,9 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """,
     )
 
+    # F1 below adds the coupled fields' momentum flux (add_coupled_field)
+    _F1_carries_coupled_momentum_flux = True
+
     F1 = Template(
         r"\mathbf{F}_1\left( \mathbf{u} \right)",
         lambda self: self._flux_closure(self.stress_deviator),
@@ -2780,6 +2797,8 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         $\mu$ (``constitutive_model.K``) so that, under spatially-variable
         viscosity, the ratio penalty/$\mu$ stays uniform — a bare constant
         would over-stiffen low-viscosity regions and lock the velocity there.
+        Fields solved with the flow (``add_coupled_field``) may add a stress of
+        their own here, e.g. the skew stress of a Cosserat continuum.
         """,
     )
 
@@ -2963,10 +2982,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
 
     def _flux_closure(self, tau):
         """The momentum flux built on a deviatoric stress: the total stress
-        plus the DEVSS term. ``F1`` is this applied to the constitutive model's
-        flux; the Newton tangent applies it to the model's tangent flux
-        (``flux_jacobian``), so those terms stay in the tangent."""
-        return self._stress_from_deviator(tau) + self._devss_flux()
+        plus the DEVSS term, plus the stress of any field solved with the flow
+        (``add_coupled_field``'s ``momentum_flux``). ``F1`` is this applied to
+        the constitutive model's flux; the Newton tangent applies it to the
+        model's tangent flux (``flux_jacobian``), so those terms stay in the
+        tangent."""
+        flux = self._stress_from_deviator(tau) + self._devss_flux()
+        if self._coupled_fields:
+            flux = flux + self._coupled_momentum_flux()
+        return flux
 
     @property
     def stress_1d(self):
@@ -3346,6 +3370,38 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         if not hasattr(self, "_pc_fallbacks"):
             self._pc_fallbacks = {}
         return self._pc_fallbacks
+
+    def _register_model_coupled_fields(self):
+        """Register the coupled fields the constitutive model asks for
+        (``Constitutive_Model._coupled_field_requests``) that are not yet on this
+        solver. Idempotent: a field already registered is left alone, so this runs
+        before every solve. Coupled problems are Newton only (with the automatic cold
+        Picard warm-up), so an explicit frozen tangent is refused."""
+        cm = getattr(self, "_constitutive_model", None)
+        requests = (cm._coupled_field_requests()
+                    if cm is not None and hasattr(cm, "_coupled_field_requests") else [])
+        # The fields registered for the model are tracked so a regularisation that
+        # is replaced or removed takes its field off the solver too; fields the user
+        # added with add_coupled_field are not touched.
+        owned = getattr(self, "_model_coupled_fields", [])
+        wanted = [field for field, _, _ in requests]
+        for field in [f for f in owned if not any(f is w for w in wanted)]:
+            self.remove_coupled_field(field)
+        owned = [f for f in owned if any(f is w for w in wanted)]
+        if requests and self.consistent_jacobian is False:
+            raise ValueError(
+                "the constitutive model's yield-law regularisation solves a field with "
+                "the flow, which needs the consistent (Newton) tangent: "
+                "consistent_jacobian = False is not supported with it")
+        for field, F0, F1 in requests:
+            if not any(c.field is field for c in self._coupled_fields):
+                self.add_coupled_field(field, F0=F0, F1=F1)
+                owned.append(field)
+            else:
+                # the model's request is the equation now (a changed mask, length,
+                # strain-rate measure): a registered field follows it
+                self._set_coupled_equation(field, F0, F1)
+        self._model_coupled_fields = owned
 
     def _check_velocity_preconditioner(self):
         """After setup: did the velocity block fall back off the multigrid?
