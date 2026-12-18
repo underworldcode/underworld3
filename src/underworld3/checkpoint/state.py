@@ -32,7 +32,7 @@ The actual State dataclasses for specific classes (``DDtState``,
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import ClassVar, Protocol, runtime_checkable
 
 
 @dataclass
@@ -45,9 +45,14 @@ class SnapshottableState:
     v1 (in-memory only) the version is checked for strict equality;
     any mismatch is a programming error since capture and restore
     happen in the same process.
+
+    A state that differs from rank to rank (a rank's part of a partitioned
+    array, or of an external code) sets ``_per_rank = True``: a disk
+    snapshot then keeps every rank's copy, where it otherwise keeps rank 0's.
     """
 
     _schema_version: int = 1
+    _per_rank: ClassVar[bool] = False
 
 
 @runtime_checkable
@@ -71,6 +76,10 @@ class Snapshottable(Protocol):
       builds the dataclass from existing private attrs on each read,
       and the setter writes attrs back. Best for retrofits of existing
       classes (DDt, ParameterRegistry).
+
+    Reading ``state`` must not communicate: a disk snapshot reads it on
+    rank 0 alone unless the state is per rank. The setter may: every
+    rank restores the bearers in the same order (sorted by key).
     """
 
     @property

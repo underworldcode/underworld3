@@ -403,7 +403,10 @@ def write_snapshot(model, path: str) -> str:
                     if key in ps_group:
                         continue   # idempotent if write_snapshot called twice
                     bg = ps_group.create_group(key)
-                    _write_state_bearer_to_group(bg, obj)
+                    if _is_per_rank(obj):
+                        _write_state_bearer_stub(bg, obj)
+                    else:
+                        _write_state_bearer_to_group(bg, obj)
 
                 # Phase 3c: solver step state.
                 solver_group = f.require_group(_GROUP_SOLVER_STATES)
@@ -412,12 +415,24 @@ def write_snapshot(model, path: str) -> str:
                         _write_state_bearer_to_group(
                             solver_group.create_group(solver.name), solver)
 
+    # Per-rank state-bearers: every rank writes its own copy to its sidecar.
+    rank = int(uw.mpi.rank)
+    size = int(uw.mpi.size)
+    per_rank = sorted(((f"{type(obj).__name__}_{obj.instance_number}", obj)
+                       for obj in list(model._state_bearers) if _is_per_rank(obj)),
+                      key=lambda item: item[0])
+    if per_rank:
+        sidecar = os.path.join(bulk_dir, _STATE_SIDECAR_PATTERN.format(rank=rank, size=size))
+        with h5py.File(sidecar, "w") as f:
+            f.attrs["mpi_rank"] = rank
+            f.attrs["mpi_size_at_write"] = size
+            for key, obj in per_rank:
+                _write_state_bearer_to_group(f.create_group(key), obj)
+
     # Phase 3b + 6: swarms — per-rank sidecar files in the bulk dir,
     # referenced from /swarms/{swarm_safe}/ via a sidecar_pattern attr.
     # Every rank writes its own sidecar; all-ranks-participate so the
     # bulk dir is complete before the wrapper records the layout.
-    rank = int(uw.mpi.rank)
-    size = int(uw.mpi.size)
     swarm_records: list[dict] = []
     for swarm in list(model._swarms.values()):
         swarm_safe = _swarm_safe_name(swarm)
@@ -559,10 +574,13 @@ def read_snapshot(model, path: str) -> None:
                 problem = (f"snapshot variable {absent[0]!r} not registered on "
                            f"mesh {mesh_name!r}. Nothing was loaded")
                 break
+        state_sidecar = None
         if problem is None and _GROUP_PYTHON_STATE in f:
             missing = [key for key in f[_GROUP_PYTHON_STATE].keys()
                        if key not in bearers_by_key]
-            if missing:
+            if not missing:
+                problem, state_sidecar = _checked_state_sidecar(f[_GROUP_PYTHON_STATE], bulk_dir)
+            else:
                 problem = (
                     f"snapshot at {path} contains state-bearer {missing[0]!r} "
                     f"that is not registered on this model: the object "
@@ -606,8 +624,14 @@ def read_snapshot(model, path: str) -> None:
         # Phase 3a: restore state-bearer dataclasses (all present: checked above).
         if _GROUP_PYTHON_STATE in f:
             ps_group = f[_GROUP_PYTHON_STATE]
-            for key in ps_group.keys():
-                _read_state_bearer_into(ps_group[key], bearers_by_key[key])
+            sidecar = h5py.File(state_sidecar, "r") if state_sidecar else None
+            try:
+                for key in ps_group.keys():
+                    source = sidecar[key] if _is_stub(ps_group[key]) else ps_group[key]
+                    _read_state_bearer_into(source, bearers_by_key[key])
+            finally:
+                if sidecar is not None:
+                    sidecar.close()
 
         # Phase 3c: solver step state. A solver the file does not describe
         # (built since, or a file written before solver states were kept) goes
@@ -1086,6 +1110,49 @@ def _deserialise_field(h5group, name: str, fallback: Any) -> Any:
         return fallback
 
     return fallback
+
+
+_STATE_SIDECAR_PATTERN = "python_state.rank{rank:04d}of{size:04d}.h5"
+
+
+def _is_per_rank(obj) -> bool:
+    return bool(getattr(type(obj.state), "_per_rank", False))
+
+
+def _is_stub(group) -> bool:
+    return bool(group.attrs.get("per_rank", False))
+
+
+def _write_state_bearer_stub(group, obj) -> None:
+    """Name a per-rank state-bearer in the wrapper; each rank's state is in its sidecar."""
+    group.attrs[_TYPE_ATTR] = type(obj).__name__
+    group.attrs[_DATACLASS_ATTR] = type(obj.state).__name__
+    group.attrs["instance_number"] = int(obj.instance_number)
+    group.attrs["per_rank"] = True
+    group.attrs["sidecar_pattern"] = _STATE_SIDECAR_PATTERN
+
+
+def _checked_state_sidecar(ps_group, bulk_dir):
+    """``(problem, sidecar path or None)`` for this rank's per-rank state.
+
+    Rank-local and it cannot raise: the caller agrees the verdict (#974)."""
+    import h5py
+
+    stubs = [key for key in ps_group.keys() if _is_stub(ps_group[key])]
+    if not stubs:
+        return None, None
+    sidecar = os.path.join(bulk_dir, _STATE_SIDECAR_PATTERN.format(rank=int(uw.mpi.rank),
+                                                                    size=int(uw.mpi.size)))
+    try:
+        with h5py.File(sidecar, "r") as f:
+            absent = [key for key in stubs if key not in f]
+    except Exception as err:   # sanctioned: reported into the collective verdict
+        return (f"rank {uw.mpi.rank}: the per-rank state at {sidecar} could not be read "
+                f"({type(err).__name__}: {err}). Nothing was loaded"), None
+    if absent:
+        return (f"rank {uw.mpi.rank}: the per-rank state at {sidecar} has no {absent[0]!r}. "
+                f"Nothing was loaded"), None
+    return None, sidecar
 
 
 def _write_state_bearer_to_group(group, obj) -> None:
