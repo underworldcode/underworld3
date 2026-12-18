@@ -80,11 +80,21 @@ fault path. It works for a compressible problem. The constraint row is a settabl
 
 The augmented-Lagrangian penalty $\lambda$ needs one reinterpretation. With a penalty, the
 flux carries the mechanical pressure $P = p - \lambda\mu\,\nabla\cdot\mathbf u$ (the Stokes
-`stress` already forms it), and the constraint must be written in $P$:
-$\nabla\cdot\mathbf u + P/K = 0$. Eliminating $p$ then gives the same displacement problem for
-any $\lambda$. At $\lambda = K/\mu$ the multiplier $p$ is identically zero, and the system is
-the displacement form. With the penalty at zero (the Stokes default), $P = p$. Whether a
-penalty improves the compressible solve is for measurement, not assumption.
+`stress` already forms it), and the constraint must be written in $P$. As built, the row is
+written in units of stress, $K(\nabla\cdot\mathbf u - \operatorname{tr}\boldsymbol\varepsilon^{\rm in})
++ P = 0$, so its residual counts like the momentum residual (written in strain,
+$\nabla\cdot\mathbf u + P/K = 0$, its residual was $K$ times too small to count, and a nearly
+incompressible column stopped 5 % off its closed form at the default tolerance). Eliminating
+$p$ then gives the same continuous problem for any $\lambda$. Discretely the penalty moves the solution between the two forms: at zero
+the pressure term is $-K\,\Pi\nabla\cdot\mathbf u$, projected onto the pressure space (the
+mixed form), and at $\lambda = K/\mu$ the multiplier is identically zero and the solution is
+the displacement form's, exactly (measured: the same displacement as `Elasticity` on the
+same mesh, to the solver tolerance; between the two, a relative difference of 1.7e-4 on
+Lamé's cylinder at $h = 0.1$, the size of the discretisation error). With the penalty at
+zero (the mixed form's default), $P = p$. Above $K/\mu$ the row's coefficient of
+$\operatorname{tr}\boldsymbol\varepsilon$ changes sign, so such a penalty, or a negative one,
+is refused, checked against the moduli at every solve. Whether a penalty improves the
+compressible solve is for measurement, not assumption.
 
 **Plane strain.** Use the 3-D bulk modulus $K = \lambda + \tfrac23\mu$ and the 3-D deviator.
 Then $\nabla\cdot\mathbf u = \operatorname{tr}\boldsymbol\varepsilon$ (since
@@ -201,7 +211,8 @@ integration-point state store, the integrators, initial stress, faults and diagn
 SNES_Elasticity(SNES_Vector)            uw.systems.Elasticity: displacement form;
                                         unknown u; p = -K(div u - tr eps_in)
 SNES_Elasticity_Mixed(SNES_Stokes)      uw.systems.Elasticity_Mixed: mixed form;
-                                        unknowns u, p; constraint div u + P/K
+                                        unknowns u, p; constraint K (div u - tr eps_in) + P,
+                                        in stress so its residual counts like momentum's
     (both)
     Unknowns.E                          the strain eps(u)
     velocity (v)                        solver-owned MeshVariable, from the start
@@ -224,15 +235,18 @@ incompressibility, and points to `Elasticity_Mixed` (decision 7).
 Nothing in `cython/petsc_generic_snes_solvers.pyx` changes. In the mixed class, several
 things in the Stokes class assume $\nabla\cdot\mathbf u = 0$, and each is handled:
 
-- a pressure null space is refused, since the $1/K$ term removes it;
+- a pressure null space is refused, since the constraint's $P$ term removes it;
 - the penalty stays available, with the constraint written in the mechanical pressure
   (section 1);
 - the DEVSS split and the VEP models are refused.
 
-The pressure–pressure tangent of a compressible constraint, $\partial h_0/\partial p = 1/K$,
-is assembled by the saddle-point solver when the constraint depends on the pressure, and
-the pressure preconditioner gains its magnitude, $1/\mu + 1/K$ (#1389). Without it a
-linear compressible solve took 83 Newton iterations; with it, one.
+The pressure–pressure tangent of a compressible constraint, $\partial h_0/\partial p$, is
+assembled by the saddle-point solver when the constraint depends on the pressure, and the
+pressure preconditioner gains its magnitude (#1389). Without it a linear compressible solve
+took 83 Newton iterations; with it, one. With the row in stress, $\partial h_0/\partial p = 1$,
+and the mixed form's own preconditioner term defaults to $K/\mu$, so the pressure block is
+$(1 + K/\mu)M$, the Schur complement's scale: across a jump from $K = 5/3$ to 5000 the
+pressure sub-solve takes 9 iterations, against 53 with a constant term.
 
 The end-of-step order matters: the state update reads $\mathbf u$ and the stored state, so
 it runs before $\mathbf u_n \leftarrow \mathbf u$.
@@ -496,7 +510,8 @@ Each stage ships its benchmark and tests first. Tier B until hardened.
 1. **Linear elasticity, static.** In both forms against the same closed forms: a
    manufactured solution (convergence order), and a pressurised thick-walled cylinder (Lamé).
    Then $\nu \to \tfrac12$ to show the mixed form does not lock, and the penalty
-   reinterpretation (any $\lambda$ gives the same displacement). Also the state-store
+   reinterpretation (at $\lambda = K/\mu$ the mixed solution is the displacement form's).
+   Also the state-store
    acceptance test of section 3. Then a uniform initial stress in equilibrium with its
    tractions leaves $\mathbf u = 0$ to round-off. Finally the state written and reloaded on a
    different rank count is the same state. Plane strain and 3-D.

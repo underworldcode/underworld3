@@ -6666,6 +6666,12 @@ class SolverBaseClass(uw_object):
 
         ### checking if it's an instance - it will need to be reset
         if isinstance(model_or_class, uw.constitutive_models.Constitutive_Model):
+            # A model that cannot read these unknowns (a solid law on a flow
+            # solver) is refused before anything is set on it. Interim: the check
+            # behind it is a per-family override, to be replaced by declarations
+            # of what the unknowns supply and the model reads, compared in one
+            # place (docs/developer/design/KINEMATIC_DECLARATIONS_2026-12.md).
+            model_or_class._refuse_unknowns(self.Unknowns)
             # Only override the constitutive model's order if the solver has
             # an explicit VE order (> 0). Otherwise preserve the model's default.
             # Done first: a model that refuses the order is never assigned.
