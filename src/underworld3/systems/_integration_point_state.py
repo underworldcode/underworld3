@@ -186,23 +186,34 @@ def _refuse_a_manifold(mesh):
 
 
 def _refuse_another_dimension(name, var, entries):
-    """Raise if the state carries units and any entry of its value carries
-    units of another dimension. An entry without units is taken in model units,
-    as everywhere; zero entries have none."""
+    """Raise if the state carries units and an entry of its value has another
+    dimension. An exact zero is zero in any units and is taken. A plain nonzero
+    number reports no dimension, so in a state with units it is refused as
+    ambiguous: give it units (``uw.quantity``)."""
     import underworld3 as uw
     declared = uw.get_units(var)
     if declared is None:
         return
     declared = uw.units(str(declared))
+    dimensionless = uw.units("").dimensionality
     for entry in entries:
+        if getattr(entry, "is_zero", None) is True:     # a sympy zero; a quantity is checked
+            continue
         given = uw.get_units(entry)
         if given is None:
             continue
         given = uw.units(str(given))
-        if declared.dimensionality != given.dimensionality:
+        if declared.dimensionality == given.dimensionality:
+            continue
+        if given.dimensionality == dimensionless:
             raise ValueError(
-                f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
-                f"and its value holds {given:~}, of another dimension.")
+                f"IntegrationPointState.update: {name!r} is declared in {declared:~}, and "
+                f"its value holds {entry}, without units (a plain number, or a "
+                f"dimensionless expression). Give it units, e.g. uw.quantity(value, "
+                f"\"{declared:~}\").")
+        raise ValueError(
+            f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
+            f"and its value holds {given:~}, of another dimension.")
 
 
 def _as_matrix(value):
