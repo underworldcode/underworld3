@@ -513,6 +513,9 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
     --deselect=test_1142_rotated_exact_mode_projected_pc.py
   batch 3 tests/test_1141*py
   batch 3 tests/test_1142*py
+  # The two-phase Stokes-Darcy band is 1201-1209, batched by test_120*py below.
+  # It shared 1142-1160 with the files here until development allocated those
+  # numbers too; 1201+ keeps one number to one file, so no glob runs a file twice.
   batch 4 tests/test_115*py
   batch 4 tests/test_116*py
   batch 4 tests/test_117*py
