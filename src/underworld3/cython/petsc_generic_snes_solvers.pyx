@@ -57,6 +57,12 @@ from underworld3.function.expressions import unwrap_expression as _unwrap_expres
 
 _DEFAULT_KRYLOV_RESTART = 100
 
+# One extra volume field of a coupled Stokes system (SNES_Stokes_SaddlePt.
+# add_coupled_field): its weak-form residual (F0, F1) and the flux it adds to
+# the momentum equation.
+_CoupledField = collections.namedtuple(
+    "_CoupledField", ["field", "F0", "F1", "momentum_flux"])
+
 
 def _transpose_kernels(G0, G1, G2, G3, nc_test, nc_trial, dim):
     """The pointwise Jacobian kernels of the TRANSPOSED bilinear form.
@@ -264,6 +270,54 @@ def _public_names(cls):
                   if obj is cls and not name.startswith("SNES_"))
 
 
+_GUARD_EPS2 = sympy.Float(1.0e-36)
+
+
+def _guard_sqrts(e):
+    """``e`` with every fractional power of a non-constant base ``g`` replaced by the
+    same power of ``g + 1e-36``: differentiation-safe at a zero-argument state (a
+    strain-rate invariant at rest), and within one part in 1e24 of ``e`` at any
+    resolvable value. The predicate is ``_jit_graph.is_fractional_power`` (#841):
+    SymPy merges a power of the bare invariant into one that is not a half-integer
+    (``sqrt(g)**(1/3)`` is ``g**(1/6)``), so every non-integer exponent is guarded.
+    Used by :func:`_jacobian_unwrap` on the expanded route, and for the frozen
+    (Picard) source of the coupled-field rows."""
+    from underworld3.utilities._jit_graph import is_fractional_power
+
+    eps2 = _GUARD_EPS2
+    # every FRACTIONAL power (is_fractional_power): +1/2 (the invariant
+    # itself), -1/2 (its reciprocal in eta_pl = tau_y/(2 edot_II)), -3/2
+    # (their derivatives), and the powers SymPy merges them into — all
+    # singular in value or derivative at a zero-argument state.
+    # The same bottom-up rebuild as `e.replace(query, value)`, memoised on node
+    # identity: the unwrapped flux repeats its shared sub-expressions as the same
+    # object, and `replace` walked every occurrence (measured 16 s of a 108 s
+    # notch compile, #823).
+    memo = {}
+
+    def guard(n):
+        hit = memo.get(id(n))
+        if hit is not None:
+            return hit[1]
+        out = n
+        args = getattr(n, "args", None)
+        if args:
+            new_args = tuple(guard(a) for a in args)
+            if any(a is not b for a, b in zip(args, new_args)) and args != new_args:
+                out = n.func(*new_args)
+                # replace(simultaneous=True): a rebuild that collapses to one of
+                # the changed arguments is not matched again
+                if any(out == a and a != b for a, b in zip(args, new_args)):
+                    memo[id(n)] = (n, out)
+                    return out
+            if is_fractional_power(out):
+                out = sympy.Pow(out.args[0] + eps2, out.exp)
+        memo[id(n)] = (n, out)
+        return out
+
+    return guard(e)
+
+
 def _jacobian_unwrap(expr, route=None):
     r"""The Newton source of a residual flux. On the graph route (the default) each
     non-constant UWexpression is replaced by its GUARDED node
@@ -300,7 +354,9 @@ def _jacobian_unwrap(expr, route=None):
     half-integer (``sqrt(g)**(1/3)`` is ``g**(1/6)``), so the guard covers
     every non-integer exponent (#841).
     The RESIDUAL is never routed through here, and the frozen (Picard)
-    tangent never calls this function.
+    tangent of the Stokes rows never calls this function. (The frozen source of a
+    coupled-field row is guarded by :func:`_guard_sqrts` directly: see
+    ``_setup_pointwise_functions``.)
 
     See ``docs/developer/design/jit-shared-graph-codegen.md`` and
     ``docs/developer/design/jacobian-consistent-tangent.md``.
@@ -319,43 +375,6 @@ def _jacobian_unwrap(expr, route=None):
         return f(expr)  # scalar expression
 
     # the expanded route: the JIT before #823 tier 2, with the guard of #841
-    from underworld3.utilities._jit_graph import is_fractional_power
-
-    eps2 = sympy.Float(1.0e-36)
-
-    def _guard_sqrts(e):
-        # every FRACTIONAL power (is_fractional_power): +1/2 (the invariant
-        # itself), -1/2 (its reciprocal in eta_pl = tau_y/(2 edot_II)), -3/2
-        # (their derivatives), and the powers SymPy merges them into — all
-        # singular in value or derivative at a zero-argument state.
-        # The same bottom-up rebuild as `e.replace(query, value)`, memoised on node
-        # identity: the unwrapped flux repeats its shared sub-expressions as the same
-        # object, and `replace` walked every occurrence (measured 16 s of a 108 s
-        # notch compile, #823).
-        memo = {}
-
-        def guard(n):
-            hit = memo.get(id(n))
-            if hit is not None:
-                return hit[1]
-            out = n
-            args = getattr(n, "args", None)
-            if args:
-                new_args = tuple(guard(a) for a in args)
-                if any(a is not b for a, b in zip(args, new_args)) and args != new_args:
-                    out = n.func(*new_args)
-                    # replace(simultaneous=True): a rebuild that collapses to one of
-                    # the changed arguments is not matched again
-                    if any(out == a and a != b for a, b in zip(args, new_args)):
-                        memo[id(n)] = (n, out)
-                        return out
-                if is_fractional_power(out):
-                    out = sympy.Pow(out.args[0] + eps2, out.exp)
-            memo[id(n)] = (n, out)
-            return out
-
-        return guard(e)
-
     f = lambda e: _guard_sqrts(
         _unwrap_expression(e, mode="symbolic_keep_constants"))
     if isinstance(expr, sympy.MatrixBase):
@@ -420,6 +439,40 @@ cdef PetscInt _add_boundary(DM cdm, DMBoundaryConditionType bc_type, bytes name,
     CHKERRQ(PetscDSAddBoundary_UW(cdm.dm, bc_type, name, label_name, field, n_components,
                                   <PetscInt *> components, bc_fn, bc_fn_t, n_ids, ids, NULL, &bd))
     return bd
+
+
+cdef PetscDSResidualFn _residual_fn(PtrContainer ext, index, fn):
+    """The compiled residual for ``fn``, or NULL for a term that is absent."""
+    if fn is None:
+        return NULL
+    return ext.fns_residual[index[fn]]
+
+
+cdef PetscDSJacobianFn _jacobian_fn(PtrContainer ext, index, fn):
+    """The compiled Jacobian for ``fn``, or NULL for a block that is zero."""
+    if fn is None:
+        return NULL
+    return ext.fns_jacobian[index[fn]]
+
+cdef _add_essential_boundary(DM cdm, PtrContainer ext, ext_dict, bc, PetscInt field_id,
+                             PetscInt label_value):
+    """Register one essential (Dirichlet) condition on DM field ``field_id``
+    through :func:`_add_boundary` (so it is refused, naming why, where the
+    Stokes velocity conditions are); returns PETSc's id for it."""
+    cdef PetscInt [::1] comps_view = bc.components
+    cdef PetscInt ind = label_value
+    fn_index = ext_dict.ebc[sympy.Matrix([[bc.fn]]).as_immutable()]
+    return _add_boundary(cdm,
+                        5,   # DM_BC_ESSENTIAL_FIELD
+                        str(bc.boundary+f"{bc.components}").encode('utf8'),
+                        str(bc.boundary).encode('utf8'),
+                        field_id,
+                        bc.components.shape[0],
+                        <const PetscInt *> &comps_view[0],
+                        <void (*)() noexcept>ext.fns_bcs[fn_index],
+                        NULL,
+                        1,
+                        <const PetscInt *> &ind)
 
 
 def _discard_preconditioner_setup(pc):
@@ -2081,7 +2134,8 @@ class SolverBaseClass(uw_object):
         """
         return self._has_solution
 
-    def _plan_picard_warmup(self, picard, zero_init_guess, own_loop=False, staged_loop=False):
+    def _plan_picard_warmup(self, picard, zero_init_guess, own_loop=False, staged_loop=False,
+                            own_loop_cold_step=False):
         """Decide this solve's Picard warm-up (Layer 1). Every solver class calls this
         from ``solve()`` before ``_build``.
 
@@ -2091,19 +2145,22 @@ class SolverBaseClass(uw_object):
         per-solve records. By :attr:`consistent_jacobian`:
 
         * ``True``: ``picard`` Picard steps, then Newton. A cold start takes ONE
-          automatically, except for a ``ksponly`` solve, a flux whose coefficient does
-          not depend on the unknowns, and a solver that runs its own loop
-          (``own_loop``: rotated free-slip, fault contact). ``picard < 0`` forbids it.
-          The first warm-up compiles the Jacobian in the blended form
-          ``J_p + alpha (J_n - J_p)`` (one rewire; sticky).
+          automatically, except for a ``ksponly`` solve and a flux whose coefficient
+          does not depend on the unknowns. ``picard < 0`` forbids it. The first
+          warm-up compiles the Jacobian in the blended form
+          ``J_p + alpha (J_n - J_p)`` (one rewire; sticky). A solver that runs its
+          own loop (``own_loop``: rotated free-slip, fault contact) gets the count
+          in ``self._own_loop_picard`` and stages it itself; the cold start's
+          automatic step is in that count only with ``own_loop_cold_step`` (the
+          Stokes saddle point), otherwise only an explicit ``picard`` is.
         * ``"continuation"``: ``picard`` holds alpha = 0 for the first ``picard``
           iterations of the ramp.
         * ``False``: every iteration already is a Picard step.
 
         ``staged_loop``: the solver's own loop stages Picard then Newton itself
-        (rotated free-slip, fault contact: ``rotated_bc.solve_rotated_freeslip``); an
-        explicit ``picard > 0`` under ``True`` then only compiles the blended Jacobian
-        for it to stage with.
+        (rotated free-slip, fault contact: ``rotated_bc.solve_rotated_freeslip``); a
+        warm-up under ``True`` then only compiles the blended Jacobian for it to
+        stage with.
         """
         picard = int(picard or 0)
         # A solve is starting: until it records its own verdict, there is no
@@ -2117,13 +2174,18 @@ class SolverBaseClass(uw_object):
         self._warned_this_solve = set()
         self._continuation_min_picard = 0
         self._continuation_stages = None      # never report a previous solve's stages
+        self._own_loop_picard = max(picard, 0)
         mode = self.consistent_jacobian
         if mode == "continuation":
             self._continuation_min_picard = max(picard, 0)
             return
         if mode is not True:
             return
-        if own_loop:
+        if own_loop and not own_loop_cold_step:
+            # A loop that takes only an explicit count (the vector solvers' rotated
+            # path): no cold-start rule, and so no linearity test, whose probe reads
+            # attributes such as a sheet's lazily built diagnostic pressure
+            self._own_loop_picard = max(picard, 0)
             if staged_loop and picard > 0 and not self._picard_blend:
                 self._picard_blend = True
                 self._needs_function_rewire = True
@@ -2133,6 +2195,13 @@ class SolverBaseClass(uw_object):
         if (picard == 0 and (zero_init_guess or self._solution_is_trivially_zero())
                 and not self._snes_is_linear() and not self._flux_is_linear_in_unknowns()):
             picard = 1
+        if own_loop:
+            # The Stokes loop takes the cold-start rule's count and stages it itself
+            self._own_loop_picard = max(picard, 0)
+            if staged_loop and picard > 0 and not self._picard_blend:
+                self._picard_blend = True
+                self._needs_function_rewire = True
+            return
         if picard <= 0:
             return
         self._pending_picard = picard
@@ -2523,6 +2592,15 @@ class SolverBaseClass(uw_object):
                     f"{len(rotated)} rotated constraint(s): this solver's "
                     f"adjoint_solve transposes the unrotated operator, and the "
                     f"rotated transpose is routed only for the Stokes saddle point")
+        # TODO(BUG): unfinished work. The rotated adjoint solves through the same
+        # split as the forward (rotated_bc._velocity_split_is takes the coupled fields
+        # into split 0), but no adjoint-against-finite-difference test covers it yet.
+        coupled = getattr(self, "_coupled_fields", None) or []
+        if rotated and coupled:
+            return (False,
+                    f"{len(rotated)} rotated constraint(s) with {len(coupled)} coupled "
+                    f"field(s): the rotated adjoint is not yet verified with coupled "
+                    f"fields in its split")
         if not self.consistent_jacobian and not self._residual_is_linear_in_unknown():
             return (True,
                     "implicit residual: Jacobian transpose for the state, symbolic "
@@ -3278,15 +3356,23 @@ class SolverBaseClass(uw_object):
     def _adjoint_by_kernels(self):
         """Whether the adjoint operator is ASSEMBLED from the transposed
         kernels rather than obtained by transposing the assembled matrix.
-        The kernel route covers the volume terms; a boundary Jacobian (a
-        natural or Nitsche condition with a tangent) is not swapped yet, so
-        such a solver takes the matrix route. So does a rotated constraint: its
-        adjoint is the transpose of the ROTATED operator Q K Qᵀ, which
-        rotated_bc builds from the assembled FORWARD Jacobian — handing it K^T
-        would rotate the wrong matrix."""
+        The kernel route transposes the solver's own volume kernels only. A
+        boundary Jacobian (a natural or Nitsche condition with a tangent, a
+        multiplier constraint's boundary pair) and the blocks of a coupled
+        volume field are not swapped by it, so such a solver takes the matrix
+        route, which transposes the whole assembled operator. So does a rotated
+        constraint: its adjoint is the transpose of the ROTATED operator Q K Qᵀ,
+        which rotated_bc builds from the assembled FORWARD Jacobian — handing it
+        K^T would rotate the wrong matrix."""
         if getattr(self, "_rotated_freeslip_bcs", None):
             return False
-        return not (getattr(self, "natural_bcs", None) or [])
+        if getattr(self, "natural_bcs", None):
+            return False
+        if getattr(self, "_coupled_fields", None):
+            return False
+        if getattr(self, "_block_constraint_bcs", None):
+            return False
+        return True
 
     def _install_adjoint_kernels(self):
         """Rewire the solver to the kernels of the transposed form.
@@ -3357,16 +3443,22 @@ class SolverBaseClass(uw_object):
         self._needs_function_rewire = True    # the next forward solve rewires
 
     def _newton_alpha_for_adjoint(self):
-        """Under ``"continuation"``, put the tangent at full Newton for the
-        adjoint's Jacobian assembly; return what alpha was so it can be put back.
+        """Wherever the Jacobian is compiled in the blended form, put the tangent at
+        full Newton for the adjoint's Jacobian assembly; return what alpha was so it
+        can be put back.
 
-        The forward solve ramps alpha from 0 towards 1 as the residual drops
-        and may converge before it arrives, leaving the SNES holding a blend.
-        The blend is a fine tangent to converge on and the wrong matrix to
-        transpose: the adjoint wants dR/du, which is alpha = 1. Returns None
-        when continuation is not in use, and nothing is touched.
+        Under ``"continuation"`` the forward solve ramps alpha from 0 towards 1 and
+        may converge before it arrives. Under ``True`` a Picard warm-up compiles the
+        blend, and the rotated loop resets alpha to 0 when it ends (ready for the
+        next solve's Picard phase). Either way the SNES can be left holding a
+        frozen or blended tangent: a fine one to converge on, and the wrong matrix
+        to transpose, since the adjoint wants dR/du, which is alpha = 1. Returns None
+        when no blend is compiled, and nothing is touched.
         """
-        if self.consistent_jacobian != "continuation":
+        blended = (self.consistent_jacobian == "continuation"
+                   or (self.consistent_jacobian is True
+                       and getattr(self, "_picard_blend", False)))
+        if not blended:
             return None
         import sympy
 
@@ -3543,6 +3635,7 @@ class SolverBaseClass(uw_object):
             "rotated_freeslip": list(getattr(self, "_rotated_freeslip_bcs", None) or []),
             "fault_contact": list(getattr(self, "_fault_contact_faults", None) or []),
             "multipliers": list(getattr(self, "_multipliers", None) or []),
+            "coupled_essential": list(getattr(self, "_coupled_essential_bcs", None) or []),
         }
 
     #: The terms this solver is given, as ``(attribute, description)`` pairs,
@@ -3741,6 +3834,22 @@ class SolverBaseClass(uw_object):
                 "text": str(expression),
             }
             forms[name]["where"] = unpack(expression, 1, seen)
+        # A coupled volume field's own equation (add_coupled_field), solved with
+        # these: part of what the solver solves.
+        for coupled in getattr(self, "_coupled_fields", None) or []:
+            fname = getattr(coupled.field, "clean_name", coupled.field.name)
+            for part, expression in (("F0", coupled.F0), ("F1", coupled.F1),
+                                     ("momentum flux", coupled.momentum_flux)):
+                if expression is None:
+                    continue
+                key = f"{fname}: {part}"
+                forms[key] = {
+                    "symbol": f"{part}[{fname}]",
+                    "description": f"coupled field {fname}, solved with the flow",
+                    "latex": sympy.latex(expression),
+                    "text": str(expression),
+                }
+                forms[key]["where"] = unpack(expression, 1, seen)
 
         mechanisms = self._constraint_mechanisms()
         conditions = []
@@ -3771,6 +3880,15 @@ class SolverBaseClass(uw_object):
                 "latex": sympy.latex(value) if value is not None else r"\mathbf{u}\cdot\hat{\mathbf{n}} = 0",
                 "text": str(value) if value is not None else "u . n = 0",
                 "normal": "mesh" if normal is None else str(normal),
+            })
+        for field, bc in mechanisms["coupled_essential"]:
+            function = getattr(bc, "fn", None)
+            conditions.append({
+                "mechanism": "coupled_essential",
+                "type": f"dirichlet on {getattr(field, 'clean_name', field.name)}",
+                "boundary": str(getattr(bc, "boundary", "?")),
+                "latex": sympy.latex(function) if function is not None else None,
+                "text": str(function) if function is not None else None,
             })
         for fault in mechanisms["fault_contact"]:
             conditions.append({
@@ -4224,6 +4342,10 @@ class SolverBaseClass(uw_object):
         config = dict(tangent=dict(consistent_jacobian=self.consistent_jacobian,
                                    newton_pressure_coupling=self.newton_pressure_coupling,
                                    path="rotated_freeslip"))
+        # the Picard warm-up the loop took, under the key the standard path uses
+        picard_steps = int((info or {}).get("picard_steps") or 0)
+        if picard_steps:
+            config["tangent"]["picard_warmup_its"] = picard_steps
         try:
             self._snapshot_model_facts(config)
         except Exception:
@@ -6308,10 +6430,14 @@ class SolverBaseClass(uw_object):
         Parameters
         ----------
         conds : array-like, float, or sympy.Matrix
-            Boundary condition values representing flux (scalar problems)
-            or traction (vector problems): one value per component, every
-            component set. A natural condition has no free component: give
-            ``0.0`` for no traction on a component; ``None`` is refused.
+            Boundary condition values: the boundary term of the residual,
+            :math:`-F_1\cdot\hat{\mathbf n}` with :math:`\hat{\mathbf n}` the
+            outward normal. For a scalar problem a flux; for a vector problem
+            whose flux is the stress (Stokes, Elasticity), minus the traction,
+            so a pressure :math:`p` on the boundary is :math:`p\hat{\mathbf n}`.
+            One value per component, every component set. A natural condition
+            has no free component: give ``0.0`` for a component with no load;
+            ``None`` is refused.
         boundary : str
             Name of the boundary label (e.g., ``"Top"``, ``"Bottom"``).
             **Case-sensitive**: must match mesh boundary names exactly.
@@ -6326,7 +6452,7 @@ class SolverBaseClass(uw_object):
         >>> # Scalar: specify inward heat flux
         >>> diffusion.add_natural_bc(100.0, "Bottom")
 
-        >>> # Vector: apply traction to boundary
+        >>> # Vector: a pressure on the Right boundary, outward normal +x
         >>> normal = stokes.mesh.CoordinateSystem.unit_e_0
         >>> stokes.add_natural_bc(pressure * normal, "Right")
 
@@ -6540,13 +6666,21 @@ class SolverBaseClass(uw_object):
 
         ### checking if it's an instance - it will need to be reset
         if isinstance(model_or_class, uw.constitutive_models.Constitutive_Model):
+            # A model that cannot read these unknowns (a solid law on a flow
+            # solver) is refused before anything is set on it. Interim: the check
+            # behind it is a per-family override, to be replaced by declarations
+            # of what the unknowns supply and the model reads, compared in one
+            # place (docs/developer/design/KINEMATIC_DECLARATIONS_2026-12.md).
+            model_or_class._refuse_unknowns(self.Unknowns)
             # Only override the constitutive model's order if the solver has
             # an explicit VE order (> 0). Otherwise preserve the model's default.
             # Done first: a model that refuses the order is never assigned.
             if self._order > 0:
                 model_or_class.order = self._order
+            # Bound before it is stored: a model that refuses these unknowns
+            # (a solid law on a flow solver) is then never assigned.
+            model_or_class.Unknowns = self.Unknowns
             self._constitutive_model = model_or_class
-            self._constitutive_model.Unknowns = self.Unknowns
             self._constitutive_model._solver_is_setup = False
             # Establish bidirectional reference so parameter changes can propagate to solver
             self._constitutive_model.Parameters._solver = self
@@ -7106,6 +7240,8 @@ class SolverBaseClass(uw_object):
         # guard() refuses rotated free-slip, but the BC can be added AFTER arming.
         # Re-check here: this path never reaches the instrumentation, so an armed
         # guard would be silently inert -- the exact state guard() exists to refuse.
+        # TODO(BUG): unfinished work. The rotated Krylov loop can carry the same
+        # instrumentation (the guard is KSP monitors and convergence tests).
         if (getattr(self, "_instrumentation", None) is not None
                 and self._instrumentation.armed):
             raise NotImplementedError(
@@ -7166,6 +7302,9 @@ class SolverBaseClass(uw_object):
             mechanism is already in place and which one was refused.
         """
 
+        # TODO(BUG): unfinished work. The rotated split can take the multipliers into
+        # its split 1 the way it takes coupled fields into split 0
+        # (rotated_bc._velocity_split_is), with Q the identity on their rows.
         mechanisms = self._constraint_mechanisms()
         rotated = mechanisms["rotated_freeslip"] + mechanisms["fault_contact"]
         multipliers = mechanisms["multipliers"]
@@ -10343,6 +10482,11 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             inner_self._owning_solver.is_setup = False
             return
 
+    #: True for a solver whose momentum flux ``F1`` adds
+    #: :meth:`_coupled_momentum_flux` (``SNES_Stokes``); a solver that builds
+    #: its own ``F1`` leaves it False and ``add_coupled_field`` refuses a
+    #: ``momentum_flux`` instead of dropping it.
+    _F1_carries_coupled_momentum_flux = False
 
     @timing.routine_timer_decorator
     def __init__(self,
@@ -10379,6 +10523,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self._multipliers = []
         self._multiplier_screening = []
         self._block_constraint_bcs = []
+        # Extra volume fields solved monolithically with (u, p): the micro-
+        # structure of a generalised continuum (a micromorphic plastic-strain
+        # field, a Cosserat micro-rotation). Registered by add_coupled_field as DM
+        # fields after the multipliers. EMPTY for ordinary Stokes — every path
+        # that reads it is guarded by `if self._coupled_fields:` so that the
+        # emitted DS and C source are bit-identical to the 2-field solver.
+        self._coupled_fields = []
+        self._coupled_essential_bcs = []
         # Give the Lagrange-multiplier (lambda) block its own viscosity-scaled
         # Schur preconditioner. The constraint Schur complement S_lambda = C A^-1 C^T
         # scales as 1/mu (since A ~ mu K), exactly like the pressure Schur S_p ~ mu^-1 M_p
@@ -10602,6 +10754,228 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         # this attrib records if we need to re-setup
         self.is_setup = False
+
+    def add_coupled_field(self, field, F0, F1=None, momentum_flux=None):
+        r"""Solve an extra volume field together with velocity and pressure.
+
+        The field :math:`c` (a scalar or vector ``MeshVariable`` on this mesh)
+        gets its own weak-form equation, assembled in the same Newton system as
+        Stokes,
+
+        .. math::
+
+            \int_\Omega \left( F_0 \, \psi + F_1 \cdot \nabla\psi \right) d\Omega = 0
+            \quad \forall \psi ,
+
+        with the PETSc sign convention (a Poisson equation has :math:`F_0 = -f`,
+        :math:`F_1 = \kappa\nabla c`). ``F0`` and ``F1`` may depend on ``u``,
+        ``p``, :math:`c` and their gradients; every Jacobian block between this
+        field and the others is derived from them, and follows
+        ``consistent_jacobian`` like the Stokes blocks. Without a boundary
+        condition the field carries the natural one, :math:`F_1\cdot n = 0`.
+
+        This is how a generalised continuum enters the momentum balance: a
+        micromorphic plastic-strain field that gives a yield law its length
+        scale, or a Cosserat micro-rotation whose skew stress
+        (``momentum_flux``) is added to the momentum flux :math:`\sigma`.
+
+        Parameters
+        ----------
+        field : MeshVariable
+            The coupled unknown: scalar or vector, any degree and continuity.
+        F0 : sympy expression or Matrix
+            Pointwise residual, one entry per component of ``field``.
+        F1 : sympy Matrix, optional
+            Flux residual, shape ``(components, dim)``. ``None`` means zero.
+        momentum_flux : sympy Matrix, optional
+            A ``(dim, dim)`` stress added to the momentum flux :math:`F_1`.
+
+        Returns
+        -------
+        MeshVariable
+            ``field``.
+
+        Examples
+        --------
+        A smoothed strain-rate invariant :math:`\chi - l^2 \nabla^2 \chi = \dot\varepsilon_{II}`
+        solved in the same system as the flow::
+
+            chi = uw.discretisation.MeshVariable("chi", mesh, 1, degree=1)
+            stokes.add_coupled_field(
+                chi, F0=chi.sym[0] - stokes.Unknowns.Einv2,
+                F1=l**2 * chi.sym.jacobian(mesh.CoordinateSystem.N))
+        """
+        dim = self.mesh.dim
+        if field.mesh is not self.mesh:
+            raise ValueError(
+                f"add_coupled_field(): {field.name} lives on a different mesh "
+                f"from this solver")
+        n_components = field.num_components
+        if tuple(field.sym.shape) != (1, n_components):
+            raise ValueError(
+                f"add_coupled_field(): {field.name} must be a scalar or vector "
+                f"variable (its symbol has shape {tuple(field.sym.shape)})")
+
+        F0 = sympy.Matrix(sympy.Array(sympy.sympify(F0)).reshape(1, n_components))
+        if F1 is not None:
+            F1 = sympy.Matrix(sympy.Array(sympy.sympify(F1)).reshape(n_components, dim))
+        if momentum_flux is not None:
+            if not self._F1_carries_coupled_momentum_flux:
+                raise NotImplementedError(
+                    f"add_coupled_field(): {type(self).__name__} builds its own "
+                    f"momentum flux, which does not include a coupled field's "
+                    f"momentum_flux; it would be dropped. Use uw.systems.Stokes.")
+            momentum_flux = sympy.Matrix(
+                sympy.Array(sympy.sympify(momentum_flux)).reshape(dim, dim))
+
+        if any(c.field is field for c in self._coupled_fields):
+            raise ValueError(
+                f"add_coupled_field(): {field.name} is already a coupled field "
+                f"of this solver")
+        field._solver_field_name = f"coupled_{field.clean_name}"
+        self._coupled_fields.append(_CoupledField(field, F0, F1, momentum_flux))
+        self.fields[field._solver_field_name] = field
+        # A new DM field: the discretisation and the solver must be rebuilt.
+        self.is_setup = False
+        self._needs_function_rewire = True
+        return field
+
+    def _set_coupled_equation(self, field, F0, F1=None):
+        """Replace a registered coupled field's equation in place (same field, same
+        DM): its residual and Jacobian kernels are recompiled at the next solve if
+        the expressions changed. Returns whether they did."""
+        # the same normal form add_coupled_field stores, so an unchanged equation
+        # compares equal and costs no rewire
+        n_components = field.num_components
+        F0 = sympy.Matrix(sympy.Array(sympy.sympify(F0)).reshape(1, n_components))
+        if F1 is not None:
+            F1 = sympy.Matrix(sympy.Array(sympy.sympify(F1)).reshape(
+                n_components, self.mesh.dim))
+        for k, coupled in enumerate(self._coupled_fields):
+            if coupled.field is field:
+                same_f1 = ((coupled.F1 is None) == (F1 is None)
+                           and (F1 is None or coupled.F1 == F1))
+                if coupled.F0 == F0 and same_f1:
+                    return False
+                self._coupled_fields[k] = coupled._replace(F0=F0, F1=F1)
+                self._needs_function_rewire = True
+                return True
+        raise ValueError(f"{field.name} is not a coupled field of this solver")
+
+    def remove_coupled_field(self, field):
+        r"""Take a coupled field (and its boundary conditions) off this solver.
+
+        The inverse of :meth:`add_coupled_field`: the field leaves the DM, its
+        equation and Jacobian blocks are dropped, and the solver is rebuilt at the
+        next solve. The ``MeshVariable`` itself is left as it is.
+
+        Parameters
+        ----------
+        field : MeshVariable
+            A field registered with :meth:`add_coupled_field`.
+        """
+        if not any(c.field is field for c in self._coupled_fields):
+            raise ValueError(
+                f"remove_coupled_field(): {field.name} is not a coupled field of "
+                f"this solver")
+        self._coupled_fields = [c for c in self._coupled_fields if c.field is not field]
+        self._coupled_essential_bcs = [(f, bc) for f, bc in self._coupled_essential_bcs
+                                       if f is not field]
+        self.fields.pop(getattr(field, "_solver_field_name", None), None)
+        # One field fewer in the DM: the discretisation and the solver are rebuilt.
+        self.is_setup = False
+        self._needs_function_rewire = True
+
+    def add_coupled_dirichlet_bc(self, conds, boundary, field):
+        r"""Fix the value of a coupled field on a boundary.
+
+        Parameters
+        ----------
+        conds : float, sympy expression or sequence
+            The prescribed value, one entry per component of ``field`` (``None``
+            leaves a component free). Numbers are taken as non-dimensional.
+        boundary : str
+            Name of the boundary label.
+        field : MeshVariable
+            A field registered with :meth:`add_coupled_field`.
+
+        Examples
+        --------
+        A Cosserat micro-rotation held at zero on a wall::
+
+            stokes.add_coupled_dirichlet_bc(0.0, "Bottom", omega)
+        """
+        if not any(c.field is field for c in self._coupled_fields):
+            raise ValueError(
+                f"add_coupled_dirichlet_bc(): {field.name} is not a coupled field "
+                f"of this solver; register it with add_coupled_field first")
+        # add_condition parses and stores the condition; its field id is
+        # resolved at discretisation, when the coupled field gets its DM id.
+        # (-1: no velocity / pressure rescaling of numeric values.)
+        self.add_condition(-1, "dirichlet", conds, boundary)
+        self._coupled_essential_bcs.append((field, self.essential_bcs.pop()))
+        self.is_setup = False
+
+    def _coupled_momentum_flux(self):
+        """The coupled fields' contribution to the momentum flux (zero without them)."""
+        dim = self.mesh.dim
+        flux = sympy.zeros(dim, dim)
+        for coupled in self._coupled_fields:
+            if coupled.momentum_flux is not None:
+                flux = flux + coupled.momentum_flux
+        return flux
+
+    @staticmethod
+    def _coupled_jacobian_block(f0, f1, values, gradient):
+        r"""PETSc pointwise Jacobian of one row field against one column field.
+
+        ``f0`` is the row residual (``Nf`` entries) and ``f1`` its flux
+        (``Nf x dim``, or ``None``); the column field has component symbols
+        ``values`` (``Ng``) and gradient symbols ``gradient`` (``Ng x dim``).
+        Returns ``(G0, G1, G2, G3)`` in PETSc's flat layout
+
+        * ``G0[fc, gc] = d f0[fc] / d c[gc]``
+        * ``G1[fc*Ng + gc, dg] = d f0[fc] / d grad_c[gc, dg]``
+        * ``G2[fc*Ng + gc, df] = d f1[fc, df] / d c[gc]``
+        * ``G3[fc*Ng + gc, df*dim + dg] = d f1[fc, df] / d grad_c[gc, dg]``
+
+        (see ``docs/developer/subsystems/petsc-jacobian-layout.md``), with a
+        block that is identically zero returned as ``None`` so that it is
+        registered as NULL rather than compiled.
+        """
+        f0 = sympy.Array(f0)
+        f0 = f0.reshape(f0._loop_size)
+        Nf = len(f0)
+        Ng = len(values)
+        dim = gradient.shape[1]
+
+        G0 = sympy.zeros(Nf, Ng)
+        G1 = sympy.zeros(Nf * Ng, dim)
+        G2 = sympy.zeros(Nf * Ng, dim)
+        G3 = sympy.zeros(Nf * Ng, dim * dim)
+        for gc in range(Ng):
+            d_value = diff_wrt_field(f0, values[gc])
+            for fc in range(Nf):
+                G0[fc, gc] = d_value[fc]
+            for dg in range(dim):
+                d_gradient = diff_wrt_field(f0, gradient[gc, dg])
+                for fc in range(Nf):
+                    G1[fc * Ng + gc, dg] = d_gradient[fc]
+        if f1 is not None:
+            f1 = sympy.Array(f1).reshape(Nf, dim)
+            for gc in range(Ng):
+                d_value = diff_wrt_field(f1, values[gc])
+                for fc in range(Nf):
+                    for df in range(dim):
+                        G2[fc * Ng + gc, df] = d_value[fc, df]
+                for dg in range(dim):
+                    d_gradient = diff_wrt_field(f1, gradient[gc, dg])
+                    for fc in range(Nf):
+                        for df in range(dim):
+                            G3[fc * Ng + gc, df * dim + dg] = d_gradient[fc, df]
+
+        return tuple(None if G.is_zero_matrix else sympy.ImmutableMatrix(G)
+                     for G in (G0, G1, G2, G3))
 
     def pressure_split(self, *, jumps, normals, tolerance=1e-10):
         r"""Lift prescribed pressure jumps on fitted triangle/tetrahedron facets.
@@ -12067,10 +12441,12 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         return self._stokes_nullspace
 
     def _setup_block_fieldsplit_options(self):
-        """Collapse the 3+ field DM to a 2-way velocity | [p,h] Schur split.
+        """Collapse the 3+ field DM to a 2-way [u,c] | [p,h] Schur split.
 
-        We group by DM FIELD INDEX (pc_fieldsplit_0_fields=0,
-        pc_fieldsplit_1_fields=1,2,...) rather than by IS: a field-index split
+        Split 0 holds velocity and any coupled volume fields (add_coupled_field),
+        split 1 pressure and any multipliers. We group by DM FIELD INDEX
+        (pc_fieldsplit_0_fields=0,..., pc_fieldsplit_1_fields=1,2,...) rather
+        than by IS: a field-index split
         keeps the DM-field association, so geometric multigrid / FMG on the
         velocity block can build its interpolation hierarchy (an IS-defined
         split has no DM and PCMG errors out with PETSC_ERR_SUP). The grouped
@@ -12084,22 +12460,55 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         if str(opts.getAll().get("pc_type", "")) != "fieldsplit":
             return  # respect a user's direct (lu) solve of the monolithic system
 
+        group0 = ["0"] + [str(c.field._solver_field_id) for c in self._coupled_fields]
         group1 = ["1"] + [str(cbc.lam._solver_field_id) for cbc in self._block_constraint_bcs]
-        opts["pc_fieldsplit_0_fields"] = "0"
+        opts["pc_fieldsplit_0_fields"] = ",".join(group0)
         opts["pc_fieldsplit_1_fields"] = ",".join(group1)
+        # What this wrote, so a solver that goes back to two fields can take exactly
+        # these away again (_clear_block_fieldsplit_options) and leave the user's own.
+        written = {"pc_fieldsplit_0_fields", "pc_fieldsplit_1_fields"}
 
         # Mirror velocity_->0_ and pressure_->1_, but DON'T clobber any
         # fieldsplit_0_*/fieldsplit_1_* the user set explicitly (so the grouped
         # [p,h] block PC can be overridden directly).
+        #
+        # The velocity block size is NOT mirrored when coupled fields share
+        # split 0: their DOFs interleave with the velocity's, so the split is
+        # not node-blocked in velocity components. A block size there is wrong
+        # (it groups a coupled DOF with a velocity component), and wherever a
+        # rank's split-0 size is odd PETSc refuses it on that rank only, which
+        # leaves the other ranks waiting in a collective.
+        #
+        # TODO(BUG): with multipliers only (split 0 = velocity), the mirrored
+        # fieldsplit_0_mat_block_size survives _withdraw_block_size_if_not_node_blocked,
+        # which removes only the fieldsplit_velocity_ key. Not reproduced yet. Fix:
+        # withdraw the mirrored fieldsplit_0_ key with it.
         allopts = opts.getAll()
         for key, val in list(allopts.items()):
             mirrored = None
+            if self._coupled_fields and key == "fieldsplit_velocity_mat_block_size":
+                continue
             if key.startswith("fieldsplit_velocity_"):
                 mirrored = "fieldsplit_0_" + key[len("fieldsplit_velocity_"):]
             elif key.startswith("fieldsplit_pressure_"):
                 mirrored = "fieldsplit_1_" + key[len("fieldsplit_pressure_"):]
             if mirrored is not None and mirrored not in allopts:
                 opts[mirrored] = None if val in (None, "") else val
+                written.add(mirrored)
+        self._block_fieldsplit_written = (
+            getattr(self, "_block_fieldsplit_written", set()) | written)
+
+    def _clear_block_fieldsplit_options(self):
+        """Remove the grouped-split options :meth:`_setup_block_fieldsplit_options`
+        wrote, once the solver is back to two fields (its last coupled field or
+        multiplier removed): left in place, ``pc_fieldsplit_0_fields`` would name a
+        field the DM no longer has."""
+        written = getattr(self, "_block_fieldsplit_written", None)
+        if not written:
+            return
+        for key in written:
+            self.petsc_options.delValue(key)
+        self._block_fieldsplit_written = set()
 
     def _attach_stokes_nullspace(self):
         """Attach the configured coupled Stokes nullspace to the solver matrices."""
@@ -12579,6 +12988,50 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             fns_residual.append(h_F0)
             fns_jacobian.append(hh_G0)
 
+        ## Coupled volume fields (generalised continua). Guarded: no-op for
+        ## ordinary Stokes. Field k has its own residual (f0, f1); the Jacobian
+        ## holds every block touching it: its row against each column field
+        ## (velocity, pressure, every coupled field) and the velocity and
+        ## pressure rows against its column. Blocks are keyed by
+        ## (row, column) with "u", "p" or the coupled field's index k, and a
+        ## block that is identically zero is None (registered as NULL).
+        self._coupled_residuals = []
+        self._coupled_jacobians = {}
+        if self._coupled_fields:
+            columns = {"u": (U_list, L), "p": ([p_scalar], Gp)}
+            rows = {"u": (_f0_flat, F1_for_jac), "p": (PF0_jac, None)}
+            for k, coupled in enumerate(self._coupled_fields):
+                c = coupled.field
+                columns[k] = ([c.sym[0, i] for i in range(c.num_components)],
+                              c.sym.jacobian(self.mesh.CoordinateSystem.N))
+                c_F0 = sympy.ImmutableDenseMatrix(coupled.F0)
+                c_F1 = None if coupled.F1 is None else sympy.ImmutableDenseMatrix(coupled.F1)
+                self._coupled_residuals.append((c_F0, c_F1))
+                fns_residual += [fn for fn in (c_F0, c_F1) if fn is not None]
+                # The frozen (Picard) source is GUARDED: a coupled source is usually
+                # written with the bare invariant Unknowns.Einv2 = sqrt(...), whose
+                # derivative is 0/0 at rest, and the frozen form is differentiated as
+                # written (for the Stokes rows the viscosity is an opaque expression
+                # there, so it never arose). Unguarded, a cold solve's Picard step,
+                # consistent_jacobian=False and the continuation blend all assembled
+                # NaN (2026-10-11). The Newton source is the RAW form unwrapped
+                # (_jacobian_unwrap guards it itself), so the full-Newton tangent is
+                # unchanged; the residual is c_F0 / c_F1 above, also unchanged.
+                rows[k] = tuple(
+                    None if F is None else self._jacobian_source(
+                        sympy.Array(F).applyfunc(_guard_sqrts),
+                        newton_expr=_jacobian_unwrap(sympy.Array(F),
+                                                     route=self._jit_route_in_use()))
+                    for F in (coupled.F0, coupled.F1))
+
+            for row, (f0, f1) in rows.items():
+                for column, (values, gradient) in columns.items():
+                    if row in ("u", "p") and column in ("u", "p"):
+                        continue    # the Stokes blocks, built above
+                    block = self._coupled_jacobian_block(f0, f1, values, gradient)
+                    self._coupled_jacobians[(row, column)] = block
+                    fns_jacobian += [G for G in block if G is not None]
+
         # Now natural bcs (compiled into boundary integral terms)
         # Need to loop on them all ...
 
@@ -12791,12 +13244,17 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         prim_field_list = [self.u, self.p]
         if self._multipliers:
             prim_field_list = prim_field_list + list(self._multipliers)
+        if self._coupled_fields:
+            # DM field order: velocity, pressure, multipliers, coupled fields
+            prim_field_list = prim_field_list + [c.field for c in self._coupled_fields]
 
         # Essential-BC value functions. (Block-constrained Stokes reduces the
         # interior multiplier DOFs by constraining them directly in the
         # PetscSection — see _constrain_interior_multipliers_in_section — so no
         # extra compiled essential-BC value is needed here.)
         bc_value_fns = [x.fn for x in self.essential_bcs]
+        if self._coupled_essential_bcs:
+            bc_value_fns = bc_value_fns + [bc.fn for _, bc in self._coupled_essential_bcs]
 
         _getext_result = getext(
             self.mesh,
@@ -12914,6 +13372,21 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                 fe_h.setName(mvar._solver_field_name)
                 mvar._solver_field_id = self.dm.getNumFields()
                 self.dm.setField(mvar._solver_field_id, fe_h)
+
+            # Coupled volume fields, after the multipliers, each at its own
+            # degree, continuity and number of components. Guarded: no-op for
+            # ordinary Stokes.
+            for coupled in self._coupled_fields:
+                c = coupled.field
+                c_prefix = "private_{}_{}_".format(self.petsc_options_prefix, c._solver_field_name)
+                options.setValue(c_prefix + "petscspace_degree", c.degree)
+                options.setValue(c_prefix + "petscdualspace_lagrange_continuity", c.continuous)
+                options.setValue(c_prefix + "petscdualspace_lagrange_node_endpoints", False)
+                fe_c = PETSc.FE().createDefault(mesh.dim, c.num_components, mesh.isSimplex,
+                                                mesh.qdegree, c_prefix, PETSc.COMM_SELF)
+                fe_c.setName(c._solver_field_name)
+                c._solver_field_id = self.dm.getNumFields()
+                self.dm.setField(c._solver_field_id, fe_c)
 
         self.dm.createDS()
         # boundary terms on 3-D faces that are not at orientation 0 in their cell (#1188)
@@ -13063,6 +13536,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
                                 <const PetscInt *> &ind)
 
             self.essential_bcs[index] = self.essential_bcs[index]._replace(PETScID=bc, boundary_label_val=value)
+
+        # Essential conditions on coupled fields, on each field's DM id.
+        # Guarded: no-op for ordinary Stokes.
+        for index, (field, bc) in enumerate(self._coupled_essential_bcs):
+            value = mesh.boundaries[bc.boundary].value
+            petsc_id = _add_essential_boundary(cdm, ext, self.ext_dict, bc,
+                                               field._solver_field_id, value)
+            self._coupled_essential_bcs[index] = (
+                field, bc._replace(PETScID=petsc_id, boundary_label_val=value))
 
 
         # Boundary-only multiplier reduction (block-constrained Stokes) is applied
@@ -13357,6 +13839,26 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             PetscDSSetJacobian(              ds.ds, fid, fid, ext.fns_jacobian[i_jac[self._hh_G0[k]]], NULL, NULL, NULL)
             PetscDSSetJacobianPreconditioner(ds.ds, fid, fid, ext.fns_jacobian[i_jac[hh_pc]], NULL, NULL, NULL)
 
+        # Coupled volume fields: residual on each field, and every Jacobian
+        # block touching one, as operator and preconditioner alike. Guarded:
+        # no-op for ordinary Stokes.
+        if self._coupled_fields:
+            field_ids = {"u": 0, "p": 1}
+            for k, coupled in enumerate(self._coupled_fields):
+                field_ids[k] = coupled.field._solver_field_id
+                c_F0, c_F1 = self._coupled_residuals[k]
+                PetscDSSetResidual(ds.ds, field_ids[k],
+                                   _residual_fn(ext, i_res, c_F0), _residual_fn(ext, i_res, c_F1))
+            for (row, column), block in self._coupled_jacobians.items():
+                if all(G is None for G in block):
+                    continue
+                PetscDSSetJacobian(ds.ds, field_ids[row], field_ids[column],
+                                   _jacobian_fn(ext, i_jac, block[0]), _jacobian_fn(ext, i_jac, block[1]),
+                                   _jacobian_fn(ext, i_jac, block[2]), _jacobian_fn(ext, i_jac, block[3]))
+                PetscDSSetJacobianPreconditioner(ds.ds, field_ids[row], field_ids[column],
+                                   _jacobian_fn(ext, i_jac, block[0]), _jacobian_fn(ext, i_jac, block[1]),
+                                   _jacobian_fn(ext, i_jac, block[2]), _jacobian_fn(ext, i_jac, block[3]))
+
         cdef DMLabel c_label
 
         for index, bc in enumerate(self.natural_bcs):
@@ -13585,11 +14087,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             # decomposition so they see the shrunken [p,h] global block.
             self._constrain_interior_multipliers_in_section()
 
-            # Block-constrained: group [pressure, multipliers] into a single
-            # Schur factor by DM FIELD INDEX, so the velocity block keeps its DM
-            # hierarchy for geometric MG/FMG. Must precede setFromOptions.
-            if self._block_constraint_bcs:
+            # Block-constrained or coupled: group [velocity, coupled fields] and
+            # [pressure, multipliers] into the two Schur factors by DM FIELD
+            # INDEX, so the velocity block keeps its DM hierarchy for geometric
+            # MG/FMG. Must precede setFromOptions.
+            if self._block_constraint_bcs or self._coupled_fields:
                 self._setup_block_fieldsplit_options()
+            else:
+                self._clear_block_fieldsplit_options()
 
             self._withdraw_block_size_if_not_node_blocked(
                 "velocity", prefix="fieldsplit_velocity_")
@@ -14192,6 +14697,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             self._multiplier_is[mvar._solver_field_name] = mis
             multiplier_indices |= set(mis.getIndices())
 
+        # Coupled volume fields share the extra-field dict: the same copy-back
+        # and the same exclusion from the velocity complement. Guarded: no-op
+        # for ordinary Stokes.
+        for coupled in self._coupled_fields:
+            c = coupled.field
+            cis = get_local_field_is(local_section, c._solver_field_id)
+            self._multiplier_is[c._solver_field_name] = cis
+            multiplier_indices |= set(cis.getIndices())
+
         # Get indices for velocity (complement of pressure and multipliers)
         size = clvec.getLocalSize()
         all_indices = set(range(size))
@@ -14452,15 +14966,15 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
 
         # ---- Picard warm-up policy (#791) — decided BEFORE _build, because under the
         # consistent tangent a Picard step needs the frozen operator compiled in.
-        # Rotated free-slip and fault contact run their own loop (utilities/rotated_bc.py)
-        # with their own picard semantics: no automatic step there.
-        self._plan_picard_warmup(
-            picard, zero_init_guess,
-            own_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)
-                          or getattr(self, "_fault_contact_faults", None)),
-            staged_loop=bool(getattr(self, "_rotated_freeslip_bcs", None)
-                             or getattr(self, "_fault_contact_faults", None)))
-        picard = max(int(picard or 0), 0)    # picard < 0 = "no warm-up" from here on
+        # Rotated free-slip and fault contact run their own loop (utilities/rotated_bc.py),
+        # which stages the planned steps itself (the cold start's automatic one too).
+        own_loop = bool(getattr(self, "_rotated_freeslip_bcs", None)
+                        or getattr(self, "_fault_contact_faults", None))
+        self._plan_picard_warmup(picard, zero_init_guess,
+                                 own_loop=own_loop, staged_loop=own_loop,
+                                 own_loop_cold_step=True)
+        picard = (self._own_loop_picard if own_loop
+                  else max(int(picard or 0), 0))  # picard < 0 = "no warm-up" from here on
 
         self._build(verbose, debug, debug_name)
         if self._picard_blend and self.consistent_jacobian is True:
