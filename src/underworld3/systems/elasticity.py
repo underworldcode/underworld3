@@ -179,7 +179,19 @@ class _SolidMechanics:
     @property
     def stress_deviator(self):
         r"""The deviatoric stress :math:`\boldsymbol\tau` from the constitutive law."""
-        return sympy.Matrix(self.constitutive_model.flux)
+        return sympy.Matrix(self._law("stress_deviator").flux)
+
+    def _law(self, what):
+        """The solver's law, for a quantity ``what`` that is the law's; before a
+        law is given, an AttributeError that says so (so ``hasattr`` stays
+        False)."""
+        law = self.constitutive_model
+        if law is None:
+            raise AttributeError(
+                f"{type(self).__name__.removeprefix('SNES_')}.{what} is the law's: give the "
+                "solver a law first (solver.constitutive_model = "
+                "uw.constitutive_models.solid.LinearElastic, for one).")
+        return law
 
     @property
     def stress(self):
@@ -563,7 +575,7 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
         r"""The pressure, :math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon -
         \operatorname{tr}\boldsymbol\varepsilon^{\rm in})`, positive in compression
         (the initial stress not included)."""
-        law = self.constitutive_model
+        law = self._law("pressure")
         return -law.Parameters.bulk_modulus * law.volumetric_strain
 
     def _flux_closure(self, tau):
@@ -796,7 +808,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         r"""The mechanical pressure, :math:`P = p - \lambda\mu\nabla\cdot\mathbf u`,
         positive in compression (the initial stress not included): the solved
         pressure itself when the :attr:`penalty` is zero."""
-        return self.p.sym[0] - self.penalty * self.constitutive_model.K * self.div_u
+        return self.p.sym[0] - self.penalty * self._law("pressure").K * self.div_u
 
     def _flux_closure(self, tau):
         r"""The momentum flux built on a deviatoric stress: the initial stress

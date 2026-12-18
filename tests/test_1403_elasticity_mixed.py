@@ -439,3 +439,21 @@ def test_the_solvers_own_displacement_is_in_metres_with_reference_quantities():
     finally:
         uw.reset_default_model()
         uw.use_nondimensional_scaling(False)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["Elasticity", "Elasticity_Mixed"])
+def test_before_a_law_the_stress_says_what_is_missing(form):
+    """The pressure and the stress are the law's. Read before a law is given,
+    they raise an AttributeError that says to give one (hasattr stays False);
+    it was a bare 'NoneType' has no attribute (2026-12-18)."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = getattr(uw.systems, form)(mesh)
+    for what in ("pressure", "stress_deviator", "stress"):
+        with pytest.raises(AttributeError, match="constitutive_model"):
+            getattr(solver, what)
+        assert not hasattr(solver, what)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    for what in ("pressure", "stress_deviator", "stress"):
+        assert getattr(solver, what) is not None
