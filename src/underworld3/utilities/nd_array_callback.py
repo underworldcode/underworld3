@@ -1317,8 +1317,10 @@ class NDArray_With_Callback(np.ndarray):
         if uw.mpi.size == 1:
             return
         tag = getattr(self, "_row_owner", None)
-        reason = tag if isinstance(tag, str) else ""
-        from mpi4py import MPI
+        if isinstance(tag, str):
+            reason = tag
+        else:
+            reason = self._owned_mask()[1]
         reasons = [r for r in uw.mpi.comm.allgather(reason) if r]
         if reasons:
             raise ValueError(
@@ -1336,19 +1338,40 @@ class NDArray_With_Callback(np.ndarray):
         variable's sub-DM): call it only from a global reduction, which every
         rank calls. Anything else: the values as they are."""
         values = np.asarray(self)
-        owner = getattr(self, "_row_owner", None)
-        if not isinstance(owner, tuple):
-            return values
-        var = owner[0]()
-        if var is None:
-            return values
-        mask = var._owned_row_mask()
-        for key in owner[1]:
-            mask = mask[key]
-        mask = np.atleast_1d(mask)
-        if values.ndim == 0 or mask.ndim != 1 or mask.shape[0] != values.shape[0]:
+        mask = self._owned_mask()[0]
+        if mask is None:
+            # untagged; or, on one rank only, a tag that can no longer be used
+            # (at more than one rank _reducible refused it first)
             return values
         return values[mask]
+
+    def _owned_mask(self):
+        """The rows this rank owns, from the array's row tag: ``(mask, "")``,
+        or ``(None, reason)`` when the tag can no longer be used: the mesh or
+        variable the values were taken from no longer exists, or its
+        ownership no longer matches these rows. Such an array would count its
+        ghosts again, so its counting reductions refuse at more than one rank
+        (``_reducible``). ``(None, "")`` for an array with no tag."""
+        tag = getattr(self, "_row_owner", None)
+        if not isinstance(tag, tuple):
+            return None, ""
+        owner = tag[0]()
+        if owner is None:
+            return None, ("the mesh or variable these values were taken from no longer "
+                          "exists, so which rows this rank owns is not known")
+        values = np.asarray(self)
+        try:
+            mask = owner._owned_row_mask()
+            for key in tag[1]:
+                mask = mask[key]
+            mask = np.atleast_1d(mask)
+        except (IndexError, TypeError, ValueError):
+            mask = None
+        if (mask is None or values.ndim == 0 or mask.ndim != 1
+                or mask.shape[0] != values.shape[0]):
+            return None, ("these values' rows no longer match their mesh's or "
+                          "variable's ownership")
+        return mask, ""
 
     def global_sum(self, axis=None, dtype=None, out=None, keepdims=False):
         """

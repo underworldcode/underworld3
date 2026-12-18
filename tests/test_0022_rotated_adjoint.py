@@ -346,3 +346,63 @@ def test_the_null_space_serves_the_transposed_operator_too():
     finally:
         Ahat.destroy()
         AhatT.destroy()
+
+
+@pytest.mark.level_2
+@pytest.mark.tier_b
+def test_the_gradient_after_an_explicit_picard_warm_up_matches_finite_differences():
+    """An explicit ``picard=N`` compiles the blended Jacobian, and the rotated loop
+    leaves it at alpha = 0 (the frozen tangent) when it ends. The adjoint must
+    transpose dR/du, alpha = 1. The fixture above solves cold with ``picard=0``,
+    so it does not reach this route. The problem is the fixture's."""
+    mesh = uw.meshing.Annulus(radiusInner=R_I, radiusOuter=R_O,
+                              cellSize=0.15, qdegree=3)
+    x, y = mesh.X
+    r = sympy.sqrt(x**2 + y**2)
+    unit_r = sympy.Matrix([[x / r, y / r]])
+    th = sympy.atan2(y, x)
+    v = uw.discretisation.MeshVariable("v_rot_adj_pic", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("p_rot_adj_pic", mesh, 1, degree=1)
+    v_obs = uw.discretisation.MeshVariable("v_obs_rot_adj_pic", mesh, 2, degree=2)
+    eta_1 = uw.expression(r"\eta_{1,p}", ETA_1, "weak-plane viscosity ratio")
+
+    stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    edot = mesh.vector.strain_tensor(v.sym)
+    eII = sympy.sqrt(sympy.Rational(1, 2) * (edot[0, 0] ** 2 + edot[1, 1] ** 2)
+                     + edot[0, 1] ** 2)
+    eta_0 = (sympy.Float(0.01) + eII) ** sympy.Rational(-1, 3)
+    stokes.constitutive_model = uw.constitutive_models.TransverseIsotropicFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = eta_0
+    stokes.constitutive_model.Parameters.shear_viscosity_1 = eta_1 * eta_0
+    stokes.constitutive_model.Parameters.director = unit_r
+    stokes.bodyforce = 1.0e2 * sympy.cos(3 * th) * (r - R_I) / (R_O - R_I) * unit_r
+    stokes.add_dirichlet_bc((0.0, 0.0), "Lower")
+    stokes.add_rotated_freeslip_bc(0.0, "Upper")
+    stokes.consistent_jacobian = True
+    stokes.tolerance = 1.0e-11
+
+    def J_at(value):
+        eta_1.sym = sympy.Float(value)
+        stokes.solve(zero_init_guess=True, picard=2)
+        assert stokes._rotated_freeslip_info["converged"]
+        return float(uw.maths.Integral(mesh, misfit).evaluate())
+
+    eta_1.sym = sympy.Float(0.05)
+    stokes.solve(zero_init_guess=True, picard=2)
+    v_obs.array[...] = np.asarray(v.array)
+    misfit = sympy.Rational(1, 2) * ((v.sym[0] - v_obs.sym[0]) ** 2
+                                     + (v.sym[1] - v_obs.sym[1]) ** 2)
+
+    J_at(ETA_1)
+    assert stokes._picard_blend                 # the route under test
+    dual = misfit_duals(misfit, [v])[v]
+    dual.array[...] = -np.asarray(dual.array)
+    mu = uw.discretisation.MeshVariable("mu_rot_adj_pic", mesh, 2, degree=2)
+    lam = uw.discretisation.MeshVariable("lam_rot_adj_pic", mesh, 1, degree=1)
+    stokes.adjoint_solve((dual, None), target=(mu, lam))
+    adjoint = stokes.sensitivity(mu, eta_1)
+    fd = (J_at(ETA_1 + FD_STEP) - J_at(ETA_1 - FD_STEP)) / (2 * FD_STEP)
+    eta_1.sym = sympy.Float(ETA_1)
+    assert adjoint != 0.0
+    # development: adjoint 0.12454 against a central difference of 0.19036 (53 % off)
+    assert abs(fd / adjoint - 1) < 2.0e-3, (fd, adjoint)

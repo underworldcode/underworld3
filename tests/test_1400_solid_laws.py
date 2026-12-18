@@ -105,6 +105,23 @@ def test_a_refused_law_is_not_kept(mesh2d):
 
 
 @pytest.mark.tier_b
+def test_a_refused_law_is_left_as_it_was(mesh2d):
+    """A viscoelastic flow solver sets its stress-history order on a law it is
+    given. A solid law it refuses is refused before that, so the law comes away
+    unchanged; it came away with the flow solver's order (2026-12-17)."""
+    stokes = uw.systems.Stokes(mesh2d)
+    stokes.constitutive_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
+        stokes.Unknowns, order=2)
+    elastic = uw.systems.Elasticity(mesh2d)
+    law = uw.constitutive_models.solid.LinearElastic(elastic.Unknowns)
+    before = dict(vars(law))
+    with pytest.raises(TypeError, match="Elasticity"):
+        stokes.constitutive_model = law
+    assert set(vars(law)) == set(before)
+    assert type(stokes.constitutive_model).__name__ == "ViscoElasticPlasticFlowModel"
+
+
+@pytest.mark.tier_b
 def test_an_elasticity_solver_refuses_a_flow_law(mesh2d):
     """A flow law fed a displacement would read a strain as a strain rate:
     the elasticity solver refuses it."""
