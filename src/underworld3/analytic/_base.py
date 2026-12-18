@@ -597,11 +597,12 @@ def free_slip(solver, boundaries, normal=None):
     boundaries : sequence of str
         The boundary labels to constrain — not necessarily all of them.
     normal : sympy 1 x dim Matrix, optional
-        Analytic outward normal. The default takes the solver's geometric facet
-        normal, which is consistent with the straight-facet integral the
-        assembler evaluates and is normally the right choice even on a curved
-        wall. Supply one only when the constraint must follow the TRUE surface
-        rather than the mesh; see the "Which normal to use" section of
+        Analytic outward normal. A free-slip wall is constrained along the
+        solver's geometric facet normal whether or not this is given (#1168);
+        the facet normal is consistent with the straight-facet integral the
+        assembler evaluates. A given normal sets the normal's sense and is the
+        direction the declared rigid-rotation modes are tested against; see
+        "What a given normal does" in
         ``docs/developer/subsystems/rotated-freeslip.md``.
     """
 
