@@ -422,7 +422,8 @@ def restore(model, snap: Snapshot) -> None:
         payload = _build_swarm_payload(snap, swarm_name)
         swarms_by_name[swarm_name].apply_snapshot_payload(payload)
 
-    for key, captured_state in snap.state_bearers:
+    # a setter may be collective: every rank restores in key order, not the WeakSet's
+    for key, captured_state in sorted(snap.state_bearers, key=lambda item: item[0]):
         bearers_by_key[key].state = copy.deepcopy(captured_state)
 
     _restore_expressions(snap)
