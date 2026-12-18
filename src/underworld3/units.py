@@ -108,6 +108,42 @@ def _owning_meshvar(symbol):
 from underworld3.function.unit_conversion import MismatchedSumError  # noqa: E402
 
 
+def _matrix_units_info(matrix):
+    """The units of a matrix: the dimension its entries share (#1413). Exact
+    zeros and the free markers of a boundary value (sympy.oo) are skipped; an
+    entry without units reads as dimensionless, as it does on its own. Entries
+    of different dimensions are refused, naming them: the first entry's units
+    were taken, so [v_x, U] labelled U as m/s and [0, -rho*g] read as
+    dimensionless."""
+    import sympy
+    from underworld3.function.unit_conversion import MismatchedSumError
+    seen = []
+    for entry in matrix:
+        if entry in (sympy.oo, -sympy.oo, sympy.zoo):
+            continue
+        # a zero of any kind: sympy's Float(0.0) == 0 is False, so is_zero
+        if (entry.is_zero is True) if isinstance(entry, sympy.Basic) else entry == 0:
+            continue
+        info = _extract_units_info(entry)
+        units = info[1] if info[0] else None
+        dims = dict(units.dimensionality) if hasattr(units, "dimensionality") else {}
+        seen.append((entry, info, dims))
+    if not seen:
+        return _extract_units_info(matrix[0])
+    first_entry, first_info, first_dims = seen[0]
+    for entry, info, dims in seen[1:]:
+        if dims != first_dims:
+            def shown(e, i):
+                return f"{e} ({i[1] if i[0] and i[1] is not None else 'no units'})"
+            raise MismatchedSumError(
+                f"The matrix {matrix.tolist()} has entries of different dimensions: "
+                f"{shown(first_entry, first_info)} and {shown(entry, info)}. Its "
+                f"entries must share a dimension (zeros aside); give each the same "
+                f"units, or evaluate them separately.")
+    with_dims = [info for _e, info, dims in seen if dims]
+    return with_dims[0] if with_dims else first_info
+
+
 def _extract_units_info(obj):
     """
     Extract units information from various object types.
@@ -263,10 +299,8 @@ def _extract_units_info(obj):
 
         # FIRST: Check for Matrix objects before checking sympy.Basic
         # Matrix doesn't inherit from Basic in the expected way, so check it first
-        if isinstance(obj, sympy.Matrix) and obj.shape[0] > 0:
-            first_element_units = _extract_units_info(obj[0])
-            if first_element_units[0]:  # has_units
-                return first_element_units
+        if isinstance(obj, sympy.MatrixBase) and obj.shape[0] > 0:
+            return _matrix_units_info(obj)
 
         if isinstance(obj, sympy.Basic):
             # PRIORITY 1: Check for derivatives (diffindex attribute)

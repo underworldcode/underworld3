@@ -640,8 +640,9 @@ def unwrap_for_evaluate(expr, scaling_active=None):
 
     # Step 3: Extract and process expression
     if isinstance(expr, UWexpression):
-        if isinstance(expr.sym, sympy.Expr) and not isinstance(expr.sym, sympy.Number):
-            # Wraps a symbolic expression
+        if ((isinstance(expr.sym, sympy.Expr) and not isinstance(expr.sym, sympy.Number))
+                or isinstance(expr.sym, sympy.MatrixBase)):
+            # Wraps a symbolic expression (or a matrix of them)
             sym_expr = expr.sym
         elif expr.has_units:
             # Wraps a quantity with units
@@ -666,8 +667,10 @@ def unwrap_for_evaluate(expr, scaling_active=None):
     from underworld3.utilities import _jit_graph
     sym_expr = _jit_graph.expand_nodes(sym_expr)
 
-    # Step 4: Process composite expressions - TYPE-BASED DISPATCH
-    if isinstance(sym_expr, sympy.Expr):
+    # Step 4: Process composite expressions - TYPE-BASED DISPATCH. A matrix's
+    # entries are substituted as a scalar's are: a named constant in a matrix
+    # was left as its symbol, and lambdify printed its name (#1413).
+    if isinstance(sym_expr, (sympy.Expr, sympy.MatrixBase)):
         substitutions = {}
         for sym in sym_expr.free_symbols:
             # UWCoordinate: unwrap to BaseScalar, NO scaling
