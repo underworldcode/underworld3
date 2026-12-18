@@ -16,11 +16,14 @@ stokes.add_rotated_freeslip_bc(0, "Upper", normal=nhat)          # free-slip
 stokes.add_rotated_freeslip_bc(h_dot.sym[0], "Upper", normal=nhat)  # u·n̂ = field
 ```
 
-`normal=None` uses the geometric facet normal (the default, and the one
-consistent with what the assembler integrates — see below); a sympy `1×dim`
-matrix in `mesh.X` supplies an analytic normal, exact for the TRUE surface
-(`X/|X|` on a spherical cap, a constant on a planar face); a constant array is
-also accepted. The datum must be a
+A free-slip wall is constrained along its geometric facet normal, measure-weighted
+so that it is consistent with what the assembler integrates (see below). `normal=`
+(a sympy `1×dim` matrix in `mesh.X`, such as `X/|X|` on a spherical cap, or a
+constant array) does not change that direction (#1168). It sets the normal's
+**sense** (which way σ_nn points) and is the direction the declared
+rigid-rotation modes are tested against. A wall with a non-zero datum is the
+exception: it is constrained along its given normal, the direction the datum
+prescribes (a free surface's `u·ẑ = ḣ`). The datum must be a
 *scalar* (a number, an expression of `mesh.X`, or a scalar field read); on an
 enclosed boundary it must be discretely flux-free for incompressibility. A
 corner or 3D-edge node shared between rotated boundaries has no single normal
@@ -76,87 +79,74 @@ outflow *from the domain* on an inner arc, where before it meant inflow). Convex
 boundaries — every box wall, an outer arc, a spherical cap — are unaffected: the two
 rules agree there.
 
-An **analytic** `normal=` is applied exactly as supplied and is *not* reoriented.
-So `X/|X|` on an inner arc is inward-of-domain and gives σ_nn of the opposite sign
-to the default. That is deliberate — the override means "use exactly this
-direction", and silently flipping it would change the meaning of a user's datum —
-but it means **you must pass `-X/|X|` on an inner boundary if you want the
-domain-outward convention.** `test_1018_rotated_nodal_normal.py` pins both halves.
+A given `normal=` sets the normal's **sense**: where it points against the
+domain-outward facet normal, the facet normal is reversed. So `X/|X|` on an inner
+arc is inward-of-domain and gives σ_nn of the opposite sign to the default. That is
+deliberate — silently flipping it would change the meaning of a user's datum — but
+it means **you must pass `-X/|X|` on an inner boundary if you want the
+domain-outward convention.** The direction is the facet normal's either way (#1168).
+`test_1018_rotated_nodal_normal.py` pins both halves.
 
-### Which normal to use
+### What a given normal does (#1168)
 
-They answer different questions, and the trade is measurable. `|A z|/|A|_F` on
-an annulus (`cellSize=0.15`), `z` = the attached constant pressure:
+Every free-slip wall (datum zero) is constrained along its geometric facet normal,
+whatever `normal=` says. A given normal is used for three things only:
 
-| boundary | np | geometric (default) | analytic `X/\|X\|` |
+- the normal's **sense**: where the given normal points against the domain-outward
+  facet normal, the facet normal is reversed, so a wall-normal datum and σ_nn keep
+  the orientation the caller chose (see above);
+- the declared rigid-rotation modes: a declared mode is tested against the given
+  normal at the wall's nodes (a rotation about the centre is exactly tangent to
+  `X/|X|` on a circle or a sphere), and, being inexact against the facet-normal
+  constraint rows, is removed along the directions the solve leaves free
+  (`_finalize_rotated_solution`);
+- the direction of a wall-normal datum: a wall with a non-zero datum is constrained
+  along its given normal, since the datum is a velocity along it. The free surface
+  prescribes the surface's vertical motion this way, and its flux gauge is taken
+  along the same normal; along the facet normal its volume flux leaked 0.24 and the
+  prescribed rate was missed by 0.31 (`test_1070`).
+
+The facet normal is the direction the straight-facet boundary integral actually
+sees, so the constant pressure stays a null vector of the constrained operator to
+machine precision. `|A z|/|A|_F` on an annulus (`cellSize=0.15`), `z` = the
+attached constant pressure, with the constraint along each normal:
+
+| boundary | np | facet normal | constraint along `X/|X|` (before #1168's ruling) |
 |---|---:|---:|---:|
 | uniform arcs | 1 | **6.6e-20** | 1.1e-14 |
 | uniform arcs | 4 | **6.7e-20** | 1.1e-14 |
 | skewed (non-uniform facets) | 1 | **6.6e-20** | 3.1e-07 |
 | skewed (non-uniform facets) | 4 | **6.7e-20** | 3.1e-07 |
 
-The geometric normal is *consistent with the assembly*: it is the direction the
-straight-facet boundary integral actually sees, so the constant pressure stays a
-null vector to machine precision at every rank count. The analytic normal is
-*consistent with the geometry*: it is tangent to the true surface, which the
-faceted mesh only approximates — so the assembler and the constraint disagree by
-an amount that grows with facet non-uniformity, and #560 does not remove it (the
-analytic column is unchanged by this fix, and identical at every rank count).
+**Why not constrain along the given normal.** When the normal velocity is fixed on
+the whole boundary, the continuity row tested with a constant pressure is a sum,
+over the boundary, of the facet-weighted normal flux. With the constraint along the
+facet normal that sum is exactly the constraint already imposed. Constrained along
+a given normal that varies along a faceted wall, each wall node's normal differs
+slightly from its facet-weighted one, so the same row held a weighted sum of the
+wall *slip* fixed, with the mean pressure as its multiplier: a constraint the
+continuous problem does not have. At a wall node of a circle the weight is
+$(|f_1|^2 - |f_2|^2)/12R$, for the lengths of the two facets that meet there, so it
+vanished where the facets are equal (an `Annulus` as built) and not where the wall
+nodes had slid along the wall (a mesh mover with slip, adaptation, a free surface)
+or on a wall that is not a circle. On the direct-LU route the pressure pin then
+replaced a real equation.
 
-Prefer the default. Reach for `normal=` when the constraint must follow the true
-surface rather than the mesh — a coarse spherical shell where faceting, not the
-gauge, is the dominant error — and be aware that the pressure gauge is then only
-as good as the numbers above.
+Manufactured Stokes solutions with free slip exact on both walls (viscosity 1),
+relative L2 velocity error, modulo a rigid rotation on the annulus:
 
-**A curved given normal on a closed domain adds a constraint (#1168).** When the
-normal velocity is fixed on the whole boundary (every exterior wall is a rotated
-free-slip wall, or has an essential condition on every velocity component), the
-continuity row tested with a constant pressure is a sum, over the boundary, of the
-facet-weighted normal flux. With the default normal that sum is exactly the
-constraint already imposed, and nothing is added. With a given normal that varies
-along a faceted wall, each wall node's given normal differs slightly from its
-facet-weighted one, so the same row holds a weighted sum of the wall *slip* fixed,
-with the mean pressure as its multiplier. The continuous problem has no such
-constraint. The weights shrink like $h^2$, but their pattern along the wall
-does not, so any slip that lines up with that pattern is removed at every
-resolution. At a wall node of a circle the weight is
-$(|f_1|^2 - |f_2|^2)/12R$, for the lengths of the two facets that meet there, so
-it vanishes where the facets are equal. `Annulus` walls as built have chords of
-one length and are unaffected: on an annulus at cell 0.1, the default and the radial
-normal give velocities within 1e-10 of each other. `SphericalShell` walls as built
-are close to that but not exact, because the surface triangles are not all of one
-size. Under weak pressure the two normals agree within the discretisation error
-(the manufactured shell solutions behind #1168). Under a strongly hydrostatic load,
-a radial body force balanced almost entirely by pressure, with a velocity about
-1e-3 of its viscous scale, the radial normal's velocity differs from the default's
-by 4.3 %, 4.4 %, 1.3 % and 0.6 % at cells 0.3, 0.2, 0.15 and 0.1. It converges to
-the default's answer, falling about as $h^2$ once the mesh is fine enough, but sits
-a few percent off on coarse meshes. Once
-the wall nodes slide along the wall (a mesh mover with slip, adaptation, a free
-surface) the facets are unequal and the circle is affected too (below). On a
-wall that is not a circle it can be ruinous. A manufactured Stokes solution on an elliptical
-annulus (outer semi-axes 1.5 and 1, inner circle 0.5; free slip exact on both
-walls, slip odd in x and y), relative L2 velocity error:
-
-| condition | cell 0.1 | cell 0.05 | cell 0.025 |
-|---|---:|---:|---:|
-| exact velocity imposed (control) | 3.1e-3 | 4.3e-4 | 5.6e-5 (rate 2.9) |
-| rotated, default normal | 5.7e-3 | 1.25e-3 | 3.0e-4 (rate 2.1) |
-| rotated, `normal=` the exact ellipse normal | 63 % | 66 % | 67 % |
-
-With the given normal the mean pressure grows like $1/h^2$ (−2.6e4, −1.1e5,
-−4.5e5). The same on an annulus, radii 0.5 and 1, with free slip exact on both
-walls and a slip like $\sin 2\theta$:
-
-| mesh | condition | cell 0.1 | cell 0.05 | cell 0.025 |
+| case | normal | cell 0.1 | cell 0.05 | cell 0.025 |
 |---|---|---:|---:|---:|
-| as built | default normal, or `normal=` $\mathbf{x}/|\mathbf{x}|$ (identical) | 1.45e-2 | 2.48e-3 | 3.82e-4 |
-| wall nodes slid along the circles | default normal | 1.44e-2 | 2.61e-3 | 5.31e-4 |
-| wall nodes slid along the circles | `normal=` $\mathbf{x}/|\mathbf{x}|$ | 32 % | 34 % | 34 % |
- The solve reports this case with a warning naming the extra constraint;
-it does not change it. Until the given normal is separated from the constraint
-direction, use `normal=None` on a closed domain unless the given normal is needed
-for an exact rigid-rotation null mode (the shell gauge above).
+| annulus 1/2 < r < 1, nodes slid along the circles (θ → θ + 0.1 sin 2θ), slip ~ sin 2θ | default | 1.434e-2 | 2.502e-3 | |
+| | `X/|X|`, now | 1.434e-2 | 2.502e-3 | |
+| | `X/|X|`, constrained along it (before) | 32 % | 34 % | 34 % |
+| same, nodes slid by θ → θ + 0.1 cos 3θ, slip ~ cos 3θ | default and `X/|X|` now (identical) | 1.714e-2 | 3.197e-3 | 5.850e-4 |
+| elliptical annulus (outer semi-axes 1.5 and 1, inner circle 0.5), slip odd in x and y | default and the exact normal now (identical) | 2.066e-2 | 5.113e-3 | |
+| | exact normal, constrained along it (before) | 63 % | 66 % | 67 % |
+
+With a given normal on a free-slip wall the answer is now the default normal's to
+the solve tolerance; the given normal changes only the sense of σ_nn and the
+rigid-rotation gauge.
 
 In parallel both normals constrain the same wall nodes. Each boundary facet is
 labelled on one rank, so a rank can own a wall node whose facets all sit on
@@ -495,14 +485,15 @@ keeps them. A mesh reloaded from a file declares nothing, like a gmsh import.
 A declared mode is exempt from the test against the constraint rows when the
 faceting is the only reason it could fail it (`_declared_mode_flags`):
 
-- the exemption covers the walls that take the facet-averaged normal
-  (`normal=None`). A wall with a given normal is tested on its own constrained
-  rows, which an exact normal passes to round-off and a wrong one fails
-  (`_declared_mode_test_rows`; the rows come from `build_rotation`, grouped by
-  wall). When every wall takes a given normal nothing is exempt, and the modes
-  take the whole test. Until #968 a mix of given and facet-averaged walls refused
-  the exemption for every wall, so on a faceted wall the rotation stayed in the
-  answer (rate 0.084 in a v_rms of 0.105 on a shell at cell size 0.35);
+- the exemption covers every wall's constraint rows. A wall with a given normal is
+  also tested against that normal at its own nodes, which an exact normal passes to round-off and a wrong one fails
+  (`_declared_mode_given_dofs`; the rows come from `build_rotation`, grouped by
+  wall). Every free-slip wall is constrained along its facet normal (#1168), so the rotation
+  fails the constraint rows by the faceting error on a given-normal wall too, and
+  the inexact-mode correction removes it. Until #968 a mix of given and
+  facet-averaged walls refused the exemption for every wall, so on a faceted wall
+  the rotation stayed in the answer (rate 0.084 in a v_rms of 0.105 on a shell at
+  cell size 0.35);
 - the declared modes rotate about one point, their centre (all of `A c = -m0` at
   once; a single declared rotation in 3-D leaves a line, and is not exempt);
 - each facet-averaged wall's vertices, the closure of its labelled facets, are
@@ -594,7 +585,8 @@ first Jacobian assembly.
   on the partition (#348). The pin is a valid gauge only where constant pressure
   is an exact null mode of the constrained operator. A pressure Dirichlet
   condition already fixes the gauge, so nothing is pinned. On an open boundary
-  or a given normal that is not the wall's, the pin replaces a real equation:
+  the pin replaces a real equation (a given normal no longer can: the constraint is
+  along the facet normal whatever `normal=` says, #1168):
   the direct solve then reports convergence to a different problem, and its
   answer is not a reference for the iterative one.
   A split fault inside closed walls keeps the null mode. The residual zeroes the
