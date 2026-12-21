@@ -276,3 +276,4 @@ Untitled*.ipynb
 Expt_Grains/
 *.passive_swarm.*.h5
 *.passive_swarm.*.xdmf
+/models

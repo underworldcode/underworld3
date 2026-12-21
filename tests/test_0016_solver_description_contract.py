@@ -239,3 +239,61 @@ def test_describe_survives_an_unconfigured_solver(mesh):
     bare = uw.systems.Poisson(mesh, u_Field=S)
     described = bare.describe()
     assert described["solver"] == "SNES_Poisson"
+
+
+def test_a_mixed_solver_with_a_natural_condition_can_be_described(mesh):
+    """A declared term that is a record, not an expression, still describes.
+
+    ``SNES_MixedField`` declares its natural conditions among its terms, and a
+    ``NaturalBC`` is a namedtuple of a label, a component array, a matrix of
+    values and PETSc ids. That is not an equation: reporting it as LaTeX gave
+    the repr of a Python tuple, which is neither the condition nor readable
+    mathematics. It is reported as text, with no LaTeX, and the description
+    run -- ``describe()`` and ``view()`` alike -- completes.
+    """
+    import io
+    import contextlib
+
+    import sympy
+    import underworld3 as uw
+
+    u_s = uw.discretisation.MeshVariable("nat_u_s", mesh, 2, degree=2)
+    p_t = uw.discretisation.MeshVariable("nat_p_t", mesh, 1, degree=1)
+    p_f = uw.discretisation.MeshVariable("nat_p_f", mesh, 1, degree=1)
+    solver = uw.systems.TwoPhaseStokesDarcy(
+        mesh, u_s, p_t, p_f, xi_inv=sympy.Integer(1), lambda_inv=sympy.Integer(1)
+    )
+    solver.solid_model.Parameters.shear_viscosity_0 = sympy.Integer(1)
+    solver.fluid_model.Parameters.permeability = sympy.Integer(1)
+    solver.add_natural_bc((1.0, 0.0), "Left", field_id=0)
+
+    described = solver.describe()
+    terms = {term["name"]: term for term in described["terms"]}
+    assert "natural_bcs" in terms, sorted(terms)
+    assert "Left" in terms["natural_bcs"]["text"]
+    assert terms["natural_bcs"]["latex"] is None
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        solver.view()
+
+
+def test_a_solver_with_no_templates_and_no_terms_still_raises(mesh):
+    """The developer guard is not silenced for a solver that forgot its rows.
+
+    ``describe()`` skips the residual templates for a solver that takes its rows
+    as declared terms -- ``SNES_MixedField``'s ``(F0, F1)`` pairs. The skip must
+    not extend to a solver that declares no terms either: it has neither rows
+    nor a roster, and reporting an empty form list would hide that from whoever
+    asks the solver what it solves.
+    """
+    import pytest
+    import underworld3 as uw
+    from underworld3.cython.generic_solvers import SNES_Scalar
+
+    class _ForgotItsRows(SNES_Scalar):
+        """A scalar solver with no residual templates and no term roster."""
+
+    T = uw.discretisation.MeshVariable("forgot_T", mesh, 1, degree=2)
+    solver = _ForgotItsRows(mesh, u_Field=T)
+    with pytest.raises(RuntimeError, match="Contact Developers"):
+        solver.describe()
