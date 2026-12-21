@@ -785,6 +785,13 @@ def _labels_holding_vertices(dm, vertices, names):
     return {name for name, held in zip(names, anywhere) if held}
 
 
+def _mark_surface_rim(dm):
+    """Make a surface's ``All_Boundaries`` its rim: the parent's marks every cell of it."""
+    if dm.hasLabel("All_Boundaries"):
+        dm.removeLabel("All_Boundaries")
+    dm.markBoundaryFaces("All_Boundaries", 1001)
+
+
 def _facets_that_can_hold_the_nearest_point(pts, fpts, centroids, tree):
     """For each point, the facets (indices in ascending order) on which its nearest
     point over all facets ``fpts`` can lie. ``tree`` holds the facet ``centroids``.
@@ -2834,9 +2841,11 @@ class Mesh(Stateful, uw_object):
         :class:`Mesh` for the parent's codim-1 boundary stratum, sharing exact
         vertex positions with the parent. On a 3D ``SphericalShell``,
         ``shell.extract_surface("Upper")`` returns a 2-manifold embedded in
-        3-space (``dim = parent.dim - 1``, ``cdim = parent.cdim``).
+        3-space (``dim = parent.dim - 1``, ``cdim = parent.cdim``). Its
+        ``All_Boundaries`` label is its rim, empty on a closed surface.
 
-        Mechanism: ``DMPlexCreateSubmesh`` on the face label produces a cd-1
+        Mechanism: ``DMPlexCreateSubmesh`` on the label's faces, with their
+        closure marked (gmsh leaves seam vertices unlabelled), produces a cd-1
         DM but retains an upward-DAG phantom stratum (one point per parent
         volume cell) that breaks closure-based navigation; ``DMPlexFilter`` on
         ``(depth, dim-1)`` strips it, leaving a clean standalone manifold. The
@@ -2915,15 +2924,32 @@ class Mesh(Stateful, uw_object):
                 f"face stratum. There is no surface to extract."
             )
 
-        # Stage 1: cd-1 DM (with the phantom upward-DAG stratum).
-        sub_with_phantoms = petsc_dm_create_submesh_from_label(
-            self.dm, label_name, label_value, marked_faces=True,
-        )
+        # Stage 1: cd-1 DM (with the phantom upward-DAG stratum), cut from the label's faces with
+        # their closure marked: gmsh leaves seam vertices (a sphere's closing meridian, a circle's
+        # closing point) unlabelled, and the submesh drops any face with an unlabelled vertex.
+        faces = sis.getIndices() if sis is not None else numpy.empty(0, dtype=PETSc.IntType)
+        f_start, f_end = self.dm.getHeightStratum(1)
+        faces = numpy.asarray(faces)[(faces >= f_start) & (faces < f_end)]
+        surface_label = "_extract_surface_faces"
+        self.dm.createLabel(surface_label)
+        if faces.size:
+            self.dm.getLabel(surface_label).setStratumIS(
+                1, PETSc.IS().createGeneral(faces.astype(PETSc.IntType), comm=PETSc.COMM_SELF))
+        try:
+            self.dm.labelComplete(self.dm.getLabel(surface_label))
+            sub_with_phantoms = petsc_dm_create_submesh_from_label(
+                self.dm, surface_label, 1, marked_faces=True,
+            )
+        finally:
+            self.dm.removeLabel(surface_label)
+        if sub_with_phantoms.hasLabel(surface_label):
+            sub_with_phantoms.removeLabel(surface_label)
         # Stage 2: strip the phantom — keep only the surface cells (height-0
         # of the cd-1 chart, i.e. depth dim-1) and their downward closure.
         surf_dm = petsc_dm_filter_by_label(
             sub_with_phantoms, "depth", self.dim - 1,
         )
+        _mark_surface_rim(surf_dm)
 
         # Compose the two subpoint maps (surf -> sub1 -> parent) BEFORE the
         # Mesh constructor wraps the DM (constructor side-effects can
@@ -3153,7 +3179,10 @@ class Mesh(Stateful, uw_object):
 
         # Extract new DM
         new_subdm = petsc_dm_filter_by_label(self.parent.dm, label_name, label_value)
-        new_subdm.markBoundaryFaces("All_Boundaries", 1001)
+        if getattr(self, "_is_surface_submesh", False):
+            _mark_surface_rim(new_subdm)
+        else:
+            new_subdm.markBoundaryFaces("All_Boundaries", 1001)
 
         # Back up old variable data and coordinates for interpolation
         old_vars = {}
@@ -4540,7 +4569,9 @@ class Mesh(Stateful, uw_object):
         * **general facet restore** (once :meth:`deform` has moved the geometry, and for
           any mesh with no analytic closure at all — every mesh read from a file) — the
           nearest point on the mesh's CURRENT boundary facets, with an outward-normal
-          side test (:meth:`_facet_return_coords_to_bounds`).
+          side test (:meth:`_facet_return_coords_to_bounds`). On a surface mesh
+          (``dim < cdim``, e.g. from :meth:`extract_surface`) it is the nearest point
+          of the surface's own cells.
 
         The switch matters for a moving free surface: the analytic closure is captured at
         construction with the ORIGINAL radii/extent, so on a deformed mesh it tests the
@@ -4678,6 +4709,9 @@ class Mesh(Stateful, uw_object):
         from underworld3.meshing.smoothing.graph import (
             _nearest_on_facets_2d, _nearest_on_facets_3d)
 
+        if self.dim < self.cdim:
+            return self._surface_return_coords_to_bounds(coords)
+
         fpts, nrm, corners = self._boundary_facet_geometry(with_corner_normals=True)
         if fpts is None:                        # fall back to the analytic closure
             fn = self._analytic_return_coords_to_bounds
@@ -4705,6 +4739,72 @@ class Mesh(Stateful, uw_object):
         eps = 1.0e-3 * float(self.get_min_radius())
         if numpy.any(outside):
             pts[outside] = closest[outside] - eps * nvec[outside]
+        return pts
+
+    def _surface_cells(self):
+        """The cells of a surface mesh (``dim < cdim``) as ``(n, dim + 1, cdim)``
+        vertex coordinates, gathered from every rank in rank order, each cell
+        once; None unless the cells are segments in 2-D or triangles in 3-D.
+        Cached against the coordinates. Collective."""
+        from mpi4py import MPI
+
+        coords = numpy.ascontiguousarray(self.X.coords)
+        stamp = (coords.shape, float(coords.sum()))
+        cache = getattr(self, "_surface_restore_cache", None)
+        stale = cache is None or cache[0] != stamp
+        if not uw.mpi.comm.allreduce(stale, op=MPI.LOR):
+            return cache[1]
+
+        dm = self.dm
+        v0, v1 = dm.getDepthStratum(0)
+        # a cell that is a leaf of the point SF is a ghost: its owner gathers it
+        ghosts = set()
+        if uw.mpi.size > 1:     # a serial DM's point SF has no graph
+            _, leaves, remote = dm.getPointSF().getGraph()
+            leaves = numpy.arange(len(remote)) if leaves is None else leaves
+            ghosts = set(int(p) for p in leaves)
+        cells = []
+        for c in range(*dm.getHeightStratum(0)):
+            if c in ghosts:
+                continue
+            closure = dm.getTransitiveClosure(c)[0]
+            cells.append(closure[(closure >= v0) & (closure < v1)] - v0)
+        simplex = (self.dim, self.cdim) in ((1, 2), (2, 3)) and all(len(c) == self.dim + 1 for c in cells)
+        if uw.mpi.comm.allreduce(not simplex, op=MPI.LOR):
+            geometry = None
+        else:
+            local = coords[numpy.array(cells, dtype=int).reshape(-1, self.dim + 1)]
+            geometry = numpy.concatenate(
+                uw.mpi.comm.allgather(local.reshape(-1, self.dim + 1, self.cdim)))
+        self._surface_restore_cache = (stamp, geometry)
+        return geometry
+
+    def _surface_return_coords_to_bounds(self, coords):
+        """General restore on a surface mesh: a point goes to the nearest point of
+        the surface's cells, so a trace-back foot that left the surface, or went
+        past its rim, comes back onto it. A point on the surface is returned
+        untouched. Collective, like the restore of a volume mesh."""
+        from underworld3.meshing.smoothing.graph import (
+            _nearest_on_facets_2d, _nearest_on_facets_3d)
+
+        cells = self._surface_cells()
+        if cells is None:
+            fn = self._analytic_return_coords_to_bounds
+            return fn(coords) if fn is not None else coords
+
+        pts = numpy.ascontiguousarray(numpy.asarray(coords, dtype=float))
+        nearest_on = _nearest_on_facets_2d if self.cdim == 2 else _nearest_on_facets_3d
+        centroids = numpy.ascontiguousarray(cells.mean(axis=1))
+        tree = uw.kdtree.KDTree(centroids)
+        nearest = pts.copy()
+        for i, candidates in enumerate(_facets_that_can_hold_the_nearest_point(
+                pts, cells, centroids, tree)):
+            nearest[i] = nearest_on(pts[i:i + 1], cells[candidates])[0]
+        # a point on a cell keeps its own coordinates: its projection differs from it
+        # by roundoff, which scales with the surface's extent
+        size = float(numpy.ptp(cells.reshape(-1, self.cdim), axis=0).max())
+        moved = numpy.linalg.norm(nearest - pts, axis=1) > 1.0e-12 * size
+        pts[moved] = nearest[moved]
         return pts
 
     @property
