@@ -36,6 +36,7 @@ with :math:`\hat{\mathbf n}` the outward normal; a pressure :math:`p` acting on 
 boundary is therefore :math:`p\,\hat{\mathbf n}`.
 """
 
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
@@ -43,12 +44,21 @@ import sympy
 
 import underworld3 as uw
 import underworld3.timing as timing
+from underworld3.checkpoint.state import SolverStepState
 from underworld3.systems import SNES_Vector
 from underworld3.utilities._api_tools import Template
 
 from .solvers import (SNES_Stokes, _ConstitutiveModelStateMixin, _constant_dimensionality,
                       _nondimensional_row, _refuse_a_body_force_of_another_dimension,
                       _refuse_a_plain_body_force, expression)
+
+
+@dataclass
+class ElasticityStepState(SolverStepState):
+    """:class:`~underworld3.checkpoint.state.SolverStepState` plus the length of
+    the last step that completed, which a BDF2 step reads."""
+
+    previous_time_step: Optional[float] = None
 
 
 class _SolidMechanics:
@@ -169,7 +179,19 @@ class _SolidMechanics:
     @property
     def stress_deviator(self):
         r"""The deviatoric stress :math:`\boldsymbol\tau` from the constitutive law."""
-        return sympy.Matrix(self.constitutive_model.flux)
+        return sympy.Matrix(self._law("stress_deviator").flux)
+
+    def _law(self, what):
+        """The solver's law, for a quantity ``what`` that is the law's; before a
+        law is given, an AttributeError that says so (so ``hasattr`` stays
+        False)."""
+        law = self.constitutive_model
+        if law is None:
+            raise AttributeError(
+                f"{type(self).__name__.removeprefix('SNES_')}.{what} is the law's: give the "
+                "solver a law first (solver.constitutive_model = "
+                "uw.constitutive_models.solid.LinearElastic, for one).")
+        return law
 
     @property
     def stress(self):
@@ -268,15 +290,31 @@ class _SolidMechanics:
             "for a velocity. Faults in displacement form come in a later stage.")
 
     @timing.routine_timer_decorator
-    def solve(self, *args, **kwargs):
-        r"""Solve, as the vector solver does, after refusing a problem whose
-        rigid-body motions nothing fixes: with no displacement condition at all
-        (no ``add_essential_bc``, no ``add_rotated_freeslip_bc``) the solve
-        reported convergence with an arbitrary rigid displacement. Fix a point, a
-        side, or the normal component on enough walls; on the mixed form, a
-        declared rigid-body basis (``petsc_velocity_nullspace_basis``) also
-        answers it. A condition that fixes some rigid motions and not others
-        (rollers on one wall only) is not detected."""
+    def solve(self, *args, timestep=None, **kwargs):
+        r"""Solve for the displacement; with ``timestep``, take one step of a law
+        with state.
+
+        Without a time step the solve is elastic: a law with state answers with
+        its current state, which it keeps. With ``timestep`` (a positive, finite
+        quantity of time; a plain number is taken in model units, and only in a
+        model without reference quantities) the law sets its step length and the
+        weights of its scheme for the solve (backward Euler or BDF2: the stress
+        over the step is the law's ``flux`` at the step's end), then its state is
+        set to its
+        :meth:`state_update`, evaluated with each cell's own fields at the
+        integration points, and the law goes back to between steps (a zero
+        step). A step that does not converge leaves the state as it was and
+        raises. A law with no
+        state takes a step as an elastic solve.
+
+        A problem whose rigid-body motions nothing fixes is refused: with no
+        displacement condition at all (no ``add_essential_bc``, no
+        ``add_rotated_freeslip_bc``) the solve reported convergence with an
+        arbitrary rigid displacement. Fix a point, a side, or the normal component
+        on enough walls; on the mixed form, a declared rigid-body basis
+        (``petsc_velocity_nullspace_basis``) also answers it. A condition that
+        fixes some rigid motions and not others (rollers on one wall only) is not
+        detected."""
         if (not self.essential_bcs and not getattr(self, "_rotated_freeslip_bcs", None)
                 and not getattr(self, "_petsc_velocity_nullspace_basis", None)):
             raise ValueError(
@@ -284,7 +322,144 @@ class _SolidMechanics:
                 "its rigid-body motions "
                 "are undetermined: add an essential condition (fix a point or a side) "
                 "or rotated free slip on enough walls to fix them.")
-        return super().solve(*args, **kwargs)
+        law = self.constitutive_model
+        stepping = timestep is not None
+        if stepping:
+            timestep = uw.function.quantities.from_raw_pint(timestep)
+            length = _refuse_a_step_that_is_not_one(timestep)
+        steps_state = stepping and law is not None and bool(type(law).state_declaration)
+        if steps_state:
+            order = law._begin_step(length, timestep, self.previous_time_step)
+        try:
+            result = super().solve(*args, **kwargs)
+            if stepping:
+                self._annotate_the_solve_event(timestep=length)
+            if steps_state:
+                if self.snes.getConvergedReason() <= 0:
+                    raise RuntimeError(
+                        f"the step did not converge (reason "
+                        f"{self.snes.getConvergedReason()}); the law's state is as it was "
+                        "at the start of the step.")
+                self.law_state.update(law.state_update())
+                self._previous_time_step = float(length)
+                self._record_state_update(length, order)
+        finally:
+            if steps_state:
+                law._end_step()
+        return result
+
+    def _annotate_the_solve_event(self, **detail):
+        """Add ``detail`` to the solve event this solve recorded in the open
+        ``model.step``. A no-op outside one; a failure to record never stops
+        the solve."""
+        try:
+            step = uw.get_default_model()._open_step
+            if step is None:
+                return
+            part, _label = self._transcript_identity()
+            for event in reversed(step.events):
+                if event.get("kind") == "solve" and event.get("part") == part:
+                    event.update(detail)
+                    return
+        except Exception:
+            # Charter S4: sanctioned. The transcript records the run and never
+            # takes part in it; a missing detail is a gap in the record.
+            pass
+
+    def _record_state_update(self, length, order):
+        """Record the law's state update as an operator of the step, with its
+        adjoint verdict. A no-op outside ``model.step``; a failure to record
+        never stops the solve."""
+        try:
+            model = uw.get_default_model()
+            part, _label = self._transcript_identity()
+            law = self.constitutive_model
+            model._record_step_event(
+                "state_update", f"{type(law).__name__}({', '.join(self.law_state.names)})",
+                part=part, dt=float(length), order=int(order), state=list(self.law_state.names),
+                adjoint={"supported": False,
+                         "reason": "the solid law's state update at the integration "
+                                   "points is not differentiated by the transcript walk"})
+        except Exception:
+            # Charter S4: sanctioned, as above: an unrecorded update is a gap in
+            # the record, not a failure of the step.
+            pass
+
+    @property
+    def law_state(self):
+        r"""The law's state at the integration points
+        (:class:`~underworld3.systems._integration_point_state.IntegrationPointState`),
+        allocated from the law's ``state_declaration`` when the law is given;
+        empty for a law without state."""
+        return getattr(self, "_law_state", None)
+
+    @property
+    def state(self):
+        r"""What the last solve left on this solver that steers the next one
+        (:class:`ElasticityStepState`): the base solver's, and the length of the
+        last step that completed, which a BDF2 step reads. A snapshot
+        (``model.save_state``) carries it and ``load_state`` puts it back."""
+        base = super().state
+        return ElasticityStepState(has_solution=base.has_solution,
+                                   previous_time_step=self.previous_time_step)
+
+    @state.setter
+    def state(self, s):
+        super(_SolidMechanics, type(self)).state.fset(self, s)
+        self._previous_time_step = getattr(s, "previous_time_step", None)
+
+    @property
+    def previous_time_step(self):
+        r"""The length of the last step that completed, in model units, or
+        ``None`` (no step yet, a new law, or after :meth:`reset_step_history`): a
+        BDF2 step reads it for its step ratio. After reading a law's state back
+        from a checkpoint on a new solver, set it to the last step's length (a
+        quantity of time, or a number in model units) to continue at order 2; left
+        ``None``, the next step is a backward-Euler step."""
+        return getattr(self, "_previous_time_step", None)
+
+    @previous_time_step.setter
+    def previous_time_step(self, value):
+        self._previous_time_step = (None if value is None else _refuse_a_step_that_is_not_one(
+            uw.function.quantities.from_raw_pint(value)))
+
+    def reset_step_history(self):
+        r"""Make the next step a backward-Euler step, as the first step is.
+        Call it where the load jumps or its rate changes: BDF2's history carries
+        the rate before the change, which drops the run to first order and, in
+        the stiff limit, overshoots the stress for a step. The stored state is
+        kept."""
+        self._previous_time_step = None
+
+    def _refuse_a_law_held_elsewhere(self, model_or_class):
+        """A law instance whose state another solver holds would rebind its
+        state here and leave the other solver reading this one's: refused."""
+        held = getattr(model_or_class, "_law_state", None)
+        owner = held.owner if held is not None else None
+        if owner is not None and owner is not self:
+            raise TypeError(
+                f"this {type(model_or_class).__name__} is held by another solver: give "
+                "each solver its own law (assign the class, or a new instance).")
+
+    def _bind_law_state(self):
+        """Allocate the state the law declares, at zero, and bind it to the law.
+        A law given again to the solver that holds it keeps its state; a new law
+        starts from zero."""
+        from ._integration_point_state import IntegrationPointState
+        law = self.constitutive_model
+        if (law is not None and self.law_state is not None
+                and getattr(law, "_law_state", None) is self.law_state):
+            return
+        declared = dict(type(law).state_declaration) if law is not None else {}
+        if not uw.get_default_model().has_units():
+            # a state's units mean something only beside reference quantities;
+            # without them (and in strict units mode) a field may not carry any
+            declared = {name: declaration[:2] for name, declaration in declared.items()}
+        self._law_state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
+                                                owner=self)
+        self._previous_time_step = None              # a new law's history starts here
+        if law is not None:
+            law._bind_state(self._law_state)
 
     def add_nitsche_bc(self, *args, **kwargs):
         r"""Not available on the elasticity solvers: refused.
@@ -390,15 +565,24 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
     @constitutive_model.setter
     def constitutive_model(self, model_or_class):
         self._refuse_what_is_not_a_solid_law(model_or_class)
+        self._refuse_a_law_held_elsewhere(model_or_class)
         SNES_Vector.constitutive_model.fset(self, model_or_class)
+        self._bind_law_state()
         self._needs_function_rewire = True
+        if type(self._constitutive_model).relaxes:
+            import warnings
+            warnings.warn(
+                f"{type(self._constitutive_model).__name__} relaxes or yields: over a step "
+                "its shear stiffness falls below its bulk modulus, and the displacement "
+                "form locks as the effective Poisson ratio approaches one half. Use "
+                "uw.systems.Elasticity_Mixed for such a law.", UserWarning, stacklevel=2)
 
     @property
     def pressure(self):
         r"""The pressure, :math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon -
         \operatorname{tr}\boldsymbol\varepsilon^{\rm in})`, positive in compression
         (the initial stress not included)."""
-        law = self.constitutive_model
+        law = self._law("pressure")
         return -law.Parameters.bulk_modulus * law.volumetric_strain
 
     def _flux_closure(self, tau):
@@ -511,7 +695,9 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     @constitutive_model.setter
     def constitutive_model(self, model_or_class):
         self._refuse_what_is_not_a_solid_law(model_or_class)
+        self._refuse_a_law_held_elsewhere(model_or_class)
         SNES_Stokes.constitutive_model.fset(self, model_or_class)
+        self._bind_law_state()
         self._needs_function_rewire = True
 
     @property
@@ -629,7 +815,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         r"""The mechanical pressure, :math:`P = p - \lambda\mu\nabla\cdot\mathbf u`,
         positive in compression (the initial stress not included): the solved
         pressure itself when the :attr:`penalty` is zero."""
-        return self.p.sym[0] - self.penalty * self.constitutive_model.K * self.div_u
+        return self.p.sym[0] - self.penalty * self._law("pressure").K * self.div_u
 
     def _flux_closure(self, tau):
         r"""The momentum flux built on a deviatoric stress: the initial stress
@@ -714,6 +900,28 @@ def _solver_displacement(mesh, degree, owner):
         varsymbol=r"\mathbf{u}")
     _mark_made_by(displacement, owner)
     return displacement
+
+
+def _refuse_a_step_that_is_not_one(timestep):
+    """The step length in model units, after refusing a step that is not a
+    positive, finite time: a quantity of another dimension, a plain number in a
+    model with reference quantities (ambiguous), zero, negative or infinite."""
+    import math
+    units = uw.get_units(timestep)
+    if units is not None:
+        if uw.units(str(units)).dimensionality != uw.units("s").dimensionality:
+            raise ValueError(f"solve(timestep={timestep!r}): a step is a time; this is "
+                             f"in {units}.")
+    elif uw.get_default_model().has_units() and not isinstance(timestep, sympy.Basic):
+        raise ValueError(
+            f"solve(timestep={timestep!r}): in a model with reference quantities give "
+            "the step as a quantity of time, e.g. uw.quantity(10, 'year').")
+    length = _numeric_value(timestep)
+    if length is None or not length > 0:
+        raise ValueError(f"solve(timestep={timestep!r}): a step must be positive.")
+    if not math.isfinite(length):
+        raise ValueError(f"solve(timestep={timestep!r}): a step must be finite.")
+    return length
 
 
 def _numeric_value(value):

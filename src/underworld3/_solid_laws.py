@@ -41,10 +41,27 @@ class _SolidParameters(_ParameterBase):
     ``30.0e9`` is 3e10 reference moduli, not 30 GPa. A *quantity* without units
     is refused in such a model as ambiguous (the 2026-11-13 units ruling)."""
 
+    #: Parameters a law needs positive (a viscosity): a number that is not is
+    #: refused when set; an expression or a field is not checked.
+    _positive = ()
+
     def __setattr__(self, name, value):
         if not name.startswith("_"):
             _refuse_another_dimension(type(self), name, value)
+            if name in self._positive:
+                _refuse_what_is_not_positive(name, value)
         super().__setattr__(name, value)
+
+
+def _refuse_what_is_not_positive(name, value):
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        number = float(getattr(unwrap_expression(value, mode="nondimensional"),
+                               "magnitude", unwrap_expression(value, mode="nondimensional")))
+    except (TypeError, ValueError):
+        return                       # an expression or a field: not a number to check
+    if not number > 0:
+        raise ValueError(f"Parameters.{name} must be positive; {value!r} is not.")
 
 
 def _refuse_another_dimension(parameters_class, name, value):
@@ -97,7 +114,55 @@ class SolidLaw(Constitutive_Model):
     ``K``, the stiffness every underworld3 law exposes to its solver for scaling
     (the viscosity, for a flow law), is the shear modulus. The bulk modulus is a
     parameter of the law, ``Parameters.bulk_modulus``.
+
+    A law with memory declares its state, ``state_declaration``, as ``{name:
+    (type, description)}`` with the type an integration-point variable type
+    (``"SCALAR"``, ``"VECTOR"``, ``"TENSOR"``, ``"SYM_TENSOR"``). The solver
+    allocates it at the integration points (``solver.law_state``), binds it to
+    the law, and at the end of each step sets it to :meth:`state_update`,
+    evaluated with each cell's own fields at the points.
     """
+
+    #: The state the law stores at the integration points, ``{name: (type,
+    #: description)}``: none for an elastic law.
+    state_declaration = {}
+
+    #: Whether the law's deviatoric stiffness falls over a step (it relaxes or
+    #: yields), so that the displacement form locks near incompressibility.
+    relaxes = False
+
+    def _bind_state(self, state):
+        """Called by the solver with the state it allocated from the declaration."""
+        self._law_state = state
+        self._solver_is_setup = False
+
+    @property
+    def law_state(self):
+        r"""The law's state at the integration points, allocated and bound by the
+        solver that holds the law."""
+        state = getattr(self, "_law_state", None)
+        if state is None and self.state_declaration:
+            raise RuntimeError(
+                f"{type(self).__name__} keeps state at the integration points, which the "
+                "solver allocates: give the law to an elasticity solver first.")
+        return state
+
+    def state_update(self):
+        r"""The state at the end of a step, ``{name: expression}``, in the
+        displacement just solved for and the state at the start of the step.
+        None for a law without state."""
+        return {}
+
+    def _begin_step(self, length, timestep, previous):
+        """Called by the solver before a step's solve with the step's length (a
+        number in model units), the step as given, and the length of the last
+        step that completed (``None`` if none, or after a reset); returns the
+        order of the step. A law without state does nothing."""
+        return 1
+
+    def _end_step(self):
+        """Called by the solver after every step, whatever happened, so the law
+        is left between steps."""
 
     @property
     def Unknowns(self):
@@ -199,10 +264,11 @@ class LinearElastic(SolidLaw):
     def _build_c_tensor(self):
         r"""The deviatoric stiffness, :math:`c_{ijkl} = 2\mu\left(\tfrac12(\delta_{ik}\delta_{jl}
         + \delta_{il}\delta_{jk}) - \tfrac13\delta_{ij}\delta_{kl}\right)`, so that
-        :math:`\tau_{ij} = c_{ijkl}\varepsilon_{kl}`."""
+        :math:`\tau_{ij} = c_{ijkl}\varepsilon_{kl}`, with :math:`\mu` the law's
+        shear stiffness over a step, :attr:`K`."""
         d = self.dim
         c = sympy.MutableDenseNDimArray.zeros(d, d, d, d)
-        mu = self.Parameters.shear_modulus
+        mu = self.K
         for i in range(d):
             for j in range(d):
                 for k in range(d):
@@ -233,3 +299,191 @@ class LinearElastic(SolidLaw):
         r"""Young's modulus, :math:`E = 9K\mu/(3K + \mu)` (read-only)."""
         mu, K = self._moduli()
         return 9 * K * mu / (3 * K + mu)
+
+
+class MaxwellViscoelastic(LinearElastic):
+    r"""Maxwell viscoelasticity: a spring and a dashpot in series in shear, an
+    elastic bulk.
+
+    .. math::
+
+        \boldsymbol\tau = 2\mu\left(\mathbf e - \boldsymbol\varepsilon^v\right),
+        \qquad \dot{\boldsymbol\varepsilon}^v = \frac{\boldsymbol\tau}{2\eta},
+        \qquad p = -K\operatorname{tr}\boldsymbol\varepsilon ,
+
+    with :math:`\mathbf e` the 3-D deviator of the strain and
+    :math:`\boldsymbol\varepsilon^v` the viscous strain, the law's state, stored
+    at the integration points. The Maxwell time is :math:`\tau_M = \eta/\mu`.
+
+    **The step**, backward Euler (``order = 1``, the default), with
+    :math:`x = \Delta t/\tau_M`:
+
+    .. math::
+
+        \boldsymbol\tau_{n+1} = \frac{2\mu\left(\mathbf e_{n+1}
+            - \boldsymbol\varepsilon^v_n\right)}{1 + x}, \qquad
+        \boldsymbol\varepsilon^v_{n+1} = \boldsymbol\varepsilon^v_n
+            + \frac{x}{1+x}\left(\mathbf e_{n+1} - \boldsymbol\varepsilon^v_n\right).
+
+    With ``order = 2`` the step is BDF2 on the viscous strain, with variable
+    steps: for the step ratio :math:`\omega = \Delta t_n/\Delta t_{n-1}`,
+    :math:`\boldsymbol\varepsilon^v_n` is replaced by the history
+    :math:`\boldsymbol\varepsilon^{v*} = \alpha_1\boldsymbol\varepsilon^v_n
+    - \alpha_2\boldsymbol\varepsilon^v_{n-1}` and :math:`x` by :math:`\beta x`,
+
+    .. math::
+
+        \alpha_1 = \frac{(1+\omega)^2}{1+2\omega}, \quad
+        \alpha_2 = \frac{\omega^2}{1+2\omega}, \quad
+        \beta = \frac{1+\omega}{1+2\omega}, \qquad
+        \boldsymbol\varepsilon^v_{n+1} = \frac{\boldsymbol\varepsilon^{v*}
+            + \beta x\,\mathbf e_{n+1}}{1 + \beta x}.
+
+    The first step (no previous level) is a backward-Euler step, which keeps the
+    scheme second order; so is a step :math:`1 + \sqrt2` or more times the one
+    before it, the bound past which variable-step BDF2 is not zero-stable, and the
+    step after the solver's ``reset_step_history()``. Both orders are stable at
+    any step. Backward Euler is first order in time: after one Maxwell time a
+    fixed strain's stress is 4.8% off at :math:`\Delta t = 0.1\tau_M`. BDF2 is
+    second order for a load that is smooth in time; where the load jumps or its
+    rate changes, its history carries the old rate (first order after a jump; in
+    the stiff limit a one-step overshoot of the stress), so a reset at the change
+    is what keeps it second order. The solver holds the previous step's length,
+    with its step state, not the law.
+
+    Either way the stress is linear in the displacement over a step (one Newton
+    step when the linear solve is exact), and its tangent is the elastic one
+    with the shear modulus :math:`\mu/(1 + \beta x)`, :attr:`K`. As
+    :math:`x \to \infty` the deviatoric stress vanishes and the material is a
+    fluid of bulk modulus :math:`K`, nearly incompressible when
+    :math:`K \gg \mu/(1+x)`: use ``uw.systems.Elasticity_Mixed`` there.
+
+    Between steps (and in a solve with no time step) the step length is zero and
+    the stress is the elastic stress of the current state,
+    :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^v)`. In plane strain the
+    viscous strain is the in-plane block of a 3-D deviator; its out-of-plane
+    component is minus its in-plane trace.
+
+    Notes
+    -----
+    Set ``Parameters.shear_modulus`` and ``Parameters.bulk_modulus`` (Pa) and
+    ``Parameters.shear_viscosity`` (Pa s), and ``order`` (1 or 2). The step
+    length ``Parameters.time_step`` and the BDF weights (``rate_weight``,
+    ``history_weight``, ``history_weight_previous``) are set by the solver,
+    ``solver.solve(timestep=dt)``, and are those of backward Euler with a zero
+    step between steps.
+    """
+
+    state_declaration = {
+        "viscous_strain": ("SYM_TENSOR",
+                           "viscous strain: the 3-D deviatoric strain the dashpot has "
+                           "taken (its in-plane block in plane strain)", "dimensionless"),
+        "viscous_strain_previous": ("SYM_TENSOR",
+                                    "the viscous strain one step earlier, BDF2's "
+                                    "second level", "dimensionless"),
+    }
+    relaxes = True
+
+    #: Variable-step BDF2 is zero-stable for step ratios below 1 + sqrt(2).
+    BDF2_STEP_RATIO_LIMIT = 1.0 + 2.0 ** 0.5
+
+    class _Parameters(LinearElastic._Parameters):
+        r"""The moduli and the viscosity of a Maxwell solid, and the step length."""
+
+        import underworld3.utilities._api_tools as api_tools
+
+        _positive = ("shear_viscosity",)
+
+        shear_viscosity = api_tools.Parameter(
+            r"\eta", lambda inner_self: 1, "Shear viscosity", units="Pa*s")
+        time_step = api_tools.Parameter(
+            r"\Delta t", lambda inner_self: 0,
+            "Step length, set by the solver; zero between steps", units="s")
+        rate_weight = api_tools.Parameter(
+            r"\beta_{\rm BDF}", lambda inner_self: 1,
+            "BDF weight of the step's rate, set by the solver (1 for backward Euler)")
+        history_weight = api_tools.Parameter(
+            r"\alpha_{1,\rm BDF}", lambda inner_self: 1,
+            "BDF weight of the viscous strain at the start of the step, set by the solver")
+        history_weight_previous = api_tools.Parameter(
+            r"\alpha_{2,\rm BDF}", lambda inner_self: 0,
+            "BDF weight of the viscous strain a step earlier, set by the solver")
+
+    @property
+    def order(self):
+        r"""The order of the step in time: 1, backward Euler (the default), or
+        2, BDF2."""
+        return getattr(self, "_order", 1)
+
+    @order.setter
+    def order(self, value):
+        if value not in (1, 2):
+            raise ValueError(f"MaxwellViscoelastic.order is 1 (backward Euler) or 2 (BDF2), "
+                             f"not {value!r}.")
+        self._order = int(value)
+
+    def _begin_step(self, length, timestep, previous):
+        """Set the step length and the weights of the order this step can take:
+        BDF2 when asked for, with a previous step to read (the solver's record of
+        the last step that completed), and a step ratio below the stability
+        bound; otherwise backward Euler."""
+        ratio = length / previous if previous else None
+        order = 2 if (self.order == 2 and ratio is not None
+                      and ratio < self.BDF2_STEP_RATIO_LIMIT) else 1
+        if order == 2:
+            beta = (1 + ratio) / (1 + 2 * ratio)
+            alpha1 = (1 + ratio) ** 2 / (1 + 2 * ratio)
+            alpha2 = ratio ** 2 / (1 + 2 * ratio)
+        else:
+            beta, alpha1, alpha2 = 1.0, 1.0, 0.0
+        P = self.Parameters
+        P.time_step = timestep
+        P.rate_weight = beta
+        P.history_weight = alpha1
+        P.history_weight_previous = alpha2
+        return order
+
+    def _end_step(self):
+        """Back to between steps: a zero step, backward-Euler weights. In a model
+        with reference quantities the zero is a time, so the stress keeps its
+        units where ``uw.function.evaluate`` reads it; a plain 0 made the step
+        dimensionless and the stress Pa s."""
+        P = self.Parameters
+        P.time_step = uw.quantity(0, "s") if uw.get_default_model().has_units() else 0
+        P.rate_weight = 1.0
+        P.history_weight = 1.0
+        P.history_weight_previous = 0.0
+
+    def _history(self):
+        r"""The viscous strain the step starts from,
+        :math:`\alpha_1\boldsymbol\varepsilon^v_n - \alpha_2\boldsymbol\varepsilon^v_{n-1}`
+        (:math:`\boldsymbol\varepsilon^v_n` for backward Euler and between steps)."""
+        P = self.Parameters
+        return (P.history_weight * sympy.Matrix(self.law_state["viscous_strain"].sym)
+                - P.history_weight_previous
+                * sympy.Matrix(self.law_state["viscous_strain_previous"].sym))
+
+    def _relaxation(self):
+        r""":math:`\beta x = \beta\,\Delta t\,\mu/\eta`."""
+        P = self.Parameters
+        return P.rate_weight * P.time_step * P.shear_modulus / P.shear_viscosity
+
+    @property
+    def K(self):
+        r"""The shear stiffness over a step, :math:`\mu/(1 + \beta\Delta t/\tau_M)`:
+        the shear modulus between steps."""
+        return self.Parameters.shear_modulus / (1 + self._relaxation())
+
+    @property
+    def flux(self):
+        r"""The deviatoric stress,
+        :math:`2\mu(\mathbf e - \boldsymbol\varepsilon^{v*})/(1 + \beta x)`."""
+        return 2 * self.K * (_deviator(self.strain) - self._history())
+
+    def state_update(self):
+        r"""The viscous strain at the end of the step,
+        :math:`(\boldsymbol\varepsilon^{v*} + \beta x\,\mathbf e)/(1 + \beta x)`, and the
+        previous level, the viscous strain at the start of the step."""
+        x = self._relaxation()
+        return {"viscous_strain": (self._history() + x * _deviator(self.strain)) / (1 + x),
+                "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}

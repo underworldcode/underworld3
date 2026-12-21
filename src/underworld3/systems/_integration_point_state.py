@@ -83,7 +83,6 @@ def _evaluate(mesh, matrices):
     expressions evaluated. A failure there is agreed across ranks before
     anything returns, so no rank is left waiting in a later collective."""
     import underworld3 as uw
-    from mpi4py import MPI
     from underworld3.function._function import (UnderworldAppliedFunction,
                                                 UnderworldAppliedFunctionDeriv)
     from underworld3.function.expressions import unwrap_expression
@@ -160,7 +159,7 @@ def _evaluate(mesh, matrices):
             outputs.append(out.reshape((ncells, Nq) + m.shape))
     except Exception as error:           # agreed below, then raised on every rank
         failure = error
-    if uw.mpi.comm.allreduce(int(failure is not None), op=MPI.MAX):
+    if uw.mpi.comm.allreduce(int(failure is not None), op=uw.MPI.MAX):
         if failure is not None:
             raise failure
         raise RuntimeError("evaluate_at_integration_points: another rank failed "
@@ -207,13 +206,13 @@ def _refuse_another_dimension(name, var, entries):
             continue
         if given.dimensionality == dimensionless:
             raise ValueError(
-                f"IntegrationPointState.update: {name!r} is declared in {declared:~}, and "
+                f"IntegrationPointState.update: {name!r} is declared in {declared.units:~}, and "
                 f"its value holds {entry}, without units (a plain number, or a "
                 f"dimensionless expression). Give it units, e.g. uw.quantity(value, "
-                f"\"{declared:~}\").")
+                f"\"{declared.units:~}\").")
         raise ValueError(
-            f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
-            f"and its value holds {given:~}, of another dimension.")
+            f"IntegrationPointState.update: {name!r} is declared in {declared.units:~}, "
+            f"and its value holds {given.units:~}, of another dimension.")
 
 
 def _as_matrix(value):
@@ -280,16 +279,24 @@ class IntegrationPointState:
     declarations : dict
         ``{name: (vtype, description)}`` or ``{name: (vtype, description,
         units)}``; ``vtype`` a :class:`~underworld3.VarType` (``SCALAR``,
-        ``VECTOR``, ``TENSOR`` or ``SYM_TENSOR``).
+        ``VECTOR``, ``TENSOR`` or ``SYM_TENSOR``), or its name.
     prefix : str
         Prefixed to each variable's name, so two owners on one mesh do not
         share storage.
+    owner : object, optional
+        The object the state belongs to (a solver). A variable name another
+        owner holds on the mesh is then numbered, ``<prefix><k>_<name>``, as a
+        solver's own fields are; the state starts at zero.
     """
 
-    def __init__(self, mesh, declarations, prefix="state"):
+    def __init__(self, mesh, declarations, prefix="state", owner=None):
         import underworld3 as uw
+        from underworld3.discretisation.discretisation_mesh_variables import (_mark_made_by,
+                                                                             _owned_name)
         _refuse_a_manifold(mesh)
+        import weakref
         self.mesh = mesh
+        self._owner = weakref.ref(owner) if owner is not None else None
         self._variables = {}
         self._descriptions = {}
         dim = mesh.dim
@@ -298,15 +305,28 @@ class IntegrationPointState:
                       uw.VarType.SYM_TENSOR: dim * (dim + 1) // 2}
         for name, declaration in declarations.items():
             vtype, description, *rest = declaration
+            if isinstance(vtype, str) and vtype in ("SCALAR", "VECTOR", "TENSOR", "SYM_TENSOR"):
+                vtype = getattr(uw.VarType, vtype)
             if vtype not in components:
                 raise ValueError(
                     f"IntegrationPointState: {name!r} has type {vtype}; a state is a "
                     "SCALAR, VECTOR, TENSOR or SYM_TENSOR.")
             units = rest[0] if rest else None
-            self._variables[name] = uw.discretisation.IntegrationPointVariable(
-                f"{prefix}_{name}", mesh, num_components=components[vtype], vtype=vtype,
-                units=units)
+            varname = (f"{prefix}_{name}" if owner is None else
+                       _owned_name(mesh, f"{prefix}_{name}",
+                                   lambda k, name=name: f"{prefix}{k}_{name}", owner))
+            var = uw.discretisation.IntegrationPointVariable(
+                varname, mesh, num_components=components[vtype], vtype=vtype, units=units)
+            if owner is not None:
+                _mark_made_by(var, owner)
+                var.data[...] = 0.0          # a new owner's state starts at zero
+            self._variables[name] = var
             self._descriptions[name] = description
+
+    @property
+    def owner(self):
+        """The object the state belongs to, or ``None``."""
+        return self._owner() if self._owner is not None else None
 
     def __getitem__(self, name):
         try:
@@ -372,6 +392,7 @@ class IntegrationPointState:
         r"""Set each named state to an expression evaluated at the integration
         points (:func:`evaluate_at_integration_points`). All are evaluated
         before any is written. Collective."""
+        import underworld3 as uw
         unknown = [name for name in values if name not in self._variables]
         if unknown:
             raise KeyError(f"IntegrationPointState has no {unknown}; it holds "
@@ -396,7 +417,6 @@ class IntegrationPointState:
                         f"IntegrationPointState.update: {name!r} has shape "
                         f"{var.sym.shape}; the value has {expression.shape}.")
             _refuse_another_dimension(name, var, entries)
-            import underworld3 as uw
             if var.vtype == uw.VarType.SYM_TENSOR:
                 expression = (expression + expression.T) / 2
             expressions[name] = expression
