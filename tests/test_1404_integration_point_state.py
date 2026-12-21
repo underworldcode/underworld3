@@ -196,7 +196,8 @@ def test_a_symmetric_state_stores_the_symmetric_part():
 
 @pytest.mark.tier_b
 def test_a_value_of_another_dimension_is_refused():
-    """A state declared in Pa takes a value in GPa, and refuses one in km."""
+    """A state declared in Pa takes a value in GPa and an exact zero, and
+    refuses one in km and a plain nonzero number."""
     uw.reset_default_model()
     try:
         uw.get_default_model().set_reference_quantities(
@@ -220,6 +221,15 @@ def test_a_value_of_another_dimension_is_refused():
             tensors.update({"traction": [modulus, length]})
         with pytest.raises(ValueError, match="another dimension"):
             tensors.update({"stress": sympy.Matrix([[modulus, 0], [0, length]])})
+        # an exact zero is zero in any units: a plain 0 entry is taken (it was
+        # refused as "of another dimension", 2026-12-18); a plain nonzero number
+        # is ambiguous and refused, saying so
+        tensors.update({"stress": sympy.Matrix([[modulus, 0], [0, modulus]]),
+                        "traction": [0, modulus]})
+        stored = _stored(tensors["stress"])
+        assert np.allclose(stored[:, 0, 0], 3.0) and np.allclose(stored[:, 0, 1], 0.0)
+        with pytest.raises(ValueError, match="without units"):
+            tensors.update({"traction": [2.5, modulus]})
         # a quantity as the value: in model units (30 GPa is 3 reference moduli)
         state.update({"stress": uw.quantity(30, "GPa")})
         assert np.allclose(np.asarray(state["stress"].data), 3.0)
