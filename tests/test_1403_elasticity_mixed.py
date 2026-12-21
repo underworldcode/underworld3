@@ -439,3 +439,40 @@ def test_the_solvers_own_displacement_is_in_metres_with_reference_quantities():
     finally:
         uw.reset_default_model()
         uw.use_nondimensional_scaling(False)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["Elasticity", "Elasticity_Mixed"])
+def test_before_a_law_the_stress_says_what_is_missing(form):
+    """The pressure and the stress are the law's. Read before a law is given,
+    they raise an AttributeError that says to give one (hasattr stays False);
+    it was a bare 'NoneType' has no attribute (2026-12-18)."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = getattr(uw.systems, form)(mesh)
+    for what in ("pressure", "stress_deviator", "stress"):
+        with pytest.raises(AttributeError, match="constitutive_model"):
+            getattr(solver, what)
+        assert not hasattr(solver, what)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    for what in ("pressure", "stress_deviator", "stress"):
+        assert getattr(solver, what) is not None
+
+
+@pytest.mark.tier_b
+def test_a_mixed_solve_at_rest_converges_at_once():
+    """No load and zero boundary data: the residual is exactly zero, and the
+    saddle point converges before any iteration, with the displacement and
+    the pressure zero. It ended DIVERGED_LINE_SEARCH, the answer right, before
+    the zero-residual fix (#1416)."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.5)
+    solver = uw.systems.Elasticity_Mixed(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    solver.solve()
+    assert solver.snes.getConvergedReason() > 0
+    assert solver.snes.getIterationNumber() == 0
+    for var in (solver.u, solver.p):
+        assert uw.mpi.comm.allreduce(float(np.abs(np.asarray(var.array)).max(initial=0.0)),
+                                     op=uw.MPI.MAX) == 0.0

@@ -171,14 +171,21 @@ class SolidLaw(Constitutive_Model):
 
     @Unknowns.setter
     def Unknowns(self, unknowns):
+        self._refuse_unknowns(unknowns)
+        self._Unknowns = unknowns
+        self._solver_is_setup = False
+
+    def _refuse_unknowns(self, unknowns):
+        """Raise unless the solver's unknown is a displacement. Interim: this
+        family's own check, until solvers declare what they supply and laws what
+        they read (``docs/developer/design/KINEMATIC_DECLARATIONS_2026-12.md``);
+        the solid laws will then declare that they read ``strain``."""
         if getattr(unknowns, "kinematics", None) != "displacement":
             raise TypeError(
                 f"{type(self).__name__} is a solid-mechanics law, written in strain: it "
                 "needs a solver whose unknown is a displacement, uw.systems.Elasticity. "
                 "A flow solver's unknown is a velocity; use a flow law "
                 "(uw.constitutive_models.ViscousFlowModel and its relatives) there.")
-        self._Unknowns = unknowns
-        self._solver_is_setup = False
 
     @property
     def strain(self):
@@ -370,10 +377,10 @@ class MaxwellViscoelastic(LinearElastic):
     state_declaration = {
         "viscous_strain": ("SYM_TENSOR",
                            "viscous strain: the 3-D deviatoric strain the dashpot has "
-                           "taken (its in-plane block in plane strain)"),
+                           "taken (its in-plane block in plane strain)", "dimensionless"),
         "viscous_strain_previous": ("SYM_TENSOR",
                                     "the viscous strain one step earlier, BDF2's "
-                                    "second level"),
+                                    "second level", "dimensionless"),
     }
     relaxes = True
 
@@ -437,9 +444,12 @@ class MaxwellViscoelastic(LinearElastic):
         return order
 
     def _end_step(self):
-        """Back to between steps: a zero step, backward-Euler weights."""
+        """Back to between steps: a zero step, backward-Euler weights. In a model
+        with reference quantities the zero is a time, so the stress keeps its
+        units where ``uw.function.evaluate`` reads it; a plain 0 made the step
+        dimensionless and the stress Pa s."""
         P = self.Parameters
-        P.time_step = 0
+        P.time_step = uw.quantity(0, "s") if uw.get_default_model().has_units() else 0
         P.rate_weight = 1.0
         P.history_weight = 1.0
         P.history_weight_previous = 0.0
