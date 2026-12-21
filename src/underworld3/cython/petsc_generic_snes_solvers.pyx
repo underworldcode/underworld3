@@ -5174,6 +5174,14 @@ class SolverBaseClass(uw_object):
         F_0 = self._reference_residual(gvec)
         F_ref = max(F_x0, F_0)
         target = max(rtol * F_ref, atol)
+        if F_ref == 0.0 and target == 0.0:
+            # An exactly zero initial residual (a body at rest) is converged.
+            # PETSc's absolute test is strict, ||F|| < atol, so a zero target
+            # left it unconverged and the line search then rejected a step of
+            # zero length; the smallest positive target lets it report converged
+            # before any iteration. A residual that is not exactly zero, or a
+            # positive atol, is not touched (test_1407).
+            target = np.finfo(float).tiny
         floor = None
         if not np.isfinite(target):
             # A NaN or infinite residual: PETSc refuses the tolerance (error 63), and
