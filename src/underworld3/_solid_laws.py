@@ -171,14 +171,21 @@ class SolidLaw(Constitutive_Model):
 
     @Unknowns.setter
     def Unknowns(self, unknowns):
+        self._refuse_unknowns(unknowns)
+        self._Unknowns = unknowns
+        self._solver_is_setup = False
+
+    def _refuse_unknowns(self, unknowns):
+        """Raise unless the solver's unknown is a displacement. Interim: this
+        family's own check, until solvers declare what they supply and laws what
+        they read (``docs/developer/design/KINEMATIC_DECLARATIONS_2026-12.md``);
+        the solid laws will then declare that they read ``strain``."""
         if getattr(unknowns, "kinematics", None) != "displacement":
             raise TypeError(
                 f"{type(self).__name__} is a solid-mechanics law, written in strain: it "
                 "needs a solver whose unknown is a displacement, uw.systems.Elasticity. "
                 "A flow solver's unknown is a velocity; use a flow law "
                 "(uw.constitutive_models.ViscousFlowModel and its relatives) there.")
-        self._Unknowns = unknowns
-        self._solver_is_setup = False
 
     @property
     def strain(self):

@@ -238,8 +238,11 @@ class _SolidMechanics:
         nothing is assembled. COLLECTIVE."""
         if sympy.Matrix(self.initial_stress.sym).is_zero_matrix:
             return 0.0
-        from mpi4py import MPI
-        # every unknown at rest: the displacement, and the pressure of the mixed form
+        # every unknown at rest: the displacement, and the pressure of the mixed form.
+        # .data, not .array: this is the solver's own non-dimensional state, saved and
+        # put back bit for bit; .array is unit-aware, and in a model with reference
+        # quantities it refuses a plain zero (and would round the restore through
+        # the units)
         fields = list(getattr(self, "fields", None) and self.fields.values()) or [self.Unknowns.u]
         held = [np.array(var.data, copy=True) for var in fields]
         for var in fields:
@@ -250,7 +253,7 @@ class _SolidMechanics:
             # the state the solve starts from, exactly as it was
             for var, values in zip(fields, held):
                 var.data[...] = values
-        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=MPI.MAX)
+        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=uw.MPI.MAX)
         return self._ROUNDOFF_OF_THE_LOADS * largest * np.sqrt(float(size))
 
     def _reference_residual(self, gvec):

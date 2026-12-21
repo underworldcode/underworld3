@@ -22,13 +22,14 @@ datum strongly.
   leak at about $10^{-3}$.
 - It is correct on curved, tilted and deformed boundaries: the normal is
   taken per node, measure-weighted to match the facet integral the
-  assembler evaluates (#560). Leave `normal=None` unless the constraint
-  must follow the true surface rather than the mesh; an analytic normal is
-  exact for the geometry but carries a consistency error against the
-  faceted assembly. Where the wall's facets are of unequal length (an
-  ellipse, or an adapted or graded circle) a given normal also costs most of
-  the wall slip: 43.7 % from the reference on an elliptical annulus against
-  0.19 % with the default (#1168, open).
+  assembler evaluates (#560). A given `normal=` does not change that
+  direction (#1168, ruled 2026-12-14): it sets the normal's sense, is the
+  direction the declared rigid-rotation modes are tested against, and is the
+  direction of a non-zero wall-normal datum. Before the ruling a given normal
+  was the constraint direction, and on walls with facets of unequal length
+  (an ellipse, or an adapted or graded circle) it cost most of the wall slip
+  (43.7 % from the reference on an elliptical annulus, against 0.19 % with the
+  facet normal).
 - It works inside the nonlinear SNES and with geometric multigrid, and is
   transparent to the tangent (`consistent_jacobian` behaves as it would
   without it).
@@ -45,7 +46,22 @@ Governing document: [rotated free-slip](../subsystems/rotated-freeslip.md).
 
 A hard rotated constraint cannot morph. A condition that changes character
 in time, a Dirichlet-to-Neumann ramp or a traction that switches on, is a
-Nitsche condition (`add_nitsche_bc`). Two rulings come with it:
+Nitsche condition (`add_nitsche_bc`). These rulings come with it:
+
+- The condition's traction and penalty read the constitutive model when
+  the solver builds its kernels, not when `add_nitsche_bc` is called. A
+  viscoelastic model is elastic only once a solve sets its step, so a
+  condition added before that now carries the elastic stress and its
+  history, as the volume does. Before #1391 it kept the viscous stress: on
+  an 8 x 8 box with a body force it was 29-80 % off rotated free slip after
+  one step. The traction is the model's flux only; a grad-div penalty or a
+  DEVSS term in the volume flux is not in it.
+- A transversely isotropic model stays further from rotated free slip
+  than an isotropic one (about 1 % at $\eta_1/\eta_0 = 0.1$ on that box,
+  viscous or viscoelastic) and converges more slowly. The viscous one is
+  1.1e-2, 3.5e-3 and 1.0e-3 at 8, 16 and 32 cells a side, about
+  $h^{1.8}$; an isotropic viscoelastic one converges at about $h^3$. The
+  cause is not settled (that part of #1391 is open).
 
 - The penalty scale must be recalibrated whenever the cell size is
   redefined (#734). A value of 10 was a cliff, a hundred times worse than
