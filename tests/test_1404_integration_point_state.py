@@ -211,7 +211,8 @@ def test_a_value_of_another_dimension_is_refused():
         modulus = uw.expression(r"G_{t7}", uw.quantity(30, "GPa"), "a modulus")
         state.update({"stress": modulus})
         length = uw.expression(r"L_{t7}", uw.quantity(2, "km"), "a length")
-        with pytest.raises(ValueError, match="another dimension"):
+        # the units by name: "in Pa", not "in 1 Pa"
+        with pytest.raises(ValueError, match=r"declared in Pa, and its value holds km,"):
             state.update({"stress": length})
         # every entry is checked, not the first only (a vector, a tensor)
         tensors = IntegrationPointState(
