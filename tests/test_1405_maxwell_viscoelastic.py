@@ -289,9 +289,14 @@ def test_a_column_under_a_constant_load_creeps_to_the_relaxed_limit(form, K):
 
 
 @pytest.mark.tier_b
-def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation(form):
     """With reference quantities: a viscosity in Pa s, moduli in GPa and a step
-    in years give the viscous strain of the recurrence with x = mu dt / eta."""
+    in years give the viscous strain of the recurrence with x = mu dt / eta, and
+    uw.function.evaluate reads the stress in pascal before and after the steps,
+    2 mu e (1 + x)^-n and that less K tr(eps). It raised before: the viscous
+    strain had no units, and the step length went back to a plain 0 after a
+    step (2026-12-21)."""
     uw.reset_default_model()
     try:
         uw.get_default_model().set_reference_quantities(
@@ -299,7 +304,7 @@ def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
             loading_time=uw.quantity(1, "kyr"))
         uw.use_nondimensional_scaling(True)
         mesh = _box(2)
-        solver = uw.systems.Elasticity(mesh)
+        solver = FORMS[form](mesh)
         solver.constitutive_model = uw.constitutive_models.solid.MaxwellViscoelastic
         law = solver.constitutive_model
         law.Parameters.shear_modulus = uw.quantity(30, "GPa")
@@ -312,11 +317,30 @@ def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
             solver.add_essential_bc(exact.T, wall)
         dt_years = 10.0
         x = 30.0e9 * dt_years * 365.25 * 86400.0 / 1.0e19
+        e = _deviator(E)
+        points = solver.u.coords            # this rank's own nodes, with their units
+
+        def stresses_are(n):
+            """evaluate's deviator and total stress, in Pa, against 2 mu e (1+x)^-n
+            and that less K tr(E), the pressure of a uniform strain in either
+            form (the mixed form's to its tolerance)."""
+            tau = 2 * 30.0e9 * e * (1 + x) ** -n
+            sigma = tau + 50.0e9 * np.trace(E) * np.eye(2)
+            for expression, expected in ((solver.stress_deviator, tau), (solver.stress, sigma)):
+                value = uw.function.evaluate(expression, points)
+                assert uw.units(str(uw.get_units(value))).dimensionality == \
+                    uw.units("Pa").dimensionality
+                pascal = np.asarray(value.to("Pa")).reshape(-1, 2, 2)
+                error = np.abs(pascal - expected).max(initial=0.0)
+                assert _global_max(error) < 1.0e-6 * np.abs(expected).max()
+
+        solver.solve()                                   # elastic, before a step
+        stresses_are(0)
         for n in range(1, 4):
             solver.solve(timestep=uw.quantity(dt_years, "year"))
             viscous = _stored(solver.law_state["viscous_strain"])
-            e = _deviator(E)
             assert np.abs(viscous - e * (1 - (1 + x) ** -n)).max() < 1.0e-8 * np.abs(e).max()
+            stresses_are(n)
     finally:
         uw.reset_default_model()
         uw.use_nondimensional_scaling(False)

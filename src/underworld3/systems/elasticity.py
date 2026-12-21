@@ -451,6 +451,10 @@ class _SolidMechanics:
                 and getattr(law, "_law_state", None) is self.law_state):
             return
         declared = dict(type(law).state_declaration) if law is not None else {}
+        if not uw.get_default_model().has_units():
+            # a state's units mean something only beside reference quantities;
+            # without them (and in strict units mode) a field may not carry any
+            declared = {name: declaration[:2] for name, declaration in declared.items()}
         self._law_state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
                                                 owner=self)
         self._previous_time_step = None              # a new law's history starts here
