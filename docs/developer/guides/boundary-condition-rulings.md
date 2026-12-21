@@ -1,7 +1,7 @@
 ---
 name: boundary-condition-rulings
 description: Which boundary treatment to use in Underworld3 and why — rotated strong free-slip over Nitsche or penalty, Nitsche only for a condition that must evolve, natural tractions, essential data as controls in an adjoint, what happens at corners, and the mesh-side traps that leave a condition silently empty. Read with the class-level view of a solver, which lists the mechanisms it accepts.
-families: [Stokes, Stokes_Constrained, VE_Stokes, NavierStokes, Poisson, Diffusion, AdvDiffusion, SteadyStateDarcy, TransientDarcy, Richards, Elasticity]
+families: [Stokes, Stokes_Constrained, VE_Stokes, NavierStokes, Poisson, Diffusion, AdvDiffusion, SteadyStateDarcy, TransientDarcy, Richards, Elasticity, Elasticity_Mixed]
 kind: guide
 ---
 
@@ -22,13 +22,14 @@ datum strongly.
   leak at about $10^{-3}$.
 - It is correct on curved, tilted and deformed boundaries: the normal is
   taken per node, measure-weighted to match the facet integral the
-  assembler evaluates (#560). Leave `normal=None` unless the constraint
-  must follow the true surface rather than the mesh; an analytic normal is
-  exact for the geometry but carries a consistency error against the
-  faceted assembly. Where the wall's facets are of unequal length (an
-  ellipse, or an adapted or graded circle) a given normal also costs most of
-  the wall slip: 43.7 % from the reference on an elliptical annulus against
-  0.19 % with the default (#1168, open).
+  assembler evaluates (#560). A given `normal=` does not change that
+  direction (#1168, ruled 2026-12-14): it sets the normal's sense, is the
+  direction the declared rigid-rotation modes are tested against, and is the
+  direction of a non-zero wall-normal datum. Before the ruling a given normal
+  was the constraint direction, and on walls with facets of unequal length
+  (an ellipse, or an adapted or graded circle) it cost most of the wall slip
+  (43.7 % from the reference on an elliptical annulus, against 0.19 % with the
+  facet normal).
 - It works inside the nonlinear SNES and with geometric multigrid, and is
   transparent to the tangent (`consistent_jacobian` behaves as it would
   without it).

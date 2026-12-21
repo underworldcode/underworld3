@@ -57,16 +57,16 @@ What it gives:
 The default normal is the measure-weighted node normal of the mesh,
 `mesh.boundary_normal(boundary)`: the average of the facet normals at each node,
 weighted by facet length (area in 3-D). It is the normal consistent with what the
-solver integrates. **On a faceted curved wall, leave the normal to Underworld3.**
-Passing the surface's own normal with `normal=` adds one equation on the wall
-slip. Where the facets are of unequal length the solve meets that equation to
-round-off and loses most of the slip in doing so (issue #1168): on the elliptical
-annulus of the comparison at the end of this page, rotated free slip with the ellipse's own normal is 43.7 % and
-44.6 % from the reference at cell sizes 0.1 and 0.05, with a large constant
-pressure, while the default normal is 0.19 % at both (issue #1168, open). Where
-the facets on a wall are of equal length, as on an unrefined, unadapted circle,
-the two normals give the same answer; a graded or adapted circular wall has
-unequal facets. A spherical shell's surface triangles are not all of one size, so
+solver integrates. **A free-slip wall is constrained along this normal whatever
+`normal=` says** (issue #1168). A given normal, such as the surface's own, sets
+which way the normal points (and so the sign of σ_nn), is the direction the
+declared rigid-rotation modes are tested against, and is the direction a
+non-zero wall-normal datum is imposed along; for a free-slip wall it gives the
+default normal's answer. Before that ruling a given normal was the constraint
+direction, and where a wall's facets are of unequal length it added one
+equation on the wall slip and lost most of the slip: on the elliptical annulus
+of the comparison at the end of this page, 43.7 % and 44.6 % from the reference
+at cell sizes 0.1 and 0.05, against 0.19 % with the default normal. A spherical shell's surface triangles are not all of one size, so
 there the two normals differ: within the discretisation error under weak pressure,
 but by a few percent on coarse meshes under a strongly hydrostatic load (4.3 % at
 cell 0.3, 0.6 % at cell 0.1), falling about as $h^2$.
@@ -114,7 +114,7 @@ default.
 the elliptical annulus of the comparison at the end of this page, Nitsche is 35.2 % and 39.5 % from the
 reference at the default `gamma` (cell sizes 0.1 and 0.05), 46.9 % and 46.2 % at
 `gamma = 1000`, with a large constant pressure in both, and 19.5 % and 11.3 %
-with the ellipse's own normal passed as `normal=` (issue #1168, open). Use
+with the ellipse's own normal passed as `normal=` (issue #1168). Use
 rotated free slip with its default normal on such a wall.
 
 **Prescribed normal velocity:**
@@ -266,10 +266,12 @@ stokes.add_natural_bc(penalty * unit_normal.dot(v.sym) * unit_normal, "Outer")
 **Accuracy:** on the elliptical annulus of the comparison at the end of this page it agrees with the penalty with
 `mesh.boundary_normal` to 0.19 % and 0.045 % at cell sizes 0.1 and 0.05.
 
-```{warning}
-This applies to the penalty only. Do not pass the analytical normal to
-`add_rotated_freeslip_bc(..., normal=...)` on a faceted curved wall: there it
-makes the answer worse, not better (approach 1, issue #1168).
+```{note}
+This applies to the penalty. Passing the analytical normal to
+`add_rotated_freeslip_bc(..., normal=...)` does not move the rotated constraint
+onto the true surface: that constraint holds along the mesh's facet normal
+whatever is given (approach 1, issue #1168), so the answer is the default
+normal's.
 ```
 
 
@@ -350,14 +352,19 @@ Nitsche with the ellipse's own normal. The penalty rows use coefficient 1e4.
 | Nitsche, `normal=` the ellipse's own | 19.5 % | 11.3 % |
 | Nitsche, default | 35.2 % | 39.5 % |
 | Nitsche, `gamma = 1000` | 46.9 % | 46.2 % |
-| Rotated free slip, `normal=` the ellipse's own | 43.7 % | 44.6 % |
+| Rotated free slip, `normal=` the ellipse's own, before the #1168 ruling | 43.7 % | 44.6 % |
 
 The first three are each within 0.2 % of the reference. That is inside the
 reference's own sensitivity: raising its coefficient from 1e4 to 1e6 moves it by
 9.9e-3, 2.1e-3 and 1.9e-3 at cell sizes 0.1, 0.05 and 0.025, so the comparison
 cannot separate these three. The facet-normal penalty and Nitsche with the
 ellipse's own normal approach the reference as the cells shrink. The last three
-do not, and carry a large constant pressure; their cause is open (issue #1168).
+do not, and carry a large constant pressure: on a closed domain the continuity
+row tested with a constant pressure fixed a weighted sum of the wall slip, where
+the normal used differs from the facet normal (issue #1168). Since the ruling on
+that issue a given normal no longer sets the rotated constraint, so the last row
+is history: rotated free slip with the ellipse's own normal now gives the default
+normal's row by construction. The Nitsche rows are unchanged.
 
 ---
 
@@ -435,7 +442,7 @@ in 3D spherical models where penalty sensitivity becomes problematic.
 2. **For penalty BCs, always normalize**: Analytical formulas need explicit normalization
 3. **Check orientation**: Ensure normals point outward (use `sign(r.dot(normal))`)
 4. **Verify visually**: Plot the normal field to catch errors
-5. **Leave the normal to Underworld3 for rotated free slip**: on a faceted curved wall a given `normal=` makes the answer worse (issue #1168); analytical normals are for penalty references
+5. **Rotated free slip is constrained along the mesh's facet normal**: a given `normal=` sets the normal's sense, the rotation-mode direction and a non-zero datum's direction, not the constraint (issue #1168); analytical normals for the constraint itself are for penalty references
 6. **Custom constraint direction**: Use `direction=` parameter when the constraint
    direction differs from the surface normal (for example basal shear)
 

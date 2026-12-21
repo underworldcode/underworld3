@@ -566,12 +566,28 @@ def test_rotated_workspace_deform_invalidates():
 
 @pytest.mark.tier_a
 @pytest.mark.level_2
+def _constrained_leak(info):
+    """The largest |v.n| on the constrained rows (rows of Q.U) over max |U|, over ranks:
+    the leak along the normal the rotated constraint actually holds."""
+    from mpi4py import MPI
+    from petsc4py import PETSc
+    Q, U, rows = info["Q"], info["U"], info["normal_rows"]
+    Uhat = U.duplicate()
+    Q.mult(U, Uhat)
+    rs, re = Uhat.getOwnershipRange()
+    a = Uhat.getArray()
+    local = [g - rs for g in rows if rs <= g < re]
+    vn = float(np.abs(a[local]).max()) if local else 0.0
+    Uhat.destroy()
+    return uw.mpi.comm.allreduce(vn, op=MPI.MAX) / U.norm(PETSc.NormType.NORM_INFINITY)
+
+
 def test_rotated_freeslip_spherical_shell_3d():
     """3D spherical shell, free-slip inner+outer (the Zhong #248 configuration):
     all THREE rigid rotations must be recognised as nullspace modes and projected
     out, the self-contained Schur solve must converge in a bounded iteration
     count (the 1/mu-mass Schur preconditioner — ~30 its with selfp), and the
-    radial leak must be machine-zero on both boundaries."""
+    leak along the constrained normal must be machine-zero on both boundaries."""
     RI, RO = 0.55, 1.0
     mesh = uw.meshing.SphericalShell(radiusInner=RI, radiusOuter=RO,
                                      cellSize=0.25, qdegree=2)
@@ -601,14 +617,13 @@ def test_rotated_freeslip_spherical_shell_3d():
         "(1/mu-mass Schur preconditioning regressed?)")
     assert info["rotation_gauge_removed"], "3D rotation gauge not detected/removed"
 
+    # the leak along the constrained direction is machine-zero. Since #1168 that is the
+    # facet-averaged normal, a given one too; the radial component at the wall nodes is
+    # the faceting error instead, 6.9e-2 on the inner wall at this cell size (it was
+    # machine-zero while the given radial normal set the constraint)
+    leak = _constrained_leak(info)
+    assert leak < 1e-10, f"leakage along the constrained normal {leak:.2e} not machine-zero"
     vc = v.coords
-    rr = np.linalg.norm(vc, axis=1)
-    rhat = vc / rr[:, None]
-    vr = np.einsum("ij,ij->i", v.data, rhat)
-    vmax = np.linalg.norm(v.data, axis=1).max() + 1e-30
-    for lab, mask in [("inner", np.abs(rr - RI) < 1e-3), ("outer", np.abs(rr - RO) < 1e-3)]:
-        leak = np.abs(vr[mask]).max() / vmax
-        assert leak < 1e-10, f"{lab} radial leakage {leak:.2e} not machine-zero"
     # all three rigid-rotation gauges removed (nodal check, serial test)
     for k, t in enumerate([
             np.column_stack([np.zeros(len(vc)), -vc[:, 2], vc[:, 1]]),
@@ -1199,8 +1214,8 @@ def test_rotated_freeslip_nonlinear_geometric_fmg():
 @pytest.mark.tier_a
 def test_rotated_freeslip_nonlinear_annulus_zero_leakage():
     """Genuinely-rotated frame under nonlinear iteration: a power-law annulus with
-    per-node radial free-slip on both arcs genuinely iterates, gives machine-zero
-    radial leakage, and the rigid-rotation gauge is removed."""
+    per-node free-slip on both arcs genuinely iterates, gives machine-zero leakage
+    along the constrained normal, and the rigid-rotation gauge is removed."""
     RI, RO = 0.5, 1.0
     mesh = uw.meshing.Annulus(radiusInner=RI, radiusOuter=RO, cellSize=0.3, qdegree=3)
     x, y = mesh.X
@@ -1228,14 +1243,10 @@ def test_rotated_freeslip_nonlinear_annulus_zero_leakage():
     info = s._rotated_freeslip_info
     assert info["nonlinear_iterations"] > 1, "annulus rotated solve did not genuinely iterate"
     assert info["rotation_gauge_removed"]
-    vc = v.coords
-    rr = np.hypot(vc[:, 0], vc[:, 1])
-    rhat = vc / rr[:, None]
-    vr = np.einsum("ij,ij->i", v.data, rhat)
-    vmax = np.linalg.norm(v.data, axis=1).max() + 1e-30
-    for lab, mask in [("inner", np.abs(rr - RI) < 1e-4), ("outer", np.abs(rr - RO) < 1e-4)]:
-        leak = np.abs(vr[mask]).max() / vmax
-        assert leak < 1e-10, f"{lab} radial leakage {leak:.2e} not machine-zero"
+    # machine-zero along the constrained (facet-averaged) normal, since #1168 a given
+    # one too; the radial component at the wall nodes is the faceting error instead
+    leak = _constrained_leak(info)
+    assert leak < 1e-10, f"leakage along the constrained normal {leak:.2e} not machine-zero"
 
 
 @pytest.mark.tier_a

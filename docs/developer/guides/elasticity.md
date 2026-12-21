@@ -1,7 +1,7 @@
 ---
 name: elasticity
-description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), and what is not there yet (the mixed displacement-pressure form, laws with state, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
-families: [Elasticity, LinearElastic]
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, and what is not there yet (laws with state, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+families: [Elasticity, Elasticity_Mixed, LinearElastic]
 kind: guide
 ---
 
@@ -116,9 +116,9 @@ solver.constitutive_model.Parameters.bulk_modulus = uw.quantity(50, "GPa")
 solver.initial_stress = [[uw.quantity(-100, "MPa"), 0], [0, uw.quantity(-100, "MPa")]]
 ```
 
-Give the displacement units, as above: the solver's own default field has none,
-and then holds the displacement in model units (kilometres here). Give loads and
-moduli units too. With reference quantities and a displacement in metres, a
+A displacement field you pass needs units, as above, to read in metres. The solver's
+own field, when you pass none, is in metres in a model with reference quantities.
+Give loads and moduli units too. With reference quantities and a displacement in metres, a
 plain nonzero number for a body force or an initial stress is refused as
 ambiguous, and so is a modulus given as a quantity without units. A modulus
 given as a **plain number** is accepted and read in model units, as every
@@ -135,14 +135,62 @@ one to the solver's tolerance (`tests/test_1402_elasticity_units.py`).
 and a manufactured solution against their closed forms (second order at P1;
 third order at P2 on a box, second on the polygonal boundary of the cylinder), an
 initial stress relaxing to its closed-form strain, and the SI and scaled solves
-agreeing.
+agreeing. `tests/test_1403_elasticity_mixed.py`: the mixed form's traction patch
+(exact, pressure included), Lamé's cylinder at $\nu = 1/4$ and $0.4999$ in one Newton
+step, its identity with the displacement form at $\lambda = K/\mu$, and its refusals.
+
+## The mixed form, for a nearly incompressible material
+
+`uw.systems.Elasticity_Mixed` carries the pressure as an unknown, on the
+saddle-point solver, with the compressible constraint row
+
+$$
+K\left(\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right)
++ P = 0, \qquad P = p - \lambda\mu\nabla\cdot\mathbf u ,
+$$
+
+with $P$ the mechanical pressure ($p$ itself at the default penalty $\lambda = 0$).
+The row is written in stress, so its residual weighs in the convergence test like
+the momentum rows'; the pressure preconditioner is $(1 + K/\mu)M$, the Schur
+complement's scale for it.
+It does not lock as $K/\mu$ grows: on Lamé's cylinder at $\nu = 0.4999$ its error is
+that of $\nu = 1/4$. Use it once a material relaxes or yields, where the effective
+Poisson ratio tends to one half. Its laws, loads, initial stress and boundary
+conditions are the displacement form's; it takes P2–P1 (Taylor–Hood) by default.
+A linear problem takes one Newton step when the inner solves are exact; with the
+inexact inner solves a nearly incompressible problem may take two or three, and the
+displacement is within the tolerance (a confined column at $K/\mu = 5000$ at a
+tolerance of 1e-4: 1.2e-6). The penalty is checked against the moduli at every
+solve: negative, or above $K/\mu$, it is refused where both are numbers.
+
+```python
+solver = uw.systems.Elasticity_Mixed(mesh, degree=2)
+solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+solver.constitutive_model.Parameters.shear_modulus = 1.0
+solver.constitutive_model.Parameters.bulk_modulus = 1.0e4
+```
+
+The constraint row is the law's, so `constraints` is read-only. The pressure has no
+null space (the constraint's $P$ term removes it), so `petsc_use_pressure_nullspace` is
+refused; a rigid-body displacement basis, if a problem needs one (tractions
+alone), is `petsc_velocity_nullspace_basis`, and a solve with no displacement
+condition is then accepted; a pressure gauge is refused too. The penalty
+moves the discrete solution between the two forms: at $\lambda = K/\mu$ the
+multiplier vanishes and the solution is `Elasticity`'s on the same mesh. A penalty
+above $K/\mu$ would change the sign of the row's $\operatorname{tr}\boldsymbol\varepsilon$
+term and is refused where the moduli are numbers.
 
 ## Not here yet
 
-- **The mixed displacement-pressure form.** A relaxing or yielding material is
-  nearly incompressible, where the displacement form locks on low-order elements.
 - **Laws with state** (Maxwell viscoelasticity, power-law creep, plasticity) and
-  their time stepping.
+  their time stepping. The store they will keep their state in is built
+  (`underworld3.systems._integration_point_state`): named integration-point
+  variables, updated from each cell's own field values and gradients at the
+  points (no point location, no projection; exact to round-off on simplices,
+  quadrilaterals and curved hexahedra, `tests/test_1404`), checkpointed with
+  `write_timestep(..., petsc_reload=True, create_xdmf=False)` and read back with
+  the store's `read_checkpoint` on another partition (another quadrature degree
+  is refused).
 - **Faults**: prescribed slip and friction on split-node faults.
 
 The design note, `docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md`,

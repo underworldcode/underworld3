@@ -1,4 +1,5 @@
-r"""Displacement-form solid mechanics: ``uw.systems.Elasticity``.
+r"""Solid mechanics in total displacement: ``uw.systems.Elasticity`` and
+``uw.systems.Elasticity_Mixed``.
 
 The unknown is the total displacement :math:`\mathbf u`, and every solve is the
 total equilibrium
@@ -6,20 +7,22 @@ total equilibrium
 .. math::
 
     \nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0, \qquad
-    \boldsymbol\sigma = \boldsymbol\sigma_0
-        + K\left(\operatorname{tr}\boldsymbol\varepsilon
-        - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right)\mathbf I
-        + \boldsymbol\tau ,
+    \boldsymbol\sigma = \boldsymbol\sigma_0 - p\,\mathbf I + \boldsymbol\tau ,
 
 with :math:`\boldsymbol\tau` the deviatoric stress the constitutive law returns,
-:math:`K` its bulk modulus, :math:`\boldsymbol\varepsilon^{\rm in}` its inelastic
-strain and :math:`\boldsymbol\sigma_0` an initial stress. This is the
-**displacement form**: the pressure :math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon
-- \operatorname{tr}\boldsymbol\varepsilon^{\rm in})` is eliminated, and the problem is
-a vector Poisson problem. It suits elasticity at the Poisson ratios of rock. A
-material that relaxes or yields becomes nearly incompressible, where this form
-locks on low-order elements; the mixed displacement-pressure form is the one for
-that.
+:math:`\boldsymbol\sigma_0` an initial stress and :math:`p` the pressure,
+:math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}
+\boldsymbol\varepsilon^{\rm in})` for the law's bulk modulus :math:`K` and inelastic
+strain :math:`\boldsymbol\varepsilon^{\rm in}`. The two solvers differ in how they
+carry the pressure:
+
+- ``Elasticity``, the **displacement form**: the pressure is eliminated, and the
+  problem is a vector Poisson problem. It suits elasticity at the Poisson ratios
+  of rock.
+- ``Elasticity_Mixed``, the **mixed form**: the pressure is an unknown and the
+  relation above is the saddle point's constraint row. A material that relaxes or
+  yields becomes nearly incompressible, where the displacement form locks on
+  low-order elements; the mixed form does not.
 
 The laws are the solid-mechanics family, ``uw.constitutive_models.solid``,
 written in strain. Small strain on a fixed mesh: :math:`\boldsymbol\varepsilon =
@@ -43,133 +46,51 @@ import underworld3.timing as timing
 from underworld3.systems import SNES_Vector
 from underworld3.utilities._api_tools import Template
 
-from .solvers import (_ConstitutiveModelStateMixin, _constant_dimensionality,
+from .solvers import (SNES_Stokes, _ConstitutiveModelStateMixin, _constant_dimensionality,
                       _nondimensional_row, _refuse_a_body_force_of_another_dimension,
                       _refuse_a_plain_body_force, expression)
 
 
-class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
-    r"""Static solid mechanics in displacement form.
-
-    Solves :math:`\nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0` for the
-    total displacement :math:`\mathbf u`, with
-
-    .. math::
-
-        \boldsymbol\sigma = \boldsymbol\sigma_0 - p\,\mathbf I + \boldsymbol\tau,
-        \qquad p = -K\left(\operatorname{tr}\boldsymbol\varepsilon
-            - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right),
-
-    where the constitutive law (``uw.constitutive_models.solid``) supplies the
-    deviatoric stress :math:`\boldsymbol\tau`, the bulk modulus :math:`K` and any
-    inelastic strain. A purely elastic problem is linear: one Newton step, its
-    linear solve iterative (GMRES with algebraic multigrid by default) to the
-    solver's tolerance, 1e-6 unless set.
-
-    Parameters
-    ----------
-    mesh : Mesh
-        A volume mesh, 2-D (plane strain) or 3-D.
-    displacementField : MeshVariable, optional
-        The displacement, ``dim`` components. Created if not supplied. In a model
-        with reference quantities, give it units (``units="m"``) to read it in
-        physical units.
-    degree : int, default 2
-        Polynomial degree of the displacement.
-    verbose : bool, default False
-
-    Notes
-    -----
-    ``add_natural_bc(conds, boundary)`` takes minus the traction,
-    :math:`-\boldsymbol\sigma\cdot\hat{\mathbf n}`; a pressure :math:`p` on a
-    boundary is ``p * n`` with ``n`` the outward normal (``mesh.Gamma``).
-    Free slip is ``add_rotated_freeslip_bc``; ``add_nitsche_bc`` is refused (see
-    its docstring).
-
-    Examples
-    --------
-    A plane-strain block under its own weight, fixed at the base:
-
-    >>> solver = uw.systems.Elasticity(mesh)
-    >>> solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
-    >>> solver.constitutive_model.Parameters.shear_modulus = 1.0
-    >>> solver.constitutive_model.Parameters.bulk_modulus = 5.0 / 3.0
-    >>> solver.bodyforce = [0.0, -1.0]
-    >>> solver.add_essential_bc([0.0, 0.0], "Bottom")
-    >>> solver.solve()
-    """
-
-    class _Unknowns(SNES_Vector._Unknowns):
-        r"""The solver's kinematics: the unknown is a displacement, and ``E`` is
-        the strain :math:`\tfrac12(\nabla\mathbf u + \nabla\mathbf u^T)`. The solid
-        laws read ``kinematics`` and refuse any other solver's unknowns."""
-
-        kinematics = "displacement"
+class _SolidMechanics:
+    r"""What the two elasticity solvers share: the solid law, the loads and the
+    initial stress, the strain and the deviatoric stress, the convergence
+    reference of a balanced prestress, and the refusal of Nitsche. Each solver
+    supplies its pressure, :attr:`pressure`, and the base whose
+    ``constitutive_model`` setter it extends."""
 
     _solver_terms = (
         ("bodyforce", "body force per unit volume f; F0 carries -f"),
         ("initial_stress", "initial stress sigma_0, added to the stress"),
     )
 
-    @timing.routine_timer_decorator
-    def __init__(
-        self,
-        mesh: uw.discretisation.Mesh,
-        displacementField: Optional[uw.discretisation.MeshVariable] = None,
-        degree: int = 2,
-        verbose: bool = False,
-    ):
-        if mesh.dim != mesh.cdim:
-            raise NotImplementedError(
-                "Elasticity solves on a volume mesh (2-D plane strain or 3-D); "
-                f"this mesh is a {mesh.dim}-D manifold in {mesh.cdim}-D.")
-        super().__init__(mesh, displacementField, degree, verbose)
-        dim = mesh.dim
-        self._bodyforce = expression(
-            Rf"\mathbf{{f}}_0\left( {self.Unknowns.u.symbol} \right)",
-            sympy.Matrix([[0] * dim]),
-            "Elasticity body force per unit volume: f_0",
-        )
+    def _create_initial_stress(self):
+        dim = self.mesh.cdim
         self._initial_stress = expression(
             R"{\boldsymbol{\sigma}_0}",
             sympy.zeros(dim, dim),
             "Initial stress",
         )
-        self._constitutive_model = None
-        self._needs_function_rewire = True
-        # Elastic problems are linear and cheap to solve tightly; at the shared
-        # default (1e-4, which the vector solver leaves to the SNES's own rtol of
-        # 1e-3) the solver error on Lame's cylinder was 7.5e-4, more than the P2
-        # discretisation error. Maintainer's ruling, 2026-12-11.
-        self.tolerance = 1.0e-6
 
     # ------------------------------------------------------------------
     # the constitutive law
     # ------------------------------------------------------------------
 
-    @property
-    def constitutive_model(self):
-        r"""The solid-mechanics law (``uw.constitutive_models.solid``): a class,
-        which the solver instantiates on its unknowns, or an instance."""
-        return self._constitutive_model
-
-    @constitutive_model.setter
-    def constitutive_model(self, model_or_class):
+    @staticmethod
+    def _refuse_what_is_not_a_solid_law(model_or_class):
         solid = uw.constitutive_models.solid.SolidLaw
         law_class = model_or_class if isinstance(model_or_class, type) else type(model_or_class)
-        if not issubclass(law_class, solid) or law_class is solid:
-            if law_class is solid:
-                reason = "SolidLaw is the family's base; choose a law, e.g. LinearElastic"
-            elif issubclass(law_class, uw.constitutive_models.Constitutive_Model):
-                reason = (f"{law_class.__name__} is not one; it is written for the flow and "
-                          "transport solvers, whose unknown is not a displacement")
-            else:
-                reason = f"{model_or_class!r} is not a constitutive law"
-            raise TypeError(
-                "Elasticity takes the solid-mechanics laws, uw.constitutive_models.solid "
-                f"(written in strain): {reason}.")
-        SNES_Vector.constitutive_model.fset(self, model_or_class)
-        self._needs_function_rewire = True
+        if issubclass(law_class, solid) and law_class is not solid:
+            return
+        if law_class is solid:
+            reason = "SolidLaw is the family's base; choose a law, e.g. LinearElastic"
+        elif issubclass(law_class, uw.constitutive_models.Constitutive_Model):
+            reason = (f"{law_class.__name__} is not one; it is written for the flow and "
+                      "transport solvers, whose unknown is not a displacement")
+        else:
+            reason = f"{model_or_class!r} is not a constitutive law"
+        raise TypeError(
+            "The elasticity solvers take the solid-mechanics laws, "
+            f"uw.constitutive_models.solid (written in strain): {reason}.")
 
     # ------------------------------------------------------------------
     # loads
@@ -196,7 +117,7 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             # a raw pint quantity is taken as a uw.quantity is (#1306)
             item = uw.function.quantities.from_raw_pint(item)
             _refuse_a_body_force_of_another_dimension(item)
-            _refuse_a_plain_body_force(item, self.Unknowns.u, owner="Elasticity.bodyforce",
+            _refuse_a_plain_body_force(item, self.Unknowns.u, owner=f"{type(self).__name__}.bodyforce",
                                        unknown="displacement")
             row.append(item)
         self._bodyforce.sym = _nondimensional_row(row, self.mesh.cdim)
@@ -224,7 +145,8 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
             for item in row:
                 item = uw.function.quantities.from_raw_pint(item)
                 _refuse_a_stress_of_another_dimension(item, self.Unknowns.u)
-                _refuse_a_plain_body_force(item, self.Unknowns.u, owner="Elasticity.initial_stress",
+                _refuse_a_plain_body_force(item, self.Unknowns.u,
+                                           owner=f"{type(self).__name__}.initial_stress",
                                            unknown="displacement", example_units="Pa")
                 entries.append(item)
             # row by row, so that dimensional entries are made non-dimensional
@@ -250,27 +172,13 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         return sympy.Matrix(self.constitutive_model.flux)
 
     @property
-    def pressure(self):
-        r"""The pressure, :math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon -
-        \operatorname{tr}\boldsymbol\varepsilon^{\rm in})`, positive in compression
-        (the initial stress not included)."""
-        law = self.constitutive_model
-        return -law.Parameters.bulk_modulus * law.volumetric_strain
-
-    @property
     def stress(self):
         r"""The total stress, :math:`\boldsymbol\sigma = \boldsymbol\sigma_0 - p\,\mathbf I
         + \boldsymbol\tau`."""
         return self._flux_closure(self.stress_deviator)
 
-    def _flux_closure(self, tau):
-        r"""The momentum flux built on a deviatoric stress: the initial stress
-        less the pressure. ``F1`` is this applied to the law's flux; the Newton
-        tangent applies it to the law's tangent flux, so the volumetric term
-        stays in the tangent."""
-        dim = self.mesh.cdim
-        return (sympy.Matrix(self.initial_stress.sym)
-                - self.pressure * sympy.eye(dim) + sympy.Matrix(tau))
+    def _initial_stress_term(self):
+        return sympy.Matrix(self.initial_stress.sym)
 
     # ------------------------------------------------------------------
     # convergence
@@ -284,6 +192,12 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
     #: no growth under refinement. 1e3 eps leaves a factor of 1250.
     _ROUNDOFF_OF_THE_LOADS = 1.0e3 * np.finfo(float).eps
 
+    #: Elastic problems are linear and cheap to solve tightly. At the solvers'
+    #: shared 1e-4 (which the vector solver left to the SNES's own rtol of 1e-3)
+    #: the solver error on Lame's cylinder was 7.5e-4, more than the P2
+    #: discretisation error. Maintainer's ruling, 2026-12-11.
+    DEFAULT_TOLERANCE = 1.0e-6
+
     def _residual_round_off(self, size):
         r"""The norm below which this problem's residual cannot be told from zero,
         for a residual of ``size`` rows; zero without an initial stress.
@@ -295,23 +209,29 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         prestress acts only on the constrained rows, which the solve does not
         see, so no residual the solve assembles shows its size. The size is read
         from the local residual at rest instead, constrained rows included
-        (``_assemble_volume_reaction`` with the displacement zero, restored after):
+        (``_assemble_volume_reaction`` with the unknowns zero, restored after):
         its largest row times :attr:`_ROUNDOFF_OF_THE_LOADS` is the round-off of a
         row, and :math:`\sqrt{\rm size}` of those the round-off of the norm.
         Only an initial stress can balance the loads at rest, so without one
         nothing is assembled. COLLECTIVE."""
         if sympy.Matrix(self.initial_stress.sym).is_zero_matrix:
             return 0.0
-        from mpi4py import MPI
-        u = self.Unknowns.u
-        held = np.array(u.data, copy=True)
-        u.data[...] = 0.0
+        # every unknown at rest: the displacement, and the pressure of the mixed form.
+        # .data, not .array: this is the solver's own non-dimensional state, saved and
+        # put back bit for bit; .array is unit-aware, and in a model with reference
+        # quantities it refuses a plain zero (and would round the restore through
+        # the units)
+        fields = list(getattr(self, "fields", None) and self.fields.values()) or [self.Unknowns.u]
+        held = [np.array(var.data, copy=True) for var in fields]
+        for var in fields:
+            var.data[...] = 0.0
         try:
             rows = self._assemble_volume_reaction()
         finally:
-            # the displacement the solve starts from, exactly as it was
-            u.data[...] = held
-        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=MPI.MAX)
+            # the state the solve starts from, exactly as it was
+            for var, values in zip(fields, held):
+                var.data[...] = values
+        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=uw.MPI.MAX)
         return self._ROUNDOFF_OF_THE_LOADS * largest * np.sqrt(float(size))
 
     def _reference_residual(self, gvec):
@@ -344,7 +264,7 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         slip as a slip rate. Faults in displacement form (prescribed slip, then
         friction) come in a later stage (design note, section 6)."""
         raise NotImplementedError(
-            "add_fault_bc is not available on Elasticity: its law is viscous, written "
+            "add_fault_bc is not available on the elasticity solvers: its law is viscous, written "
             "for a velocity. Faults in displacement form come in a later stage.")
 
     @timing.routine_timer_decorator
@@ -353,33 +273,141 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         rigid-body motions nothing fixes: with no displacement condition at all
         (no ``add_essential_bc``, no ``add_rotated_freeslip_bc``) the solve
         reported convergence with an arbitrary rigid displacement. Fix a point, a
-        side, or the normal component on enough walls. A condition that fixes some
-        rigid motions and not others (rollers on one wall only) is not detected."""
-        if not self.essential_bcs and not getattr(self, "_rotated_freeslip_bcs", None):
+        side, or the normal component on enough walls; on the mixed form, a
+        declared rigid-body basis (``petsc_velocity_nullspace_basis``) also
+        answers it. A condition that fixes some rigid motions and not others
+        (rollers on one wall only) is not detected."""
+        if (not self.essential_bcs and not getattr(self, "_rotated_freeslip_bcs", None)
+                and not getattr(self, "_petsc_velocity_nullspace_basis", None)):
             raise ValueError(
-                "Elasticity has no displacement condition, so its rigid-body motions "
+                f"{type(self).__name__.removeprefix('SNES_')} has no displacement condition, so "
+                "its rigid-body motions "
                 "are undetermined: add an essential condition (fix a point or a side) "
                 "or rotated free slip on enough walls to fix them.")
         return super().solve(*args, **kwargs)
 
     def add_nitsche_bc(self, *args, **kwargs):
-        r"""Not available on Elasticity: refused.
+        r"""Not available on the elasticity solvers: refused.
 
-        The vector solvers' Nitsche condition builds its consistency term from the
-        constitutive law's flux, which for a solid law is the deviatoric stress
-        only (the volumetric stress and the initial stress are the solver's), and
-        scales its penalty by the shear modulus. On this solver it would impose
-        the datum with an error that falls only as the penalty grows. Use
-        ``add_rotated_freeslip_bc`` for free slip (the preferred condition on every
-        solver) or ``add_essential_bc``."""
+        The Nitsche condition builds its consistency term from the constitutive
+        law's flux, which for a solid law is the deviatoric stress only (the
+        volumetric stress and the initial stress are the solver's), and scales its
+        penalty by the shear modulus. Here it would impose the datum with an error
+        that falls only as the penalty grows. Use ``add_rotated_freeslip_bc`` for
+        free slip (the preferred condition on every solver) or
+        ``add_essential_bc``."""
         raise NotImplementedError(
-            "add_nitsche_bc is not available on Elasticity: its consistency term would "
-            "miss the volumetric and initial stresses. Use add_rotated_freeslip_bc for "
-            "free slip, or add_essential_bc.")
+            f"add_nitsche_bc is not available on {type(self).__name__}: its consistency "
+            "term would miss the volumetric and initial stresses. Use "
+            "add_rotated_freeslip_bc for free slip, or add_essential_bc.")
 
-    # ------------------------------------------------------------------
-    # PETSc residual templates
-    # ------------------------------------------------------------------
+
+class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector):
+    r"""Static solid mechanics in displacement form.
+
+    Solves :math:`\nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0` for the
+    total displacement :math:`\mathbf u`, with
+
+    .. math::
+
+        \boldsymbol\sigma = \boldsymbol\sigma_0 - p\,\mathbf I + \boldsymbol\tau,
+        \qquad p = -K\left(\operatorname{tr}\boldsymbol\varepsilon
+            - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right),
+
+    where the constitutive law (``uw.constitutive_models.solid``) supplies the
+    deviatoric stress :math:`\boldsymbol\tau`, the bulk modulus :math:`K` and any
+    inelastic strain. A purely elastic problem is one direct solve. For a nearly
+    incompressible material use ``Elasticity_Mixed``.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        A volume mesh, 2-D (plane strain) or 3-D.
+    displacementField : MeshVariable, optional
+        The displacement, ``dim`` components. Created if not supplied, in metres in
+        a model with reference quantities; a field you pass needs units
+        (``units="m"``) to read in metres.
+    degree : int, default 2
+        Polynomial degree of the displacement.
+    verbose : bool, default False
+
+    Notes
+    -----
+    ``add_natural_bc(conds, boundary)`` takes minus the traction,
+    :math:`-\boldsymbol\sigma\cdot\hat{\mathbf n}`; a pressure :math:`p` on a
+    boundary is ``p * n`` with ``n`` the outward normal (``mesh.Gamma``).
+    Free slip is ``add_rotated_freeslip_bc``; ``add_nitsche_bc`` is refused (see
+    its docstring).
+
+    Examples
+    --------
+    A plane-strain block under its own weight, fixed at the base:
+
+    >>> solver = uw.systems.Elasticity(mesh)
+    >>> solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    >>> solver.constitutive_model.Parameters.shear_modulus = 1.0
+    >>> solver.constitutive_model.Parameters.bulk_modulus = 5.0 / 3.0
+    >>> solver.bodyforce = [0.0, -1.0]
+    >>> solver.add_essential_bc([0.0, 0.0], "Bottom")
+    >>> solver.solve()
+    """
+
+    class _Unknowns(SNES_Vector._Unknowns):
+        r"""The solver's kinematics: the unknown is a displacement, and ``E`` is
+        the strain :math:`\tfrac12(\nabla\mathbf u + \nabla\mathbf u^T)`. The solid
+        laws read ``kinematics`` and refuse any other solver's unknowns."""
+
+        kinematics = "displacement"
+
+    @timing.routine_timer_decorator
+    def __init__(
+        self,
+        mesh: uw.discretisation.Mesh,
+        displacementField: Optional[uw.discretisation.MeshVariable] = None,
+        degree: int = 2,
+        verbose: bool = False,
+    ):
+        _refuse_a_manifold(mesh)
+        if displacementField is None:
+            displacementField = _solver_displacement(mesh, degree, self)
+        super().__init__(mesh, displacementField, degree, verbose)
+        self._bodyforce = expression(
+            Rf"\mathbf{{f}}_0\left( {self.Unknowns.u.symbol} \right)",
+            sympy.Matrix([[0] * mesh.dim]),
+            "Elasticity body force per unit volume: f_0",
+        )
+        self._create_initial_stress()
+        self._constitutive_model = None
+        self._needs_function_rewire = True
+        self.tolerance = self.DEFAULT_TOLERANCE
+
+    @property
+    def constitutive_model(self):
+        r"""The solid-mechanics law (``uw.constitutive_models.solid``): a class,
+        which the solver instantiates on its unknowns, or an instance."""
+        return self._constitutive_model
+
+    @constitutive_model.setter
+    def constitutive_model(self, model_or_class):
+        self._refuse_what_is_not_a_solid_law(model_or_class)
+        SNES_Vector.constitutive_model.fset(self, model_or_class)
+        self._needs_function_rewire = True
+
+    @property
+    def pressure(self):
+        r"""The pressure, :math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon -
+        \operatorname{tr}\boldsymbol\varepsilon^{\rm in})`, positive in compression
+        (the initial stress not included)."""
+        law = self.constitutive_model
+        return -law.Parameters.bulk_modulus * law.volumetric_strain
+
+    def _flux_closure(self, tau):
+        r"""The momentum flux built on a deviatoric stress: the initial stress
+        less the pressure. ``F1`` is this applied to the law's flux; the Newton
+        tangent applies it to the law's tangent flux, so the volumetric term
+        stays in the tangent."""
+        return (self._initial_stress_term() - self.pressure * sympy.eye(self.mesh.cdim)
+                + sympy.Matrix(tau))
 
     F0 = Template(
         r"\mathbf{f}_0\left( \mathbf{u} \right)",
@@ -392,6 +420,318 @@ class SNES_Elasticity(_ConstitutiveModelStateMixin, SNES_Vector):
         lambda self: self._flux_closure(self.stress_deviator),
         r"""Flux term: the total stress :math:`\boldsymbol\sigma`.""",
     )
+
+
+class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
+    r"""Solid mechanics in mixed displacement-pressure form.
+
+    Solves the saddle point
+
+    .. math::
+
+        \nabla\cdot\boldsymbol\sigma + \mathbf f = \mathbf 0, \qquad
+        K\left(\operatorname{tr}\boldsymbol\varepsilon
+            - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}\right) + P = 0,
+        \qquad \boldsymbol\sigma = \boldsymbol\sigma_0 - P\,\mathbf I + \boldsymbol\tau,
+
+    for the total displacement :math:`\mathbf u` and the pressure, where
+    :math:`P = p - \lambda\mu\nabla\cdot\mathbf u` is the mechanical pressure
+    (:math:`\lambda` the augmented-Lagrangian :attr:`penalty`, zero by default, and
+    :math:`\mu` the shear modulus, the law's ``K``), and the constitutive law
+    (``uw.constitutive_models.solid``) supplies :math:`\boldsymbol\tau`, the bulk
+    modulus :math:`K` and any inelastic strain. The pressure does not lock as
+    :math:`K/\mu` grows, as it does in the displacement form on low-order elements:
+    this is the form for a material that relaxes or yields. The constraint row is
+    written in stress, and its pressure preconditioner is :math:`(1 + K/\mu)M`. The
+    saddle point assembles the constraint's pressure tangent, so a linear problem
+    takes one Newton step when its inner solves are exact; with the inexact inner
+    solves a nearly incompressible problem may take two or three, and the
+    displacement is within the tolerance. The constraint row is the law's:
+    ``constraints`` is read-only.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        A volume mesh, 2-D (plane strain) or 3-D.
+    displacementField : MeshVariable, optional
+        The displacement, ``dim`` components; created if not supplied.
+    pressureField : MeshVariable, optional
+        The pressure; created if not supplied.
+    degree : int, default 2
+        Polynomial degree of the displacement; the pressure is one lower.
+    p_continuous : bool, default True
+        Continuity of the pressure.
+    verbose : bool, default False
+
+    Notes
+    -----
+    The boundary conditions, loads and initial stress are those of
+    :class:`SNES_Elasticity`. The pressure has no null space (the constraint's
+    :math:`P` term
+    removes it), so ``petsc_use_pressure_nullspace`` is refused; the DEVSS split,
+    a viscoelastic flow device, is refused too.
+    """
+
+    class _Unknowns(SNES_Stokes._Unknowns):
+        r"""The solver's kinematics: the unknown is a displacement. The solid laws
+        read ``kinematics`` and refuse any other solver's unknowns."""
+
+        kinematics = "displacement"
+
+    _solver_terms = _SolidMechanics._solver_terms + (
+        ("penalty", "augmented-Lagrangian grad-div penalty (0 = off); the constraint "
+                    "reads the mechanical pressure"),
+    )
+
+    @timing.routine_timer_decorator
+    def __init__(
+        self,
+        mesh: uw.discretisation.Mesh,
+        displacementField: Optional[uw.discretisation.MeshVariable] = None,
+        pressureField: Optional[uw.discretisation.MeshVariable] = None,
+        degree: int = 2,
+        p_continuous: bool = True,
+        verbose: bool = False,
+    ):
+        _refuse_a_manifold(mesh)
+        if displacementField is None:
+            # the saddle point would make a velocity, in m/s in a units model
+            displacementField = _solver_displacement(mesh, degree, self)
+        super().__init__(mesh, displacementField, pressureField, degree, p_continuous, verbose)
+        self._bodyforce.description = "Elasticity body force per unit volume: f_0"
+        self._create_initial_stress()
+        self.tolerance = self.DEFAULT_TOLERANCE
+
+    @property
+    def constitutive_model(self):
+        r"""The solid-mechanics law (``uw.constitutive_models.solid``): a class,
+        which the solver instantiates on its unknowns, or an instance."""
+        return self._constitutive_model
+
+    @constitutive_model.setter
+    def constitutive_model(self, model_or_class):
+        self._refuse_what_is_not_a_solid_law(model_or_class)
+        SNES_Stokes.constitutive_model.fset(self, model_or_class)
+        self._needs_function_rewire = True
+
+    @property
+    def constraints(self):
+        r"""The constraint row, the law's, in units of stress:
+        :math:`K(\operatorname{tr}\boldsymbol\varepsilon - \operatorname{tr}
+        \boldsymbol\varepsilon^{\rm in}) + P` in the mechanical pressure :math:`P`
+        (read-only).
+
+        Written in stress, the row's residual is a force imbalance like the
+        momentum rows', so the solve's convergence test weighs both alike. In
+        strain units, :math:`\operatorname{tr}\boldsymbol\varepsilon + P/K`, its
+        residual was :math:`K` times smaller, and a nearly incompressible solve
+        stopped with the volumetric displacement unconverged (5% off a tight solve
+        at :math:`K/\mu = 5000`, measured 2026-12-11)."""
+        law = self.constitutive_model
+        if law is None:
+            return sympy.Matrix([self.div_u])
+        return sympy.Matrix([law.Parameters.bulk_modulus * law.volumetric_strain + self.pressure])
+
+    @constraints.setter
+    def constraints(self, value):
+        raise AttributeError(
+            "Elasticity_Mixed's constraint is the law's, K (trace(eps) - trace(eps_in)) "
+            "+ P, and cannot be set: set the law's bulk modulus instead.")
+
+    @property
+    def saddle_preconditioner(self):
+        r"""The pressure preconditioner's term, :math:`K/\mu` unless set. The
+        saddle point adds the constraint's own :math:`|\partial h_0/\partial p| = 1`,
+        so the pressure block is :math:`(1 + K/\mu)M`, the Schur complement's scale
+        for the row written in stress."""
+        if self._saddle_preconditioner is not None:
+            return self._saddle_preconditioner
+        law = self.constitutive_model
+        if law is None:
+            return None
+        return law.Parameters.bulk_modulus / law.K
+
+    @saddle_preconditioner.setter
+    def saddle_preconditioner(self, value):
+        SNES_Stokes.saddle_preconditioner.fset(self, value)
+
+    #: The mixed form's own default penalty: none. Not Stokes's, so that a change
+    #: there does not move an elastic answer.
+    DEFAULT_PENALTY = 0.0
+
+    @property
+    def penalty(self):
+        r"""The augmented-Lagrangian penalty :math:`\lambda`, zero by default. The
+        constraint reads the mechanical pressure, so the continuous problem does
+        not depend on it; discretely it moves the solution from the mixed form's
+        (zero) to the displacement form's (:math:`K/\mu`, where the multiplier
+        vanishes). Above :math:`K/\mu` the constraint's coefficient of
+        :math:`\operatorname{tr}\boldsymbol\varepsilon` changes sign and the solution
+        leaves that range: refused where the moduli are numbers."""
+        return SNES_Stokes.penalty.fget(self)
+
+    @penalty.setter
+    def penalty(self, value):
+        self._refuse_a_penalty_out_of_range(value)
+        SNES_Stokes.penalty.fset(self, value)
+
+    def _refuse_a_penalty_out_of_range(self, value):
+        """Raise if the penalty, with the moduli in force, is negative (a negative
+        grad-div term makes the momentum operator indefinite) or above K/mu (the
+        row's coefficient of trace(eps) changes sign). A penalty or modulus that is
+        not a number (a field, an expression of the unknowns) is not checked; the
+        docstring's limit applies to it."""
+        penalty = _numeric_value(value)
+        if penalty is None:
+            return
+        if penalty < 0:
+            raise ValueError(f"Elasticity_Mixed.penalty = {penalty:g} is negative: a negative "
+                             "grad-div term makes the momentum operator indefinite.")
+        law = self.constitutive_model
+        if law is None:
+            return
+        K, mu = _numeric_value(law.Parameters.bulk_modulus), _numeric_value(law.K)
+        if K is None or mu is None or mu <= 0:
+            return
+        if penalty > (K / mu) * (1 + 1.0e-12):
+            raise ValueError(
+                f"Elasticity_Mixed.penalty = {penalty:g} is above K/mu = {K / mu:g}: the "
+                "constraint's coefficient of trace(eps) would change sign. At K/mu the "
+                "multiplier vanishes and the solution is the displacement form's.")
+
+    def solve(self, *args, **kwargs):
+        r"""Solve, as ``Stokes.solve``, after checking the penalty against the
+        moduli now in force (they, or a named penalty, can change after the
+        penalty was set)."""
+        self._refuse_a_penalty_out_of_range(self.penalty)
+        return super().solve(*args, **kwargs)
+
+    def set_pressure_gauge(self, boundary, reference=0.0):
+        r"""Not available: the constraint's :math:`P` term fixes the pressure, which has no
+        gauge to choose. Removing a surface mean would violate the constraint."""
+        raise NotImplementedError(
+            "Elasticity_Mixed's pressure is fixed by its constraint; it has no gauge.")
+
+    def estimate_dt(self, *args, **kwargs):
+        r"""Not available: the unknown is a displacement, not a velocity, and there
+        is no advective time step."""
+        raise NotImplementedError(
+            "Elasticity_Mixed has no advective time step: its unknown is a displacement.")
+
+    @classmethod
+    def describe_class(cls, depth=4):
+        description = super().describe_class(depth)
+        description["facts"]["unknown"] = "displacement and pressure, a saddle point"
+        return description
+
+    @property
+    def pressure(self):
+        r"""The mechanical pressure, :math:`P = p - \lambda\mu\nabla\cdot\mathbf u`,
+        positive in compression (the initial stress not included): the solved
+        pressure itself when the :attr:`penalty` is zero."""
+        return self.p.sym[0] - self.penalty * self.constitutive_model.K * self.div_u
+
+    def _flux_closure(self, tau):
+        r"""The momentum flux built on a deviatoric stress: the initial stress
+        plus the Stokes closure (less the mechanical pressure). ``F1`` is this
+        applied to the law's flux; the Newton tangent to the law's tangent flux."""
+        return self._initial_stress_term() + SNES_Stokes._flux_closure(self, tau)
+
+    F0 = Template(
+        r"\mathbf{f}_0\left( \mathbf{u} \right)",
+        lambda self: -self.bodyforce.sym,
+        r"""Momentum equation pointwise term: less the body force.""",
+    )
+
+    F1 = Template(
+        r"\mathbf{F}_1\left( \mathbf{u} \right)",
+        lambda self: self._flux_closure(self.stress_deviator),
+        r"""Momentum equation flux: the total stress, initial stress less the
+        mechanical pressure plus the deviatoric stress,
+        :math:`\boldsymbol\sigma_0 - P\mathbf I + \boldsymbol\tau`.""",
+    )
+
+    PF0 = Template(
+        r"\mathbf{h}_0\left( \mathbf{p} \right)",
+        lambda self: sympy.Matrix((self.constraints)),
+        r"""Constraint row, in units of stress: the bulk modulus times the
+        elastic volumetric strain, plus the mechanical pressure,
+        :math:`K(\operatorname{tr}\boldsymbol\varepsilon
+        - \operatorname{tr}\boldsymbol\varepsilon^{\rm in}) + P = 0`.""",
+    )
+
+    @property
+    def petsc_use_pressure_nullspace(self):
+        r"""Always ``False``: the constraint's :math:`P` term removes the pressure's
+        null space."""
+        return False
+
+    @petsc_use_pressure_nullspace.setter
+    def petsc_use_pressure_nullspace(self, value):
+        if value:
+            raise ValueError(
+                "Elasticity_Mixed's pressure has no null space: the P term of its "
+                "constraint fixes the pressure.")
+
+    @property
+    def petsc_use_nullspace(self):
+        r"""Whether a null space is set: never the pressure's; a rigid-body
+        displacement basis, if one is given with ``petsc_velocity_nullspace_basis``."""
+        return len(self._petsc_velocity_nullspace_basis) > 0
+
+    @petsc_use_nullspace.setter
+    def petsc_use_nullspace(self, value):
+        if value:
+            raise ValueError(
+                "Elasticity_Mixed's pressure has no null space; for rigid-body "
+                "displacement modes set petsc_velocity_nullspace_basis.")
+
+    @property
+    def devss_viscosity(self):
+        r"""Always ``None``: the DEVSS split is a device of viscoelastic flow."""
+        return None
+
+    @devss_viscosity.setter
+    def devss_viscosity(self, value):
+        if value is not None:
+            raise NotImplementedError(
+                "The DEVSS split is a device of viscoelastic flow; it does not apply to "
+                "Elasticity_Mixed.")
+
+
+def _solver_displacement(mesh, degree, owner):
+    """The displacement a solver makes for itself: in metres in a model with
+    reference quantities, a plain field otherwise."""
+    from underworld3.discretisation.discretisation_mesh_variables import (_mark_made_by,
+                                                                         _owned_name)
+    units = "m" if uw.get_default_model().has_units() else None
+    # a name a user's own field is unlikely to take: a user variable declared
+    # later under the same name would share this one's storage
+    displacement = uw.discretisation.MeshVariable(
+        _owned_name(mesh, "elasticity_displacement",
+                    lambda k: f"elasticity_displacement_{k}", owner),
+        mesh, mesh.cdim, vtype=uw.VarType.VECTOR, degree=degree, units=units,
+        varsymbol=r"\mathbf{u}")
+    _mark_made_by(displacement, owner)
+    return displacement
+
+
+def _numeric_value(value):
+    """A number, a quantity or a named expression as a number in model units, or
+    ``None`` when it is not a number (a field, an expression of the unknowns)."""
+    from underworld3.function.expressions import unwrap_expression
+    try:
+        value = unwrap_expression(value, mode="nondimensional")
+        return float(getattr(value, "magnitude", value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _refuse_a_manifold(mesh):
+    if mesh.dim != mesh.cdim:
+        raise NotImplementedError(
+            "The elasticity solvers solve on a volume mesh (2-D plane strain or 3-D); "
+            f"this mesh is a {mesh.dim}-D manifold in {mesh.cdim}-D.")
 
 
 def _refuse_a_stress_of_another_dimension(value, displacement):
@@ -413,8 +753,8 @@ def _refuse_a_stress_of_another_dimension(value, displacement):
         if (unitless_quantity and getattr(displacement, "units", None) is not None
                 and uw.get_default_model().has_units()):
             raise ValueError(
-                f"Elasticity.initial_stress: the quantity {value} has no units, in a model "
-                "with reference quantities: give it the dimension of a stress, e.g. "
+                f"initial_stress: the quantity {value} has no units, in a model with "
+                "reference quantities: give it the dimension of a stress, e.g. "
                 'uw.quantity(value, "MPa").')
         return
     raise ValueError(

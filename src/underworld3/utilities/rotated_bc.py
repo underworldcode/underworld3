@@ -259,6 +259,61 @@ def _unit_normal(sym_fn, const_normal, x):
 
 
 def _boundary_velocity_nodes(solver, boundary, normal=None):
+    """DMPlex points carrying velocity DOFs on `boundary`, each with the unit normal
+    the wall's constraint is imposed along: the facet-weighted geometric normal
+    (the derivation is in :func:`_wall_nodes_and_normals`). Dimension-general.
+
+    On a free-slip wall a given ``normal`` (a sympy ``1×dim`` Matrix or a constant
+    vector) does not change the direction of the constraint (#1168). It sets only
+    the normal's SENSE: where
+    the given normal points against the domain-outward facet normal (``X/|X|`` on an
+    inner arc), the facet normal is reversed, so a wall-normal datum ``u·n̂ = g`` and
+    the traction read from the reaction keep the orientation the caller chose. The
+    given normal itself is used for the declared rigid-rotation modes, which are
+    tested against it (:func:`_constraint_and_given_normals`). A wall carrying a
+    prescribed wall-normal datum is constrained along its given normal, the datum's
+    direction.
+
+    Why not constrain along the given normal: on a faceted curved wall the given
+    normal differs from the facet-weighted one at each node, so the continuity row
+    tested with a constant pressure holds a weighted sum of the wall slip fixed, a
+    constraint the continuous problem does not have. A manufactured solution on an
+    elliptical annulus kept a 63 to 67 % velocity error under refinement, and on an
+    annulus whose wall nodes had slid along the circles 32 to 34 % (#1168); on the
+    direct-LU route the pressure pin then replaced a real equation. Constraining
+    along the facet-weighted normal keeps the constant pressure a null vector.
+
+    Returns ``[(point, n̂), ...]``. COLLECTIVE.
+    """
+    return _constraint_and_given_normals(solver, boundary, normal)[0]
+
+
+def _constraint_and_given_normals(solver, boundary, normal=None):
+    """``(nodes, given)`` for `boundary`: ``nodes`` as :func:`_boundary_velocity_nodes`
+    returns them, and ``given`` mapping each of those points to the given ``normal``
+    there (empty when ``normal`` is None). COLLECTIVE: every rank makes the same calls.
+
+    A wall that carries a prescribed wall-normal datum (``solver._rotated_freeslip_datum``,
+    a free surface's ``ũ_n`` for example) is constrained along its given normal: the
+    datum is a velocity along that direction (``u . ẑ = ḣ`` for a surface moving
+    vertically), and the caller's flux gauge is taken along it. Only a free-slip wall
+    (no datum) is constrained along the facet normal (#1168)."""
+    if normal is None:
+        return _wall_nodes_and_normals(solver, boundary, None), {}
+    given_nodes = _wall_nodes_and_normals(solver, boundary, normal)
+    given = dict(given_nodes)
+    if boundary in (getattr(solver, "_rotated_freeslip_datum", None) or {}):
+        return given_nodes, given
+    facet = _wall_nodes_and_normals(solver, boundary, None)
+    nodes = []
+    for q, n in facet:
+        g = given.get(q)
+        # the given normal's sense: a node the given path lacks keeps the facet sense
+        nodes.append((q, -n if g is not None and float(np.dot(n, g)) < 0.0 else n))
+    return nodes, given
+
+
+def _wall_nodes_and_normals(solver, boundary, normal=None):
     """DMPlex points carrying velocity DOFs on `boundary`, each with an outward
     unit normal. Dimension-general (2D edges, 3D faces).
 
@@ -271,10 +326,12 @@ def _boundary_velocity_nodes(solver, boundary, normal=None):
       * sympy 1×dim Matrix — an analytic normal (function of mesh.X); evaluated
                     at each node's coordinate (radial ``X/|X|`` on a spherical
                     cap; a constant on a planar side of a regional spherical
-                    box). Exact for the TRUE surface, which is a different thing
-                    from being consistent with the straight-facet assembly — see
-                    "Which normal to use" in
-                    ``docs/developer/subsystems/rotated-freeslip.md``.
+                    box). Exact for the true surface, which is a different thing
+                    from being consistent with the straight-facet assembly, so
+                    since #1168 it is the constraint direction only on a wall
+                    with a datum; a free-slip wall takes the facet normal and
+                    the given one sets its sense — see "What a given normal
+                    does" in ``docs/developer/subsystems/rotated-freeslip.md``.
       * (dim,) array — a constant normal vector.
     Returns ``[(point, n̂), ...]``.
 
@@ -523,13 +580,20 @@ def build_rotation(solver, boundaries, datum_specs=None):
     for spec in boundaries:
         name, normal = _boundary_spec(spec)
         dspec = None if datum_specs is None else datum_specs.get(name)
-        nodes = (_manifold_velocity_nodes(solver, normal) if name == SHEET_TANGENCY
-                 else _boundary_velocity_nodes(solver, name, normal=normal))
+        # a wall's constraint is along its facet-weighted normal; a given normal
+        # sets that normal's sense and is what the declared modes are tested against
+        # (#1168). A manifold has no facet normal: its sheet tangency takes the given
+        # one as before.
+        if name == SHEET_TANGENCY:
+            nodes = _manifold_velocity_nodes(solver, normal)
+            given = dict(nodes) if normal is not None else {}
+        else:
+            nodes, given = _constraint_and_given_normals(solver, name, normal=normal)
         for q, nrm in nodes:
             node_normals.setdefault(q, []).append(nrm)
             node_specs.setdefault(q, set()).add(name)
-            if normal is not None:
-                node_given.setdefault(q, []).append((name, nrm))
+            if normal is not None and q in given:
+                node_given.setdefault(q, []).append((name, given[q]))
             if dspec is not None:
                 node_dspec.setdefault(q, name)
 
@@ -1235,6 +1299,80 @@ def _global_pressure_pin(dm):
     return (row if row == lowest else None), True
 
 
+def _exact_mode_velocity_pins(modes):
+    """The velocity rows the direct-LU route pins to fix exact rotation modes, one
+    per mode, as a list of global rows that is the same on every rank.
+
+    Where the admitted rotations are exact null vectors of the constrained operator
+    (an annulus as built), the direct factorisation is singular along them and
+    returns them with an arbitrary amplitude (about 1e10 on an annulus at cell 0.1),
+    which costs about ten digits when the gauge is removed at the end. With the
+    modes projected out of the right-hand side, so that it is consistent, the
+    equation at a row where a mode is nonzero is implied by the others; replacing it
+    with ``u_i = 0`` (and the right-hand side there with zero) makes the operator
+    nonsingular without changing the solution, and the gauge removal then takes the
+    mode out exactly. The rows are chosen by greedy pivoting on the mode vectors:
+    for each mode, after eliminating it at the rows already chosen, the row of its
+    largest entry, ties to the lowest global row. Chosen by value and index, not by
+    position. COLLECTIVE: every rank calls it with the same modes."""
+    from mpi4py import MPI
+
+    def entry(vec, row):
+        # the owner reads the entry, every rank gets it
+        rs, re = vec.getOwnershipRange()
+        local = float(vec.getArray(readonly=True)[row - rs]) if rs <= row < re else 0.0
+        return mpi.comm.allreduce(local, op=MPI.SUM)
+
+    pins, eliminated = [], []
+    none = np.iinfo(np.int64).max
+    for m in modes:
+        w = m.copy()
+        for row, prev in eliminated:
+            w.axpy(-entry(w, row) / entry(prev, row), prev)
+        rs, _re = w.getOwnershipRange()
+        a = np.abs(w.getArray(readonly=True))
+        local_max = float(a.max()) if a.size else 0.0
+        global_max = mpi.comm.allreduce(local_max, op=MPI.MAX)
+        if global_max <= 0.0:
+            w.destroy()
+            continue
+        local_row = (rs + int(np.flatnonzero(a == global_max)[0])
+                     if a.size and local_max == global_max else none)
+        row = int(mpi.comm.allreduce(local_row, op=MPI.MIN))
+        pins.append(row)
+        eliminated.append((row, w))
+    for _row, w in eliminated:
+        w.destroy()
+    return pins
+
+
+def _exact_rotated_modes(solver, Q, normal_rows):
+    """The admitted rotation modes that are exact null vectors of the constrained
+    operator, orthonormal, in the rotated frame (owned vectors). The direct-LU route
+    projects these out of its right-hand side and pins one row per mode
+    (:func:`_exact_mode_velocity_pins`); inexact modes (a faceted shell) are left to
+    the gauge correction after the solve. Leaves the solver's mode records and the
+    direct route's warnings to the gauge removal at the end. COLLECTIVE."""
+    gauge = {"offered": 0, "modes": [], "declared": None}
+    ortho, inexact_flags = _admitted_gauge_modes(solver, Q, normal_rows, gauge,
+                                                 forward=False)
+    modes = []
+    for w, inexact in zip(ortho, inexact_flags):
+        if not inexact:
+            r = w.duplicate()
+            Q.mult(w, r)
+            modes.append(r)
+        w.destroy()
+    return modes
+
+
+def _owned_rows(vec, rows):
+    """The rows of ``rows`` this rank owns in ``vec``'s layout: each rank passes its
+    own to a collective ``zeroRows``."""
+    rs, re = vec.getOwnershipRange()
+    return [g for g in rows if rs <= g < re]
+
+
 def _admitted_gauge_modes(solver, Q, normal_rows, gauge, forward=True):
     """The rigid-rotation modes the constrained problem admits as its gauge, as an
     orthonormal list (physical frame, owned vectors) with, for each, whether it is
@@ -1349,9 +1487,9 @@ def _finalize_rotated_solution(solver, U, Q, normal_rows, remove_rotation_gauge,
         else:
             if any(inexact_flags):
                 # no constrained solve to hand (an exit before any operator was
-                # built, or a direct solve that cannot take exact modes as well),
-                # or (I - Mᵀ Z) too ill-conditioned to trust: the gauge is removed
-                # along the modes, as before #1338
+                # built, or a direct solve that reported failure), or (I - Mᵀ Z)
+                # too ill-conditioned to trust: the gauge is removed along the
+                # modes, as before #1338
                 gauge["along_constrained_modes_skipped"] = True
                 condition = getattr(solve_constrained, "condition", None)
                 gauge["correction_condition"] = condition
@@ -1481,9 +1619,11 @@ def _constrained_mode_solver(solver, ctx, Aop, normal_rows, use_lu, pressure_vec
     131 s per mode, with the pressure sub-solve at its cap, against about 15 s for
     the whole solve.)
 
-    Direct-LU route: no null space, and ``Â`` (pinned) is factored exactly, so
-    ``z = m - Â⁻¹ m`` by back-substitution. Where ``Â`` is singular as well (exact
-    modes admitted too) the factorisation fails and it returns None.
+    Direct-LU route: no null space, and ``Â`` (pinned: the pressure row and one
+    velocity row per exact mode) is factored exactly, so ``z = m - Â⁻¹ m`` by
+    back-substitution. The pins keep ``Â`` non-singular when exact modes are admitted
+    too, so this runs for an inexact mode in a mixed set (not yet exercised by a
+    test); it returns None only if the solve itself reports failure.
 
     Each solve's iterations, reason, wall time and sub-solve caps are kept on
     ``solve.stats``. COLLECTIVE."""
@@ -1763,7 +1903,6 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # announced this solver to the step transcript. This push is for THIS
     # function's own assembly; recording it again reports one operator as two.
     solver._update_constants(record=False)
-    _report_given_normal_extra_constraint(solver, boundaries)
     if rtol is None:
         rtol = float(solver.tolerance)
     # A negative cap carries PETSc's meaning. PETSC_UNLIMITED lifts the cap;
@@ -1829,6 +1968,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # the pinned DOF alone, bit-identical for eight further no-op iterations.
     lu_pin, lu_pinned = (_global_pressure_pin(dm) if (use_lu and "pressure" in solver._subdict)
                          else (None, False))
+    # the velocity rows pinned to fix exact rotation modes on the direct route, the
+    # same list on every rank (set with the modes, on the first Newton step)
+    lu_velocity_pins = []
     interface_laws = bool(getattr(solver, "_fault_interface_laws", {}))
 
     # ---- cross-solve workspace cache (issue #417; see the block comment
@@ -2274,37 +2416,54 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             Aop = Atot
         else:
             Aop = Ahat
+        modes_new = False
         if not use_lu:
             if ctx is None:
                 Mp = _pressure_mass_schur_pmat(solver) if has_pressure else None
                 nsp = _rotated_nullspace(solver, Q, normal_rows)   # J assembled above
                 _collect_rotation_modes(nsp)
-                if rot_modes and iters == 0:
-                    # The modes exist only from here on an uncached solve (#884):
-                    # iteration 0's residual, r0 and the rest-state residual were
-                    # measured with the component the solve cannot reduce, which
-                    # every later residual, and a cached re-solve's, leave out. They
-                    # are measured in the same quotient space now, before the line
-                    # search starts from rnorm. Every rank holds the same modes.
-                    for m in rot_modes:
-                        Fhat.axpy(-Fhat.dot(m), m)
-                    rnorm = Fhat.norm()
-                    rnorm_history[-1] = float(rnorm)
-                    r0 = rnorm
-                    if fnorm_rest is not None:
-                        z = dm.getGlobalVec()
-                        z.set(0.0)
-                        Fz = rotated_residual(z)
-                        fnorm_rest = Fz.norm()
-                        Fz.destroy()
-                        dm.restoreGlobalVec(z)
-                    ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
+                modes_new = True
             else:
                 # a cached workspace keeps its null space, and the verdict on the
                 # declared modes it was built with
                 solver._rotated_declared_modes_exempt = ctx.get("declared_exempt")
                 if assemble and Mp is not None:
                     Jp.createSubMatrix(pres_is, pres_is, submat=Mp)   # viscosity may be u-dependent
+        elif ctx is None and remove_rotation_gauge:
+            # The direct route's operator is singular along an exact rotation mode
+            # (an annulus): the factorisation returned the mode at an arbitrary
+            # amplitude, about 1e10, and removing it at the end cost about ten digits
+            # (the forward stalled at 7e-10 against 1e-10; the adjoint's multiplier
+            # came back 4e10 along the rotation). The exact modes are projected out of
+            # the residual, as on the iterative route, which makes the right-hand side
+            # consistent, and one row per mode is pinned below.
+            for m in rot_modes:
+                m.destroy()
+            rot_modes.clear()
+            rot_modes.extend(_exact_rotated_modes(solver, Q, normal_rows))
+            lu_velocity_pins = _exact_mode_velocity_pins(rot_modes)
+            modes_new = True
+        if modes_new:
+            if rot_modes and iters == 0:
+                # The modes exist only from here on an uncached solve (#884):
+                # iteration 0's residual, r0 and the rest-state residual were
+                # measured with the component the solve cannot reduce, which
+                # every later residual, and a cached re-solve's, leave out. They
+                # are measured in the same quotient space now, before the line
+                # search starts from rnorm. Every rank holds the same modes.
+                for m in rot_modes:
+                    Fhat.axpy(-Fhat.dot(m), m)
+                rnorm = Fhat.norm()
+                rnorm_history[-1] = float(rnorm)
+                r0 = rnorm
+                if fnorm_rest is not None:
+                    z = dm.getGlobalVec()
+                    z.set(0.0)
+                    Fz = rotated_residual(z)
+                    fnorm_rest = Fz.norm()
+                    Fz.destroy()
+                    dm.restoreGlobalVec(z)
+                ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
         if diag_scale is None:
             diag_scale = _velocity_diag_scale(Aop, solver)
         bhat = Fhat.copy()
@@ -2363,16 +2522,18 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                 # The SAME pin the residual excludes — one decision, not two.
                 ctx = {"ksp": ksp_lu, "Mp": None, "pin": lu_pin, "pinned": lu_pinned}
             pin = ctx["pin"]
-            if ctx["pinned"]:
+            if ctx["pinned"] or lu_velocity_pins:
                 # Without KEEP_NONZERO_PATTERN zeroRows compresses the pinned row
                 # out of Ahat's pattern, and the next increment's in-place
                 # ptap(result=Ahat) then writes into it: a malloc error on the
                 # owning rank at np > 1 while the others wait in a collective.
                 Aop.setOption(PETSc.Mat.Option.KEEP_NONZERO_PATTERN, True)
-                # collective: every rank calls it, the owner with the one row
-                Aop.zeroRows([] if pin is None else [pin], diag=1.0)
-                if pin is not None:
-                    _zero_rows_local(bhat, [pin])
+                # collective: every rank calls it, each with the pinned rows it owns
+                # (the pressure pin, and one velocity row per exact rotation mode,
+                # whose equation the consistent right-hand side makes redundant)
+                rows = ([] if pin is None else [pin]) + _owned_rows(bhat, lu_velocity_pins)
+                Aop.zeroRows(rows, diag=1.0)
+                _zero_rows_local(bhat, rows)
             ctx["ksp"].setOperators(Aop)      # values changed in place → refactor
             dhat = Aop.createVecRight()
             dhat.set(0.0)
@@ -2541,23 +2702,6 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            f"conservation at that level. Check the datum's surface "
                            f"integral (solver._rotated_pressure_gauge_residual holds "
                            f"this number).")
-            elif getattr(solver, "_given_normal_extra_constraint", False):
-                # no datum: a varying given normal on a closed domain makes the
-                # constant pressure no null mode of the constrained operator (#1168)
-                mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
-                           f"QUOTIENT space, but the projected-out gauge component "
-                           f"(|F̂_p·1|/√N = {pnull_gauge[0]:.2e}) dominates the "
-                           f"converged residual ({rnorm:.2e}). A rotated wall takes a "
-                           f"given normal that varies along it on a closed domain "
-                           f"(#1168), so the constant pressure is not a null mode of the "
-                           f"constrained operator and the sum of the continuity rows is "
-                           f"a real equation; the velocity field does not conserve mass "
-                           f"at that level. On the direct-LU route the pressure pin "
-                           f"replaces that equation; the iterative route solves it. Use "
-                           f"normal=None (the default, facet-weighted normal) unless the "
-                           f"given normal is needed for an exact rigid-rotation null "
-                           f"mode (solver._rotated_pressure_gauge_residual holds this "
-                           f"number).")
             else:
                 mpi.pprint(f"[rotated_bc] WARNING: converged in the pressure-gauge "
                            f"QUOTIENT space, but the projected-out gauge component "
@@ -2800,9 +2944,16 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
     diag_scale = _velocity_diag_scale(Ahat, solver)
     Ahat.zeroRowsColumns(normal_rows, diag=diag_scale)
     pin, pinned = _global_pressure_pin(dm) if use_lu else (None, False)
-    if pinned:
-        # the forward solve's pin, and collective like it
-        Ahat.zeroRows([] if pin is None else [pin], diag=1.0)
+    # the forward solve's exact rotation modes and their pinned rows (direct route
+    # only): the same vectors, so the same rows
+    exact_modes = _exact_rotated_modes(solver, Q, normal_rows) if use_lu else []
+    velocity_pins = _exact_mode_velocity_pins(exact_modes)
+    if pinned or velocity_pins:
+        # the forward solve's pins, and collective like them
+        layout = Ahat.createVecLeft()
+        rows = ([] if pin is None else [pin]) + _owned_rows(layout, velocity_pins)
+        layout.destroy()
+        Ahat.zeroRows(rows, diag=1.0)
     AhatT = Ahat.transpose(PETSc.Mat())
     Ahat.destroy()
 
@@ -2820,11 +2971,21 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
         pc.setType("lu")
         pc.setFactorSolverType("mumps")
         ksp.setOperators(AhatT)
+        # The forward answer is the solution orthogonal to the exact modes of the
+        # equations that remain once the modes are projected out of the right-hand
+        # side: the bordered problem. Its adjoint projects the misfit gradient the
+        # same way, solves the pinned transpose (whose pinned columns make it
+        # nonsingular, and whose solution is then exactly that of the transpose
+        # equations), and keeps the multiplier orthogonal to the modes.
+        for m in exact_modes:
+            bhat.axpy(-bhat.dot(m), m)
         muhat = AhatT.createVecRight()
         muhat.set(0.0)
         ksp.solve(bhat, muhat)
         reason = int(ksp.getConvergedReason())
         _warn_if_ksp_diverged(ksp, kind="rotated adjoint direct-LU")
+        for m in exact_modes:
+            muhat.axpy(-muhat.dot(m), m)
         _zero_rows_local(muhat, normal_rows)
         _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, _constrained_mode_solver(
             solver, {"ksp": ksp}, AhatT, normal_rows, True, None, None))
@@ -2890,6 +3051,8 @@ def solve_rotated_adjoint(solver, J, b, verbose=False):
             elif hasattr(solver, name):
                 delattr(solver, name)
 
+    for m in exact_modes:
+        m.destroy()
     mu = dm.createGlobalVec()
     Qt.mult(muhat, mu)
 
@@ -4240,8 +4403,9 @@ def boundary_normal_traction(solver, boundary, solve_result, mass="auto"):
     DOMAIN's outward normal everywhere, which on a concave boundary (an annulus or
     shell inner arc) points toward the centre of curvature — the opposite of what UW3
     produced before #560, so σ_nn and the dynamic topography built on it reverse sign
-    there against earlier releases. An analytic ``normal=`` is used exactly as given
-    and is not reoriented, so ``X/|X|`` on an inner arc yields the other sign. See
+    there against earlier releases. With a given ``normal=``, σ_nn is read along the
+    facet normal (the direction the free-slip constraint holds, #1168) with the given
+    normal's sense, so ``X/|X|`` on an inner arc yields the other sign. See
     "Which way is outward" in ``docs/developer/subsystems/rotated-freeslip.md``.
     Projecting the Cartesian reaction onto the boundary normal (rather than reading the
     rotated frame's normal row) is corner-correct — at a node shared with another
@@ -4477,11 +4641,11 @@ def _declared_mode_flags(solver):
     fails it by the faceting error. A declared mode is exempt when that is the only
     reason it could fail:
 
-    - when every rotated wall takes a given normal, nothing is exempt: the test is
-      what an exact normal passes. When some do and others take the facet-averaged
-      normal (``normal=None``), the exemption covers only the facet-averaged walls;
-      the given-normal walls are tested on their own constrained rows
-      (:func:`_declared_mode_given_walls`, #968);
+    - the exemption covers the facet-averaged walls (``normal=None``); a wall with a
+      given normal is tested against that normal instead, which an exact normal passes
+      to round-off (:func:`_declared_mode_given_walls`, #968). Every wall's constraint
+      is along its facet-weighted normal (#1168), so a given-normal wall leaves the
+      rotation the same faceting-sized violation of the constrained rows;
     - the declared modes are rigid rotations about one point, their centre;
     - every facet-averaged wall's vertices, the closure of its labelled facets, are
       equidistant from that centre to ``_WALL_INVARIANCE_TOL``: the wall is a sphere
@@ -4503,10 +4667,10 @@ def _declared_mode_flags(solver):
         # the mesh declares that it has no rotation: nothing to exempt or warn about
         return [], None
     specs = [_boundary_spec(spec) for spec in getattr(solver, "_rotated_freeslip_bcs", [])]
-    given = [name for name, normal in specs if normal is not None]
-    if given and len(given) == len(specs):
-        return [False] * n_modes, None
-    # the walls the exemption covers: a given-normal wall is tested instead
+    # the walls the exemption covers: a given-normal wall is tested against its given
+    # normal instead (:func:`_declared_mode_given_walls`). Every wall is constrained
+    # along its facet-weighted normal (#1168), so a rotation fails the constraint rows
+    # by the faceting error on a given-normal wall too.
     specs = [(name, normal) for name, normal in specs if normal is None]
 
     centre = _declared_centre(mesh)
@@ -4542,102 +4706,6 @@ def _declared_mode_flags(solver):
     return [True] * n_modes, None
 
 
-def _normal_varies(solver, normal):
-    """Whether a given normal ``normal`` varies over the mesh: a sympy normal
-    with a mesh coordinate among its free symbols (after unwrapping). A
-    constant array, or a sympy normal of numbers, does not."""
-    if not isinstance(normal, sympy.MatrixBase):
-        return False
-    from underworld3.function.expressions import unwrap
-    names = {str(xk) for xk in solver.mesh.X}
-    for component in normal:
-        expr = sympy.sympify(unwrap(sympy.sympify(component), keep_constants=False,
-                                    return_self=False))
-        if any(str(symbol) in names for symbol in expr.free_symbols):
-            return True
-    return False
-
-
-def _boundary_flux_is_fixed(solver, rotated_walls):
-    """Whether every exterior boundary facet of the mesh has its normal velocity
-    fixed: it lies on a rotated free-slip wall in ``rotated_walls``, or on an
-    essential condition that fixes every velocity component. Exterior facets are
-    the ``All_Boundaries`` label's (marked before distribution, so a partition
-    face is never among them). Collective: every rank reaches the one reduction,
-    including a rank whose DM holds no ``All_Boundaries`` label (it contributes
-    no facets), and every rank gets the same answer. False when no rank carries
-    the label, or the pressure has an essential condition (the constant-pressure
-    row is then not the sum of the continuity rows)."""
-    dm = solver.mesh.dm
-    if any(bc.f_id == _PRESSURE_FIELD for bc in solver.essential_bcs):
-        return False
-    dim = solver.mesh.dim
-    fixing = set(rotated_walls)
-    for bc in solver.essential_bcs:
-        if bc.f_id == _VELOCITY_FIELD and all(
-                _essential_value(bc, c, dim) is not None for c in range(dim)):
-            fixing.add(bc.boundary)
-    f0, f1 = dm.getDepthStratum(dim - 1)
-
-    def facets(name):
-        label = dm.getLabel(name)
-        points = [label.getStratumIS(int(value)).getIndices()
-                  for value in label.getValueIS().getIndices()]
-        points = np.concatenate(points) if points else np.empty(0, dtype=np.int64)
-        return points[(points >= f0) & (points < f1)]
-
-    labelled_here = dm.hasLabel("All_Boundaries")
-    exterior = facets("All_Boundaries") if labelled_here else np.empty(0, dtype=np.int64)
-    covered = [facets(name) for name in sorted(fixing) if dm.hasLabel(name)]
-    covered = np.concatenate(covered) if covered else np.empty(0, dtype=np.int64)
-    free_here = int(np.count_nonzero(~np.isin(exterior, covered)))
-    totals = np.zeros(2, dtype=np.int64)
-    mpi.comm.Allreduce(np.array([free_here, int(labelled_here)], dtype=np.int64), totals)
-    free, labelled = totals
-    return bool(labelled) and free == 0
-
-
-def _report_given_normal_extra_constraint(solver, boundaries):
-    """Warn, once per solver, when a rotated wall takes a given normal that varies
-    along it and the whole boundary's normal flux is fixed (#1168).
-
-    The continuity row tested with a constant pressure is then a sum over the
-    boundary of the facet-weighted normal flux. The given normal differs from
-    the facet-weighted normal at each node of a faceted curved wall, so that row
-    holds a weighted sum of the wall slip fixed, with the mean pressure as its
-    multiplier: one constraint the continuous problem does not have. Nothing
-    is changed; the verdict is recorded on the solver as
-    ``_given_normal_extra_constraint``, the same on every rank."""
-    specs = [_boundary_spec(spec) for spec in boundaries]
-    varying = sorted(name for name, normal in specs
-                     if name != SHEET_TANGENCY and normal is not None
-                     and _normal_varies(solver, normal))
-    if not varying:
-        solver._given_normal_extra_constraint = False
-        return
-    walls = [name for name, _normal in specs if name != SHEET_TANGENCY]
-    flagged = _boundary_flux_is_fixed(solver, walls)
-    solver._given_normal_extra_constraint = flagged
-    if flagged and not getattr(solver, "_given_normal_extra_constraint_reported", False):
-        solver._given_normal_extra_constraint_reported = True
-        mpi.pprint(
-            f"[rotated_bc] WARNING: rotated free slip on {varying} takes a given normal "
-            f"that varies along the wall, and the normal velocity is fixed on the whole "
-            f"boundary. The constant-pressure continuity row then holds a weighted sum of "
-            f"the wall slip fixed (the weights are where the given normal differs from "
-            f"the facet-weighted normal; the mean pressure is its multiplier), a "
-            f"constraint the continuous problem does not have. Where the wall facets "
-            f"are unequal it can stop the velocity converging, on manufactured free-slip "
-            f"solutions (#1168): 63 to 67 % error on an elliptical annulus, and 32 to 34 "
-            f"% on an annulus whose wall nodes have slid along the circles, neither "
-            f"falling with refinement. Annulus walls as built have equal facets and are "
-            f"not affected. SphericalShell walls as built are close: a few percent on "
-            f"coarse meshes under a strongly hydrostatic load, falling about as h^2. "
-            f"The error appears in full once wall nodes slide along the wall (a mesh "
-            f"mover with slip, adaptation, a free surface). Use normal=None (the default, facet-weighted normal) unless the "
-            f"given normal is needed for an exact rigid-rotation null mode.")
-
-
 def _given_normal_walls(solver):
     """Every rotated wall that takes a given normal: the walls a declared mode is
     tested on against that normal (all of them with the constraint rows when no wall
@@ -4647,13 +4715,10 @@ def _given_normal_walls(solver):
 
 
 def _declared_mode_given_walls(solver):
-    """The rotated walls that take a given normal, when others take the
-    facet-averaged one: a declared mode is still tested on them against their own
-    normal (#968). Empty when every wall takes the facet-averaged normal and the
-    exemption is whole. The same on every rank."""
+    """The rotated walls that take a given normal: a declared mode is tested on them
+    against that normal (#968), every wall being constrained along its facet-weighted
+    normal (#1168). Empty when no wall takes a given normal. The same on every rank."""
     specs = [_boundary_spec(spec) for spec in getattr(solver, "_rotated_freeslip_bcs", [])]
-    if all(normal is not None for _name, normal in specs):
-        return []                  # all given: no exemption, the whole test applies
     return [name for name, normal in specs if normal is not None]
 
 
