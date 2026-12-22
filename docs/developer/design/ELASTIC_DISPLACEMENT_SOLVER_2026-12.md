@@ -51,7 +51,9 @@ on the surface and on each density interface,
 $\mathbf t = -\Delta\rho\,g\,(\mathbf u\cdot\hat{\mathbf n})\,\hat{\mathbf n}$, together with the
 lithostatic reference state in $\boldsymbol\sigma_0$. Postseismic relaxation under gravity
 needs it: without it, the relaxed state has no isostatic support. It enters as a natural
-condition through `add_gravity_restoring_bc(conds, boundary)`, with $\Delta\rho\,g$ as `conds`.
+condition through `add_gravity_restoring_bc(conds, boundary)`, with $\Delta\rho\,g$ as `conds`
+(built 2026-12-15; $\Delta\rho$ is the density below the boundary less that above, in the
+direction of gravity, and the traction does not depend on the orientation of the normal).
 
 **A purely elastic problem is one direct solve**, $\boldsymbol\tau =
 2\mu\operatorname{dev}\boldsymbol\varepsilon(\mathbf u)$, with no time step and no history.
