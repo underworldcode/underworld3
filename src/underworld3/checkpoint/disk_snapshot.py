@@ -548,6 +548,17 @@ def read_snapshot(model, path: str) -> None:
         # ranks load (a collective read) and the others raise, and the job hung
         # (#1041).
         problem, targets = _match_stored_meshes(f[_GROUP_MESHES], meshes, path)
+        # The variable reads are collective, so every rank must read each stored
+        # mesh into the same registered mesh. The match can rest on instance
+        # numbers, which an object made on one rank only shifts there; the
+        # positions in the (rank-uniform) list of meshes are compared with rank
+        # 0's, on every rank, whatever its own verdict.
+        position = {id(m): i for i, m in enumerate(meshes)}
+        chosen = None if problem is not None else sorted(
+            (key, position[id(m)]) for key, m in targets.items())
+        if uw.mpi.comm.bcast(chosen, root=0) != chosen and problem is None:
+            problem = (f"snapshot at {path}: the ranks matched the stored meshes "
+                       f"to different registered meshes. Nothing was loaded")
         if problem is None and _GROUP_PYTHON_STATE in f:
             missing = [key for key in f[_GROUP_PYTHON_STATE].keys()
                        if key not in bearers_by_key]
