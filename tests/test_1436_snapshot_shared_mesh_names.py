@@ -8,7 +8,10 @@ registered mesh of that name, reported success and left the others as they
 were; the in-memory route refused any model holding an ``add_fault`` mesh.
 
 A snapshot must restore each mesh's own values, or refuse; it must never load
-one mesh's values into another.
+one mesh's values into another. A file is matched on what it records: the
+name and each variable's name, components, degree and size. Two meshes that
+agree on all of them are refused, since the order they are built in (and so
+their instance numbers) can differ in a restarted run.
 """
 
 import numpy as np
@@ -45,51 +48,72 @@ def _two_meshes_one_name(make, names=("T", "T")):
     return uw.get_default_model(), Ta, Tb
 
 
-def _forget_which_mesh_is_which(path):
-    """Take out of a file what tells meshes of one name apart: a file written
-    before #1436 holds only the name."""
+def _as_written_before_1436(path):
+    """A file written before #1436: no variable sizes."""
     import h5py
 
     with h5py.File(path, "a") as f:
         for g in f["meshes"].values():
-            for key in [k for k in g.attrs if k != "name" and k != "mesh_file"]:
-                del g.attrs[key]
             for vg in g["variables"].values():
-                if "global_size" in vg.attrs:
-                    del vg.attrs["global_size"]
+                del vg.attrs["global_size"]
 
 
+@pytest.mark.parametrize("before_1436", [False, True], ids=["file", "older_file"])
 @pytest.mark.parametrize("make", [_faulted, _box], ids=["faulted", "box"])
-def test_a_file_snapshot_restores_each_of_two_meshes_with_one_name(make, tmp_path):
+def test_a_file_of_two_meshes_it_cannot_tell_apart_is_refused(make, before_1436, tmp_path):
     model, Ta, Tb = _two_meshes_one_name(make)
     path = str(tmp_path / "snap.h5")
     model.save_state(file=path)
+    if before_1436:
+        _as_written_before_1436(path)
     Ta.array[...] = 10.0
     Tb.array[...] = 20.0
-    model.load_state(path)
-    assert np.all(_values(Ta) == 1.0)
-    assert np.all(_values(Tb) == 2.0)
-
-
-def test_a_file_that_cannot_tell_two_meshes_apart_is_refused(tmp_path):
-    model, Ta, Tb = _two_meshes_one_name(_faulted)
-    path = str(tmp_path / "snap.h5")
-    model.save_state(file=path)
-    _forget_which_mesh_is_which(path)
-    Ta.array[...] = 10.0
-    Tb.array[...] = 20.0
-    with pytest.raises(ValueError, match="plexmesh"):
+    with pytest.raises(ValueError, match="fit 2 of them"):
         model.load_state(path)
     # refused before anything was read
     assert np.all(_values(Ta) == 10.0)
     assert np.all(_values(Tb) == 20.0)
 
 
+def test_a_restart_that_builds_the_meshes_in_the_other_order_is_refused(tmp_path):
+    """The restart's meshes are the saved ones in the other order (instance
+    numbers swapped, as a rebuilt script gives them). Matching by build order
+    loaded each mesh's values into the other."""
+    model, Ta, Tb = _two_meshes_one_name(_faulted)
+    path = str(tmp_path / "snap.h5")
+    model.save_state(file=path)
+    ma, mb = Ta.mesh, Tb.mesh
+    ma._uw_id, mb._uw_id = mb._uw_id, ma._uw_id
+    Ta.array[...] = 10.0
+    Tb.array[...] = 20.0
+    with pytest.raises(ValueError, match="fit 2 of them"):
+        model.load_state(path)
+    assert np.all(_values(Ta) == 10.0)
+    assert np.all(_values(Tb) == 20.0)
+
+
+def test_two_stored_meshes_are_not_read_into_one(tmp_path):
+    """Two boxes of one name saved, one of them dropped before the load: both
+    stored meshes fit the one left."""
+    import gc
+
+    model, Ta, Tb = _two_meshes_one_name(_box)
+    path = str(tmp_path / "snap.h5")
+    model.save_state(file=path)
+    mb = Tb.mesh
+    del Tb, mb
+    gc.collect()
+    Ta.array[...] = 10.0
+    with pytest.raises(ValueError, match="both fit one"):
+        model.load_state(path)
+    assert np.all(_values(Ta) == 10.0)
+
+
 def test_meshes_of_one_name_are_told_apart_by_their_variables(tmp_path):
     model, Ta, Sb = _two_meshes_one_name(_faulted, names=("T", "S"))
     path = str(tmp_path / "snap.h5")
     model.save_state(file=path)
-    _forget_which_mesh_is_which(path)
+    _as_written_before_1436(path)
     Ta.array[...] = 10.0
     Sb.array[...] = 20.0
     model.load_state(path)
@@ -109,12 +133,24 @@ def test_meshes_of_one_name_are_told_apart_by_their_size(tmp_path):
     model = uw.get_default_model()
     path = str(tmp_path / "snap.h5")
     model.save_state(file=path)
-    # sizes are what this file is written with; the instance numbers go
-    import h5py
-    with h5py.File(path, "a") as f:
-        for g in f["meshes"].values():
-            if "instance_number" in g.attrs:
-                del g.attrs["instance_number"]
+    Ta.array[...] = 10.0
+    Tb.array[...] = 20.0
+    model.load_state(path)
+    assert np.all(_values(Ta) == 1.0)
+    assert np.all(_values(Tb) == 2.0)
+
+
+def test_meshes_of_one_name_are_told_apart_by_their_variables_degree(tmp_path):
+    uw.reset_default_model()
+    ma, mb = _faulted(), _faulted()
+    Ta = uw.discretisation.MeshVariable("T", ma, 1, degree=1)
+    Tb = uw.discretisation.MeshVariable("T", mb, 1, degree=2)
+    Ta.array[...] = 1.0
+    Tb.array[...] = 2.0
+    model = uw.get_default_model()
+    path = str(tmp_path / "snap.h5")
+    model.save_state(file=path)
+    _as_written_before_1436(path)
     Ta.array[...] = 10.0
     Tb.array[...] = 20.0
     model.load_state(path)

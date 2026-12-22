@@ -354,9 +354,6 @@ def write_snapshot(model, path: str) -> str:
 
         mesh_records.append({
             "name": mesh.name,
-            # The name alone does not identify a mesh (#1436); see
-            # _match_stored_meshes for how the reader tells them apart.
-            "instance_number": int(mesh.instance_number),
             "safe_name": mesh_safe,
             "mesh_file": f"{mesh_safe}.mesh.00000.h5",
             "vars": [
@@ -365,6 +362,8 @@ def write_snapshot(model, path: str) -> str:
                     "components": int(v.num_components),
                     "degree": int(v.degree),
                     "continuous": bool(v.continuous),
+                    # with the name, how the reader tells meshes of one
+                    # name apart (#1436, _match_stored_meshes)
                     "global_size": int(v._gvec.getSize()),
                     # Per-variable file produced by Mesh.write_checkpoint
                     # at outputPath: "{base}.{var.clean_name}.{index:05}.h5".
@@ -388,7 +387,6 @@ def write_snapshot(model, path: str) -> str:
                 for rec in mesh_records:
                     g = meshes_group.create_group(rec["safe_name"])
                     g.attrs["name"] = rec["name"]
-                    g.attrs["instance_number"] = rec["instance_number"]
                     g.attrs["mesh_file"] = rec["mesh_file"]
 
                     vars_g = g.create_group("variables")
@@ -548,17 +546,6 @@ def read_snapshot(model, path: str) -> None:
         # ranks load (a collective read) and the others raise, and the job hung
         # (#1041).
         problem, targets = _match_stored_meshes(f[_GROUP_MESHES], meshes, path)
-        # The variable reads are collective, so every rank must read each stored
-        # mesh into the same registered mesh. The match can rest on instance
-        # numbers, which an object made on one rank only shifts there; the
-        # positions in the (rank-uniform) list of meshes are compared with rank
-        # 0's, on every rank, whatever its own verdict.
-        position = {id(m): i for i, m in enumerate(meshes)}
-        chosen = None if problem is not None else sorted(
-            (key, position[id(m)]) for key, m in targets.items())
-        if uw.mpi.comm.bcast(chosen, root=0) != chosen and problem is None:
-            problem = (f"snapshot at {path}: the ranks matched the stored meshes "
-                       f"to different registered meshes. Nothing was loaded")
         if problem is None and _GROUP_PYTHON_STATE in f:
             missing = [key for key in f[_GROUP_PYTHON_STATE].keys()
                        if key not in bearers_by_key]
@@ -635,7 +622,9 @@ def read_snapshot(model, path: str) -> None:
 def _stored_variables_problem(mesh, stored, mesh_name):
     """Why the variables a stored mesh holds (``stored``, their attrs) cannot
     be read into ``mesh``, or None: a variable is not registered on it, or
-    holds a different number of values (written since #1436)."""
+    differs in its components, degree or continuity, or (in a file written
+    since #1436) in its number of values. Every quantity compared is the same
+    on every rank."""
     current = {v.clean_name: v for v in mesh.vars.values()}
     for attrs in stored:
         name = str(attrs["name"])
@@ -643,19 +632,23 @@ def _stored_variables_problem(mesh, stored, mesh_name):
         if var is None:
             return (f"snapshot variable {name!r} not registered on "
                     f"mesh {mesh_name!r}. Nothing was loaded")
-        size = attrs.get("global_size")
-        if size is not None and var._gvec is not None \
-                and int(var._gvec.getSize()) != int(size):
-            return (f"snapshot variable {name!r} holds {int(size)} values; on "
-                    f"mesh {mesh_name!r} it holds {int(var._gvec.getSize())}. "
-                    f"Nothing was loaded")
+        described = [("components", int(var.num_components)),
+                     ("degree", int(var.degree)),
+                     ("continuous", bool(var.continuous))]
+        if var._gvec is not None:
+            described.append(("global_size", int(var._gvec.getSize())))
+        for key, value in described:
+            if key in attrs and type(value)(attrs[key]) != value:
+                return (f"snapshot variable {name!r} has {key} "
+                        f"{type(value)(attrs[key])}; on mesh {mesh_name!r} it "
+                        f"has {value}. Nothing was loaded")
     return None
 
 
 def _match_stored_meshes(meshes_group, meshes, path):
     """The registered mesh each stored mesh's variables are read into:
     ``(problem, {stored group name: mesh})``, ``problem`` an error message or
-    None. Rank-local; the caller agrees the verdict.
+    None. It cannot raise: the caller agrees the verdict across the ranks.
 
     A mesh name is not unique (#1436): every mesh built from a DMPlex object
     is named ``"plexmesh"``, so one ``add_fault`` leaves two, and two boxes
@@ -663,15 +656,24 @@ def _match_stored_meshes(meshes_group, meshes, path):
     stored mesh up by name alone read every stored mesh of a name into the
     last registered mesh of that name.
 
-    A stored mesh is matched by name. Where several registered meshes share
-    it, the candidates are those that can hold its variables (the same
-    names and, in a file written since #1436, the same sizes), and then the
-    one with the instance number it was written from. A stored mesh without
-    variables reads nothing and needs no match. A stored mesh that matches
-    none or several candidates, or two stored meshes that match one
-    registered mesh, refuse the load: a mesh's values are never read into
-    another mesh.
+    A stored mesh is matched by name and, where several registered meshes
+    share it, by which of them holds its variables (names, components,
+    degree, continuity and, in a file written since #1436, sizes). A stored
+    mesh without variables reads nothing and needs no match. A stored mesh
+    that fits none or several, or two stored meshes that fit one registered
+    mesh, refuse the load. Nothing else is trusted to tell meshes apart: the
+    order meshes are built in, and so their instance numbers, can differ in a
+    restarted run, and two identical meshes are told apart only by their own
+    names.
     """
+    try:
+        return _matched_stored_meshes(meshes_group, meshes, path)
+    except Exception as err:   # sanctioned: reported into the collective verdict
+        return (f"snapshot at {path}: the stored meshes could not be read "
+                f"({type(err).__name__}: {err}). Nothing was loaded"), {}
+
+
+def _matched_stored_meshes(meshes_group, meshes, path):
     by_name = {}
     for mesh in meshes:
         by_name.setdefault(mesh.name, []).append(mesh)
@@ -684,19 +686,14 @@ def _match_stored_meshes(meshes_group, meshes, path):
                     f"is not registered on this model "
                     f"(registered: {sorted(by_name)}). Nothing was loaded"), {}
         stored = [vg.attrs for vg in g["variables"].values()]
+        if not stored:
+            continue
         if len(candidates) == 1:
             problem = _stored_variables_problem(candidates[0], stored, mesh_name)
             if problem is not None:
                 return problem, {}
-            fits = candidates
-        else:
-            fits = [m for m in candidates
-                    if _stored_variables_problem(m, stored, mesh_name) is None]
-            if len(fits) > 1 and "instance_number" in g.attrs:
-                written_from = int(g.attrs["instance_number"])
-                fits = [m for m in fits if m.instance_number == written_from]
-        if not stored:
-            continue
+        fits = [m for m in candidates
+                if _stored_variables_problem(m, stored, mesh_name) is None]
         if len(fits) != 1:
             return (f"snapshot at {path}: {len(candidates)} registered meshes "
                     f"are named {mesh_name!r}, and the variables stored as "
@@ -706,14 +703,13 @@ def _match_stored_meshes(meshes_group, meshes, path):
         mesh = fits[0]
         if id(mesh) in taken:
             return (f"snapshot at {path}: the meshes stored as "
-                    f"{taken[id(mesh)]!r} and {mesh_safe!r} both match one "
+                    f"{taken[id(mesh)]!r} and {mesh_safe!r} both fit one "
                     f"registered mesh named {mesh_name!r}. Give each mesh its "
                     f"own name (mesh.name = ...) before saving. Nothing was "
                     f"loaded"), {}
         taken[id(mesh)] = mesh_safe
         targets[mesh_safe] = mesh
     return None, targets
-
 
 # ----- Phase 3b: swarm sidecars --------------------------------------------
 #
