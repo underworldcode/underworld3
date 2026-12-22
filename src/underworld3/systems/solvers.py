@@ -2548,7 +2548,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         picard: int = 0,
         divergence_retries: int = 0,
         _skip_stress_history: bool = False,
-        homotopy=False,
+        homotopy: bool = False,
         homotopy_options: dict = None,
     ):
         """Solve the Stokes system, with optional viscoelastic stress history.
@@ -2651,6 +2651,11 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return self._solve_yield_homotopy(
                 homotopy_options, verbose=verbose, solve_kwargs=inner
             )
+
+        # A constitutive model that needs a field solved with the flow (a
+        # Micromorphic yield-law regularisation) asks for it; it must be part of
+        # the DM before setup.
+        self._register_model_coupled_fields()
 
         # The penalty enters the compiled weak form, so it must be decided
         # BEFORE setup -- and it depends on which velocity preconditioner
@@ -2776,6 +2781,9 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """,
     )
 
+    # F1 below adds the coupled fields' momentum flux (add_coupled_field)
+    _F1_carries_coupled_momentum_flux = True
+
     F1 = Template(
         r"\mathbf{F}_1\left( \mathbf{u} \right)",
         lambda self: self._flux_closure(self.stress_deviator),
@@ -2789,6 +2797,8 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         $\mu$ (``constitutive_model.K``) so that, under spatially-variable
         viscosity, the ratio penalty/$\mu$ stays uniform — a bare constant
         would over-stiffen low-viscosity regions and lock the velocity there.
+        Fields solved with the flow (``add_coupled_field``) may add a stress of
+        their own here, e.g. the skew stress of a Cosserat continuum.
         """,
     )
 
@@ -2972,10 +2982,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
 
     def _flux_closure(self, tau):
         """The momentum flux built on a deviatoric stress: the total stress
-        plus the DEVSS term. ``F1`` is this applied to the constitutive model's
-        flux; the Newton tangent applies it to the model's tangent flux
-        (``flux_jacobian``), so those terms stay in the tangent."""
-        return self._stress_from_deviator(tau) + self._devss_flux()
+        plus the DEVSS term, plus the stress of any field solved with the flow
+        (``add_coupled_field``'s ``momentum_flux``). ``F1`` is this applied to
+        the constitutive model's flux; the Newton tangent applies it to the
+        model's tangent flux (``flux_jacobian``), so those terms stay in the
+        tangent."""
+        flux = self._stress_from_deviator(tau) + self._devss_flux()
+        if self._coupled_fields:
+            flux = flux + self._coupled_momentum_flux()
+        return flux
 
     @property
     def stress_1d(self):
@@ -3080,9 +3095,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
     @bodyforce.setter
     def bodyforce(self, value):
         """Set the body force vector (e.g., gravity, buoyancy)."""
-        self._needs_function_rewire = True
+        from underworld3.function import functions_unit_system as _fus
+
         if isinstance(value, uw.function.expressions.UWexpression):
             _refuse_a_body_force_of_another_dimension(value)
+            # A function of a dimensional argument (sin(pi*x) with x a length)
+            # is refused here, as for a constitutive parameter; the solve
+            # checks again, for a value reassigned inside it later.
+            _fus._refuse_dimensional_function_argument(value, where="'bodyforce'")
+            self._needs_function_rewire = True
             self._bodyforce.sym = value.sym
         else:
             # Convert UWQuantity components to their NON-DIMENSIONAL value before
@@ -3109,7 +3130,10 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                         converted_value.append(sympified)
                 else:
                     converted_value.append(item)
-            self._bodyforce.sym = sympy.Matrix(converted_value)
+            converted = sympy.Matrix(converted_value)
+            _fus._refuse_dimensional_function_argument(converted, where="'bodyforce'")
+            self._needs_function_rewire = True
+            self._bodyforce.sym = converted
 
     def set_pressure_gauge(self, boundary, reference=0.0):
         r"""Pin the pressure gauge by removing the surface-mean pressure each iteration.
@@ -3346,6 +3370,38 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         if not hasattr(self, "_pc_fallbacks"):
             self._pc_fallbacks = {}
         return self._pc_fallbacks
+
+    def _register_model_coupled_fields(self):
+        """Register the coupled fields the constitutive model asks for
+        (``Constitutive_Model._coupled_field_requests``) that are not yet on this
+        solver. Idempotent: a field already registered is left alone, so this runs
+        before every solve. Coupled problems are Newton only (with the automatic cold
+        Picard warm-up), so an explicit frozen tangent is refused."""
+        cm = getattr(self, "_constitutive_model", None)
+        requests = (cm._coupled_field_requests()
+                    if cm is not None and hasattr(cm, "_coupled_field_requests") else [])
+        # The fields registered for the model are tracked so a regularisation that
+        # is replaced or removed takes its field off the solver too; fields the user
+        # added with add_coupled_field are not touched.
+        owned = getattr(self, "_model_coupled_fields", [])
+        wanted = [field for field, _, _ in requests]
+        for field in [f for f in owned if not any(f is w for w in wanted)]:
+            self.remove_coupled_field(field)
+        owned = [f for f in owned if any(f is w for w in wanted)]
+        if requests and self.consistent_jacobian is False:
+            raise ValueError(
+                "the constitutive model's yield-law regularisation solves a field with "
+                "the flow, which needs the consistent (Newton) tangent: "
+                "consistent_jacobian = False is not supported with it")
+        for field, F0, F1 in requests:
+            if not any(c.field is field for c in self._coupled_fields):
+                self.add_coupled_field(field, F0=F0, F1=F1)
+                owned.append(field)
+            else:
+                # the model's request is the equation now (a changed mask, length,
+                # strain-rate measure): a registered field follows it
+                self._set_coupled_equation(field, F0, F1)
+        self._model_coupled_fields = owned
 
     def _check_velocity_preconditioner(self):
         """After setup: did the velocity block fall back off the multigrid?

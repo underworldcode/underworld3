@@ -41,7 +41,10 @@ def test_a_lid_datum_gradient_matches_central_differences(references, datum):
     # for a dimensional parameter is refused (ruling, 2026-11-13).
     stokes.constitutive_model.Parameters.shear_viscosity_0 = (
         uw.quantity(1e21, "Pa*s") if references else 1.0)
-    stokes.bodyforce = sympy.Matrix([0, -sympy.sin(sympy.pi * x)])
+    # One model length: a coordinate inside a function is divided by a length
+    # in a units model (ruling, 2026-11-19); the argument keeps its value.
+    L = uw.expression("L", uw.quantity(30, "km"), "one model length") if references else 1
+    stokes.bodyforce = sympy.Matrix([0, -sympy.sin(sympy.pi * x / L)])
     # The lid speed is a velocity: one model velocity times a profile in one
     # model length (1 and 1 without reference quantities), so every value is
     # unchanged and the datum has the velocity field's dimension.
@@ -63,7 +66,7 @@ def test_a_lid_datum_gradient_matches_central_differences(references, datum):
     stokes.tolerance = 1.0e-11
     stokes.solve()
     u = stokes.Unknowns.u
-    misfit = u.sym[1] * sympy.sin(sympy.pi * x) + u.sym[0] * y
+    misfit = u.sym[1] * sympy.sin(sympy.pi * x / L) + u.sym[0] * y / L   # both terms a velocity
 
     adjoint = stokes.gradient(misfit, parameters=[alpha])["parameters"][alpha]
 

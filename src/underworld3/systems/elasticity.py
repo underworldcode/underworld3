@@ -179,7 +179,19 @@ class _SolidMechanics:
     @property
     def stress_deviator(self):
         r"""The deviatoric stress :math:`\boldsymbol\tau` from the constitutive law."""
-        return sympy.Matrix(self.constitutive_model.flux)
+        return sympy.Matrix(self._law("stress_deviator").flux)
+
+    def _law(self, what):
+        """The solver's law, for a quantity ``what`` that is the law's; before a
+        law is given, an AttributeError that says so (so ``hasattr`` stays
+        False)."""
+        law = self.constitutive_model
+        if law is None:
+            raise AttributeError(
+                f"{type(self).__name__.removeprefix('SNES_')}.{what} is the law's: give the "
+                "solver a law first (solver.constitutive_model = "
+                "uw.constitutive_models.solid.LinearElastic, for one).")
+        return law
 
     @property
     def stress(self):
@@ -226,8 +238,11 @@ class _SolidMechanics:
         nothing is assembled. COLLECTIVE."""
         if sympy.Matrix(self.initial_stress.sym).is_zero_matrix:
             return 0.0
-        from mpi4py import MPI
-        # every unknown at rest: the displacement, and the pressure of the mixed form
+        # every unknown at rest: the displacement, and the pressure of the mixed form.
+        # .data, not .array: this is the solver's own non-dimensional state, saved and
+        # put back bit for bit; .array is unit-aware, and in a model with reference
+        # quantities it refuses a plain zero (and would round the restore through
+        # the units)
         fields = list(getattr(self, "fields", None) and self.fields.values()) or [self.Unknowns.u]
         held = [np.array(var.data, copy=True) for var in fields]
         for var in fields:
@@ -238,7 +253,7 @@ class _SolidMechanics:
             # the state the solve starts from, exactly as it was
             for var, values in zip(fields, held):
                 var.data[...] = values
-        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=MPI.MAX)
+        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=uw.MPI.MAX)
         return self._ROUNDOFF_OF_THE_LOADS * largest * np.sqrt(float(size))
 
     def _reference_residual(self, gvec):
@@ -436,6 +451,10 @@ class _SolidMechanics:
                 and getattr(law, "_law_state", None) is self.law_state):
             return
         declared = dict(type(law).state_declaration) if law is not None else {}
+        if not uw.get_default_model().has_units():
+            # a state's units mean something only beside reference quantities;
+            # without them (and in strict units mode) a field may not carry any
+            declared = {name: declaration[:2] for name, declaration in declared.items()}
         self._law_state = IntegrationPointState(self.mesh, declared, prefix="elasticity_state",
                                                 owner=self)
         self._previous_time_step = None              # a new law's history starts here
@@ -625,7 +644,7 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
         r"""The pressure, :math:`p = -K(\operatorname{tr}\boldsymbol\varepsilon -
         \operatorname{tr}\boldsymbol\varepsilon^{\rm in})`, positive in compression
         (the initial stress not included)."""
-        law = self.constitutive_model
+        law = self._law("pressure")
         return -law.Parameters.bulk_modulus * law.volumetric_strain
 
     def _flux_closure(self, tau):
@@ -858,7 +877,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         r"""The mechanical pressure, :math:`P = p - \lambda\mu\nabla\cdot\mathbf u`,
         positive in compression (the initial stress not included): the solved
         pressure itself when the :attr:`penalty` is zero."""
-        return self.p.sym[0] - self.penalty * self.constitutive_model.K * self.div_u
+        return self.p.sym[0] - self.penalty * self._law("pressure").K * self.div_u
 
     def _flux_closure(self, tau):
         r"""The momentum flux built on a deviatoric stress: the initial stress

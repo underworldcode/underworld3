@@ -289,9 +289,14 @@ def test_a_column_under_a_constant_load_creeps_to_the_relaxed_limit(form, K):
 
 
 @pytest.mark.tier_b
-def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation(form):
     """With reference quantities: a viscosity in Pa s, moduli in GPa and a step
-    in years give the viscous strain of the recurrence with x = mu dt / eta."""
+    in years give the viscous strain of the recurrence with x = mu dt / eta, and
+    uw.function.evaluate reads the stress in pascal before and after the steps,
+    2 mu e (1 + x)^-n and that less K tr(eps). It raised before: the viscous
+    strain had no units, and the step length went back to a plain 0 after a
+    step (2026-12-21)."""
     uw.reset_default_model()
     try:
         uw.get_default_model().set_reference_quantities(
@@ -299,7 +304,7 @@ def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
             loading_time=uw.quantity(1, "kyr"))
         uw.use_nondimensional_scaling(True)
         mesh = _box(2)
-        solver = uw.systems.Elasticity(mesh)
+        solver = FORMS[form](mesh)
         solver.constitutive_model = uw.constitutive_models.solid.MaxwellViscoelastic
         law = solver.constitutive_model
         law.Parameters.shear_modulus = uw.quantity(30, "GPa")
@@ -312,11 +317,30 @@ def test_a_quantity_time_step_and_viscosity_give_the_same_relaxation():
             solver.add_essential_bc(exact.T, wall)
         dt_years = 10.0
         x = 30.0e9 * dt_years * 365.25 * 86400.0 / 1.0e19
+        e = _deviator(E)
+        points = solver.u.coords            # this rank's own nodes, with their units
+
+        def stresses_are(n):
+            """evaluate's deviator and total stress, in Pa, against 2 mu e (1+x)^-n
+            and that less K tr(E), the pressure of a uniform strain in either
+            form (the mixed form's to its tolerance)."""
+            tau = 2 * 30.0e9 * e * (1 + x) ** -n
+            sigma = tau + 50.0e9 * np.trace(E) * np.eye(2)
+            for expression, expected in ((solver.stress_deviator, tau), (solver.stress, sigma)):
+                value = uw.function.evaluate(expression, points)
+                assert uw.units(str(uw.get_units(value))).dimensionality == \
+                    uw.units("Pa").dimensionality
+                pascal = np.asarray(value.to("Pa")).reshape(-1, 2, 2)
+                error = np.abs(pascal - expected).max(initial=0.0)
+                assert _global_max(error) < 1.0e-6 * np.abs(expected).max()
+
+        solver.solve()                                   # elastic, before a step
+        stresses_are(0)
         for n in range(1, 4):
             solver.solve(timestep=uw.quantity(dt_years, "year"))
             viscous = _stored(solver.law_state["viscous_strain"])
-            e = _deviator(E)
             assert np.abs(viscous - e * (1 - (1 + x) ** -n)).max() < 1.0e-8 * np.abs(e).max()
+            stresses_are(n)
     finally:
         uw.reset_default_model()
         uw.use_nondimensional_scaling(False)
@@ -369,3 +393,28 @@ def test_the_law_declares_its_state_and_describes_itself():
     assert solver.law_state["viscous_strain"].vtype == uw.VarType.SYM_TENSOR
     assert "solid.MaxwellViscoelastic" in uw.utilities.capabilities.families()["constitutive_models"]
     assert "backward Euler" in (type(law).__doc__ or "")
+
+
+@pytest.mark.tier_b
+def test_a_mixed_model_at_rest_takes_its_first_step_and_is_then_loaded():
+    """A model loaded through time starts at rest, so its first step, at zero
+    load, is a solve whose residual is exactly zero. On the mixed form that step
+    ended DIVERGED_LINE_SEARCH before the zero-residual fix (#1416), and the
+    model could not start. Now it takes the step with its state still zero, and
+    the steps that load it converge."""
+    mesh = _box(2)
+    solver = FORMS["mixed"](mesh)
+    law = _maxwell(solver, K=5.0 / 3.0)
+    scale = uw.function.expression(r"s_{\rm rest}", 0.0, "the strain's scale")
+    exact = scale * sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
+    for wall in _walls(2):
+        solver.add_essential_bc(exact.T, wall)
+    solver.solve(timestep=0.5)                       # at rest
+    assert solver.snes.getConvergedReason() > 0
+    viscous = law.law_state["viscous_strain"]
+    assert _global_max(np.abs(_stored(viscous)).max(initial=0.0)) == 0.0
+    for s in (0.5, 1.0):                             # then loaded
+        scale.sym = s
+        solver.solve(timestep=0.5)
+        assert solver.snes.getConvergedReason() > 0
+    assert _global_max(np.abs(_stored(viscous)).max(initial=0.0)) > 0.0
