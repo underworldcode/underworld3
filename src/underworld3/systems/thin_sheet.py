@@ -296,13 +296,6 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
         if mesh.dim < mesh.cdim:
             from underworld3.utilities.rotated_bc import SHEET_TANGENCY
             self._rotated_freeslip_bcs.append((SHEET_TANGENCY, _sheet_normal(mesh)))
-        # The stress history is carried on the grid (the streamline-upwind
-        # transport the Eulerian solvers use). On a surface mesh the
-        # semi-Lagrangian trace-back leaves the faceted surface; next to a
-        # split-node fault its point evaluation reads across the slit (measured:
-        # a period-2-step slip-rate oscillation that the grid history removes,
-        # at a sixth of the Newton work).
-        self._stress_transport = "eulerian"
         # Last-seen effective order of the stress history (it ramps over the
         # opening steps); a change rewires the pointwise functions.
         self._prev_effective_order = None
@@ -456,6 +449,12 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
                 and not cm._objective_order_given and cm.order == 1):
             cm._objective_order = "cayley"
 
+    # The stress history is carried on the grid (the streamline-upwind
+    # transport the Eulerian solvers use): on a surface mesh the semi-Lagrangian
+    # trace-back leaves the faceted surface. On a mesh with a split-node fault
+    # the mixin's default, the exact store, applies instead (#1314).
+    _default_stress_transport = "eulerian"
+
     @property
     def stress_transport(self) -> str:
         """How a viscoelastic stress history is carried (see
@@ -466,11 +465,12 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
         less than a cell a step): the others leave the faceted surface, the
         trace-backs (``"semi_lagrangian"``, ``"integration_point"``) along a
         characteristic and ``"forward"`` and ``"lagrangian"`` with their
-        points. On a flat mesh they may be chosen, except where the mesh has a
-        split-node fault: there the tracing flavours (``"semi_lagrangian"``,
-        ``"integration_point"``, ``"forward"``) are refused when the history is
-        made, because a trace next to the slit reads the other side of it
-        (#871)."""
+        points. On a flat mesh they may be chosen. On a mesh with a split-node
+        fault, flat or curved, the default is ``"none"`` in the exact store (the
+        history at the stress's own degree, discontinuous, never transported),
+        and ``"eulerian"`` and the tracing flavours are refused when the history
+        is made: a continuous store makes the fault creep (#1314), and a trace
+        next to the slit reads the other side of it (#871)."""
         return super().stress_transport
 
     @stress_transport.setter
