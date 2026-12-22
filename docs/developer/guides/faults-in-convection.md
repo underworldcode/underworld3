@@ -146,7 +146,7 @@ then rebuilt as the trench moves:
 
 ## A viscoelastic host: the stress history and the fault tip
 
-A viscoelastic law on the faulted mesh keeps its stress history in the **exact
+A viscoelastic law on the faulted mesh keeps its stress history in the **discontinuous
 store** by default: discontinuous, at the stress's own degree, never transported
 (`stress_transport = "none"`). For a linear law it holds the solve's stress to
 the projection's tolerance, so a held load gives the same slip at any time step. A
@@ -156,7 +156,7 @@ between cells at every save, and the fault slipped by that much again at the nex
 step. That creep was largest at the tips. The store keeps the stress where it was
 made, so a model whose material moves by cells, as a convecting lid does, wants
 `stress_transport = "lagrangian"` (first order in time); a faulted run is told
-once the material has moved half of its local cell since the history was made.
+once the material has moved half a cell diameter since the history was made.
 
 A frictionless fault whose tips are pinned has a true $r^{-1/2}$ stress
 singularity at each tip, which no mesh resolves. Outside a benchmark, the sensible

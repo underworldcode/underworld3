@@ -1,4 +1,4 @@
-"""On a mesh with a split-node fault the stress history is the exact store (#871, #1314).
+"""On a mesh with a split-node fault the stress history is the discontinuous store (#871, #1314).
 
 A trajectory traced from a point within about h/2 of the slit can be located on
 the other side of it, and the history read there belongs to the other block
@@ -9,7 +9,7 @@ The grid history that #871 made the default there ("eulerian", a continuous P1
 store) is itself refused since #1314: projecting each step's stress onto a
 continuous field drops the part it cannot hold, which is largest where the stress
 is singular, at the fault tips, and the next step makes it again by slipping, a
-fixed slip per step whatever the step. The default is the exact store instead:
+fixed slip per step whatever the step. The default is the discontinuous store instead:
 the history at the stress's own discontinuous degree, not transported ("none").
 The particle history ("lagrangian") stays available for large deformation. The
 same checks run at np 2 in
@@ -68,7 +68,7 @@ def _reset():
     uw.reset_default_model()
 
 
-def _is_the_exact_store(stokes):
+def _is_the_discontinuous_store(stokes):
     """Not transported, discontinuous, at the stress's own degree (one below the velocity's)."""
     history = stokes.Unknowns.DFDt
     store = history.psi_star[0]
@@ -76,10 +76,10 @@ def _is_the_exact_store(stokes):
             and not store.continuous and store.degree == stokes.u.degree - 1)
 
 
-def test_a_faulted_mesh_keeps_its_stress_in_the_exact_store_by_default():
+def test_a_faulted_mesh_keeps_its_stress_in_the_discontinuous_store_by_default():
     stokes = ve_stokes(faulted_box())
     assert stokes.stress_transport == "none"
-    assert _is_the_exact_store(stokes)
+    assert _is_the_discontinuous_store(stokes)
     history = stokes.Unknowns.DFDt
     stokes.solve(timestep=0.1)
     stress = np.asarray(history.psi_star[0].data)
@@ -103,8 +103,8 @@ def test_the_untraced_histories_are_allowed_on_a_faulted_mesh(transport):
     assert stokes.stress_transport == transport
 
 
-def test_none_chosen_on_a_faulted_mesh_is_the_exact_store():
-    assert _is_the_exact_store(ve_stokes(faulted_box(), "none"))
+def test_none_chosen_on_a_faulted_mesh_is_the_discontinuous_store():
+    assert _is_the_discontinuous_store(ve_stokes(faulted_box(), "none"))
 
 
 def test_none_on_an_unfaulted_mesh_keeps_the_continuous_store():
@@ -119,7 +119,7 @@ def test_an_unfaulted_mesh_keeps_the_usual_default():
     assert type(stokes.Unknowns.DFDt).__name__ == "SemiLagrangian"
 
 
-def test_the_getter_reports_the_exact_store_on_a_faulted_mesh_before_the_model():
+def test_the_getter_reports_the_discontinuous_store_on_a_faulted_mesh_before_the_model():
     mesh = faulted_box()
     v = uw.discretisation.MeshVariable("v", mesh, 2, degree=2)
     p = uw.discretisation.MeshVariable("p", mesh, 1, degree=0, continuous=False)
@@ -127,9 +127,9 @@ def test_the_getter_reports_the_exact_store_on_a_faulted_mesh_before_the_model()
     assert stokes.stress_transport == "none"
 
 
-def test_a_faulted_thin_sheet_defaults_to_the_exact_store():
+def test_a_faulted_thin_sheet_defaults_to_the_discontinuous_store():
     """The default is the stress-history mixin's, so a flat ThinSheet on a faulted
-    mesh takes the exact store as Stokes does (its own default elsewhere is the
+    mesh takes the discontinuous store as Stokes does (its own default elsewhere is the
     grid, "eulerian")."""
     sheet = uw.systems.ThinSheet(faulted_box())
     assert sheet.stress_transport == "none"

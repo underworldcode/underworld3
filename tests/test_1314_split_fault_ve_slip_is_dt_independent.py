@@ -90,8 +90,9 @@ def test_the_held_slip_does_not_depend_on_the_time_step(history):
 
 
 # The default does not transport the stress, so a faulted run is told when the
-# material has moved half of its local cell (mesh.cell_size()) from where its
-# stress was stored: the net displacement since the history was made.
+# material has moved half a cell diameter (the longest edge of the largest cell at
+# the node) from where its stress was stored: the net displacement since the
+# history was made.
 
 def _faulted_shear():
     from test_1107_stress_history_fault_guard import faulted_box, ve_stokes
@@ -100,7 +101,7 @@ def _faulted_shear():
 
 def test_material_moved_half_a_cell_off_the_store_is_noticed():
     stokes = _faulted_shear()                  # cells about 1/16 across: 0.05 a step
-    with pytest.warns(RuntimeWarning, match="of its local cells"):
+    with pytest.warns(RuntimeWarning, match="cell diameters since"):
         for _ in range(2):
             stokes.solve(timestep=0.1)
 
@@ -112,4 +113,4 @@ def test_material_that_stays_within_its_cell_is_not_noticed():
         warnings.simplefilter("always")
         for _ in range(3):
             stokes.solve(timestep=1.0e-3)      # 5e-4 a step
-    assert not [w for w in caught if "of its local cells" in str(w.message)]
+    assert not [w for w in caught if "cell diameters since" in str(w.message)]

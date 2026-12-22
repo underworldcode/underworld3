@@ -131,8 +131,8 @@ step. The trace-back flavours are refused there, because they leave the faceted
 surface. On a flat mesh they can be chosen, but next to a split-node fault the
 point evaluation reads across the slit: with a sliding Coulomb fault it produced a
 period-2-step oscillation of the near-tip slip rate and patchy stress along the
-trace. On a mesh with a split-node fault, flat or curved, the default is the exact
-store instead (`"none"`, discontinuous at the stress's own degree), and
+trace. On a mesh with a split-node fault, flat or curved, the default is the
+discontinuous store instead (`"none"`, discontinuous at the stress's own degree), and
 `"eulerian"` is refused there with the tracing flavours: a continuous store drops
 the stress that jumps between cells at every save, and the fault creeps by it
 (#1314; see the stress-transport subsystem page).

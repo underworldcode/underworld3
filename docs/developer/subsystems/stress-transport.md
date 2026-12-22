@@ -26,7 +26,7 @@ stokes.constitutive_model.Parameters.dt_elastic = dt
 | `forward` | discontinuous P1 per cell, fitted from the arrivals | fixed launch set of interior points (the integration points), one forward trajectory a step; the flux is read back at the launch points through a continuous P1 projection; an inflow cell's uncovered share is filled with the inflow value | the cylinder walls at dt 0.04; below Courant one with `flux_smoothing` at c = 0.023 (Waters-King 1/16, dt 0.0125: 0.9543 at t 1 and 0.5185 at t 6.5, against nodal 0.9622 and 0.5171) | the same cell-scale mode as the integration-point history without that smoothing (diverges at t 2.4 there); first order only; does not cross a periodic seam or follow a moving mesh |
 | `lagrangian` (particles) | a swarm the solver owns and advects, one value per particle, read through a discontinuous cells proxy | the material points themselves: the constitutive flux is evaluated at the particles each step and never projected back to the mesh; a particle that entered through an inflow takes the inflow value | any Courant number; no numerical diffusion of the history | the cost and bookkeeping of a swarm, and a proxy that needs its cells kept populated (population control refills them); the conformation check does not read a per-point tensor from it |
 | `eulerian` (SUPG grid) | continuous P1 | assembled transport equation with streamline upwinding | with DEVSS | without DEVSS the velocity block loses its preconditioner as the stress grows |
-| `none` (grid, untransported) | continuous P1; on a mesh with a split-node fault, discontinuous P1, the exact store (the default there) | nothing: the history stays where it was made | any step whose displacement is far below a cell (a tidal or seismic cycle: the box fault model moves 1e-3 of a cell a step) | it is not a transport at all, so it is wrong as soon as material moves by a cell (a faulted run is told once the material has moved half a cell); a traced-back history on a split-node fault reads the other side of the slit (measured: a quarter of the slip rate on the second step), which this flavour avoids by not tracing |
+| `none` (grid, untransported) | continuous P1; on a mesh with a split-node fault, discontinuous P1 (the default there) | nothing: the history stays where it was made | any step whose displacement is far below a cell (a tidal or seismic cycle: the box fault model moves 1e-3 of a cell a step) | it is not a transport at all, so it is wrong as soon as material moves by a cell (a faulted run is told once the material has moved half a cell); a traced-back history on a split-node fault reads the other side of the slit (measured: a quarter of the slip rate on the second step), which this flavour avoids by not tracing |
 
 ```{warning}
 From beb4f2e3 (2026-04-25) until this fix (2026-11) the nodal history did not
@@ -65,7 +65,7 @@ is why an interpolating history that would be too diffusive for temperature or
 velocity is acceptable for stress. Where it fails is where the projection itself
 is wrong: sub-cell layers and no-slip walls.
 
-### On a mesh with a split-node fault: the exact store
+### On a mesh with a split-node fault: the discontinuous store
 
 A continuous store cannot hold a stress that jumps between cells. Each save
 projects the step's stress onto it and drops the part it cannot hold, a stress
@@ -81,7 +81,7 @@ is not the fault's: a continuous store drops stress the same way on an unfaulted
 mesh wherever the stress is singular or under-resolved, at a corner or in a
 sub-cell layer. The defaults there are unchanged.
 
-So on a mesh with a split-node fault the default history is the **exact store**:
+So on a mesh with a split-node fault the default history is the **discontinuous store**:
 `"none"`, held at the stress's own degree, discontinuous, never transported. With
 a P2 velocity on simplex cells, the stress of a law that is linear with
 coefficients constant in each cell, and with no objective-rate term, is
@@ -98,9 +98,9 @@ integration-point history (Simo and Hughes).
 `"lagrangian"` stays available for a deformation large enough that the stress
 must move with the material (first order in time). Since the store places a
 stress no better than about a cell, a faulted run is told, once, when the
-material has moved half of its local cell (`mesh.cell_size()`) from where its
-stress was stored: the net displacement since the history was made, a vector
-sum, so a cyclic load does not add up.
+material has moved half a cell diameter (the longest edge of the largest cell at
+the node) from where its stress was stored: the net displacement since the
+history was made, a vector sum, so a cyclic load does not add up.
 
 ### Units
 

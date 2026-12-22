@@ -577,7 +577,7 @@ class _StressHistoryMixin:
     _default_stress_transport = "semi_lagrangian"
 
     #: On a faulted mesh, whose stress history is not transported, a run is told
-    #: (once) when the material has moved this many of its local cells since the
+    #: (once) when the material has moved this many cell diameters since the
     #: history was made: the store places a stress no better than about a cell,
     #: so this is where its not moving begins to matter.
     _UNMOVED_STORE_NOTICE_CELLS = 0.5
@@ -593,7 +593,7 @@ class _StressHistoryMixin:
         ``"eulerian"``.
 
         On a mesh with a split-node fault the default is ``"none"`` instead, held
-        in the exact store: the history at the stress's own degree, discontinuous,
+        in the discontinuous store: the history at the stress's own degree,
         never transported. With a P2 velocity on simplex cells, the stress of a
         law that is linear with coefficients constant in each cell (and no
         objective-rate term) is discontinuous P1, so the store holds the
@@ -610,7 +610,7 @@ class _StressHistoryMixin:
         ``"forward"``): a trace next to the slit can read the other side of it
         (#871). ``"lagrangian"`` stays available, for a deformation large
         enough that the stress must move with the material; a faulted run is
-        told once the material has moved half of its local cell from the
+        told once the material has moved half a cell diameter from the
         stress it left in the store.
 
         ``"forward"`` carries the stress from a fixed set of launch points inside
@@ -643,7 +643,7 @@ class _StressHistoryMixin:
         if hasattr(self, "_stress_transport"):
             return self._stress_transport
         # the effective default: on a mesh with a split-node fault the history
-        # is the exact store (see _resolve_stress_transport_for_faults; this
+        # is the discontinuous store (see _resolve_stress_transport_for_faults; this
         # read is rank-local, the decision when the history is made is not)
         if getattr(self.mesh, "_fault_point_pairs", None):
             return "none"
@@ -750,16 +750,16 @@ class _StressHistoryMixin:
         On a faulted mesh the stress history is not transported. The net
         displacement since the history was made, the sum of each step's
         :math:`\mathbf v\,\Delta t` at every velocity node (a vector sum, so a
-        cyclic load does not add up), is compared with the size of the cell
-        there (``mesh.cell_size()``). Collective: the largest ratio is reduced
-        over the ranks, so every rank takes the same decision; one rank speaks.
+        cyclic load does not add up), is compared with the diameter (longest
+        edge) of the largest cell the node belongs to. Collective: the largest
+        ratio is reduced over the ranks, so every rank takes the same decision;
+        one rank speaks.
         """
         dim = self.mesh.dim
         step = self.u.vec.array.reshape(-1, dim) * float(self.DFDt._dt)
         if getattr(self, "_net_displacement", None) is None:
             self._net_displacement = np.zeros_like(step)
-            cell = np.asarray(uw.function.evaluate(self.mesh.cell_size(), self.u.coords))
-            self._cell_at_the_nodes = cell.reshape(-1)
+            self._cell_at_the_nodes = self._cell_diameter_at_the_velocity_nodes()
         self._net_displacement += step
         moved = np.linalg.norm(self._net_displacement, axis=1) / self._cell_at_the_nodes
         cells = float(moved.max()) if moved.size else 0.0
@@ -770,10 +770,39 @@ class _StressHistoryMixin:
         if uw.mpi.rank == 0:
             _warn_from_caller(
                 f"{type(self).__name__}: on this mesh with a split-node fault the stress "
-                "history is the exact store, which does not move with the material; the "
-                f"material has now moved up to {cells:.2g} of its local cells since the "
+                "history is the discontinuous store, which does not move with the material; the "
+                f"material has now moved up to {cells:.2g} cell diameters since the "
                 "history was made. For a deformation that large see "
                 "stress_transport='lagrangian' (first order in time).")
+
+    def _cell_diameter_at_the_velocity_nodes(self):
+        """The diameter (longest edge) of the largest local cell each velocity
+        node belongs to, one value per row of the velocity's local vector. Read
+        from the mesh topology: each cell's closure gives its vertices and the
+        nodes it carries. Collective (the velocity's sub-DM)."""
+        dm = self.mesh.dm
+        cdim = self.mesh.cdim
+        coordinate_section = dm.getCoordinateSection()
+        coordinates = dm.getCoordinatesLocal()
+        indexset, subdm = dm.createSubDM(self.u.field_id)
+        try:
+            section = subdm.getLocalSection()
+            ncomp = self.u.num_components
+            diameter = np.zeros(self.u.vec.array.size // ncomp)
+            for cell in range(*dm.getHeightStratum(0)):
+                corners = dm.vecGetClosure(coordinate_section, coordinates, cell).reshape(-1, cdim)
+                edges = corners[:, None, :] - corners[None, :, :]
+                size = float(np.sqrt((edges ** 2).sum(axis=-1)).max())
+                for point in dm.getTransitiveClosure(cell)[0]:
+                    dof = section.getDof(int(point))
+                    if dof:
+                        offset = section.getOffset(int(point))
+                        rows = slice(offset // ncomp, (offset + dof) // ncomp)
+                        diameter[rows] = np.maximum(diameter[rows], size)
+        finally:
+            indexset.destroy()
+            subdm.destroy()
+        return diameter
 
     #: The flavours that locate points along a trajectory and evaluate the stored
     #: history there; next to a split-node fault that evaluation can read the
@@ -791,7 +820,7 @@ class _StressHistoryMixin:
         continuous grid store drops, at every save, the part of the stress that
         jumps between cells, which is largest at the fault tips, and the fault
         slips by that much again at the next step: a creep of a fixed slip per
-        step (#1314). So a faulted mesh gets the exact store (``"none"``) by
+        step (#1314). So a faulted mesh gets the discontinuous store (``"none"``) by
         default, and refuses the tracing flavours and ``"eulerian"``;
         ``"lagrangian"`` (material points) does not trace and stays available.
         Collective: every rank takes the same decision.
@@ -808,7 +837,7 @@ class _StressHistoryMixin:
                 f"stress_transport={chosen!r} traces the stress history along "
                 "characteristics, and this mesh has a split-node fault: next to the "
                 "slit the trace can read the history on the other side of it (#871). "
-                "Use 'none' (the default on a faulted mesh, the exact store) or, for a "
+                "Use 'none' (the default on a faulted mesh, the discontinuous store) or, for a "
                 "deformation large enough that the stress must move with the "
                 "material, 'lagrangian'.")
         elif chosen == "eulerian":
@@ -927,7 +956,7 @@ class _StressHistoryMixin:
                     f"{sorted(ddt_kwargs)}, which only the semi-Lagrangian flavour "
                     "provides; use stress_transport='semi_lagrangian' for it.")
             # "none": the same grid store, with the transport switched off; on a
-            # faulted mesh the exact store, discontinuous at the stress's own
+            # faulted mesh the discontinuous store, discontinuous at the stress's own
             # degree, which a projection onto it leaves unchanged
             store = dict(common)
             if split:

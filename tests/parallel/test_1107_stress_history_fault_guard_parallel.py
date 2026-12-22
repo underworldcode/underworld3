@@ -1,5 +1,5 @@
 """The split-fault stress-history guard (#871, #1314) at np >= 2: every rank takes
-the same decision, refuses together, and the default exact store solves.
+the same decision, refuses together, and the default discontinuous store solves.
 
 Run:
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1107_stress_history_fault_guard_parallel.py
@@ -19,7 +19,7 @@ pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.timeout(300)]
 
 
 @pytest.mark.mpi(min_size=2)
-def test_every_rank_defaults_to_the_exact_store_and_solves():
+def test_every_rank_defaults_to_the_discontinuous_store_and_solves():
     uw.reset_default_model()
     stokes = ve_stokes(faulted_box())
     history = stokes.Unknowns.DFDt
@@ -71,7 +71,7 @@ def test_every_rank_refuses_the_continuous_store():
 
 
 @pytest.mark.mpi(min_size=2)
-def test_every_rank_builds_the_exact_store_when_only_one_rank_holds_the_fault_record():
+def test_every_rank_builds_the_discontinuous_store_when_only_one_rank_holds_the_fault_record():
     """The store's continuity follows the reduced decision, not the rank's own record."""
     uw.reset_default_model()
     mesh = faulted_box()

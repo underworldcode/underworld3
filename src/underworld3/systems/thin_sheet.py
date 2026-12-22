@@ -452,7 +452,7 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
     # The stress history is carried on the grid (the streamline-upwind
     # transport the Eulerian solvers use): on a surface mesh the semi-Lagrangian
     # trace-back leaves the faceted surface. On a mesh with a split-node fault
-    # the mixin's default, the exact store, applies instead (#1314).
+    # the mixin's default, the discontinuous store, applies instead (#1314).
     _default_stress_transport = "eulerian"
 
     @property
@@ -466,8 +466,8 @@ class SNES_ThinSheet(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Vec
         trace-backs (``"semi_lagrangian"``, ``"integration_point"``) along a
         characteristic and ``"forward"`` and ``"lagrangian"`` with their
         points. On a flat mesh they may be chosen. On a mesh with a split-node
-        fault, flat or curved, the default is ``"none"`` in the exact store (the
-        history at the stress's own degree, discontinuous, never transported),
+        fault, flat or curved, the default is ``"none"`` in the discontinuous
+        store (the history at the stress's own degree, never transported),
         and ``"eulerian"`` and the tracing flavours are refused when the history
         is made: a continuous store makes the fault creep (#1314), and a trace
         next to the slit reads the other side of it (#871)."""
