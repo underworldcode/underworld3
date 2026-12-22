@@ -114,3 +114,27 @@ def test_material_that_stays_within_its_cell_is_not_noticed():
         for _ in range(3):
             stokes.solve(timestep=1.0e-3)      # 5e-4 a step
     assert not [w for w in caught if "cell diameters since" in str(w.message)]
+
+
+# A notice never stops a run. The count is held per velocity node, so a velocity
+# whose local vector changes size (an adapted, remeshed or repartitioned mesh) starts
+# the count again; here a count sized for another mesh stands in for that change.
+
+def test_a_velocity_of_another_size_starts_the_count_again():
+    stokes = _faulted_shear()
+    stokes.solve(timestep=1.0e-3)
+    stokes._net_displacement = np.zeros((3, 2))
+    stokes.solve(timestep=1.0e-3)
+    rows = stokes.u.vec.array.size // 2
+    assert stokes._net_displacement.shape == (rows, 2)
+    assert stokes._cell_at_the_nodes.shape == (rows,)
+
+
+def test_the_notice_waits_when_no_step_is_recorded():
+    stokes = _faulted_shear()
+    stokes.solve(timestep=1.0e-3)
+    held = stokes._net_displacement.copy()
+    stokes.DFDt._dt = None
+    stokes._notice_material_moved_off_the_store()
+    assert np.array_equal(stokes._net_displacement, held)
+

@@ -754,10 +754,21 @@ class _StressHistoryMixin:
         edge) of the largest cell the node belongs to. Collective: the largest
         ratio is reduced over the ranks, so every rank takes the same decision;
         one rank speaks.
+
+        The velocity, the step and the coordinates are all in model units, so
+        the ratio is the same in a units model. A notice never stops a run: with
+        no step recorded it waits for the next solve, and when the velocity's
+        local vector changes size (the mesh was adapted, remeshed or
+        repartitioned) the count starts again from that solve, with the cell
+        sizes read afresh.
         """
+        dt = self.DFDt._dt
+        if dt is None:
+            return
         dim = self.mesh.dim
-        step = self.u.vec.array.reshape(-1, dim) * float(self.DFDt._dt)
-        if getattr(self, "_net_displacement", None) is None:
+        step = self.u.vec.array.reshape(-1, dim) * float(dt)
+        held = getattr(self, "_net_displacement", None)
+        if held is None or held.shape != step.shape:
             self._net_displacement = np.zeros_like(step)
             self._cell_at_the_nodes = self._cell_diameter_at_the_velocity_nodes()
         self._net_displacement += step
@@ -846,8 +857,8 @@ class _StressHistoryMixin:
                 "store, and this mesh has a split-node fault: at every step the store "
                 "drops the part of the stress that jumps between cells, largest at the "
                 "fault tips, and the fault slips by that much again, whatever the time "
-                "step (#1314). Use 'none' (the default on a faulted mesh, the exact "
-                "store) or, for a deformation large enough that the stress must move "
+                "step (#1314). Use 'none' (the default on a faulted mesh, the "
+                "discontinuous store) or, for a deformation large enough that the stress must move "
                 "with the material, 'lagrangian'.")
         return True
 
