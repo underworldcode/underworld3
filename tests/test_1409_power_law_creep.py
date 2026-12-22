@@ -122,6 +122,70 @@ def test_under_fixed_strain_each_step_is_the_radial_return(form, dim, n, order):
 
 
 @pytest.mark.tier_b
+@pytest.mark.parametrize("form,order", [("displacement", 1), ("mixed", 2)])
+def test_in_a_units_model_the_stress_is_the_radial_return_in_pascal(form, order):
+    """With reference quantities: moduli in GPa, the reference stress in MPa, a
+    viscosity in Pa s and a step in years. The viscous strain is the recurrence's,
+    computed in SI, and uw.function.evaluate reads the stress and its deviator in
+    pascal before the steps and after each, 2 mu (e - ev) and that less K tr(eps)."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.5)
+        solver = (uw.systems.Elasticity if form == "displacement"
+                  else uw.systems.Elasticity_Mixed)(mesh)
+        solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
+        law = solver.constitutive_model
+        law.order = order
+        law.stress_exponent = 3
+        law.Parameters.shear_modulus = uw.quantity(30, "GPa")
+        law.Parameters.bulk_modulus = uw.quantity(50, "GPa")
+        law.Parameters.shear_viscosity = uw.quantity(1.0e19, "Pa*s")
+        law.Parameters.reference_stress = uw.quantity(300, "MPa")
+        solver.tolerance = 1.0e-11
+        E = STRAIN[2]
+        exact = sympy.Matrix(E) * sympy.Matrix(mesh.X).reshape(2, 1)
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc(exact.T, wall)
+        mu, bulk, dt_years = 30.0e9, 50.0e9, 10.0
+        x = mu * dt_years * 365.25 * 86400.0 / 1.0e19
+        e = E - np.trace(E) / 3 * np.eye(2)
+        points = solver.u.coords            # this rank's own nodes, with their units
+
+        def stresses_are(viscous):
+            tau = 2 * mu * (e - viscous)
+            sigma = tau + bulk * np.trace(E) * np.eye(2)
+            for expression, expected in ((solver.stress_deviator, tau), (solver.stress, sigma)):
+                value = uw.function.evaluate(expression, points)
+                assert uw.units(str(uw.get_units(value))).dimensionality == \
+                    uw.units("Pa").dimensionality
+                pascal = np.asarray(value.to("Pa")).reshape(-1, 2, 2)
+                error = np.abs(pascal - expected).max(initial=0.0)
+                assert _global_max(error) < 1.0e-6 * np.abs(expected).max()
+
+        v, v_previous = np.zeros((2, 2)), np.zeros((2, 2))
+        solver.solve()                                   # elastic, before a step
+        stresses_are(v)
+        for k in range(3):
+            solver.solve(timestep=uw.quantity(dt_years, "year"))
+            a1, a2, beta = (4 / 3, 1 / 3, 2 / 3) if (order == 2 and k > 0) else (1.0, 0.0, 1.0)
+            trial = 2 * mu * (e - (a1 * v - a2 * v_previous))
+            J2 = 0.5 * (np.sum(trial**2) + np.trace(trial) ** 2)
+            r = _cubic_ratio(beta * x * J2 / 300.0e6**2)
+            v, v_previous = e - r * trial / (2 * mu), v
+            error = np.abs(_stored(solver.law_state["viscous_strain"]) - v).max(initial=0.0)
+            assert _global_max(error) < 1.0e-8 * np.abs(e).max()
+            stresses_are(v)
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)
+
+
+@pytest.mark.tier_b
 @pytest.mark.parametrize("form,n,order", [("displacement", 3, 1), ("mixed", 3, 2),
                                           ("mixed", 3.5, 2)])
 def test_pure_shear_under_a_constant_traction_creeps_at_the_closed_form_rate(form, n, order):
