@@ -131,7 +131,11 @@ step. The trace-back flavours are refused there, because they leave the faceted
 surface. On a flat mesh they can be chosen, but next to a split-node fault the
 point evaluation reads across the slit: with a sliding Coulomb fault it produced a
 period-2-step oscillation of the near-tip slip rate and patchy stress along the
-trace, both of which the grid history removes, at a sixth of the Newton work.
+trace. On a mesh with a split-node fault, flat or curved, the default is the
+discontinuous store instead (`"none"`, discontinuous at the stress's own degree), and
+`"eulerian"` is refused there with the tracing flavours: a continuous store drops
+the stress that jumps between cells at every save, and the fault creeps by it
+(#1314; see the stress-transport subsystem page).
 
 A manifold sheet always solves on the rotated path. `sheet.solve(picard=N)` stages
 N Picard iterations before Newton there, as `Stokes.solve(picard=N)` does
