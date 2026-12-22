@@ -1,12 +1,18 @@
-"""A stress history must not trace across a split-node fault (#871).
+"""On a mesh with a split-node fault the stress history is the exact store (#871, #1314).
 
 A trajectory traced from a point within about h/2 of the slit can be located on
 the other side of it, and the history read there belongs to the other block
-(measured on a Maxwell thin sheet: a period-2-step slip-rate oscillation that the
-grid history removes). Until the trace respects the fault, a Stokes solver on a
-mesh with a split-node fault carries its viscoelastic stress history on the grid
-("eulerian") by default and refuses the tracing flavours; "none" and the particle
-history do not trace and stay available. The same checks run at np 2 in
+(measured on a Maxwell thin sheet: a period-2-step slip-rate oscillation). So the
+tracing flavours are refused on a faulted mesh (#871).
+
+The grid history that #871 made the default there ("eulerian", a continuous P1
+store) is itself refused since #1314: projecting each step's stress onto a
+continuous field drops the part it cannot hold, which is largest where the stress
+is singular, at the fault tips, and the next step makes it again by slipping, a
+fixed slip per step whatever the step. The default is the exact store instead:
+the history at the stress's own discontinuous degree, not transported ("none").
+The particle history ("lagrangian") stays available for large deformation. The
+same checks run at np 2 in
 tests/parallel/test_1107_stress_history_fault_guard_parallel.py.
 """
 import numpy as np
@@ -62,12 +68,19 @@ def _reset():
     uw.reset_default_model()
 
 
-def test_a_faulted_mesh_carries_its_stress_on_the_grid_by_default():
-    stokes = ve_stokes(faulted_box())
-    assert stokes.stress_transport == "eulerian"
+def _is_the_exact_store(stokes):
+    """Not transported, discontinuous, at the stress's own degree (one below the velocity's)."""
     history = stokes.Unknowns.DFDt
-    assert type(history).__name__ == "EulerianSUPG"
-    assert history.transport_on_update
+    store = history.psi_star[0]
+    return (type(history).__name__ == "EulerianSUPG" and not history.transport_on_update
+            and not store.continuous and store.degree == stokes.u.degree - 1)
+
+
+def test_a_faulted_mesh_keeps_its_stress_in_the_exact_store_by_default():
+    stokes = ve_stokes(faulted_box())
+    assert stokes.stress_transport == "none"
+    assert _is_the_exact_store(stokes)
+    history = stokes.Unknowns.DFDt
     stokes.solve(timestep=0.1)
     stress = np.asarray(history.psi_star[0].data)
     assert np.isfinite(stress).all() and np.abs(stress).max() > 1.0e-3
@@ -79,10 +92,25 @@ def test_a_tracing_history_is_refused_on_a_faulted_mesh(transport):
         ve_stokes(faulted_box(), transport)
 
 
-@pytest.mark.parametrize("transport", ["none", "eulerian", "lagrangian"])
-def test_the_grid_histories_are_allowed_on_a_faulted_mesh(transport):
+def test_the_continuous_grid_history_is_refused_on_a_faulted_mesh():
+    with pytest.raises(ValueError, match="lagrangian"):
+        ve_stokes(faulted_box(), "eulerian")
+
+
+@pytest.mark.parametrize("transport", ["none", "lagrangian"])
+def test_the_untraced_histories_are_allowed_on_a_faulted_mesh(transport):
     stokes = ve_stokes(faulted_box(), transport)
     assert stokes.stress_transport == transport
+
+
+def test_none_chosen_on_a_faulted_mesh_is_the_exact_store():
+    assert _is_the_exact_store(ve_stokes(faulted_box(), "none"))
+
+
+def test_none_on_an_unfaulted_mesh_keeps_the_continuous_store():
+    history = ve_stokes(plain_box(), "none").Unknowns.DFDt
+    assert not history.transport_on_update
+    assert history.psi_star[0].continuous
 
 
 def test_an_unfaulted_mesh_keeps_the_usual_default():
@@ -91,17 +119,26 @@ def test_an_unfaulted_mesh_keeps_the_usual_default():
     assert type(stokes.Unknowns.DFDt).__name__ == "SemiLagrangian"
 
 
-def test_the_getter_reports_the_grid_default_on_a_faulted_mesh_before_the_model():
+def test_the_getter_reports_the_exact_store_on_a_faulted_mesh_before_the_model():
     mesh = faulted_box()
     v = uw.discretisation.MeshVariable("v", mesh, 2, degree=2)
     p = uw.discretisation.MeshVariable("p", mesh, 1, degree=0, continuous=False)
     stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
-    assert stokes.stress_transport == "eulerian"
+    assert stokes.stress_transport == "none"
+
+
+def test_a_faulted_thin_sheet_defaults_to_the_exact_store():
+    """The default is the stress-history mixin's, so a flat ThinSheet on a faulted
+    mesh takes the exact store as Stokes does (its own default elsewhere is the
+    grid, "eulerian")."""
+    sheet = uw.systems.ThinSheet(faulted_box())
+    assert sheet.stress_transport == "none"
+    assert uw.systems.ThinSheet(plain_box()).stress_transport == "eulerian"
 
 
 def test_a_faulted_thin_sheet_refuses_a_tracing_history():
     """The guard is the stress-history mixin's, so a flat ThinSheet on a faulted
-    mesh refuses a trace-back as Stokes does (its own default is the grid)."""
+    mesh refuses a trace-back as Stokes does."""
     mesh = faulted_box()
     sheet = uw.systems.ThinSheet(mesh)
     sheet.stress_transport = "semi_lagrangian"

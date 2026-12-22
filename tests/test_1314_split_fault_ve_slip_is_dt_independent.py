@@ -85,3 +85,28 @@ def test_the_held_slip_does_not_depend_on_the_time_step(history):
     assert (fine - first_fine) / first_fine < 1.0e-3
     # and the slip at the end of the interval is the same at both steps
     assert abs(coarse - fine) / fine < 1.0e-4
+
+
+# The default does not transport the stress, so a faulted run says when its steps
+# move the material a sizeable fraction of a cell: more than a tenth of the
+# smallest cell's size (mesh.get_min_radius) in one step.
+
+def _faulted_shear(dt):
+    from test_1107_stress_history_fault_guard import faulted_box, ve_stokes
+    stokes = ve_stokes(faulted_box())          # simple shear, the largest speed 0.5
+    return stokes, dt
+
+
+def test_a_faulted_step_that_moves_a_tenth_of_a_cell_warns():
+    stokes, dt = _faulted_shear(0.1)           # 0.05 a step, against cells of about 1/16
+    with pytest.warns(RuntimeWarning, match="lagrangian"):
+        stokes.solve(timestep=dt)
+
+
+def test_a_faulted_step_that_moves_far_less_than_a_cell_is_quiet():
+    import warnings
+    stokes, dt = _faulted_shear(1.0e-4)        # 5e-5 a step
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        stokes.solve(timestep=dt)
+    assert not [w for w in caught if "a tenth of a cell" in str(w.message)]
