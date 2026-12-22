@@ -571,6 +571,15 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
     :math:`\tau_{zz} = -\operatorname{tr}\boldsymbol\tau`). ``n = 1`` is
     :class:`MaxwellViscoelastic`.
 
+    The law is written in the second invariant. A laboratory flow law is measured in
+    uniaxial tests, :math:`\dot\varepsilon = A|\sigma|^n` along the load. There
+    :math:`\tau_{II} = |\sigma|/\sqrt 3` and the deviator along the load is
+    :math:`2\sigma/3`, so its viscosity at any chosen :math:`\tau_0` is
+
+    .. math::
+
+        \eta_0 = \frac{1}{3^{(n+1)/2}\,A\,\tau_0^{\,n-1}} .
+
     **The step** is a radial return. With the trial stress
     :math:`\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^{v*})`
     (:math:`\boldsymbol\varepsilon^{v*}` the history of the scheme, as for Maxwell),
