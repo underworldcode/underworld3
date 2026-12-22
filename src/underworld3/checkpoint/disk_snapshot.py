@@ -688,12 +688,11 @@ def _matched_stored_meshes(meshes_group, meshes, path):
         stored = [vg.attrs for vg in g["variables"].values()]
         if not stored:
             continue
-        if len(candidates) == 1:
-            problem = _stored_variables_problem(candidates[0], stored, mesh_name)
-            if problem is not None:
-                return problem, {}
-        fits = [m for m in candidates
-                if _stored_variables_problem(m, stored, mesh_name) is None]
+        problems = [_stored_variables_problem(m, stored, mesh_name)
+                    for m in candidates]
+        fits = [m for m, problem in zip(candidates, problems) if problem is None]
+        if len(candidates) == 1 and not fits:
+            return problems[0], {}
         if len(fits) != 1:
             return (f"snapshot at {path}: {len(candidates)} registered meshes "
                     f"are named {mesh_name!r}, and the variables stored as "

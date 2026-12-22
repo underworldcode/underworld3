@@ -140,11 +140,18 @@ def test_meshes_of_one_name_are_told_apart_by_their_size(tmp_path):
     assert np.all(_values(Tb) == 2.0)
 
 
-def test_meshes_of_one_name_are_told_apart_by_their_variables_degree(tmp_path):
+@pytest.mark.parametrize(
+    "second",
+    [dict(num_components=1, degree=2), dict(num_components=2, degree=1),
+     dict(num_components=1, degree=1, continuous=False)],
+    ids=["degree", "components", "continuity"])
+def test_meshes_of_one_name_are_told_apart_by_how_their_variables_are_built(second, tmp_path):
+    """In a file without sizes, only the variable's components, degree and
+    continuity tell the meshes apart."""
     uw.reset_default_model()
     ma, mb = _faulted(), _faulted()
     Ta = uw.discretisation.MeshVariable("T", ma, 1, degree=1)
-    Tb = uw.discretisation.MeshVariable("T", mb, 1, degree=2)
+    Tb = uw.discretisation.MeshVariable("T", mb, **second)
     Ta.array[...] = 1.0
     Tb.array[...] = 2.0
     model = uw.get_default_model()
