@@ -328,6 +328,63 @@ def _holds_cell_coordinates(dm):
     return cell_coordinates is not None and bool(cell_coordinates.handle)
 
 
+# A localized cell's chart differs from its raw coordinates by whole periods of
+# the periodic directions: 0 or one period per vertex, nothing in between. The
+# comparison is scaled by the CELL's own extent, never by the coordinate
+# magnitude — on a box translated to x ~ 1e6 a relative-to-|x| tolerance calls a
+# 2.0 shift "no change", the chart is skipped, and the seam bug returns (#1347
+# review). The C reader (petsc_tools.c) applies the same rule with the same
+# constant, because the two must agree on when to fall back.
+_CHART_SHIFT_REL_TOL = 1e-9
+
+
+def _is_chart_lattice_shift(shift, periods, tol):
+    """Whether every vertex displacement is zero or a whole period.
+
+    Parameters
+    ----------
+    shift : numpy.ndarray
+        ``(n_vertices, cdim)``: the localized chart minus the raw coordinates.
+    periods : sequence of float
+        Each direction's period, 0.0 where the direction is not periodic.
+    tol : float
+        Absolute tolerance, scaled by the cell's extent by the caller.
+
+    A chart fresh from ``DMLocalizeCoordinates`` moves only the vertices that
+    fall outside the torus, and moves them by exactly one period; everything
+    else stays where it was. Any other displacement means the vertex
+    coordinates have moved since the chart was built — PETSc does not refresh
+    the cell-wise copy on ``DMSetCoordinates`` — and both readers must fall
+    back to the raw chart rather than classify against stale geometry.
+    """
+    for direction, period in enumerate(periods):
+        magnitude = numpy.abs(shift[:, direction])
+        if period > 0.0:
+            ok = (magnitude <= tol) | (numpy.abs(magnitude - period) <= tol)
+        else:
+            ok = magnitude <= tol
+        if not ok.all():
+            return False
+    return True
+
+
+def _control_point_offset(base, coords):
+    """A face-control-point offset that survives the coordinates' resolution.
+
+    ``base`` is the geometric offset the caller wants (a fraction of a cell).
+    It is raised to a few ulp of the largest coordinate magnitude when the mesh
+    sits far from the origin, where ``base`` alone rounds away: at y ~ 1e9,
+    eps(1e9) ~ 1e-7, so an absolute 1e-8 inner/outer pair collapses onto one
+    point and the boundary sign test becomes a coin toss. Measured on a
+    NON-periodic box at (1e6, 1e9): every interior point classified exterior.
+    A no-op for a mesh near the origin, which is every mesh in the suite.
+    """
+    if not numpy.size(coords):
+        return base
+    magnitude = float(numpy.abs(coords).max())
+    return max(base, 16.0 * numpy.finfo(float).eps * magnitude)
+
+
 def _vertex_section_dm(dm, name):
     """Clone of ``dm`` whose local section holds ``cdim`` values on each vertex.
 
@@ -2005,6 +2062,69 @@ class Mesh(Stateful, uw_object):
             # Register once per mesh: re-installs (submesh re-extraction,
             # adaptation) replace the array, not the mesh's flush identity.
             self._collective_flush_id = register_collective_flush(self)
+        self._refresh_periodic_chart()
+
+    def _refresh_periodic_chart(self):
+        """Cache whether PETSc holds a per-cell chart, and its periods.
+
+        Both questions are COLLECTIVE — ``DMGetCoordinatesLocalized`` reports a
+        global flag through an allreduce, and ``DMGetCellCoordinatesLocal``
+        runs a ``DMGlobalToLocal`` the first time it is asked — and the locator
+        reads them from rank-dependent paths (one rank builds its tables while
+        another skips them), so a collective taken there deadlocks. They are
+        answered here instead, from ``_install_coords_array``, which every
+        coordinate change and every DM replacement goes through
+        (construction, submesh re-extraction, remesh, adaptation).
+
+        petsc4py 3.25.5 exposes neither ``DMGetCoordinatesLocalizedLocal`` nor
+        ``DMGetCellCoordinatesLocalNoncollective``, so this warm-up is the
+        guard: after it, the locator's reads are local.
+        """
+        self._periodic_chart = bool(self.dm.getCoordinatesLocalized())
+        self._periodic_lengths = (0.0,) * self.cdim
+        self._periodic_chart_warned = False
+        # A chart refresh outranks the locator's own cache key: drop it here so
+        # no locator built on the previous chart can outlive this call.
+        self._simplex_locator_cache = None
+        if not self._periodic_chart:
+            return
+        self.dm.getCellCoordinatesLocal()
+        # DMGetCoordinatesLocalized only reports that a cell-coordinate DM
+        # exists. PETSc's gmsh reader creates one from a $Periodic section
+        # without calling DMSetPeriodicity, so the periods below can be unset;
+        # getPeriodicity() then dereferences a NULL pointer and segfaults.
+        # Ask first (DMGetPeriodicity itself only copies pointers), and refuse
+        # with the recipe rather than proceed with zero periods — zero periods
+        # make the lattice test reject every localized cell, the locator falls
+        # back to the raw chart, and the seam strip is lost silently.
+        from underworld3.function._dminterp_wrapper import dm_periodicity_is_set
+
+        if not dm_periodicity_is_set(self.dm):
+            raise RuntimeError(
+                "underworld3: this DM carries a localized periodic coordinate "
+                "chart (DMGetCoordinatesLocalized is true) but no periodicity "
+                "metadata (DMSetPeriodicity was never called), so "
+                "DMGetPeriodicity has nothing to return and the mesh cannot "
+                "tell which directions are periodic or over what length. "
+                "PETSc's gmsh reader is the usual cause: with "
+                "-dm_plex_gmsh_periodic (the default) it merges the $Periodic "
+                "nodes and builds the chart, but never calls DMSetPeriodicity. "
+                "Declare the periods on the DMPlex before constructing the "
+                "Mesh, e.g. for the 1x1 gmsh box in "
+                "probe_gmsh_periodic_import.py with dx = 1/32:\n"
+                "    uw.cython.petsc_discretisation.petsc_dm_set_periodicity(\n"
+                "        dm, [dx, 0.0], [0.0, 0.0], [1.0, -1.0])\n"
+                "where maxCell is the cell size, Lstart the period origin and "
+                "a negative L marks a non-periodic direction. Do not pass zero "
+                "periods: that silently reverts the locator to the raw seam "
+                "chart and drops the seam strip."
+            )
+        _, _, lengths = self.dm.getPeriodicity()
+        lengths = numpy.asarray(lengths, dtype=float).reshape(-1)
+        self._periodic_lengths = tuple(
+            float(lengths[d]) if d < lengths.size and lengths[d] > 0.0 else 0.0
+            for d in range(self.cdim)
+        )
 
     def _deferred_canonical_flush(self):
         """Collective flush target for ``uw.synchronised_array_update``.
@@ -7594,6 +7714,98 @@ class Mesh(Stateful, uw_object):
         )
         return numpy.array(local_coords.array).reshape(-1, self.cdim)
 
+    def _localized_cell_vertices(
+        self, dm, cells: numpy.ndarray, P_raw: numpy.ndarray
+    ) -> numpy.ndarray:
+        """Per-cell vertex coordinates from PETSc's periodic coordinate chart.
+
+        A periodic ``DM`` keeps, in its cell-coordinate DM, a per-cell copy of
+        the coordinates of the cells that straddle the seam, unwrapped so that
+        each cell is contiguous (``DMLocalizeCoordinates``, reported by
+        ``DMGetCoordinatesLocalized``). ``DMPlexGetCellCoordinates`` returns
+        that chart, and PETSc's own geometry readers use it: ``DMLocatePoints``
+        locates in it, ``DMPlexComputeCellGeometryFEM`` integrates in it.
+
+        The locator tables below did not. They read ``_nav_coords``, the raw
+        vertex chart, in which a seam cell spans the whole domain: its centroid
+        sits at mid-domain, its half-spaces enclose every point of that row (so
+        it claims its neighbours' points), and the strip past the last raw
+        vertex belongs to no cell at all — which makes
+        :meth:`points_in_domain` report it exterior, and ``Swarm.migrate``
+        delete a marker there.
+
+        Parameters
+        ----------
+        dm : petsc4py.PETSc.DMPlex
+            The DM the cells are numbered on (the nav DM where there is one).
+        cells : numpy.ndarray
+            Cell point numbers, the order ``P_raw`` is stacked in.
+        P_raw : numpy.ndarray
+            Raw vertex coordinates, shape ``(n_cells, n_vertices, cdim)``, in
+            closure order.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``P_raw`` itself when no cell's chart differs from its raw one, so
+            a mesh without a periodic seam takes exactly the path it took
+            before.
+        """
+        if dm is not self.dm or not getattr(self, "_periodic_chart", False):
+            return P_raw
+        section = dm.getCellCoordinateSection()
+        coordinates = dm.getCellCoordinatesLocal()
+        if section is None or coordinates is None or not coordinates.handle:
+            return P_raw
+        # Get-borrowed: neither is ours to destroy (same pattern as
+        # _holds_cell_coordinates).
+        array = coordinates.getArray()
+        periods = self._periodic_lengths
+        n_cells, num_vertices, cdim = P_raw.shape
+        moved = {}
+        stale = 0
+        for cell in range(n_cells):
+            point = int(cells[cell])
+            if section.getDof(point) != num_vertices * cdim:
+                # A cell whose chart is unchanged carries no cell-wise dofs:
+                # DMLocalizeCoordinates stores only the cells that need it.
+                continue
+            offset = section.getOffset(point)
+            block = numpy.asarray(
+                array[offset:offset + num_vertices * cdim]
+            ).reshape(num_vertices, cdim)
+            shift = block - P_raw[cell]
+            extent = float(numpy.ptp(P_raw[cell], axis=0).max())
+            tol = _CHART_SHIFT_REL_TOL * extent if extent > 0.0 else 0.0
+            if not _is_chart_lattice_shift(shift, periods, tol):
+                stale += 1
+                continue
+            if numpy.abs(shift).max() <= tol:
+                continue
+            moved[cell] = block
+        if stale:
+            # The chart describes a mesh that has since moved. Both readers
+            # fall back to the raw coordinates (petsc_tools.c applies the same
+            # test), so say so once rather than silently reverting to the
+            # pre-#1346 behaviour for this mesh.
+            if not getattr(self, "_periodic_chart_warned", False):
+                uw.pprint(
+                    "underworld3: the periodic cell chart no longer matches this "
+                    "mesh's coordinates (a coordinate change moves the vertices "
+                    "and PETSc does not refresh the cell-wise copy), so the "
+                    "locator and the interpolator both fall back to the raw "
+                    "vertex chart. Classification and interpolation inside the "
+                    "seam element revert to the behaviour before #1346.",
+                )
+                self._periodic_chart_warned = True
+            return P_raw
+        if not moved:
+            return P_raw
+        localized = P_raw.copy()
+        for cell, block in moved.items():
+            localized[cell] = block
+        return localized
+
     def _build_kd_tree_index(self):
 
         if hasattr(self, "_index") and self._index is not None:
@@ -7626,6 +7838,9 @@ class Mesh(Stateful, uw_object):
         # Use raw internal array for KD-tree construction (avoid unit-aware wrapping)
         P = nav_coords[self._coord_rows_for_points(nav_dm, verts.ravel())].reshape(
             n_cells, cell_num_points, self.cdim)
+        # A periodic DM's seam cells have a different, unwrapped chart (see the
+        # helper); everything else comes back unchanged.
+        P = self._localized_cell_vertices(nav_dm, cells, P)
         centroids = P.mean(axis=1)
         # Largest distance from a cell centroid to one of that cell's own
         # vertices, maximised over local cells. A convex cell is the convex
@@ -7791,18 +8006,42 @@ class Mesh(Stateful, uw_object):
         mesh_cell_inner_control_points = numpy.ndarray(
             shape=(cell_num_faces, num_local_cells, self.cdim)
         )
+        face_offset = _control_point_offset(1e-3, nav_coords)
+
+        cells = numpy.arange(cStart, cEnd, dtype=numpy.int64)
+        cell_vertices = numpy.array(
+            [nav_dm.getTransitiveClosure(int(c))[0][-cell_num_points:]
+             for c in cells],
+            dtype=numpy.int64).reshape(num_local_cells, cell_num_points)
+        raw_coords = nav_coords[
+            self._coord_rows_for_points(nav_dm, cell_vertices.ravel())].reshape(
+                num_local_cells, cell_num_points, self.cdim)
+        vertex_coords = self._localized_cell_vertices(
+            nav_dm, cells, raw_coords)
+        chart_moves = vertex_coords is not raw_coords
 
         for cell, cell_id in enumerate(range(cStart, cEnd)):
             cell_faces = nav_dm.getCone(cell_id)
-            points = nav_dm.getTransitiveClosure(cell_id)[0][-cell_num_points:]
-            # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
-            cell_point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]
+            if chart_moves:
+                # This cell's own chart. A vertex shared with a neighbouring
+                # cell has two positions and only this one describes THIS cell,
+                # so the face vertices are looked up here, never globally.
+                cell_point_coords = vertex_coords[cell]
+                row_of = {int(p): i for i, p in enumerate(cell_vertices[cell])}
+            else:
+                # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
+                cell_point_coords = raw_coords[cell]
 
             for face in range(cell_num_faces):
 
                 points = nav_dm.getTransitiveClosure(cell_faces[face])[0][-face_num_points:]
-                # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
-                point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]
+                if chart_moves:
+                    point_coords = numpy.array(
+                        [cell_point_coords[row_of[int(p)]] for p in points])
+                else:
+                    # Use raw internal array for internal mesh operations (avoid unit-aware wrapping)
+                    point_coords = nav_coords[
+                        self._coord_rows_for_points(nav_dm, points)]
 
                 face_centroid = point_coords.mean(axis=0)
                 cell_centroid = cell_point_coords.mean(axis=0)
@@ -7815,8 +8054,8 @@ class Mesh(Stateful, uw_object):
                 )
 
                 # Compute control points (all arrays are already plain numpy, no units)
-                outside_control_point = 1e-3 * normal + face_centroid
-                inside_control_point = -1e-3 * normal + face_centroid
+                outside_control_point = face_offset * normal + face_centroid
+                inside_control_point = -face_offset * normal + face_centroid
 
                 mesh_cell_outer_control_points[face, cell, :] = outside_control_point
                 mesh_cell_inner_control_points[face, cell, :] = inside_control_point
@@ -8045,12 +8284,47 @@ class Mesh(Stateful, uw_object):
         if nav_centroids is None:
             nav_centroids = self._centroids
 
+        # A periodic seam cell's boundary faces must be built from that cell's
+        # own chart (see _localized_cell_vertices): on a mesh periodic in a
+        # direction that carries boundary faces, the raw chart puts the face at
+        # the wrong end of the period, so its normal and its control points
+        # would sit a whole period away from the face they belong to.
+        chart_moves = (nav_dm is self.dm
+                        and bool(getattr(self, "_periodic_chart", False)))
+        chart_row = None
+        if chart_moves:
+            boundary_cells = numpy.unique(numpy.array(
+                [int(nav_dm.getJoin(face)[0]) for face in boundary_faces],
+                dtype=numpy.int64))
+            cell_vertices = numpy.array(
+                [nav_dm.getTransitiveClosure(int(c))[0][-cell_num_points:]
+                 for c in boundary_cells],
+                dtype=numpy.int64).reshape(len(boundary_cells), cell_num_points)
+            raw_coords = nav_coords[
+                self._coord_rows_for_points(nav_dm, cell_vertices.ravel())].reshape(
+                    len(boundary_cells), cell_num_points, self.cdim)
+            vertex_coords = self._localized_cell_vertices(
+                nav_dm, boundary_cells, raw_coords)
+            chart_moves = vertex_coords is not raw_coords
+            if chart_moves:
+                chart_row = {int(c): i for i, c in enumerate(boundary_cells)}
+
+        boundary_offset = _control_point_offset(1e-8, nav_coords)
+
         for face in boundary_faces:
             cell = nav_dm.getJoin(face)[0]
             points = nav_dm.getTransitiveClosure(face)[0][-face_num_points:]
-            point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]  # raw array for internal calculations
+            if chart_moves:
+                row = chart_row[int(cell)]
+                chart_index = {int(p): i
+                               for i, p in enumerate(cell_vertices[row])}
+                point_coords = numpy.array(
+                    [vertex_coords[row][chart_index[int(p)]] for p in points])
+                cell_centroid = vertex_coords[row].mean(axis=0)
+            else:
+                point_coords = nav_coords[self._coord_rows_for_points(nav_dm, points)]  # raw array for internal calculations
+                cell_centroid = nav_centroids[cell - cStart]
             face_centroid = point_coords.mean(axis=0)
-            cell_centroid = nav_centroids[cell - cStart]
 
             # Dimension-case dispatch lives in _facet_outward_unit_normal;
             # only the tangent-plane case (bounded 2-manifold in 3-space,
@@ -8058,8 +8332,11 @@ class Mesh(Stateful, uw_object):
             # coordinates, fetched lazily to keep the common cases cheap.
             cell_point_coords = None
             if self.dim == 2 and self.cdim == 3:
-                cell_points = nav_dm.getTransitiveClosure(cell)[0][-cell_num_points:]
-                cell_point_coords = nav_coords[self._coord_rows_for_points(nav_dm, cell_points)]
+                if chart_moves:
+                    cell_point_coords = vertex_coords[row]
+                else:
+                    cell_points = nav_dm.getTransitiveClosure(cell)[0][-cell_num_points:]
+                    cell_point_coords = nav_coords[self._coord_rows_for_points(nav_dm, cell_points)]
 
             normal = self._facet_outward_unit_normal(
                 point_coords, face_centroid, cell_centroid,
@@ -8068,11 +8345,11 @@ class Mesh(Stateful, uw_object):
 
             # Control points near centroid
 
-            outside_control_point = 1e-8 * normal + face_centroid
+            outside_control_point = boundary_offset * normal + face_centroid
             control_points_list.append(outside_control_point)
             control_point_sign_list.append(-1)
 
-            inside_control_point = -1e-8 * normal + face_centroid
+            inside_control_point = -boundary_offset * normal + face_centroid
             control_points_list.append(inside_control_point)
             control_point_sign_list.append(1)
 
@@ -8080,11 +8357,11 @@ class Mesh(Stateful, uw_object):
 
             for pt in range(0, face_num_points):
 
-                outside_control_point = 1e-8 * normal + 0.8 * point_coords[pt] + 0.2 * face_centroid
+                outside_control_point = boundary_offset * normal + 0.8 * point_coords[pt] + 0.2 * face_centroid
                 control_points_list.append(outside_control_point)
                 control_point_sign_list.append(-1)
 
-                inside_control_point = -1e-8 * normal + 0.8 * point_coords[pt] + 0.2 * face_centroid
+                inside_control_point = -boundary_offset * normal + 0.8 * point_coords[pt] + 0.2 * face_centroid
                 control_points_list.append(inside_control_point)
                 control_point_sign_list.append(1)
 
@@ -8857,14 +9134,63 @@ class Mesh(Stateful, uw_object):
             cells = self._get_closest_local_cells_internal(coords, tol=self._EVAL_CONTAIN_TOL)
         return numpy.asarray(cells) >= 0
 
+    def _simplex_cell_vertices(self):
+        """Per-cell vertex coordinates for the simplex locator, in each cell's
+        own chart (see :meth:`_localized_cell_vertices`).
+
+        A straight-sided simplex mesh has one chart per vertex, except at a
+        periodic seam: a vertex identified across the seam has the raw position
+        ``x = 0`` in every cell but the seam cell, which puts it at ``x = L``.
+        Only a per-cell table describes the seam cell correctly, so the locator
+        is fed this table instead of a per-vertex array. Returns the raw table
+        unchanged on a mesh without a seam, and ``None`` on a rank holding no
+        cells.
+        """
+        from underworld3.utilities._plex_topology import closure_points
+
+        cStart, cEnd = self.dm.getHeightStratum(0)
+        if cEnd <= cStart:
+            return None
+        cells = numpy.arange(cStart, cEnd, dtype=numpy.int64)
+        verts = closure_points(self.dm, cells, 0)
+        if verts.shape[1] != self.dm.getDimension() + 1 or (verts < 0).any():
+            raise ValueError("SimplexLocator: the cells are not all simplices")
+        raw = self._nav_coords[
+            self._coord_rows_for_points(self.dm, verts.ravel())].reshape(
+                verts.shape[0], verts.shape[1], self.cdim)
+        return self._localized_cell_vertices(self.dm, cells, raw)
+
     def _simplex_locator(self):
         """The exact barycentric locator for this mesh's local cells, or None
         where it does not apply (quadrilaterals, hexahedra, curved cells,
         2-manifolds: they keep the cell-wall test). Rebuilt with the kd-tree,
-        i.e. whenever the coordinates change."""
+        i.e. whenever the coordinates change.
+
+        The locator is fed each cell's own chart (``_simplex_cell_vertices``),
+        so on a periodic mesh its seam cells have the unwrapped geometry and the
+        strip past the last raw vertex is contained. On a non-periodic mesh the
+        helper returns the raw table, so the tables are the arrays they always
+        were.
+        """
         self._build_kd_tree_index()
+        # Keyed on the OBJECTS themselves, held by reference: the kd-tree
+        # identity, the chart state and the DM identity. An id() integer would
+        # not do — the old tree can be freed when the coordinates move and a
+        # new one allocated at the same address, so id() repeats and the cache
+        # would answer from the previous geometry (the old-frame sampler and a
+        # mesh mover both hit this, #1347 CI). Holding the references also
+        # keeps the compared objects alive, which is what made the original
+        # `is` comparison sound. _refresh_periodic_chart runs before every
+        # kd-tree rebuild, but keying the chart too means a chart refresh that
+        # somehow outlived its kd-tree cannot leave a locator answering from
+        # the old geometry.
+        chart_key = (
+            bool(getattr(self, "_periodic_chart", False)),
+            tuple(getattr(self, "_periodic_lengths", ())),
+        )
         cached = getattr(self, "_simplex_locator_cache", None)
-        if cached is not None and cached[0] is self._index:
+        if (cached is not None and cached[0][0] is self._index
+                and cached[0][1] is self.dm and cached[0][2] == chart_key):
             return cached[1]
         locator = None
         # Decided from mesh-wide facts only (isSimplex is agreed over ranks at
@@ -8875,12 +9201,12 @@ class Mesh(Stateful, uw_object):
             from underworld3.discretisation._simplex_locator import SimplexLocator
             try:
                 locator = SimplexLocator(
-                    self.dm,
-                    lambda v: self._nav_coords[self._coord_rows_for_points(self.dm, v)])
+                    self.dm, None,
+                    cell_vertex_coords=self._simplex_cell_vertices())
             except ValueError:
                 # not simplices, or not straight-sided: the cell-wall test
                 locator = None
-        self._simplex_locator_cache = (self._index, locator)
+        self._simplex_locator_cache = ((self._index, self.dm, chart_key), locator)
         return locator
 
     def _walk_to_owning_cells(self, locator, coords):
