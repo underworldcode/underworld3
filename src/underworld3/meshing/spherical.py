@@ -16,6 +16,7 @@ import os
 import math
 
 import underworld3 as uw
+from ._gmsh_transfer import _generation, _configure_volume
 from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
 from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
@@ -40,6 +41,12 @@ def SphericalShell(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
+    gmsh_algorithm=None,
+    gmsh_threads=None,
+    smooth_refinement=True,
+    radial_grading=False,
 ):
     r"""
     Create a 3D spherical shell mesh.
@@ -57,7 +64,7 @@ def SphericalShell(
         Inner radius of the spherical shell. Set to 0 for a solid
         sphere extending to the centre.
     cellSize : float, default=0.1
-        Target mesh element size.
+        Far-field target edge length.
     degree : int, default=1
         Degree of the mesh coordinates. Only 1, straight-sided cells, is
         supported, and any other value raises (#978). A variable's own
@@ -73,6 +80,21 @@ def SphericalShell(
         Gmsh output verbosity level.
     verbose : bool, default=False
         Print diagnostic information.
+
+    in_memory : bool, optional
+        Transfer linear tetrahedra directly to PETSc without temporary mesh files.
+        Supply no filename. Distribution precedes uniform refinement.
+    gmsh_algorithm : int, optional
+        Override volume meshing with Delaunay (1), HXT (10), or parallel
+        Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
+    gmsh_threads : int, optional
+        Number of Gmsh threads on the generating rank.
+    smooth_refinement : bool, default=True
+        Apply condition-number smoothing and scaled Jacobian repair on the
+        finest uniformly refined tetrahedral mesh. Set False to skip both.
+    radial_grading : bool, default=False
+        Bias spacing towards the inner radius of each layer between smoothing
+        and repair. Requires positive refinement and smooth_refinement=True.
 
     Returns
     -------
@@ -136,6 +158,10 @@ def SphericalShell(
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
+    improve = smooth_refinement and refinement is not None and refinement > 0
+    if radial_grading and not improve:
+        raise ValueError("radial_grading requires a smoothed, refined tetrahedral shell")
+
     class boundaries(Enum):
         Lower = 11
         Upper = 12
@@ -143,7 +169,11 @@ def SphericalShell(
 
     import gmsh
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -153,73 +183,75 @@ def SphericalShell(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
-        gmsh.model.add("Sphere")
+    with _generation(uw_filename, in_memory) as generated:
+        if uw.mpi.rank == 0:
+            gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
+            gmsh.model.add("Sphere")
 
-        p1 = gmsh.model.geo.add_point(0.0, 0.0, 0.0, meshSize=cellSize)
+            ball1_tag = gmsh.model.occ.addSphere(0, 0, 0, radiusOuter)
 
-        ball1_tag = gmsh.model.occ.addSphere(0, 0, 0, radiusOuter)
+            if radiusInner > 0.0:
+                ball2_tag = gmsh.model.occ.addSphere(0, 0, 0, radiusInner)
+                gmsh.model.occ.cut(
+                    [(3, ball1_tag)], [(3, ball2_tag)], removeObject=True, removeTool=True
+                )
 
-        if radiusInner > 0.0:
-            ball2_tag = gmsh.model.occ.addSphere(0, 0, 0, radiusInner)
-            gmsh.model.occ.cut(
-                [(3, ball1_tag)], [(3, ball2_tag)], removeObject=True, removeTool=True
-            )
+            else:
+                # Use the sphere's OCC kernel so the point cannot alias a pole.
+                centre = gmsh.model.occ.addPoint(0.0, 0.0, 0.0, meshSize=cellSize)
 
-        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", cellSize)
-        gmsh.model.occ.synchronize()
+            gmsh.option.setNumber("Mesh.CharacteristicLengthMax", cellSize)
+            gmsh.model.occ.synchronize()
 
-        surfaces = gmsh.model.getEntities(2)
-        volume = gmsh.model.getEntities(3)[0]
+            surfaces = gmsh.model.getEntities(2)
+            volume = gmsh.model.getEntities(3)[0]
 
-        if radiusInner > 0.0:
-            for surface in surfaces:
-                if np.isclose(gmsh.model.get_bounding_box(surface[0], surface[1])[-1], radiusInner):
-                    gmsh.model.addPhysicalGroup(
-                        surface[0],
-                        [surface[1]],
-                        boundaries.Lower.value,
-                        name=boundaries.Lower.name,
-                    )
-                    print("Created inner boundary surface")
-                elif np.isclose(
-                    gmsh.model.get_bounding_box(surface[0], surface[1])[-1], radiusOuter
-                ):
-                    gmsh.model.addPhysicalGroup(
-                        surface[0],
-                        [surface[1]],
-                        boundaries.Upper.value,
-                        name=boundaries.Upper.name,
-                    )
-                    print("Created outer boundary surface")
+            if radiusInner > 0.0:
+                for surface in surfaces:
+                    if np.isclose(gmsh.model.get_bounding_box(surface[0], surface[1])[-1], radiusInner):
+                        gmsh.model.addPhysicalGroup(
+                            surface[0],
+                            [surface[1]],
+                            boundaries.Lower.value,
+                            name=boundaries.Lower.name,
+                        )
+                        print("Created inner boundary surface")
+                    elif np.isclose(
+                        gmsh.model.get_bounding_box(surface[0], surface[1])[-1], radiusOuter
+                    ):
+                        gmsh.model.addPhysicalGroup(
+                            surface[0],
+                            [surface[1]],
+                            boundaries.Upper.value,
+                            name=boundaries.Upper.name,
+                        )
+                        print("Created outer boundary surface")
 
-            gmsh.model.addPhysicalGroup(volume[0], [volume[1]], 99999)
-            gmsh.model.setPhysicalName(volume[1], 99999, "Elements")
+                gmsh.model.addPhysicalGroup(volume[0], [volume[1]], 99999)
+                gmsh.model.setPhysicalName(volume[0], 99999, "Elements")
 
-        else:
-            outerSurface = surfaces[0]
-            gmsh.model.addPhysicalGroup(
-                outerSurface[0],
-                [outerSurface[1]],
-                boundaries.Upper.value,
-                name=boundaries.Upper.name,
-            )
-            gmsh.model.addPhysicalGroup(volume[0], [volume[1]], 99999)
-            gmsh.model.setPhysicalName(volume[1], 99999, "Elements")
-            gmsh.model.addPhysicalGroup(0, [p1], tag=boundaries.Centre.value)
-            gmsh.model.setPhysicalName(
-                0,
-                boundaries.Centre.value,
-                boundaries.Centre.name,
-            )
+            else:
+                outerSurface = surfaces[0]
+                gmsh.model.addPhysicalGroup(
+                    outerSurface[0],
+                    [outerSurface[1]],
+                    boundaries.Upper.value,
+                    name=boundaries.Upper.name,
+                )
+                gmsh.model.addPhysicalGroup(volume[0], [volume[1]], 99999)
+                gmsh.model.setPhysicalName(volume[0], 99999, "Elements")
+                gmsh.model.mesh.embed(0, [centre], 3, volume[1])
+                gmsh.model.addPhysicalGroup(0, [centre], tag=boundaries.Centre.value)
+                gmsh.model.setPhysicalName(
+                    0,
+                    boundaries.Centre.value,
+                    boundaries.Centre.name,
+                )
 
-        gmsh.model.occ.synchronize()
+            gmsh.model.occ.synchronize()
 
-        _generate_volume_on_convex_spheres()
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+            _configure_volume(gmsh, gmsh_algorithm, gmsh_threads)
+            _generate_volume_on_convex_spheres()
 
     # Ensure boundaries conform (if refined)
     # This is equivalent to a partial function because it already
@@ -245,12 +277,11 @@ def SphericalShell(
         coords[upperIndices] *= r_o / R[upperIndices].reshape(-1, 1)
         # print(f"Refinement callback - Upper {len(upperIndices)}", flush=True)
 
-        lowerIndices = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
-            dm, "Lower"
-        )
-
-        coords[lowerIndices] *= r_i / (1.0e-16 + R[lowerIndices].reshape(-1, 1))
-        # print(f"Refinement callback - Lower {len(lowerIndices)}", flush=True)
+        if r_i > 0:
+            lower = uw.cython.petsc_discretisation.petsc_dm_find_labeled_points_local(
+                dm, "Lower"
+            )
+            coords[lower] *= r_i / R[lower, None]
 
         c2.array[...] = coords.reshape(-1)
         dm.setCoordinatesLocal(c2)
@@ -258,7 +289,7 @@ def SphericalShell(
         return
 
     new_mesh = Mesh(
-        uw_filename,
+        generated[0],
         degree=degree,
         qdegree=qdegree,
         coordinate_system_type=CoordinateSystemType.SPHERICAL,
@@ -271,6 +302,15 @@ def SphericalShell(
         refinement_callback=spherical_mesh_refinement_callback,
         verbose=verbose,
     )
+
+    if improve:
+        from ._spherical_quality import _improve_shell
+
+        _improve_shell(
+            new_mesh,
+            {"Lower": radiusInner, "Upper": radiusOuter},
+            radial_grading,
+        )
 
     class boundary_normals(Enum):
         Lower = 11
@@ -529,6 +569,12 @@ def SphericalShellInternalBoundary(
     gmsh_verbosity=0,
     verbose=False,
     write_mesh_files_only=False,
+    *,
+    in_memory=False,
+    gmsh_algorithm=None,
+    gmsh_threads=None,
+    smooth_refinement=True,
+    radial_grading=False,
 ):
     """
     Generates a spherical shell with an internal boundary using Gmsh. The function creates a 3D mesh of a spherical shell
@@ -566,6 +612,21 @@ def SphericalShellInternalBoundary(
         :class:`underworld3.discretisation.Mesh`, including the ``Inner`` and
         ``Outer`` cell-region labels. Default is False.
 
+    in_memory : bool, optional
+        Transfer linear tetrahedra directly to PETSc without temporary mesh files.
+        Supply no filename. Distribution precedes uniform refinement.
+    gmsh_algorithm : int, optional
+        Override volume meshing with Delaunay (1), HXT (10), or parallel
+        Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
+    gmsh_threads : int, optional
+        Number of Gmsh threads on the generating rank.
+    smooth_refinement : bool, default=True
+        Apply condition-number smoothing and scaled Jacobian repair on the
+        finest uniformly refined tetrahedral mesh. Set False to skip both.
+    radial_grading : bool, default=False
+        Bias spacing towards the inner radius of each layer between smoothing
+        and repair. Requires positive refinement and smooth_refinement=True.
+
     Returns
     -------
     Mesh or str
@@ -584,6 +645,10 @@ def SphericalShellInternalBoundary(
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
+    improve = smooth_refinement and refinement is not None and refinement > 0
+    if radial_grading and not improve:
+        raise ValueError("radial_grading requires a smoothed, refined tetrahedral shell")
+
     class boundaries(Enum):
         Centre = 1
         Lower = 11
@@ -599,7 +664,13 @@ def SphericalShellInternalBoundary(
 
     import gmsh
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory and write_mesh_files_only:
+        raise ValueError("in_memory=True cannot write mesh files")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -615,123 +686,122 @@ def SphericalShellInternalBoundary(
             "radiusInner < radiusInternal < radiusOuter."
         )
 
-    if uw.mpi.rank == 0:
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
-        gmsh.model.add("SphereShell_with_Internal_Surface")
+    with _generation(uw_filename, in_memory) as generated:
+        if uw.mpi.rank == 0:
+            gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
+            gmsh.model.add("SphereShell_with_Internal_Surface")
 
-        # Create the spherical shell volume.
-        outer = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusOuter)
-        inner = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusInner)
-        gmsh.model.occ.cut(
-            [(3, outer)],
-            [(3, inner)],
-            removeObject=True,
-            removeTool=True,
-        )
-
-        # Create an internal shell only to obtain a clean spherical surface at
-        # radiusInternal. That surface is embedded into the shell volume below;
-        # the duplicate volume and duplicate lower surface are removed before
-        # meshing.
-        internal = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusInternal)
-        inner_copy = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusInner)
-        gmsh.model.occ.cut(
-            [(3, internal)],
-            [(3, inner_copy)],
-            removeObject=True,
-            removeTool=True,
-        )
-
-        gmsh.model.occ.synchronize()
-        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", cellSize)
-
-        def bbox_radius(dimtag):
-            """Estimate a concentric sphere radius from the bounding box."""
-            bb = gmsh.model.get_bounding_box(dimtag[0], dimtag[1])
-            return np.sqrt(bb[3]**2 + bb[4]**2 + bb[5]**2) / np.sqrt(3.0)
-
-        # TODO(BUG): the radii are told apart to within half a cell size, so a cell
-        # size of twice the gap between two radii or more matches both (radii 0.75
-        # and 1.0 at cell size 0.5 raise below). The tolerance belongs to the radii,
-        # not the cell size.
-        volumes = gmsh.model.getEntities(3)
-        # The OCC radii are exact, so a surface or volume is told from its
-        # neighbour by a fraction of the gap between the radii. Half a cell, the
-        # earlier tolerance, is the whole gap on a coarse shell (#949).
-        radius_tolerance = 0.25 * min(radiusOuter - radiusInternal,
-                                      radiusInternal - radiusInner)
-        shell_vols = [
-            vol
-            for vol in volumes
-            if np.isclose(bbox_radius(vol), radiusOuter, atol=radius_tolerance)
-        ]
-        duplicate_vols = [
-            vol
-            for vol in volumes
-            if np.isclose(bbox_radius(vol), radiusInternal, atol=radius_tolerance)
-        ]
-
-        if len(shell_vols) != 1:
-            raise RuntimeError(
-                "Could not identify the spherical-shell volume while building "
-                "SphericalShellInternalBoundary."
+            # Create the spherical shell volume.
+            outer = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusOuter)
+            inner = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusInner)
+            gmsh.model.occ.cut(
+                [(3, outer)],
+                [(3, inner)],
+                removeObject=True,
+                removeTool=True,
             )
 
-        shell_vol = shell_vols[0]
-        shell_boundary = {
-            dimtag[1]
-            for dimtag in gmsh.model.getBoundary([shell_vol], oriented=False, recursive=False)
-            if dimtag[0] == 2
-        }
-
-        lower_surface_tags = []
-        internal_surface_tags = []
-        upper_surface_tags = []
-        duplicate_lower_tags = []
-
-        for surface in gmsh.model.getEntities(2):
-            surface_tag = surface[1]
-            r_est = bbox_radius(surface)
-            if np.isclose(r_est, radiusInner, atol=radius_tolerance):
-                if surface_tag in shell_boundary:
-                    lower_surface_tags.append(surface_tag)
-                else:
-                    duplicate_lower_tags.append(surface_tag)
-            elif np.isclose(r_est, radiusOuter, atol=radius_tolerance):
-                upper_surface_tags.append(surface_tag)
-            elif np.isclose(r_est, radiusInternal, atol=radius_tolerance):
-                internal_surface_tags.append(surface_tag)
-
-        if not lower_surface_tags or not upper_surface_tags or not internal_surface_tags:
-            raise RuntimeError(
-                "Could not identify Lower, Internal, and Upper spherical surfaces "
-                "while building SphericalShellInternalBoundary."
+            # Create an internal shell only to obtain a clean spherical surface at
+            # radiusInternal. That surface is embedded into the shell volume below;
+            # the duplicate volume and duplicate lower surface are removed before
+            # meshing.
+            internal = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusInternal)
+            inner_copy = gmsh.model.occ.addSphere(0.0, 0.0, 0.0, radiusInner)
+            gmsh.model.occ.cut(
+                [(3, internal)],
+                [(3, inner_copy)],
+                removeObject=True,
+                removeTool=True,
             )
 
-        gmsh.model.mesh.embed(2, internal_surface_tags, shell_vol[0], shell_vol[1])
-
-        remove_dimtags = duplicate_vols + [(2, tag) for tag in duplicate_lower_tags]
-        if remove_dimtags:
-            gmsh.model.remove_entities(remove_dimtags, recursive=False)
-            gmsh.model.occ.remove(remove_dimtags, recursive=False)
             gmsh.model.occ.synchronize()
+            gmsh.option.setNumber("Mesh.CharacteristicLengthMax", cellSize)
 
-        gmsh.model.addPhysicalGroup(
-            2, lower_surface_tags, boundaries.Lower.value, name=boundaries.Lower.name
-        )
-        gmsh.model.addPhysicalGroup(
-            2, internal_surface_tags, boundaries.Internal.value, name=boundaries.Internal.name
-        )
-        gmsh.model.addPhysicalGroup(
-            2, upper_surface_tags, boundaries.Upper.value, name=boundaries.Upper.name
-        )
+            def bbox_radius(dimtag):
+                """Estimate a concentric sphere radius from the bounding box."""
+                bb = gmsh.model.get_bounding_box(dimtag[0], dimtag[1])
+                return np.sqrt(bb[3]**2 + bb[4]**2 + bb[5]**2) / np.sqrt(3.0)
 
-        gmsh.model.addPhysicalGroup(shell_vol[0], [shell_vol[1]], 99999, "Elements")
+            # TODO(BUG): the radii are told apart to within half a cell size, so a cell
+            # size of twice the gap between two radii or more matches both (radii 0.75
+            # and 1.0 at cell size 0.5 raise below). The tolerance belongs to the radii,
+            # not the cell size.
+            volumes = gmsh.model.getEntities(3)
+            # The OCC radii are exact, so a surface or volume is told from its
+            # neighbour by a fraction of the gap between the radii. Half a cell, the
+            # earlier tolerance, is the whole gap on a coarse shell (#949).
+            radius_tolerance = 0.25 * min(radiusOuter - radiusInternal,
+                                          radiusInternal - radiusInner)
+            shell_vols = [
+                vol
+                for vol in volumes
+                if np.isclose(bbox_radius(vol), radiusOuter, atol=radius_tolerance)
+            ]
+            duplicate_vols = [
+                vol
+                for vol in volumes
+                if np.isclose(bbox_radius(vol), radiusInternal, atol=radius_tolerance)
+            ]
 
-        _generate_volume_on_convex_spheres()
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+            if len(shell_vols) != 1:
+                raise RuntimeError(
+                    "Could not identify the spherical-shell volume while building "
+                    "SphericalShellInternalBoundary."
+                )
+
+            shell_vol = shell_vols[0]
+            shell_boundary = {
+                dimtag[1]
+                for dimtag in gmsh.model.getBoundary([shell_vol], oriented=False, recursive=False)
+                if dimtag[0] == 2
+            }
+
+            lower_surface_tags = []
+            internal_surface_tags = []
+            upper_surface_tags = []
+            duplicate_lower_tags = []
+
+            for surface in gmsh.model.getEntities(2):
+                surface_tag = surface[1]
+                r_est = bbox_radius(surface)
+                if np.isclose(r_est, radiusInner, atol=radius_tolerance):
+                    if surface_tag in shell_boundary:
+                        lower_surface_tags.append(surface_tag)
+                    else:
+                        duplicate_lower_tags.append(surface_tag)
+                elif np.isclose(r_est, radiusOuter, atol=radius_tolerance):
+                    upper_surface_tags.append(surface_tag)
+                elif np.isclose(r_est, radiusInternal, atol=radius_tolerance):
+                    internal_surface_tags.append(surface_tag)
+
+            if not lower_surface_tags or not upper_surface_tags or not internal_surface_tags:
+                raise RuntimeError(
+                    "Could not identify Lower, Internal, and Upper spherical surfaces "
+                    "while building SphericalShellInternalBoundary."
+                )
+
+            gmsh.model.mesh.embed(2, internal_surface_tags, shell_vol[0], shell_vol[1])
+
+            remove_dimtags = duplicate_vols + [(2, tag) for tag in duplicate_lower_tags]
+            if remove_dimtags:
+                gmsh.model.remove_entities(remove_dimtags, recursive=False)
+                gmsh.model.occ.remove(remove_dimtags, recursive=False)
+                gmsh.model.occ.synchronize()
+
+            gmsh.model.addPhysicalGroup(
+                2, lower_surface_tags, boundaries.Lower.value, name=boundaries.Lower.name
+            )
+            gmsh.model.addPhysicalGroup(
+                2, internal_surface_tags, boundaries.Internal.value, name=boundaries.Internal.name
+            )
+            gmsh.model.addPhysicalGroup(
+                2, upper_surface_tags, boundaries.Upper.value, name=boundaries.Upper.name
+            )
+
+            gmsh.model.addPhysicalGroup(shell_vol[0], [shell_vol[1]], 99999, "Elements")
+
+            _configure_volume(gmsh, gmsh_algorithm, gmsh_threads)
+            _generate_volume_on_convex_spheres()
 
     if write_mesh_files_only:
         return gmsh2h5(
@@ -771,7 +841,7 @@ def SphericalShellInternalBoundary(
         return
 
     new_mesh = Mesh(
-        uw_filename,
+        generated[0],
         degree=degree,
         qdegree=qdegree,
         coordinate_system_type=CoordinateSystemType.SPHERICAL,
@@ -784,6 +854,15 @@ def SphericalShellInternalBoundary(
         refinement_callback=spherical_mesh_refinement_callback,
         verbose=verbose,
     )
+
+    if improve:
+        from ._spherical_quality import _improve_shell
+
+        _improve_shell(
+            new_mesh,
+            {"Lower": radiusInner, "Upper": radiusOuter, "Internal": radiusInternal},
+            radial_grading,
+        )
 
     class boundary_normals(Enum):
         Lower = new_mesh.CoordinateSystem.unit_e_0

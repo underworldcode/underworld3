@@ -1160,7 +1160,8 @@ class Mesh(Stateful, uw_object):
             pass  # hierarchy restored; otherwise reload the fine mesh flat below
 
         elif not refinement is None and refinement > 0:
-            self._build_refined_hierarchy(refinement, refinement_callback, boundaries)
+            with PETSc.Log.Event("UW_Hierarchy"):
+                self._build_refined_hierarchy(refinement, refinement_callback, boundaries)
 
         elif not coarsening is None and coarsening > 0:
             self._build_coarsened_hierarchy(coarsening)
@@ -1169,7 +1170,8 @@ class Mesh(Stateful, uw_object):
             # An extracted region can occupy one rank without needing a new
             # partition. Redistributing it breaks its rank-local parent maps.
             if not _preserve_partition and not self.dm.isDistributed():
-                self.sf1 = self.dm.distribute()
+                with PETSc.Log.Event("UW_Distribute"):
+                    self.sf1 = self.dm.distribute()
 
             # On manifold meshes (dim != cdim — e.g. SphericalManifold
             # and future bounded-surface patches) we want each rank to
@@ -1825,7 +1827,8 @@ class Mesh(Stateful, uw_object):
         self.dm.setRefinementUniform()
 
         if not self.dm.isDistributed():
-            self.sf1 = self.dm.distribute()
+            with PETSc.Log.Event("UW_Distribute"):
+                self.sf1 = self.dm.distribute()
 
         # This is preferable to the refineHierarchy call
         # because we can repair the refined mesh at each
