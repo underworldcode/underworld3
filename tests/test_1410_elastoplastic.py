@@ -66,22 +66,23 @@ def _invariant(tau):
     return np.sqrt(J2)
 
 
-def _return(E, plastic, accumulated, friction_angle, hardening):
+def _return(E, plastic, accumulated, friction_angle, hardening, mu=MU, bulk=K,
+            cohesion=COHESION):
     """The scalar radial return at a uniform strain E: the plastic strain and the
     accumulated plastic strain at the end of the step."""
     dim = E.shape[0]
     e = E - np.trace(E) / 3 * np.eye(dim)
-    pressure = -K * np.trace(E)
-    trial = 2 * MU * (e - plastic)
+    pressure = -bulk * np.trace(E)
+    trial = 2 * mu * (e - plastic)
     T = _invariant(trial)
     # past the apex the cohesion-and-pressure part is zero; the hardening stands
-    yield_stress = (max(COHESION * np.cos(friction_angle) + pressure * np.sin(friction_angle), 0.0)
+    yield_stress = (max(cohesion * np.cos(friction_angle) + pressure * np.sin(friction_angle), 0.0)
                     + hardening * accumulated)
     if T <= yield_stress:
         return plastic, accumulated
-    step = (T - yield_stress) / (2 * MU + hardening)
-    tau = (1 - 2 * MU * step / T) * trial
-    return e - tau / (2 * MU), accumulated + step
+    step = (T - yield_stress) / (2 * mu + hardening)
+    tau = (1 - 2 * mu * step / T) * trial
+    return e - tau / (2 * mu), accumulated + step
 
 
 # a shear with some compression, scaled along the path below
@@ -147,6 +148,74 @@ def test_along_a_strain_path_each_step_is_the_radial_return(form, dim, friction_
         stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
         assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) < 1.0e-8 * size
     assert accumulated > 0.0                     # the path yields
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form,degrees,hardening_GPa", [("displacement", 0, None), ("mixed", 0, 3),
+                                                        ("displacement", 30, 3),
+                                                        ("mixed", 30, None)])
+def test_in_a_units_model_the_stress_is_the_return_in_pascal(form, degrees, hardening_GPa):
+    """With reference quantities: moduli in GPa, a cohesion in MPa, a friction
+    angle in degrees, the hardening modulus set or left at its default. The plastic
+    strain is the return's, computed in SI, and uw.function.evaluate reads the
+    stress and its deviator in pascal before the steps and after each,
+    2 mu (e - ep) and that less K tr(eps)."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh, solver = _solver(form, 2)
+        solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+        law = solver.constitutive_model
+        mu, bulk, cohesion = 30.0e9, 50.0e9, 200.0e6
+        phi, hardening = np.radians(degrees), 1.0e9 * (hardening_GPa or 0)
+        law.Parameters.shear_modulus = uw.quantity(30, "GPa")
+        law.Parameters.bulk_modulus = uw.quantity(50, "GPa")
+        law.Parameters.cohesion = uw.quantity(200, "MPa")
+        if degrees:
+            law.Parameters.friction_angle = uw.quantity(degrees, "degree")
+        if hardening_GPa is not None:
+            law.Parameters.hardening_modulus = uw.quantity(hardening_GPa, "GPa")
+        solver.tolerance = 1.0e-11
+        scale = uw.function.expression(r"s_{\rm path}", 0.0, "the strain path's scale")
+        exact = scale * sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc(exact.T, wall)
+        points = solver.u.coords            # this rank's own nodes, with their units
+
+        def stresses_are(E, plastic):
+            tau = 2 * mu * (E - np.trace(E) / 3 * np.eye(2) - plastic)
+            sigma = tau + bulk * np.trace(E) * np.eye(2)
+            for expression, expected in ((solver.stress_deviator, tau), (solver.stress, sigma)):
+                value = uw.function.evaluate(expression, points)
+                assert uw.units(str(uw.get_units(value))).dimensionality == \
+                    uw.units("Pa").dimensionality
+                pascal = np.asarray(value.to("Pa")).reshape(-1, 2, 2)
+                error = np.abs(pascal - expected).max(initial=0.0)
+                assert _global_max(error) < 1.0e-6 * np.abs(expected).max()
+
+        plastic, accumulated = np.zeros((2, 2)), 0.0
+        scale.sym = 0.3
+        solver.solve()                                   # elastic, before a step
+        stresses_are(0.3 * STRAIN[2], plastic)
+        for s in (0.3, 1.0, 1.5, 0.5):          # below yield, yielding twice, unloading
+            scale.sym = s
+            solver.solve(timestep=uw.quantity(1, "year"))
+            E = s * STRAIN[2]
+            plastic, accumulated = _return(E, plastic, accumulated, phi, hardening,
+                                           mu=mu, bulk=bulk, cohesion=cohesion)
+            error = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
+            assert _global_max(error) < 1.0e-8 * np.abs(STRAIN[2]).max()
+            stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
+            assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) \
+                < 1.0e-8 * np.abs(STRAIN[2]).max()
+            stresses_are(E, plastic)
+        assert accumulated > 0.0                     # the path yields
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)
 
 
 # a dilation with shear: the pressure is past the apex at phi = 0.5

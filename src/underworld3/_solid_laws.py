@@ -794,10 +794,10 @@ class ElastoPlastic(LinearElastic):
     state_declaration = {
         "plastic_strain": ("SYM_TENSOR",
                            "plastic strain: the 3-D deviatoric strain the yield has taken "
-                           "(its in-plane block in plane strain)"),
+                           "(its in-plane block in plane strain)", "dimensionless"),
         "accumulated_plastic_strain": ("SCALAR",
                                        "accumulated plastic strain: the sum of each step's "
-                                       "plastic strain invariant"),
+                                       "plastic strain invariant", "dimensionless"),
     }
     relaxes = True
 
