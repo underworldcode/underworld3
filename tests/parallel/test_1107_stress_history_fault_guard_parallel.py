@@ -1,5 +1,6 @@
 """The split-fault stress-history guard (#871, #1314) at np >= 2: every rank takes
-the same decision, refuses together, and the default discontinuous store solves.
+the same decision, refuses together, and the default discontinuous store solves; the
+faulted-mesh notice takes its decisions together.
 
 Run:
     mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1107_stress_history_fault_guard_parallel.py
@@ -80,3 +81,33 @@ def test_every_rank_builds_the_discontinuous_store_when_only_one_rank_holds_the_
     history = ve_stokes(mesh, fault_bc=False).Unknowns.DFDt
     kinds = uw.mpi.comm.allgather((history.transport_on_update, history.psi_star[0].continuous))
     assert set(kinds) == {(False, False)}
+
+
+# The notice reads the cell sizes through a sub-DM, which is collective, so its
+# decisions are reduced over the ranks first. A count sized for another mesh on one
+# rank only stands in for a vector that changed size there alone.
+
+@pytest.mark.mpi(min_size=2)
+def test_the_notice_restarts_on_every_rank_when_one_rank_changes_size():
+    uw.reset_default_model()
+    stokes = ve_stokes(faulted_box())
+    stokes.solve(timestep=1.0e-3)
+    if uw.mpi.rank == 0:
+        stokes._net_displacement = np.zeros((3, 2))
+    stokes.solve(timestep=1.0e-3)
+    rows = stokes.u.vec.array.size // 2
+    shapes = uw.mpi.comm.allgather(stokes._net_displacement.shape == (rows, 2))
+    assert all(shapes)
+
+
+@pytest.mark.mpi(min_size=2)
+def test_the_notice_waits_on_every_rank_when_one_rank_has_no_step():
+    uw.reset_default_model()
+    stokes = ve_stokes(faulted_box())
+    stokes.solve(timestep=1.0e-3)
+    held = stokes._net_displacement.copy()
+    if uw.mpi.rank == 0:
+        stokes.DFDt._dt = None
+    stokes._notice_material_moved_off_the_store()
+    unchanged = uw.mpi.comm.allgather(bool(np.array_equal(stokes._net_displacement, held)))
+    assert all(unchanged)

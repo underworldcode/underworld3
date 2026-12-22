@@ -762,13 +762,17 @@ class _StressHistoryMixin:
         repartitioned) the count starts again from that solve, with the cell
         sizes read afresh.
         """
+        # Both decisions are reduced before they are acted on: reading the cell
+        # sizes builds a sub-DM, which is collective, so one rank whose vector
+        # changed size must take every rank with it.
         dt = self.DFDt._dt
-        if dt is None:
+        if uw.mpi.comm.allreduce(dt is None, op=uw.MPI.LOR):
             return
         dim = self.mesh.dim
         step = self.u.vec.array.reshape(-1, dim) * float(dt)
         held = getattr(self, "_net_displacement", None)
-        if held is None or held.shape != step.shape:
+        resized = held is None or held.shape != step.shape
+        if uw.mpi.comm.allreduce(resized, op=uw.MPI.LOR):
             self._net_displacement = np.zeros_like(step)
             self._cell_at_the_nodes = self._cell_diameter_at_the_velocity_nodes()
         self._net_displacement += step
