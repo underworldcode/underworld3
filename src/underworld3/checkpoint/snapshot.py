@@ -14,7 +14,9 @@ The snapshot module is structured so that v1.2 can replace the
 this module. Two principles support this:
 
 - **Capture by stable name, not by Python id.** Meshes are keyed by
-  ``mesh.name``, swarms by ``f"swarm_{instance_number}"``. Within a
+  ``f"{mesh.name}#{instance_number}"`` (a name alone is not unique: every
+  mesh built from a DMPlex object is ``"plexmesh"``, #1436), swarms by
+  ``f"swarm_{instance_number}"``. Within a
   single process this is overkill (object id would work); but it
   trivialises v1.1 cross-process restore and v1.2 mesh-rebuild (where
   the wrapper object survives but its DM is destroyed and recreated).
@@ -76,6 +78,15 @@ def _swarm_stable_name(swarm) -> str:
     return f"swarm_{swarm.instance_number}"
 
 
+def _mesh_stable_key(mesh) -> str:
+    """Per-process stable key for a mesh: its name and uw_object instance number.
+
+    The name alone is not unique (#1436): every mesh built from a DMPlex object
+    is named ``"plexmesh"``, so ``add_fault`` leaves two, and two boxes built
+    with the same parameters share their gmsh cache path."""
+    return f"{mesh.name}#{mesh.instance_number}"
+
+
 @dataclass
 class Snapshot:
     """Unitary state token.
@@ -94,17 +105,18 @@ class Snapshot:
         v1; v1.1's migration registry will lift older versions to the
         current schema for on-disk restore only.
     mesh_names
-        Capture order of mesh names. ``mesh.name`` is the stable key.
+        Capture order of mesh keys, ``f"{mesh.name}#{instance_number}"``
+        (:func:`_mesh_stable_key`).
     mesh_versions
         Per-mesh ``_mesh_version`` at the moment of capture. v1
         compares strictly; v1.2 will rebuild on mismatch.
     meshvar_names
-        Mapping ``mesh_name → [var clean_name, ...]``.
+        Mapping ``mesh key → [var clean_name, ...]``.
     swarm_names
         Capture order of swarm stable names
         (``f"swarm_{instance_number}"``).
     swarm_mesh_names
-        Mapping ``swarm_name → mesh_name`` so restore can verify the
+        Mapping ``swarm_name → mesh key`` so restore can verify the
         swarm's parent mesh is still the captured one.
     swarm_generations
         Captured ``_population_generation`` per swarm — informational
@@ -224,12 +236,7 @@ def _solvers_of(meshes):
 
 def _capture_mesh(snap: Snapshot, mesh) -> None:
     payload = mesh.snapshot_payload()
-    name = payload["name"]
-    if name in snap.mesh_names:
-        raise RuntimeError(
-            f"duplicate mesh name {name!r} in snapshot capture; mesh names "
-            f"must be unique within a Model"
-        )
+    name = _mesh_stable_key(mesh)
     snap.mesh_names.append(name)
     snap.mesh_versions[name] = payload["mesh_version"]
 
@@ -339,7 +346,7 @@ def _capture_swarm(snap: Snapshot, swarm) -> None:
             f"duplicate swarm name {name!r} in snapshot capture"
         )
     snap.swarm_names.append(name)
-    snap.swarm_mesh_names[name] = payload["mesh_name"]
+    snap.swarm_mesh_names[name] = _mesh_stable_key(swarm.mesh)
     snap.swarm_generations[name] = payload["population_generation"]
 
     snap.backend.save_vector(_swarm_coords_key(name), payload["coords"])
@@ -397,7 +404,7 @@ def restore(model, snap: Snapshot) -> None:
         )
 
     meshes = model._live_meshes()
-    meshes_by_name = {m.name: m for m in meshes}
+    meshes_by_name = {_mesh_stable_key(m): m for m in meshes}
     swarms_by_name = {_swarm_stable_name(s): s for s in list(model._swarms.values())}
     bearers_by_key = {_state_bearer_key(o): o for o in list(model._state_bearers)}
 
@@ -450,9 +457,10 @@ def _restore_problem(snap, meshes_by_name, swarms_by_name, bearers_by_key):
         if swarm is None:
             return f"swarm {swarm_name!r} from snapshot is not registered on this Model"
         expected_mesh_name = snap.swarm_mesh_names[swarm_name]
-        if swarm.mesh.name != expected_mesh_name:
+        if _mesh_stable_key(swarm.mesh) != expected_mesh_name:
             return (f"swarm {swarm_name!r} parent mesh changed from "
-                    f"{expected_mesh_name!r} to {swarm.mesh.name!r} since snapshot")
+                    f"{expected_mesh_name!r} to {_mesh_stable_key(swarm.mesh)!r} "
+                    f"since snapshot")
     for key, _captured_state in snap.state_bearers:
         if key not in bearers_by_key:
             return (f"state-bearer {key!r} from snapshot is not registered "

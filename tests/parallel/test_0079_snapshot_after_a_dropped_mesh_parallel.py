@@ -65,4 +65,6 @@ def test_an_in_memory_snapshot_after_a_dropped_mesh_is_rank_uniform():
     finally:
         gc.enable()
     names = MPI.COMM_WORLD.allgather(state.mesh_names)
-    assert all(n == [kept.name] for n in names), names
+    # in-memory meshes are keyed by name and instance number (#1436)
+    key = f"{kept.name}#{kept.instance_number}"
+    assert all(n == [key] for n in names), names

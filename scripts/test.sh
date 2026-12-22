@@ -530,6 +530,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_129*py --deselect=test_1293_docs_examples_reach_their_first_solve.py
   batch 4 tests/test_13*py
   batch 4 tests/test_140*py
+  batch 4 tests/test_143*py
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
