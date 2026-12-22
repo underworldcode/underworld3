@@ -3577,6 +3577,10 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
             Recommended default: with the "onset" anchor it under-stresses the
             yield point itself by 4.5 % and recovers the plastic limit to
             0.04 %, while avoiding the SNES kink penalties of ``"min"``.
+            With elasticity, the stress it gives up short of yield (about
+            δ² f / (4(1 − f)) at a trial-stress ratio f) is given up again at
+            every step, since the stress history keeps the lowered stress: 11 %
+            of a stress held at 0.8 of yield over 16 steps at δ = 0.1 (#1432).
         ``"harmonic"``: parallel blending — ``1/(1/η_ve + 1/η_pl)``.
             Smooth but undershoots τ_y for soft materials.
         ``"min"``: sharp cutoff — ``Min(η_ve, η_pl)``.

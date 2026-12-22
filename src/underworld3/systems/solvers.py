@@ -703,6 +703,39 @@ class _StressHistoryMixin:
             # D starts from the velocity as it is now, so the DEVSS pair
             # cancels on the first step as it does on every later one.
             self._devss_refresh()
+        self._notice_smooth_yield_loses_stress_each_step()
+
+    def _notice_smooth_yield_loses_stress_each_step(self):
+        """Tell the run, once, that its smooth yield law loses stress at every
+        step (#1432).
+
+        The smooth yield law (``yield_mode = "softmin"``, δ > 0) sits below the
+        exact law short of yield: at a stress ratio :math:`f = \\tau/\\tau_y` it
+        gives up about :math:`\\delta^2 f / (4(1 - f))` of the stress. A viscous
+        model gives that up once, as a change of law. An elastic model gives it up
+        again at every step, because its stress history keeps the lowered stress,
+        so the loss grows with the number of steps rather than with time. The law
+        is the user's choice and is not changed here. Decided from the model's
+        settings, which are the same on every rank; said on rank 0."""
+        if getattr(self, "_smooth_yield_notice_given", False):
+            return
+        cm = self.constitutive_model
+        if (getattr(cm, "yield_mode", None) != "softmin"
+                or not float(getattr(cm, "yield_softness", 0.0)) > 0.0
+                or not cm.is_elastic or not cm.is_viscoplastic):
+            return
+        self._smooth_yield_notice_given = True
+        if uw.mpi.rank == 0:
+            delta = float(cm.yield_softness)
+            _warn_from_caller(
+                f"this elastic model yields on the smooth yield law "
+                f"(yield_mode='softmin', yield_softness={delta:g}). Below yield it "
+                f"gives up about delta^2 f / (4 (1 - f)) of the stress, f being "
+                f"the stress over the yield stress, and an elastic model gives "
+                f"that up again at every step: a stress held at 0.8 of yield "
+                f"loses 11 % over 16 steps at delta = 0.1, and 0.16 % at "
+                f"delta = 0.01. yield_mode='min' is exact. See #1432 and the "
+                f"plasticity-solvers guide.")
 
     def _stress_history_advance(self, timestep, verbose=False, evalf=False):
         """Carry the stress history to where the momentum solve will read it.

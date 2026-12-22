@@ -187,6 +187,39 @@ never recompiles:
   viscous slope at δ = 0.1). A δ-march entry, not a single-solve law; it was refused
   as the default in review (PR #794).
 
+### With elasticity, the rounding is paid at every step (#1432)
+
+The `"onset"` anchor keeps the viscous branch exact only in the limit: short of
+yield the sqrt law sits below `Min` by about $\delta^2 f / (4(1 - f))$ of the
+stress, where $f$ is the trial stress over the yield stress (1 % at $f = 0.8$ and
+δ = 0.1). A viscous model gives that up once, as a change of law. A visco-elastic
+model gives it up again at every step, because its stress history stores the
+lowered stress and the next step starts from it, so the loss grows with the
+number of steps, not with time. A yielding fault slips a little extra at every
+step for the same reason, and more in total at a smaller time step. Measured on a
+box strained to 0.8 of yield and then held (VEP and TI-VEP alike):
+
+| law | stress lost, 4 steps | 8 steps | 16 steps |
+|---|---|---|---|
+| softmin, δ = 0.1 (default) | 3.3 % | 6.1 % | 10.8 % |
+| softmin, δ = 0.01 | 0.04 % | 0.08 % | 0.16 % |
+| `"min"` | 0 | 0 | 0 |
+
+An elastic yielding model on softmin with δ > 0 is told so, once, on its first
+step. The options:
+
+- `yield_mode = "min"` is exact, at about the same Newton cost on the fault and
+  held-box fixtures. It can fail where a step starts far from its answer: on a box
+  loaded in one step and then held, every step after the first started from the
+  loading velocity, the hard-`Min` tangent was singular there, and 11 of 12 steps
+  failed. Solved from zero (`zero_init_guess=True`), every step converged in one
+  Newton iteration.
+- A smaller δ loses about δ² less, and keeps a smooth tangent.
+- A δ march inside each step (0.1, 0.01, then 0, the history kept until the last
+  solve) gives the `"min"` answer and never failed, at 5–7 times the Newton cost
+  on a yielding fault. `stokes.solve(homotopy=True)` refuses a model with a
+  stress history, so it is not packaged.
+
 **If you march δ toward the sharp law, the only sound discipline is multi-solve:**
 hold δ constant for a full solve to tolerance, warm-start the next smaller δ,
 sharpen only between converged solves. Never ramp δ inside one SNES solve. The
