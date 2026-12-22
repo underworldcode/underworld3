@@ -576,10 +576,11 @@ class _StressHistoryMixin:
     #: :attr:`stress_transport`); the thin sheet's is the grid.
     _default_stress_transport = "semi_lagrangian"
 
-    #: A step that moves the material more than this fraction of the smallest
-    #: cell, on a faulted mesh whose stress history is not transported, is
-    #: warned of: the stored stress no longer sits on the material it belongs to.
-    _UNTRANSPORTED_STEP_FRACTION = 0.1
+    #: On a faulted mesh, whose stress history is not transported, a run is told
+    #: (once) when the material has moved this many of its local cells since the
+    #: history was made: the store places a stress no better than about a cell,
+    #: so this is where its not moving begins to matter.
+    _UNMOVED_STORE_NOTICE_CELLS = 0.5
 
     def _devss_refresh(self, verbose=False):
         """No DEVSS split on this solver."""
@@ -593,10 +594,13 @@ class _StressHistoryMixin:
 
         On a mesh with a split-node fault the default is ``"none"`` instead, held
         in the exact store: the history at the stress's own degree, discontinuous,
-        never transported. With a P2 velocity the stress of a linear law is
-        discontinuous P1, so the store holds the solve's stress exactly and
-        saving it loses nothing; this is the standard practice of keeping a
-        history at the integration points and projecting it only for output.
+        never transported. With a P2 velocity on simplex cells, the stress of a
+        law that is linear with coefficients constant in each cell (and no
+        objective-rate term) is discontinuous P1, so the store holds the
+        solve's stress to the projection's tolerance and saving it loses
+        nothing; elsewhere its projection is cell by cell. Keeping a history in
+        its own discontinuous space is the standard practice of
+        integration-point history.
         A continuous store cannot hold a stress that jumps between cells, least
         of all where the stress is singular, at a fault tip: each save drops
         that part, the next step makes it again by slipping, and the fault
@@ -605,8 +609,9 @@ class _StressHistoryMixin:
         flavours (``"semi_lagrangian"``, ``"integration_point"``,
         ``"forward"``): a trace next to the slit can read the other side of it
         (#871). ``"lagrangian"`` stays available, for a deformation large
-        enough that the stress must move with the material; a faulted run whose
-        steps move it more than a tenth of a cell is warned.
+        enough that the stress must move with the material; a faulted run is
+        told once the material has moved half of its local cell from the
+        stress it left in the store.
 
         ``"forward"`` carries the stress from a fixed set of launch points inside
         the cells (the integration points), one forward trajectory a step, and
@@ -726,8 +731,8 @@ class _StressHistoryMixin:
 
         self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=evalf)
         self._devss_refresh(verbose=verbose)
-        if getattr(self, "_warns_of_untransported_steps", False):
-            self._warn_of_a_step_the_store_cannot_follow()
+        if getattr(self, "_notices_the_unmoved_store", False):
+            self._notice_material_moved_off_the_store()
 
         # Uniform post-solve hook for any extra integrator-state storage.
         # VEP: no-op. ETD-2 / MaxwellExponentialFlowModel: refresh
@@ -738,25 +743,37 @@ class _StressHistoryMixin:
         self.is_setup = True
         self.constitutive_model._solver_is_setup = True
 
-    def _warn_of_a_step_the_store_cannot_follow(self):
-        """Warn, once, when a step moved the material more than a tenth of the
-        smallest cell on a faulted mesh, whose stress history is not transported:
-        the stored stress then no longer sits on the material it belongs to.
-        Collective: the largest speed is reduced over the ranks, so every rank
-        takes the same decision."""
-        local = self.u.vec.array
-        speed = float(np.abs(local).max()) if local.size else 0.0
-        speed = uw.mpi.comm.allreduce(speed, op=uw.MPI.MAX)
-        moved = speed * float(self.DFDt._dt)
-        cell = self.mesh.get_min_radius()
-        if moved <= self._UNTRANSPORTED_STEP_FRACTION * cell:
+    def _notice_material_moved_off_the_store(self):
+        """Tell the run, once, when the material has moved half a cell from the
+        stress it left in the store.
+
+        On a faulted mesh the stress history is not transported. The net
+        displacement since the history was made, the sum of each step's
+        :math:`\mathbf v\,\Delta t` at every velocity node (a vector sum, so a
+        cyclic load does not add up), is compared with the size of the cell
+        there (``mesh.cell_size()``). Collective: the largest ratio is reduced
+        over the ranks, so every rank takes the same decision; one rank speaks.
+        """
+        dim = self.mesh.dim
+        step = self.u.vec.array.reshape(-1, dim) * float(self.DFDt._dt)
+        if getattr(self, "_net_displacement", None) is None:
+            self._net_displacement = np.zeros_like(step)
+            cell = np.asarray(uw.function.evaluate(self.mesh.cell_size(), self.u.coords))
+            self._cell_at_the_nodes = cell.reshape(-1)
+        self._net_displacement += step
+        moved = np.linalg.norm(self._net_displacement, axis=1) / self._cell_at_the_nodes
+        cells = float(moved.max()) if moved.size else 0.0
+        cells = uw.mpi.comm.allreduce(cells, op=uw.MPI.MAX)
+        if cells < self._UNMOVED_STORE_NOTICE_CELLS:
             return
-        self._warns_of_untransported_steps = False
-        _warn_from_caller(
-            f"{type(self).__name__}: this step moved the material {moved:.3g}, more than "
-            f"a tenth of a cell (the smallest is {cell:.3g}). On a mesh with a split-node "
-            "fault the stress history is the exact store, which does not move with the "
-            "material: for a deformation this large use stress_transport='lagrangian'.")
+        self._notices_the_unmoved_store = False
+        if uw.mpi.rank == 0:
+            _warn_from_caller(
+                f"{type(self).__name__}: on this mesh with a split-node fault the stress "
+                "history is the exact store, which does not move with the material; the "
+                f"material has now moved up to {cells:.2g} of its local cells since the "
+                "history was made. For a deformation that large see "
+                "stress_transport='lagrangian' (first order in time).")
 
     #: The flavours that locate points along a trajectory and evaluate the stored
     #: history there; next to a split-node fault that evaluation can read the
@@ -922,7 +939,7 @@ class _StressHistoryMixin:
                 transport_on_update=(self.stress_transport == "eulerian"),
                 **store,
             )
-            self._warns_of_untransported_steps = split
+            self._notices_the_unmoved_store = split
         else:
             self.Unknowns.DFDt = uw.systems.ddt.SemiLagrangian(
                 self.mesh,

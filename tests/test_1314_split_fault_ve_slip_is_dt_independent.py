@@ -75,38 +75,41 @@ def _discontinuous_history(mesh, v):
         transport_on_update=False)
 
 
+# "discontinuous" is a control: the store passed in by hand, which held the slip
+# before the default did
 @pytest.mark.parametrize("history", [None, _discontinuous_history],
-                         ids=["default", "discontinuous"])
+                         ids=["default", "discontinuous-control"])
 def test_the_held_slip_does_not_depend_on_the_time_step(history):
     first_coarse, coarse = _centre_slip_after(0.05, history)
     first_fine, fine = _centre_slip_after(0.025, history)
     # after the first step the host only creeps: about 1.5e-4 of the slip here
-    assert (coarse - first_coarse) / first_coarse < 1.0e-3
-    assert (fine - first_fine) / first_fine < 1.0e-3
+    assert abs(coarse - first_coarse) / first_coarse < 1.0e-3
+    assert abs(fine - first_fine) / first_fine < 1.0e-3
     # and the slip at the end of the interval is the same at both steps
     assert abs(coarse - fine) / fine < 1.0e-4
 
 
-# The default does not transport the stress, so a faulted run says when its steps
-# move the material a sizeable fraction of a cell: more than a tenth of the
-# smallest cell's size (mesh.get_min_radius) in one step.
+# The default does not transport the stress, so a faulted run is told when the
+# material has moved half of its local cell (mesh.cell_size()) from where its
+# stress was stored: the net displacement since the history was made.
 
-def _faulted_shear(dt):
+def _faulted_shear():
     from test_1107_stress_history_fault_guard import faulted_box, ve_stokes
-    stokes = ve_stokes(faulted_box())          # simple shear, the largest speed 0.5
-    return stokes, dt
+    return ve_stokes(faulted_box())            # simple shear, the largest speed 0.5
 
 
-def test_a_faulted_step_that_moves_a_tenth_of_a_cell_warns():
-    stokes, dt = _faulted_shear(0.1)           # 0.05 a step, against cells of about 1/16
-    with pytest.warns(RuntimeWarning, match="lagrangian"):
-        stokes.solve(timestep=dt)
+def test_material_moved_half_a_cell_off_the_store_is_noticed():
+    stokes = _faulted_shear()                  # cells about 1/16 across: 0.05 a step
+    with pytest.warns(RuntimeWarning, match="of its local cells"):
+        for _ in range(2):
+            stokes.solve(timestep=0.1)
 
 
-def test_a_faulted_step_that_moves_far_less_than_a_cell_is_quiet():
+def test_material_that_stays_within_its_cell_is_not_noticed():
     import warnings
-    stokes, dt = _faulted_shear(1.0e-4)        # 5e-5 a step
+    stokes = _faulted_shear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        stokes.solve(timestep=dt)
-    assert not [w for w in caught if "a tenth of a cell" in str(w.message)]
+        for _ in range(3):
+            stokes.solve(timestep=1.0e-3)      # 5e-4 a step
+    assert not [w for w in caught if "of its local cells" in str(w.message)]

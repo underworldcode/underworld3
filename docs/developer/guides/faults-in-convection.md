@@ -148,21 +148,22 @@ then rebuilt as the trench moves:
 
 A viscoelastic law on the faulted mesh keeps its stress history in the **exact
 store** by default: discontinuous, at the stress's own degree, never transported
-(`stress_transport = "none"`). It holds the solve's stress exactly, so a held load
-gives the same slip at any time step. A continuous store (`"eulerian"`, the
-default before #1314, now refused on a faulted mesh) dropped the stress that jumps
+(`stress_transport = "none"`). For a linear law it holds the solve's stress to
+the projection's tolerance, so a held load gives the same slip at any time step. A
+continuous store (`"eulerian"`, the default before #1314, now refused on a faulted
+mesh) dropped the stress that jumps
 between cells at every save, and the fault slipped by that much again at the next
 step. That creep was largest at the tips. The store keeps the stress where it was
-made, so a model whose material moves a sizeable fraction of a cell a step, as a
-convecting lid does, wants `stress_transport = "lagrangian"`; a faulted run warns
-once a step moves the material more than a tenth of the smallest cell.
+made, so a model whose material moves by cells, as a convecting lid does, wants
+`stress_transport = "lagrangian"` (first order in time); a faulted run is told
+once the material has moved half of its local cell since the history was made.
 
 A frictionless fault whose tips are pinned has a true $r^{-1/2}$ stress
 singularity at each tip, which no mesh resolves. Outside a benchmark, the sensible
 model is a regularised tip: a cohesive or slip-weakening zone, with its
-process-zone length resolved by a few elements. The exact store removes the
-numerical creep with either tip; the regularised tip is modelling advice, not
-something the store needs.
+process-zone length resolved by a few elements. The store does not depend on the
+tip model: it keeps the stress each solve produced, so the regularised tip is
+modelling advice, not something the store needs.
 
 ## Cost and diagnostics
 
