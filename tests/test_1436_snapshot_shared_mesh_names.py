@@ -75,6 +75,39 @@ def test_a_file_of_two_meshes_it_cannot_tell_apart_is_refused(make, before_1436,
     assert np.all(_values(Tb) == 20.0)
 
 
+# A load is refused when nothing in the file tells two meshes apart, and by then
+# the stored name cannot be changed; so the save says so, while mesh.name still can.
+
+def _save_warnings(model, path):
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.save_state(file=path)
+    return [w for w in caught if "share a name" in str(w.message)]
+
+
+def test_saving_two_meshes_a_load_cannot_tell_apart_warns(tmp_path):
+    model, Ta, Tb = _two_meshes_one_name(_faulted)
+    warned = _save_warnings(model, str(tmp_path / "snap.h5"))
+    assert len(warned) == 1 and "'plexmesh'" in str(warned[0].message)
+    # still written: the load refuses it, it does not fail to find it
+    with pytest.raises(ValueError, match="fit 2 of them"):
+        model.load_state(str(tmp_path / "snap.h5"))
+
+
+def test_saving_one_faulted_mesh_does_not_warn(tmp_path):
+    uw.reset_default_model()
+    mesh = _faulted()
+    T = uw.discretisation.MeshVariable("T", mesh, 1, degree=1)
+    T.array[...] = 1.0
+    assert not _save_warnings(uw.get_default_model(), str(tmp_path / "snap.h5"))
+
+
+def test_saving_two_meshes_a_load_can_tell_apart_does_not_warn(tmp_path):
+    model, Ta, Sb = _two_meshes_one_name(_faulted, names=("T", "S"))
+    assert not _save_warnings(model, str(tmp_path / "snap.h5"))
+
+
 def test_a_restart_that_builds_the_meshes_in_the_other_order_is_refused(tmp_path):
     """The restart's meshes are the saved ones in the other order (instance
     numbers swapped, as a rebuilt script gives them). Matching by build order

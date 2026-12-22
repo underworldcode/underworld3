@@ -375,6 +375,8 @@ def write_snapshot(model, path: str) -> str:
             ],
         })
 
+    _warn_of_meshes_a_load_cannot_tell_apart(meshes, mesh_records)
+
     # Reopen the wrapper to populate /meshes with the per-mesh records
     # and to mark the groups filled.
     with uw.selective_ranks(0) as rank0:
@@ -617,6 +619,38 @@ def read_snapshot(model, path: str) -> None:
         # agreed above.
         for swarm, payload in swarm_payloads.values():
             _apply_swarm_sidecar(swarm, payload)
+
+
+def _warn_of_meshes_a_load_cannot_tell_apart(meshes, mesh_records):
+    """Warn, once and on one rank, when this snapshot holds meshes that a load
+    will refuse (#1436): a stored mesh whose variables fit more than one mesh
+    of its name, by the loader's own comparison
+    (:func:`_stored_variables_problem`). At load time the stored name can no
+    longer be changed, so the warning comes now, when ``mesh.name`` can still
+    tell them apart. A warning, not an error: the snapshot is still written,
+    and a long run is not stopped. Every quantity compared is the same on
+    every rank."""
+    by_name = {}
+    for mesh in meshes:
+        by_name.setdefault(mesh.name, []).append(mesh)
+    alike = []
+    for rec in mesh_records:
+        candidates = by_name[rec["name"]]
+        if len(candidates) < 2 or not rec["vars"]:
+            continue
+        fits = [m for m in candidates
+                if _stored_variables_problem(m, rec["vars"], rec["name"]) is None]
+        if len(fits) > 1 and rec["name"] not in alike:
+            alike.append(rec["name"])
+    if alike and uw.mpi.rank == 0:
+        warnings.warn(
+            f"this snapshot holds meshes that share a name and agree on every "
+            f"variable it records (names, components, degree, continuity, "
+            f"sizes): {', '.join(repr(n) for n in alike)}. Loading it will be "
+            f"refused, since nothing in the file tells them apart. Give each "
+            f"mesh its own name (mesh.name = ...) before saving.",
+            RuntimeWarning, stacklevel=3,
+        )
 
 
 def _stored_variables_problem(mesh, stored, mesh_name):
