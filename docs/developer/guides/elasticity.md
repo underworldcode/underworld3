@@ -471,12 +471,16 @@ Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
   the mixed form's;
 - below yield, the linear elastic law's solution; between steps, elastic about
   the state; Newton's iteration count; the refusals, at the setter and at the
-  solve.
+  solve;
+- after the first step, no step and no solve between steps sets the solver up
+  again: whether the return applies is a runtime constant, not a parameter reset.
 
 The tests fail on each of these mutants of the law: no hardening in the return's
 denominator, the 2-D invariant, no $\cos\phi$, the pressure's sign flipped or
-dropped, the solved $p$ read in place of the mechanical pressure, nothing accumulated, the plastic strain not stored, the return applied
-between steps, and, at the apex, no floor, the floor's sign guard dropped, and the
+dropped, the solved $p$ read in place of the mechanical pressure, nothing
+accumulated, the plastic strain not stored, the return applied between steps, the
+return never applied, the step's switch set as a parameter (the solver set up again
+at every step), and, at the apex, no floor, the floor's sign guard dropped, and the
 hardening inside the floor.
 
 ## Not here yet

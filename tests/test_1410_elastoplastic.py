@@ -377,6 +377,39 @@ def test_between_steps_a_solve_is_elastic_about_the_state():
 
 
 @pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_after_the_first_step_no_solve_sets_the_solver_up_again(form):
+    """Whether a step is under way is a runtime constant: after the first solve,
+    neither a step nor a solve between steps derives the kernels again (that was
+    most of a small problem's step). The new value still reaches them, as the
+    displacement under constant tractions shows: a step yields, and a solve
+    between steps at a higher load does not."""
+    hardening = 0.25
+    mesh, solver = _solver(form, 2)
+    _law(solver, hardening=hardening)
+    half = _traction(solver, "setup")
+    half.sym = 0.8 * COHESION / 2
+    solver.solve(timestep=1.0)
+    setups, inner, snes = [], solver._setup_pointwise_functions, solver.snes
+
+    def counted(*args, **kwargs):
+        setups.append(1)
+        return inner(*args, **kwargs)
+
+    solver._setup_pointwise_functions = counted
+    # (load, a step or not, the load the plastic strain has seen), over the cohesion
+    for s, timestep, yielded in ((1.3, 1.0, 1.3), (1.6, None, 1.3), (1.6, 1.0, 1.6)):
+        half.sym = s * COHESION / 2
+        solver.solve(timestep=timestep)
+        strain = s * COHESION / (2 * MU) + (yielded - 1.0) * COHESION / hardening
+        X = np.asarray(solver.u.coords)
+        U = np.asarray(solver.u.array).reshape(-1, 2)
+        assert _global_max(np.abs(U[:, 0] - X[:, 0] * strain).max(initial=0.0)) < 1.0e-9 * strain
+    assert not setups
+    assert solver.snes is snes
+
+
+@pytest.mark.tier_b
 @pytest.mark.parametrize("form,friction_angle,penalty", [("displacement", 0.0, None),
                                                          ("mixed", 0.4, 0.0),
                                                          ("mixed", 0.4, 1.0)])

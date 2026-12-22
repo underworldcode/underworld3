@@ -844,13 +844,16 @@ class ElastoPlastic(LinearElastic):
         _refuse_what_is_negative("hardening_modulus", self.Parameters.hardening_modulus)
 
     def _begin_step(self, length, timestep, previous):
-        """A step: the return applies. The step's length is not read."""
-        self.Parameters.in_step = 1
+        """A step: the return applies. The step's length is not read. The value is
+        set on the parameter's expression, a runtime constant that every solve
+        packs afresh; set as a parameter, it has the solver derive its kernels
+        again at every step (as a new timestep did, #1026)."""
+        self.Parameters.in_step.sym = 1
         return 1
 
     def _end_step(self):
         """Back to between steps: elastic about the state."""
-        self.Parameters.in_step = 0
+        self.Parameters.in_step.sym = 0
 
     def _pressure(self):
         r"""The pressure the yield reads, positive in compression: the mixed
