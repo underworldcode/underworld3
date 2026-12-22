@@ -180,6 +180,17 @@ multiplier vanishes and the solution is `Elasticity`'s on the same mesh. A penal
 above $K/\mu$ would change the sign of the row's $\operatorname{tr}\boldsymbol\varepsilon$
 term and is refused where the moduli are numbers.
 
+In 3-D, set a penalty where the displacement conditions allow a uniform dilation
+$\mathbf u = c\,\mathbf x$, as rollers on three walls that meet at a corner do. A
+dilation has no deviatoric strain, so at $\lambda = 0$ the displacement block is
+singular. The problem is still well posed (the constraint row holds the volume), but
+the preconditioner inverts that block, and the iterative solve stalls and warns that it
+diverged. A linear elastic bar pulled along $x$ between such rollers stopped 5% off
+after 24 s with no penalty, and took one linear iteration and 0.6 s at
+$\lambda = 0.1$ or 1 (100 tetrahedra). `solver.penalty = 1.0` will do, or $K/\mu$ if
+that is smaller. A wall held in every component, or rollers on two opposite walls,
+exclude the dilation. So does plane strain, where in-plane dilation has a deviator.
+
 ## Laws with state: Maxwell viscoelasticity
 
 `uw.constitutive_models.solid.MaxwellViscoelastic` adds a dashpot in series
@@ -290,6 +301,17 @@ law.Parameters.shear_viscosity = uw.quantity(1.0e19, "Pa*s")   # at tau_0
 law.Parameters.reference_stress = uw.quantity(1.0, "MPa")
 ```
 
+**The coefficient is written in the second invariant**, not in uniaxial stress:
+$\tau_{II} = \sqrt{\boldsymbol\tau:\boldsymbol\tau/2}$. A laboratory flow law is measured
+in uniaxial tests, $\dot\varepsilon = A|\sigma|^n$ along the load. There
+$\tau_{II} = |\sigma|/\sqrt 3$ and the deviator along the load is $2\sigma/3$, so
+
+$$
+\eta_0 = \frac{1}{3^{(n+1)/2}\,A\,\tau_0^{\,n-1}}
+$$
+
+for any chosen $\tau_0$ (at $n = 1$, the familiar $\eta = 1/3A$).
+
 Tested so far (`tests/test_1409_power_law_creep.py`), against closed forms and
 recurrences rather than a published creep benchmark:
 - the ratio against the cubic's closed form over 20 decades, its derivative
@@ -299,6 +321,10 @@ recurrences rather than a published creep benchmark:
   step changing). Here the solution is shaped by the compiled stress; in the tests
   below the displacement is imposed, and what is checked is the state update and,
   through Newton's iteration count, the tangent;
+- a 3-D bar under a uniaxial stress, creeping at the laboratory rate $A|\sigma|^n$
+  through the conversion above, and at half of it across the load (n = 3 pulled, 3.5
+  pushed);
+- the stress in Pa in a units model, against the radial return;
 - fixed strain stepped against the radial-return recurrence (n = 3 and 5, both
   forms, 2-D and 3-D, and BDF2);
 - `n = 1` against Maxwell;

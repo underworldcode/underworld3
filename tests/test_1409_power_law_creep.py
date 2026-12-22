@@ -221,6 +221,43 @@ def test_pure_shear_under_a_constant_traction_creeps_at_the_closed_form_rate(for
 
 
 @pytest.mark.tier_b
+@pytest.mark.parametrize("form,n,A,stress", [("displacement", 3, 2.0e3, 0.02),
+                                             ("mixed", 3.5, 1.0e4, -0.02)])
+def test_a_bar_under_uniaxial_stress_creeps_at_the_laboratory_rate(form, n, A, stress):
+    """A flow law measured in uniaxial tests, rate = A |sigma|^n along the load, is
+    this law with eta0 = 1/(3^((n+1)/2) A tau0^(n-1)), tau0 any reference stress:
+    under a uniaxial sigma the deviator along the load is 2 sigma/3 and tau_II =
+    |sigma|/sqrt(3). A 3-D bar pulled or pushed along x, its sides free: u_x =
+    x (sigma/E + rate t), and half the creep rate, of the other sign, across it.
+    The walls are rollers that meet at a corner, which leave the mixed form's
+    displacement block singular (a uniform dilation) unless it has a penalty."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0,) * 3, maxCoords=(1.0,) * 3,
+                                             cellSize=0.5)
+    solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
+    law = _law(solver, n)
+    law.Parameters.shear_viscosity = 1.0 / (3 ** ((n + 1) / 2) * A * TAU0 ** (n - 1))
+    if form == "mixed":
+        solver.penalty = 1.0
+    for axis, wall in enumerate(("Left", "Front", "Bottom")):
+        solver.add_essential_bc([0.0 if i == axis else None for i in range(3)], wall)
+    solver.add_natural_bc([-stress, 0.0, 0.0], "Right")  # minus the traction
+    young = 9 * K * MU / (3 * K + MU)
+    poisson = (3 * K - 2 * MU) / (2 * (3 * K + MU))
+    rate = np.sign(stress) * A * abs(stress) ** n
+    t = 0.0
+    for dt in (0.3, 0.5, 0.4):
+        solver.solve(timestep=dt)
+        t += dt
+        X = np.asarray(solver.u.coords)
+        U = np.asarray(solver.u.array).reshape(-1, 3)
+        along = stress / young + rate * t
+        across = -poisson * stress / young - rate * t / 2
+        error = np.abs(U - X * np.array([along, across, across])).max(initial=0.0)
+        assert _global_max(error) < 1.0e-8 * abs(along)
+    assert abs(rate * t) > 0.5 * abs(stress / young)     # the creep is not lost in the elastic strain
+
+
+@pytest.mark.tier_b
 def test_an_exponent_of_one_is_maxwell():
     """n = 1: the dashpot is linear, and every step is the Maxwell law's."""
     E = STRAIN[2]

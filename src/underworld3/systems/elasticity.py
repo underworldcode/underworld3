@@ -724,6 +724,13 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
     :math:`P` term
     removes it), so ``petsc_use_pressure_nullspace`` is refused; the DEVSS split,
     a viscoelastic flow device, is refused too.
+
+    In 3-D, set a :attr:`penalty` (1 will do, or :math:`K/\mu` if that is smaller)
+    where the displacement conditions
+    allow a uniform dilation, as rollers on three walls that meet at a corner do. A
+    dilation has no deviatoric strain, so without a penalty the displacement block is
+    singular. The problem is still well posed, but the preconditioner inverts that
+    block and the iterative solve stalls: it warns that it diverged.
     """
 
     class _Unknowns(SNES_Stokes._Unknowns):
