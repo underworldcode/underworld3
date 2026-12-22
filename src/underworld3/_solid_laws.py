@@ -745,7 +745,8 @@ class ElastoPlastic(LinearElastic):
     \sqrt{\tfrac12\boldsymbol\tau:\boldsymbol\tau}` the 3-D invariant (in plane strain
     it includes :math:`\tau_{zz} = -\operatorname{tr}\boldsymbol\tau`), :math:`P` the
     pressure, positive in compression (the displacement form's :math:`-K\operatorname{tr}
-    \boldsymbol\varepsilon`; the mixed form's solved pressure), and
+    \boldsymbol\varepsilon`; the mixed form's mechanical pressure, whatever its
+    penalty), and
     :math:`\bar\varepsilon^p` the accumulated plastic strain, the sum of each step's
     :math:`(\Delta\boldsymbol\varepsilon^p)_{II}`. ``friction_angle = 0`` (the default)
     is J2; above it, Drucker-Prager with no dilatancy (the flow is deviatoric,
@@ -795,9 +796,7 @@ class ElastoPlastic(LinearElastic):
     is the elastic shear modulus: the stiffness over a step falls to zero where a
     perfectly plastic material flows. A yielding material is nearly incompressible
     in its flow: use ``uw.systems.Elasticity_Mixed``. Not yet: an initial stress
-    (the yield would not see it) and, for a pressure-dependent yield, the mixed
-    form's penalty (the yield reads the solved pressure, which the penalty moves);
-    the solvers refuse both.
+    (the yield would not see it); the solvers refuse it.
     """
 
     state_declaration = {
@@ -853,24 +852,13 @@ class ElastoPlastic(LinearElastic):
         """Back to between steps: elastic about the state."""
         self.Parameters.in_step = 0
 
-    @property
-    def reads_pressure(self):
-        r"""Whether the yield reads the pressure: a friction angle that is not
-        the number zero."""
-        from underworld3.function.expressions import unwrap_expression
-        try:
-            return float(unwrap_expression(self.Parameters.friction_angle,
-                                           mode="nondimensional")) != 0.0
-        except (TypeError, ValueError):
-            return True
-
     def _pressure(self):
         r"""The pressure the yield reads, positive in compression: the mixed
-        form's solved pressure, or the displacement form's
+        form's mechanical pressure, or the displacement form's
         :math:`-K\operatorname{tr}\boldsymbol\varepsilon`."""
-        p = getattr(self.Unknowns, "p", None)
-        if p is not None:
-            return p.sym[0]
+        pressure = getattr(self.Unknowns, "mechanical_pressure", None)
+        if pressure is not None:
+            return pressure
         return -self.Parameters.bulk_modulus * self.volumetric_strain
 
     def _trial(self):

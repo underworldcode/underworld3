@@ -412,9 +412,9 @@ for load in loads:
   `solve()` with no time step, the law is elastic about its current state, so
   after a step `solver.stress` is the stress the step returned to.
 - **Pressure.** The displacement form's yield reads $-K\operatorname{tr}\boldsymbol\varepsilon$;
-  the mixed form's reads the solved pressure, and its tangent couples the two
-  fields. With a friction angle the mixed form's penalty must be zero (the penalty
-  moves the solved pressure off the mechanical one); this is refused.
+  the mixed form's reads the mechanical pressure (`solver.pressure`), and its
+  tangent couples the two fields. A penalty moves the solved $p$, not the pressure
+  the yield reads, so one can be set with a friction angle.
 - **The apex.** In tension past $P = -C\cot\phi$ the cohesion-and-pressure part
   of the yield stress is zero and the hardening alone holds the stress. With no
   hardening a point there carries no deviatoric stress and has no shear stiffness,
@@ -458,7 +458,9 @@ Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
 - a uniform strain loaded past yield, unloaded, yielding in the opposite
   direction, then turned while yielding, against the scalar return at every
   integration point (J2, Drucker-Prager, hardening; both forms in plane strain,
-  the mixed form in 3-D);
+  the mixed form in 3-D and with a penalty);
+- a 3-D bar with friction and hardening, squeezed on rollers on three walls that
+  meet at a corner, in the mixed form with a penalty, against its closed form;
 - past the apex with hardening, against the same return, with a second step at
   the same strain elastic;
 - pure shear under constant tractions with hardening, whose displacement is
@@ -473,7 +475,7 @@ Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
 
 The tests fail on each of these mutants of the law: no hardening in the return's
 denominator, the 2-D invariant, no $\cos\phi$, the pressure's sign flipped or
-dropped, nothing accumulated, the plastic strain not stored, the return applied
+dropped, the solved $p$ read in place of the mechanical pressure, nothing accumulated, the plastic strain not stored, the return applied
 between steps, and, at the apex, no floor, the floor's sign guard dropped, and the
 hardening inside the floor.
 

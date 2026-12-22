@@ -118,18 +118,23 @@ def _traction(solver, name):
 
 
 @pytest.mark.tier_b
-@pytest.mark.parametrize("form,dim,friction_angle,hardening",
-                         [("displacement", 2, 0.0, 0.0), ("mixed", 2, 0.0, 0.0),
-                          ("mixed", 2, 0.5, 0.0), ("mixed", 2, 0.0, 0.3),
-                          ("displacement", 2, 0.5, 0.3), ("mixed", 3, 0.5, 0.3)])
+@pytest.mark.parametrize("form,dim,friction_angle,hardening,penalty",
+                         [("displacement", 2, 0.0, 0.0, None), ("mixed", 2, 0.0, 0.0, 0.0),
+                          ("mixed", 2, 0.5, 0.0, 0.0), ("mixed", 2, 0.0, 0.3, 0.0),
+                          ("displacement", 2, 0.5, 0.3, None), ("mixed", 3, 0.5, 0.3, 0.0),
+                          ("mixed", 2, 0.5, 0.3, 1.0)])
 def test_along_a_strain_path_each_step_is_the_radial_return(form, dim, friction_angle,
-                                                            hardening):
+                                                            hardening, penalty):
     """A uniform strain held on every wall, loaded past yield, unloaded,
     reloaded, then turned while yielding (so the flow direction is not the
     strain's): after each step the plastic strain and the accumulated plastic
-    strain at every integration point are the scalar return's."""
+    strain at every integration point are the scalar return's. With the mixed
+    form's penalty too: the yield reads the mechanical pressure, not the solved
+    one that the penalty moves."""
     mesh, solver = _solver(form, dim)
     law = _law(solver, friction_angle, hardening)
+    if penalty is not None:
+        solver.penalty = penalty
     scale = uw.function.expression(r"s_{\rm path}", 0.0, "the strain path's scale")
     turn = uw.function.expression(r"t_{\rm path}", 0.0, "the turning strain's scale")
     exact = ((scale * sympy.Matrix(STRAIN[dim]) + turn * sympy.Matrix(TURN[dim]))
@@ -151,10 +156,12 @@ def test_along_a_strain_path_each_step_is_the_radial_return(form, dim, friction_
 
 
 @pytest.mark.tier_b
-@pytest.mark.parametrize("form,degrees,hardening_GPa", [("displacement", 0, None), ("mixed", 0, 3),
-                                                        ("displacement", 30, 3),
-                                                        ("mixed", 30, None)])
-def test_in_a_units_model_the_stress_is_the_return_in_pascal(form, degrees, hardening_GPa):
+@pytest.mark.parametrize("form,degrees,hardening_GPa,penalty",
+                         [("displacement", 0, None, None), ("mixed", 0, 3, 0.0),
+                          ("displacement", 30, 3, None), ("mixed", 30, None, 0.0),
+                          ("mixed", 30, 3, 1.0)])
+def test_in_a_units_model_the_stress_is_the_return_in_pascal(form, degrees, hardening_GPa,
+                                                             penalty):
     """With reference quantities: moduli in GPa, a cohesion in MPa, a friction
     angle in degrees, the hardening modulus set or left at its default. The plastic
     strain is the return's, computed in SI, and uw.function.evaluate reads the
@@ -179,6 +186,8 @@ def test_in_a_units_model_the_stress_is_the_return_in_pascal(form, degrees, hard
         if hardening_GPa is not None:
             law.Parameters.hardening_modulus = uw.quantity(hardening_GPa, "GPa")
         solver.tolerance = 1.0e-11
+        if penalty is not None:
+            solver.penalty = penalty
         scale = uw.function.expression(r"s_{\rm path}", 0.0, "the strain path's scale")
         exact = scale * sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
         for wall in ("Left", "Right", "Bottom", "Top"):
@@ -279,6 +288,38 @@ def test_pure_shear_under_constant_tractions_hardens_at_the_closed_form(form, fr
 
 
 @pytest.mark.tier_b
+def test_a_frictional_bar_on_corner_rollers_hardens_at_the_closed_form():
+    """A 3-D bar squeezed along x, on rollers on three walls that meet at a
+    corner: a uniform dilation is allowed, so the mixed form needs a penalty, and
+    a frictional yield must read the mechanical pressure through it. Uniaxial
+    stress -s: P = s/3 and tau_II = s/sqrt(3), so past yield epsbar_p =
+    (s/sqrt(3) - C cos(phi) - s sin(phi)/3)/H, and the plastic strain is
+    epsbar_p sqrt(3) diag(-2, 1, 1)/3."""
+    friction_angle, hardening = 0.5, 0.5
+    mesh, solver = _solver("mixed", 3)
+    _law(solver, friction_angle, hardening)
+    solver.penalty = 1.0
+    for i, wall in enumerate(("Left", "Front", "Bottom")):
+        solver.add_essential_bc([0.0 if j == i else None for j in range(3)], wall)
+    half = uw.function.expression(r"s_{\rm bar}", 0.0, "half the squeeze")
+    solver.add_natural_bc([2 * half, 0.0, 0.0], "Right")       # minus the traction
+    young = 9 * K * MU / (3 * K + MU)
+    poisson = (3 * K - 2 * MU) / (2 * (3 * K + MU))
+    for s in (0.5 * COHESION, 3.0 * COHESION, 4.0 * COHESION):
+        half.sym = s / 2
+        solver.solve(timestep=1.0)
+        accumulated = max(s / np.sqrt(3) - COHESION * np.cos(friction_angle)
+                          - s * np.sin(friction_angle) / 3, 0.0) / hardening
+        strain = (s / young * np.array([-1.0, poisson, poisson])
+                  + accumulated / np.sqrt(3) * np.array([-2.0, 1.0, 1.0]))
+        X = np.asarray(solver.u.coords)
+        U = np.asarray(solver.u.array).reshape(-1, 3)
+        error = np.abs(U - X * strain).max(initial=0.0)
+        assert _global_max(error) < 1.0e-7 * np.abs(strain).max()
+    assert accumulated > 0.0                     # the last loads yield
+
+
+@pytest.mark.tier_b
 @pytest.mark.parametrize("form", ["displacement", "mixed"])
 def test_below_yield_it_is_linear_elastic(form):
     """A load below yield gives the linear elastic law's displacement, and the
@@ -336,12 +377,16 @@ def test_between_steps_a_solve_is_elastic_about_the_state():
 
 
 @pytest.mark.tier_b
-@pytest.mark.parametrize("form,friction_angle", [("displacement", 0.0), ("mixed", 0.4)])
-def test_newton_converges_on_the_consistent_tangent(form, friction_angle):
+@pytest.mark.parametrize("form,friction_angle,penalty", [("displacement", 0.0, None),
+                                                         ("mixed", 0.4, 0.0),
+                                                         ("mixed", 0.4, 1.0)])
+def test_newton_converges_on_the_consistent_tangent(form, friction_angle, penalty):
     """The return's derivative is the consistent tangent: a step past yield takes
     a few Newton iterations, where the elastic tangent takes many."""
     mesh, solver = _solver(form, 2, cell=0.25)
     _law(solver, friction_angle, hardening=0.25)
+    if penalty is not None:
+        solver.penalty = penalty
     half = _traction(solver, "newton")
     iterations = []
     for s in (0.9, 1.2, 1.5, 1.8):
@@ -357,9 +402,7 @@ def test_newton_converges_on_the_consistent_tangent(form, friction_angle):
 
 @pytest.mark.tier_b
 def test_what_the_plastic_law_refuses():
-    """Parameters out of range; an initial stress (the yield would not see it);
-    a pressure-dependent yield with the mixed form's penalty (the yield reads the
-    solved pressure, which the penalty moves)."""
+    """Parameters out of range; an initial stress (the yield would not see it)."""
     mesh, solver = _solver("mixed", 2)
     law = _law(solver)
     for bad in (0.0, -1.0):
@@ -386,14 +429,6 @@ def test_what_the_plastic_law_refuses():
     with pytest.raises(ValueError, match="initial stress"):
         solver.solve(timestep=1.0)
     solver.initial_stress = [[0.0, 0.0], [0.0, 0.0]]
-
-    law.Parameters.friction_angle = 0.4
-    solver.penalty = 0.5
-    with pytest.raises(ValueError, match="penalty"):
-        solver.solve(timestep=1.0)
-    law.Parameters.friction_angle = 0.0          # J2 reads no pressure: allowed
-    solver.solve(timestep=1.0)
-    solver.penalty = 0.0
 
     # a value set through its expression is checked again at the solve
     for name, bad in (("friction_angle", 2.0), ("cohesion", -1.0), ("hardening_modulus", -0.5)):

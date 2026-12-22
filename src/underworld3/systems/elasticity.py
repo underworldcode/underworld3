@@ -739,6 +739,12 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
 
         kinematics = "displacement"
 
+        @property
+        def mechanical_pressure(inner_self):
+            r"""The solver's :attr:`pressure`, for a law whose yield reads it: the
+            solved ``p`` is not it where the penalty is not zero."""
+            return inner_self._owning_solver.pressure
+
     _solver_terms = _SolidMechanics._solver_terms + (
         ("penalty", "augmented-Lagrangian grad-div penalty (0 = off); the constraint "
                     "reads the mechanical pressure"),
@@ -867,13 +873,6 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         moduli now in force (they, or a named penalty, can change after the
         penalty was set)."""
         self._refuse_a_penalty_out_of_range(self.penalty)
-        law = self.constitutive_model
-        if (getattr(type(law), "yields", False) and law.reads_pressure
-                and _numeric_value(self.penalty) != 0.0):
-            raise ValueError(
-                f"{type(law).__name__}'s yield reads the solved pressure, which the penalty "
-                "moves away from the mechanical pressure: a pressure-dependent yield (a "
-                "friction angle) needs Elasticity_Mixed.penalty = 0.")
         return super().solve(*args, **kwargs)
 
     def set_pressure_gauge(self, boundary, reference=0.0):
