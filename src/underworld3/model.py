@@ -2081,6 +2081,15 @@ class Model(PintNativeModelMixin, BaseModel):
             same-rank, same-model contract; mesh-rebuild on read is
             v1.2 scope).
 
+        A disk snapshot finds each stored mesh by its name. Mesh names
+        need not be unique (every mesh made by ``add_fault`` is named
+        ``"plexmesh"``), so where several meshes share a name a stored
+        mesh goes to the one that holds its variables, with the same
+        sizes, and then to the one it was written from. A stored mesh
+        that still matches none or several is refused, and nothing is
+        loaded. Meshes given their own names (``mesh.name = ...``) are
+        always told apart.
+
         Raises
         ------
         TypeError
