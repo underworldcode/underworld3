@@ -108,7 +108,6 @@ def _evaluate(mesh, matrices):
     expressions evaluated. A failure there is agreed across ranks before
     anything returns, so no rank is left waiting in a later collective."""
     import underworld3 as uw
-    from mpi4py import MPI
     from underworld3.function._function import (UnderworldAppliedFunction,
                                                 UnderworldAppliedFunctionDeriv)
     from underworld3.function.expressions import unwrap_expression
@@ -197,7 +196,7 @@ def _evaluate(mesh, matrices):
             outputs.append(out.reshape((ncells, Nq) + m.shape))
     except Exception as error:           # agreed below, then raised on every rank
         failure = error
-    if uw.mpi.comm.allreduce(int(failure is not None), op=MPI.MAX):
+    if uw.mpi.comm.allreduce(int(failure is not None), op=uw.MPI.MAX):
         if failure is not None:
             raise failure
         raise RuntimeError("evaluate_at_integration_points: another rank failed "
@@ -223,23 +222,34 @@ def _refuse_a_manifold(mesh):
 
 
 def _refuse_another_dimension(name, var, entries):
-    """Raise if the state carries units and any entry of its value carries
-    units of another dimension. An entry without units is taken in model units,
-    as everywhere; zero entries have none."""
+    """Raise if the state carries units and an entry of its value has another
+    dimension. An exact zero is zero in any units and is taken. A plain nonzero
+    number reports no dimension, so in a state with units it is refused as
+    ambiguous: give it units (``uw.quantity``)."""
     import underworld3 as uw
     declared = uw.get_units(var)
     if declared is None:
         return
     declared = uw.units(str(declared))
+    dimensionless = uw.units("").dimensionality
     for entry in entries:
+        if getattr(entry, "is_zero", None) is True:     # a sympy zero; a quantity is checked
+            continue
         given = uw.get_units(entry)
         if given is None:
             continue
         given = uw.units(str(given))
-        if declared.dimensionality != given.dimensionality:
+        if declared.dimensionality == given.dimensionality:
+            continue
+        if given.dimensionality == dimensionless:
             raise ValueError(
-                f"IntegrationPointState.update: {name!r} is declared in {declared:~}, "
-                f"and its value holds {given:~}, of another dimension.")
+                f"IntegrationPointState.update: {name!r} is declared in {declared.units:~}, and "
+                f"its value holds {entry}, without units (a plain number, or a "
+                f"dimensionless expression). Give it units, e.g. uw.quantity(value, "
+                f"\"{declared.units:~}\").")
+        raise ValueError(
+            f"IntegrationPointState.update: {name!r} is declared in {declared.units:~}, "
+            f"and its value holds {given.units:~}, of another dimension.")
 
 
 def _as_matrix(value):
@@ -419,6 +429,7 @@ class IntegrationPointState:
         r"""Set each named state to an expression evaluated at the integration
         points (:func:`evaluate_at_integration_points`). All are evaluated
         before any is written. Collective."""
+        import underworld3 as uw
         unknown = [name for name in values if name not in self._variables]
         if unknown:
             raise KeyError(f"IntegrationPointState has no {unknown}; it holds "
@@ -443,7 +454,6 @@ class IntegrationPointState:
                         f"IntegrationPointState.update: {name!r} has shape "
                         f"{var.sym.shape}; the value has {expression.shape}.")
             _refuse_another_dimension(name, var, entries)
-            import underworld3 as uw
             if var.vtype == uw.VarType.SYM_TENSOR:
                 expression = (expression + expression.T) / 2
             expressions[name] = expression

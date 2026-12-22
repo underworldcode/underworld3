@@ -80,7 +80,7 @@ pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.timeout(900)]
 _MESH_BOX24 = [576, 1.0000000000000004]        # StructuredQuadBox(24, 24)
 _MESH_BOX8 = [64, 0.9999999999999999]          # StructuredQuadBox(8, 8)
 _MESH_ANNULUS = [600, 2.356187202481425]       # Annulus(0.5, 1.0, cellSize=0.1)
-_MESH_ANNULUS_FMG = [2304, 2.356078287527854]  # cellSize=0.2, refined twice
+_MESH_ANNULUS_FMG = [2304, 2.3561940343182672]  # Annulus(cellSize=0.2, refinement=2)
 _MESH_SHELL = [1417, 3.4521585981151097]       # SphericalShell(0.55, 1.0, cs=0.25)
 _MESH_SHELL_INT = [2016, 3.4521585981151106]   # SphericalShellInternalBoundary
 # The same meshes as Linux's gmsh builds them, recorded on a Linux workstation at np 2 with the
@@ -99,8 +99,16 @@ ANCHORS = {
                 {"fingerprint": _MESH_ANNULUS_LINUX,
                  "values": (1.897329151623739e-02, 4.560797713910508e-05,
                             9.284873282001533e-06)}],
+    # The factory annulus at refinement 2 (wall nodes on the circle), measured at np 2
+    # with the custom FMG; a direct solve of the same mesh gives 0.01894788933012 (8e-12
+    # relative). Refined toward the circle, the direct solves give 0.0189477 (cell
+    # 0.05), 0.0189415 (0.025), 0.0189396 (0.0125): the circle's velocity L2 is about
+    # 0.018940, and this mesh is 4.4e-4 from it (ANNULUS_FMG_CIRCLE below). Measured
+    # with the session script annulus_fmg_reference.py (this case's forcing, direct
+    # LU, on the factory annulus and on finer ones).
     "annulus_fmg": {"fingerprint": _MESH_ANNULUS_FMG,
-                    "values": (1.906961759626e-02, 5.428193e-06, 1.177002e-06)},
+                    "values": (1.8947889329962088e-02, 5.548480195763004e-06,
+                               1.1610829237245714e-06)},
     "spherical3d": [{"fingerprint": _MESH_SHELL,
                      "values": (4.069689334228e-03,)},
                     {"fingerprint": _MESH_SHELL_LINUX,
@@ -120,15 +128,6 @@ ANCHORS = {
     "topo": {"fingerprint": _MESH_BOX24,
              "values": (2.553916470e-01,)},
 }
-
-
-def _wrap(dm, m0):
-    """Wrap a refined DMPlex as a UW3 mesh carrying the base mesh's boundaries and
-    coordinate system (for building a nested annulus MG hierarchy)."""
-    return uw.discretisation.Mesh(
-        dm.clone(), simplex=True,
-        coordinate_system_type=m0.CoordinateSystem.coordinate_type,
-        qdegree=3, boundaries=m0.boundaries)
 
 
 def _box_diagnostics():
@@ -294,11 +293,13 @@ def _annulus_fmg_diagnostics(mesh_owned=False):
     explicit ``set_custom_fmg`` registration, ``True`` is the MESH-owned coarse
     tail an ``adapt()`` child carries. Both must produce the same solve (#467)."""
     RI, RO = 0.5, 1.0
-    m0 = uw.meshing.Annulus(radiusInner=RI, radiusOuter=RO, cellSize=0.2, qdegree=3)
-    dm1 = m0.dm.refine()
-    dm2 = dm1.refine()
-    coarse = [m0, _wrap(dm1, m0)]
-    fine = _wrap(dm2, m0)
+    # The factory annulus on its own two refinements, whose refinement puts the new
+    # wall nodes on the circle. A coarse annulus refined with dm.refine() keeps the
+    # coarse polygon instead: since #1168 a free-slip wall is constrained along its
+    # facet normal, so on that polygon the answer is the polygon's, not the circle's.
+    fine = uw.meshing.Annulus(radiusInner=RI, radiusOuter=RO, cellSize=0.2,
+                              refinement=2, qdegree=3)
+    coarse = list(fine._coarse_level_meshes()[:-1])
     if mesh_owned:
         fine._custom_mg_coarse_meshes = coarse
         fine._custom_mg_builder = "barycentric"
@@ -478,6 +479,26 @@ def test_rotated_freeslip_annulus_partition_independent():
                     what="annulus rotated free-slip")
 
 
+# The circular annulus's velocity L2 for the annulus_fmg forcing (direct solves refined
+# toward the circle, see the anchor above), and how far the refinement-2 mesh may be
+# from it: 4.4e-4 measured, bounded at 1e-3. Not gated on the mesh: any host's
+# triangulation of this annulus at this refinement is that close to the circle.
+ANNULUS_FMG_CIRCLE = 0.018940
+ANNULUS_FMG_CIRCLE_RTOL = 1.0e-3
+
+# The same-mesh anchor's tolerance: the FMG answer agrees with a direct solve of the
+# same mesh to 8e-12, and the leakages reproduce across partitions to the 1e-4 that
+# compare() asserts, so 1e-4 is tight enough to notice a different answer.
+ANNULUS_FMG_ANCHOR_RTOL = 1.0e-4
+
+
+def _annulus_fmg_near_the_circle(L2, what):
+    rel = abs(L2 - ANNULUS_FMG_CIRCLE) / ANNULUS_FMG_CIRCLE
+    assert rel < ANNULUS_FMG_CIRCLE_RTOL, (
+        f"{what}: velocity L2 {L2!r} is {rel:.2e} from the circle's {ANNULUS_FMG_CIRCLE} "
+        f"(bound {ANNULUS_FMG_CIRCLE_RTOL:.0e})")
+
+
 def test_rotated_freeslip_annulus_fmg_partition_independent():
     """The full stack: rotated radial free-slip on the annulus with the velocity block
     driven by CUSTOM GEOMETRIC FMG (set_custom_fmg) reproduces its own np=1 velocity L2
@@ -488,7 +509,8 @@ def test_rotated_freeslip_annulus_fmg_partition_independent():
             labels=labels, fingerprint=fingerprint,
             what="custom-FMG annulus rotated free-slip")
     accuracy_anchor(values, ANCHORS["annulus_fmg"], fingerprint, labels,
-                    what="custom-FMG annulus rotated free-slip")
+                    what="custom-FMG annulus rotated free-slip", rtol=ANNULUS_FMG_ANCHOR_RTOL)
+    _annulus_fmg_near_the_circle(values[0], "custom-FMG annulus rotated free-slip")
 
 
 def test_rotated_freeslip_mesh_owned_fmg_pickup():
@@ -512,7 +534,8 @@ def test_rotated_freeslip_mesh_owned_fmg_pickup():
             labels=labels, fingerprint=fingerprint,
             what="mesh-owned FMG annulus rotated free-slip")
     accuracy_anchor(values, ANCHORS["annulus_fmg"], fingerprint, labels,
-                    what="mesh-owned FMG annulus rotated free-slip")
+                    what="mesh-owned FMG annulus rotated free-slip", rtol=ANNULUS_FMG_ANCHOR_RTOL)
+    _annulus_fmg_near_the_circle(values[0], "mesh-owned FMG annulus rotated free-slip")
 
 
 def test_rotated_freeslip_spherical3d_partition_independent():
