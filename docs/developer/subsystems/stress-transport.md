@@ -92,7 +92,10 @@ space (a field-dependent viscosity, yielding, a Jaumann rate, the tangent rewrit
 of a curved thin sheet) the projection is cell by cell, and what it drops does not
 couple neighbouring cells. Keeping a history in its own discontinuous space,
 rather than projecting it onto a continuous field, is the standard practice of
-integration-point history (Simo and Hughes).
+integration-point history (Simo and Hughes). The store does not cure a yielding
+fault: the default yield law (`yield_mode = "softmin"`) gives up a little of the
+stress below yield, an elastic model gives it up again at every step, and the
+fault slips a little extra at each step (#1432).
 
 `"eulerian"` is refused on a faulted mesh, as the tracing flavours are (#871).
 `"lagrangian"` stays available for a deformation large enough that the stress

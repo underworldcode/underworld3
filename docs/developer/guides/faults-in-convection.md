@@ -148,8 +148,12 @@ then rebuilt as the trench moves:
 
 A viscoelastic law on the faulted mesh keeps its stress history in the **discontinuous
 store** by default: discontinuous, at the stress's own degree, never transported
-(`stress_transport = "none"`). For a linear law it holds the solve's stress to
-the projection's tolerance, so a held load gives the same slip at any time step. A
+(`stress_transport = "none"`). For a law that is linear with coefficients constant
+in each cell it holds the solve's stress to the projection's tolerance, so a held
+load gives the same slip at any time step. The store does not cure a yielding
+fault: the default yield law (`yield_mode = "softmin"`) gives up a little of the
+stress below yield, an elastic model gives it up again at every step, and the
+fault slips a little extra at each step (#1432). A
 continuous store (`"eulerian"`, the default before #1314, now refused on a faulted
 mesh) dropped the stress that jumps
 between cells at every save, and the fault slipped by that much again at the next

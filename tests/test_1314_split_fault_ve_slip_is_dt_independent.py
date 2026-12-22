@@ -89,6 +89,54 @@ def test_the_held_slip_does_not_depend_on_the_time_step(history):
     assert abs(coarse - fine) / fine < 1.0e-4
 
 
+# Under a held traction the stress in a homogeneous incompressible Maxwell host is
+# the same at every step, so the slip follows the exact creep law,
+# s(t) = s0 (1 + t / tau) with tau = eta / G: V / s = 1 / (tau + t) at every point,
+# and a first-order step reproduces it exactly once the stress is steady. A store
+# that dropped stress at each save would add slip of its own and break the ratio.
+# Here tau = 1, so the creep is as large as the elastic slip over the interval, on
+# an inclined fault off the centre of the box.
+
+@pytest.mark.parametrize("dt", [0.1, 0.05])
+def test_the_slip_follows_the_exact_maxwell_creep_law(dt):
+    tau, held_for = 1.0, 0.4
+    base = uw.meshing.UnstructuredSimplexBox(minCoords=(-2.0, -1.0), maxCoords=(2.0, 1.0),
+                                             cellSize=0.25, regular=False, qdegree=3)
+    tips = np.array([[-0.9, -0.35], [0.3, 0.25]])
+    mesh = base.add_fault(("Fault", tips))
+    v = uw.discretisation.MeshVariable("U", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("P", mesh, 1, degree=0, continuous=False)
+    stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    stokes.constitutive_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
+        stokes.Unknowns, order=1)
+    params = stokes.constitutive_model.Parameters
+    params.shear_viscosity_0 = tau * G
+    params.shear_modulus = G
+    params.dt_elastic = dt
+    stokes.tolerance = 1.0e-8
+    stokes.add_natural_bc(-sympy.Matrix([[TAU_S, -TAU_N]]), "Top")
+    stokes.add_natural_bc(-sympy.Matrix([[TAU_N, -TAU_S]]), "Left")
+    stokes.add_natural_bc(-sympy.Matrix([[-TAU_N, TAU_S]]), "Right")
+    stokes.add_dirichlet_bc((0.0, 0.0), "Bottom")
+    stokes.add_fault_bc(0, "Fault")
+
+    middle = tips.mean(axis=0)
+    slip = 0.0
+    steps = int(round(held_for / dt))
+    for step in range(steps):
+        stokes.solve(timestep=dt, zero_init_guess=(step == 0))
+        info = stokes._rotated_freeslip_info
+        assert info["converged"]
+        coords, jumps, normals = fault_contact.fault_pair_jumps(stokes, "Fault", info)
+        tangents = np.column_stack([-normals[:, 1], normals[:, 0]])
+        here = np.argmin(np.linalg.norm(coords - middle, axis=1))
+        rate = np.einsum("ij,ij->i", jumps, tangents)[here]
+        slip += rate * dt
+    # measured: 2e-9 at dt 0.1 and 8e-9 at 0.05 (the solve's tolerance is 1e-8);
+    # the continuous store this replaced was off by 41 % and 46 %
+    assert abs(rate / slip * (tau + steps * dt) - 1.0) < 1.0e-6
+
+
 # The default does not transport the stress, so a faulted run is told when the
 # material has moved half a cell diameter (the longest edge of the largest cell at
 # the node) from where its stress was stored: the net displacement since the
