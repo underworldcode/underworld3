@@ -1,7 +1,7 @@
 ---
 name: elasticity
-description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), and what is not there yet (power-law creep, plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
-families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic]
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), power-law creep (PowerLawViscoelastic, on a pointwise implicit solve), and what is not there yet (plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic, PowerLawViscoelastic]
 kind: guide
 ---
 
@@ -180,6 +180,17 @@ multiplier vanishes and the solution is `Elasticity`'s on the same mesh. A penal
 above $K/\mu$ would change the sign of the row's $\operatorname{tr}\boldsymbol\varepsilon$
 term and is refused where the moduli are numbers.
 
+In 3-D, set a penalty where the displacement conditions allow a uniform dilation
+$\mathbf u = c\,\mathbf x$, as rollers on three walls that meet at a corner do. A
+dilation has no deviatoric strain, so at $\lambda = 0$ the displacement block is
+singular. The problem is still well posed (the constraint row holds the volume), but
+the preconditioner inverts that block, and the iterative solve stalls and warns that it
+diverged. A linear elastic bar pulled along $x$ between such rollers stopped 5% off
+after 24 s with no penalty, and took one linear iteration and 0.6 s at
+$\lambda = 0.1$ or 1 (100 tetrahedra). `solver.penalty = 1.0` will do, or $K/\mu$ if
+that is smaller. A wall held in every component, or rollers on two opposite walls,
+exclude the dilation. So does plane strain, where in-plane dilation has a deviator.
+
 ## Laws with state: Maxwell viscoelasticity
 
 `uw.constitutive_models.solid.MaxwellViscoelastic` adds a dashpot in series
@@ -265,6 +276,79 @@ strain $-q/K$, at $K/\mu = 1000$ too; a strain that varies in space relaxes poin
 by point with the step length changing between steps; a step in years with a
 viscosity in Pa s gives the same relaxation.
 
+## Power-law creep
+
+`uw.constitutive_models.solid.PowerLawViscoelastic` is Maxwell with a power-law
+dashpot, $\dot{\boldsymbol\varepsilon}^v = \boldsymbol\tau(\tau_{II}/\tau_0)^{n-1}/2\eta_0$:
+`Parameters.shear_viscosity` is $\eta_0$, the viscosity at the reference stress
+`Parameters.reference_stress`, $\tau_0$ (so the units are Pa s and Pa whatever the
+exponent), and `law.stress_exponent` is $n$, a number (1, or 3 and above; it shapes
+the compiled kernel). A step is a radial return: the stress is the trial stress
+times the ratio $r$, the root of $r + g r^n = 1$, which `PowerLawRatio` solves at
+each integration point by a short Newton loop in the kernel, with its derivative
+from the implicit function theorem. So the solve on the displacement converges
+as Newton should: on the shear box loaded a little more at each step, 4 iterations
+a step at n = 3 and 5 to 7 at n = 5, against 11 to 20 and 50 to 55 with the ratio's
+derivative dropped. A first step that imposes a large strain from rest is farther
+from Newton's basin and takes 12 to 14. Orders 1 and 2 as for Maxwell; `n = 1` is
+Maxwell.
+
+The defaults are $n = 3$ and $\tau_0 = 1$. Set both: $\tau_0 = 1$ is a value in the
+model's own numbers, and in a model with reference quantities, where a bare 1 is no
+stress, the first solve refuses it. A $\tau_0$ with another dimension is refused when
+it is set.
+
+```python
+solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
+law = solver.constitutive_model
+law.stress_exponent = 3.5
+law.Parameters.shear_viscosity = uw.quantity(1.0e19, "Pa*s")   # at tau_0
+law.Parameters.reference_stress = uw.quantity(1.0, "MPa")
+```
+
+**The coefficient is written in the second invariant**, not in uniaxial stress:
+$\tau_{II} = \sqrt{\boldsymbol\tau:\boldsymbol\tau/2}$. A laboratory flow law is measured
+in uniaxial tests, $\dot\varepsilon = A|\sigma|^n$ along the load. There
+$\tau_{II} = |\sigma|/\sqrt 3$ and the deviator along the load is $2\sigma/3$, so
+
+$$
+\eta_0 = \frac{1}{3^{(n+1)/2}\,A\,\tau_0^{\,n-1}}
+$$
+
+for any chosen $\tau_0$ (at $n = 1$, the familiar $\eta = 1/3A$).
+
+Tested so far (`tests/test_1409_power_law_creep.py`), against closed forms and
+recurrences rather than a published creep benchmark:
+- the ratio against the cubic's closed form over 20 decades, its derivative
+  against a central difference;
+- pure shear under constant tractions, creeping at the closed-form rate
+  $\tau(\tau/\tau_0)^{n-1}/2\eta_0$ (both forms, both orders, n = 3 and 3.5, the
+  step changing). Here the solution is shaped by the compiled stress; in the tests
+  below the displacement is imposed, and what is checked is the state update and,
+  through Newton's iteration count, the tangent;
+- a 3-D bar under a uniaxial stress, creeping at the laboratory rate $A|\sigma|^n$
+  through the conversion above, and at half of it across the load (n = 3 pulled, 3.5
+  pushed);
+- the stress in Pa in a units model, against the radial return;
+- fixed strain stepped against the radial-return recurrence (n = 3 and 5, both
+  forms, 2-D and 3-D, and BDF2);
+- `n = 1` against Maxwell;
+- relaxation at a fixed strain against the continuous solution,
+  $\tau_{II} = \tau_i\,(1 + (n-1)x_i t)^{-1/(n-1)}$ with $x_i = (\mu/\eta_0)(\tau_i/\tau_0)^{n-1}$
+  and $\tau_i$ the invariant at the start: order 0.96 with backward Euler and 2.03
+  with BDF2 (n = 3, t = 0.3, 10 and 20 steps);
+- in a units model, a $\tau_0$ of another dimension, or left at its default, refused;
+- the shear box at a constant rate levelling at the steady stress
+  $\tau_{II} = (2\eta_0\dot\varepsilon_{II}\,\tau_0^{n-1})^{1/n}$, with $\dot\varepsilon_{II}$
+  the invariant of the deviatoric strain rate, at both orders.
+
+The kernel's Newton loop is a GNU statement expression, which the JIT's compilers
+(GCC, Clang) accept; a compiler without that extension would need the loop as a
+helper in the JIT's preamble. The loop is printed wherever the ratio appears in a
+kernel, not computed once and shared: the 3-D mixed form's Jacobian holds 282
+copies at n = 3 and 816 at n = 3.5, and assembles in 1.1 and 1.7 times Maxwell's
+time (measured on 1597 tetrahedra).
+
 ## Gravity on a fixed mesh: the restoring traction
 
 In small strain the mesh does not move, but a displaced free surface or density
@@ -307,8 +391,8 @@ with the restoring traction there (second order, as the pressure alone).
 
 ## Not here yet
 
-- **More laws with state**: power-law creep (a pointwise implicit solve) and
-  plasticity. They keep their state in the same store
+- **More laws with state**: plasticity (stage 4), on the same store and the same
+  pointwise implicit solve where a return map needs one. They keep their state in the same store
   (`underworld3.systems._integration_point_state`): named integration-point
   variables, updated from each cell's own field values and gradients at the
   points (no point location, no projection; exact to round-off on simplices,
