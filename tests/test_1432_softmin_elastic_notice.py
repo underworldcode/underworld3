@@ -127,11 +127,16 @@ def test_an_elastic_yielding_model_on_the_default_law_is_told_once(build):
     assert "yield_mode='min'" in notices[0] and "delta^2 f / (4 (1 - f))" in notices[0]
 
 
-@pytest.mark.parametrize("setting", ["min", "delta_zero", "no_yield", "multi_material_no_yield"])
+@pytest.mark.parametrize("setting", ["min", "delta_zero", "no_yield", "no_yield_in_an_expression",
+                                     "multi_material_no_yield"])
 def test_a_model_that_does_not_pay_for_the_law_each_step_is_not_told(setting):
     if setting == "no_yield":
         solver = _stokes()
         solver.constitutive_model.Parameters.yield_stress = sympy.oo
+    elif setting == "no_yield_in_an_expression":
+        solver = _stokes()
+        solver.constitutive_model.Parameters.yield_stress = uw.expression(
+            r"\tau_{y,1432}", sympy.oo, "never yields")
     elif setting == "multi_material_no_yield":
         solver = _multi_material(yielding=False)
     else:

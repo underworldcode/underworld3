@@ -120,11 +120,21 @@ def _models_on_a_smooth_yield_law(constitutive_model):
     """The elastic, yielding models in ``constitutive_model`` (itself, or each
     constituent of a multi-material model) whose yield law is the smooth one
     (``yield_mode = "softmin"``, δ > 0)."""
+    from underworld3.function.expressions import _unwrap_for_compilation
+
+    def finite_yield_stress(m):
+        # is_viscoplastic reads .sym, which for a yield stress given as an
+        # expression is the expression, never oo: look through it
+        sym = _unwrap_for_compilation(m.Parameters.yield_stress.sym,
+                                      keep_constants=False, return_self=False)
+        return sym is not sympy.oo
+
     models = getattr(constitutive_model, "_constitutive_models", None) or [constitutive_model]
     return [m for m in models
             if getattr(m, "yield_mode", None) == "softmin"
             and float(getattr(m, "yield_softness", 0.0)) > 0.0
-            and getattr(m, "is_elastic", False) and getattr(m, "is_viscoplastic", False)]
+            and getattr(m, "is_elastic", False) and getattr(m, "is_viscoplastic", False)
+            and finite_yield_stress(m)]
 
 
 def _notice_smooth_yield_loses_stress_each_step(solver):
