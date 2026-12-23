@@ -479,8 +479,9 @@ for load in loads:
   four large steps failed in the line search at $h = 1/8$ and $1/24$. Sixteen smaller
   ones converged, in 6 to 12 iterations at $h = 1/8$ and 14 to 53 at $1/24$, where
   PETSc's limit of 50 had to be raised (`petsc_options["snes_max_it"]`). Take smaller
-  steps, or give a little hardening. With the elastic tangent a step past yield does
-  not converge.
+  steps, or give a little hardening. The strip footing below, with $\phi = 0$ and
+  $H = 0$, takes at most 10 iterations in small steps, and 13 in seven large ones.
+  With the elastic tangent a step past yield does not converge.
 - **Past the limit load** there is no solution, and the step raises: the displacement,
   the pressure and the law's state are as they were before it, and no step is
   recorded. Near the limit the tangent is nearly singular, so the linear solves are
@@ -495,7 +496,7 @@ for load in loads:
   |---|---|---|
   | 2 elements ($4b \times 4b$) | $5.331\,C$ (3.7% above) | $5.690\,C$ (10.7%) |
   | 4 elements ($5b \times 5b$) | $5.255\,C$ (2.2%) | $5.431\,C$ (5.6%) |
-  | 5 elements ($5b \times 5b$) | $5.230\,C$ (1.7%) | $5.385\,C$ (4.7%) |
+  | 5 elements ($5b \times 5b$) | $5.231\,C$ (1.7%) | $5.385\,C$ (4.7%) |
   | 6 elements ($4b \times 4b$) | $5.217\,C$ (1.5%) | |
   | 10 elements ($5b \times 5b$) | | $5.268\,C$ (2.4%) |
 

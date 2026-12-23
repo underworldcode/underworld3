@@ -607,9 +607,9 @@ def test_the_strip_footing_levels_near_prandtls_limit_load():
     """Prandtl: a smooth rigid footing of half-width b pushed into a weightless
     J2 half-space levels at (2 + pi) C. On this coarse mesh (h = b/2) the mixed
     form levels 3.7% above it, measured; the error falls as h (5.255 at b/4,
-    5.230 at b/5, 5.217 at b/6). The displacement form, at the same mesh, is
-    farther off: 10.7% above (2.9 times the mixed form's excess; 2.5 times at
-    b/4 and b/5), the stiffness of isochoric flow on its unknown alone."""
+    5.231 at b/5, 5.217 at b/6). The displacement form, at the same mesh, is
+    farther off: 10.7% above (2.9 times the mixed form's excess; 2.5 at b/4
+    and 2.7 at b/5), the stiffness of isochoric flow on its unknown alone."""
     levels = {}
     for form in ("mixed", "displacement"):
         mesh, solver, settlement, pressure = _footing(form, 0.5)
