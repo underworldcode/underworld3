@@ -232,7 +232,16 @@ stress in 4 steps. The options:
   converged warm in every case measured, in 2-D and in 3-D. Where the whole domain
   can yield at once, start the first two steps under each new load from zero
   (`zero_init_guess=True`). Through a load, unload, reverse and reload cycle of the
-  uniform box, every step then converged in one Newton iteration.
+  uniform box, every step then converged in one Newton iteration. A step that
+  fails this way can run for hours on the default linear-solve cap: two such
+  steps on the small box took more than 5 h each. Where the whole domain may
+  yield, set a lower cap, `solver.petsc_options["ksp_max_it"] = 30`. With it the
+  first failed step took 61 s instead of 814 s. Every converged linear solve we
+  measured took one outer Krylov iteration (869 steps in 2-D serially, and the
+  3-D runs at np 4), so 30 leaves a wide margin. Check
+  `solver.solve_report.ksp_its` against `nl_its` on your own problem: another
+  solver configuration may need more outer iterations, and the cap should sit
+  well above them.
 - A smaller δ loses less, roughly as δ² (δ = 0.01 lost 68 to 83 times less than
   0.1 over 16 to 4 steps in the table), and keeps a smooth tangent.
 - A δ march inside each step (0.1, 0.01, then 0, the history kept until the last
