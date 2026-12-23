@@ -258,6 +258,39 @@ def test_a_bar_under_uniaxial_stress_creeps_at_the_laboratory_rate(form, n, A, s
 
 
 @pytest.mark.tier_b
+@pytest.mark.parametrize("form,order", [("displacement", 1), ("mixed", 2)])
+def test_relaxation_converges_at_the_schemes_order(form, order):
+    """Under a strain held on every wall the invariant of the stress relaxes as
+    tau(t) = tau_i (1 + (n-1) x_i t)^(-1/(n-1)), x_i = (mu/eta0)(tau_i/tau0)^(n-1),
+    the continuous solution: the error at t = 0.3, where 0.6 of the stress is
+    left, falls by 2^order as the step halves (measured: 0.96 and 2.03). The end
+    time is short of t = 1, near which the error of BDF2's first,
+    backward-Euler, step cancels that of the others and an order means nothing."""
+    n, t_end, E = 3, 0.3, STRAIN[2]
+    e = E - np.trace(E) / 3 * np.eye(2)
+    initial = 2 * MU * e
+    invariant = np.sqrt(0.5 * (np.sum(initial**2) + np.trace(initial) ** 2))
+    x = MU / ETA0 * (invariant / TAU0) ** (n - 1)
+    exact = initial * (1 + (n - 1) * x * t_end) ** (-1.0 / (n - 1))
+    errors = []
+    for steps in (10, 20):
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.5)
+        solver = (uw.systems.Elasticity if form == "displacement"
+                  else uw.systems.Elasticity_Mixed)(mesh)
+        _law(solver, n, order=order)
+        wall_displacement = sympy.Matrix(E) * sympy.Matrix(mesh.X).reshape(2, 1)
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc(wall_displacement.T, wall)
+        for _ in range(steps):
+            solver.solve(timestep=t_end / steps)
+        tau = np.asarray(uw.function.evaluate(solver.stress_deviator, solver.u.coords))
+        errors.append(_global_max(np.abs(tau.reshape(-1, 2, 2) - exact).max(initial=0.0)))
+    observed = np.log2(errors[0] / errors[1])
+    assert abs(observed - order) < 0.1, (observed, errors)
+
+
+@pytest.mark.tier_b
 def test_an_exponent_of_one_is_maxwell():
     """n = 1: the dashpot is linear, and every step is the Maxwell law's."""
     E = STRAIN[2]
@@ -341,3 +374,39 @@ def test_what_the_power_law_refuses():
     with pytest.raises(ValueError, match="positive"):
         law.Parameters.reference_stress = 0.0
     assert "solid.PowerLawViscoelastic" in uw.utilities.capabilities.families()["constitutive_models"]
+
+
+@pytest.mark.tier_b
+def test_in_a_units_model_a_reference_stress_that_is_not_a_stress_is_refused():
+    """With reference quantities, tau_0 in the units of something else is refused
+    when it is set, and tau_0 left at its default, a bare 1, by the first solve,
+    a step or not; set in MPa, the same solver steps."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.5)
+        solver = uw.systems.Elasticity_Mixed(mesh)
+        solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
+        P = solver.constitutive_model.Parameters
+        P.shear_modulus = uw.quantity(30, "GPa")
+        P.bulk_modulus = uw.quantity(50, "GPa")
+        P.shear_viscosity = uw.quantity(1.0e19, "Pa*s")
+        exact = sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc(exact.T, wall)
+        step = uw.quantity(10, "year")
+        for bad in (uw.quantity(1.0e19, "Pa*s"), uw.quantity(300, "m")):
+            with pytest.raises(ValueError, match="reference_stress has the dimension of Pa"):
+                P.reference_stress = bad
+        for timestep in (None, step):
+            with pytest.raises(ValueError, match="'reference_stress' was left at its default"):
+                solver.solve(timestep=timestep)
+        P.reference_stress = uw.quantity(300, "MPa")
+        solver.solve(timestep=step)
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)

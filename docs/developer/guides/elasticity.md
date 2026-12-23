@@ -293,6 +293,11 @@ derivative dropped. A first step that imposes a large strain from rest is farthe
 from Newton's basin and takes 12 to 14. Orders 1 and 2 as for Maxwell; `n = 1` is
 Maxwell.
 
+The defaults are $n = 3$ and $\tau_0 = 1$. Set both: $\tau_0 = 1$ is a value in the
+model's own numbers, and in a model with reference quantities, where a bare 1 is no
+stress, the first solve refuses it. A $\tau_0$ with another dimension is refused when
+it is set.
+
 ```python
 solver.constitutive_model = uw.constitutive_models.solid.PowerLawViscoelastic
 law = solver.constitutive_model
@@ -328,6 +333,11 @@ recurrences rather than a published creep benchmark:
 - fixed strain stepped against the radial-return recurrence (n = 3 and 5, both
   forms, 2-D and 3-D, and BDF2);
 - `n = 1` against Maxwell;
+- relaxation at a fixed strain against the continuous solution,
+  $\tau_{II} = \tau_i\,(1 + (n-1)x_i t)^{-1/(n-1)}$ with $x_i = (\mu/\eta_0)(\tau_i/\tau_0)^{n-1}$
+  and $\tau_i$ the invariant at the start: order 0.96 with backward Euler and 2.03
+  with BDF2 (n = 3, t = 0.3, 10 and 20 steps);
+- in a units model, a $\tau_0$ of another dimension, or left at its default, refused;
 - the shear box at a constant rate levelling at the steady stress
   $\tau_{II} = (2\eta_0\dot\varepsilon_{II}\,\tau_0^{n-1})^{1/n}$, with $\dot\varepsilon_{II}$
   the invariant of the deviatoric strain rate, at both orders.
