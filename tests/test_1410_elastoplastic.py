@@ -473,6 +473,41 @@ def test_what_the_plastic_law_refuses():
     solver.solve(timestep=1.0)
 
 
+@pytest.mark.tier_b
+def test_in_a_units_model_a_cohesion_or_hardening_that_is_not_a_stress_is_refused():
+    """With reference quantities, a cohesion or a hardening modulus in the units of
+    something else is refused when it is set, and a cohesion left at its default,
+    a bare 1, by the first solve, a step or not; set in MPa, the same solver steps
+    (the hardening modulus may stay at its default, 0)."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh, solver = _solver("mixed", 2)
+        solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+        P = solver.constitutive_model.Parameters
+        P.shear_modulus = uw.quantity(30, "GPa")
+        P.bulk_modulus = uw.quantity(50, "GPa")
+        exact = sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc(exact.T, wall)
+        step = uw.quantity(1, "year")
+        for name in ("cohesion", "hardening_modulus"):
+            for bad in (uw.quantity(1.0e19, "Pa*s"), uw.quantity(300, "m")):
+                with pytest.raises(ValueError, match=f"{name} has the dimension of Pa"):
+                    setattr(P, name, bad)
+        for timestep in (None, step):
+            with pytest.raises(ValueError, match="'cohesion' was left at its default"):
+                solver.solve(timestep=timestep)
+        P.cohesion = uw.quantity(200, "MPa")
+        solver.solve(timestep=step)
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)
+
+
 def _footing(form, cell):
     """Prandtl's strip footing, half model: a smooth rigid footing on
     0 <= x <= b of the top of [0, 4b] x [-4b, 0], a stiff spring on u_y (a

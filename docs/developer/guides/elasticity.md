@@ -416,6 +416,10 @@ for load in loads:
     solver.solve(timestep=dt)                       # a step: the law yields
 ```
 
+- **Defaults.** $C = 1$, $\phi = 0$ (J2) and $H = 0$ (perfectly plastic). Set the
+  cohesion: 1 is a value in the model's own numbers, and in a model with reference
+  quantities, where a bare 1 is no stress, the first solve refuses it. A cohesion or
+  a hardening modulus with another dimension is refused when it is set.
 - **Steps.** The law has no rate: `solve(timestep=...)` takes a step (any
   positive length; it is not read), and only a step yields and updates the state
   (`plastic_strain`, `accumulated_plastic_strain`). Between steps, and in a
@@ -482,6 +486,8 @@ Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
 - below yield, the linear elastic law's solution; between steps, elastic about
   the state; Newton's iteration count; the refusals, at the setter and at the
   solve;
+- in a units model, a cohesion or a hardening modulus of another dimension, or a
+  cohesion left at its default, refused;
 - after the first step, no step and no solve between steps sets the solver up
   again: whether the return applies is a runtime constant, not a parameter reset.
 
@@ -491,7 +497,7 @@ dropped, the solved $p$ read in place of the mechanical pressure, nothing
 accumulated, the plastic strain not stored, the return applied between steps, the
 return never applied, the step's switch set as a parameter (the solver set up again
 at every step), and, at the apex, no floor, the floor's sign guard dropped, and the
-hardening inside the floor.
+hardening inside the floor. The units refusals fail with either check removed.
 
 ## Not here yet
 
