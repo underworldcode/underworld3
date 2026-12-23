@@ -1582,7 +1582,10 @@ class ViscousFlowModel(Constitutive_Model):
 
         ``"onset"`` (default)
             Pins the unyielded limit :math:`f \to 0`, where :math:`\eta = \eta_{ve}`
-            exactly, so a material that never yields gives the viscous answer. At the
+            exactly. Short of yield the sqrt law sits below the exact one by about
+            :math:`\delta^2 f / (4(1 - f))` of the stress, so a material well below
+            yield gives the viscous answer to that fraction; with elasticity the
+            fraction is lost again at every step (#1432). At the
             default δ = 0.1 the sqrt law under-stresses the yield point by 4.5%
             (:math:`\tau/\tau_y = 0.955` at :math:`f = 1`), recovers the plastic limit
             :math:`\tau \to \tau_y` from within 0.04%, and its tangent above yield is
@@ -2015,7 +2018,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         self._yield_mode = "softmin"
         self._yield_softness = 0.1        # δ (sqrt family: width of the rounding in f)
         self._yield_smoother = "sqrt"     # smooth-min family: "sqrt" | "powermean"
-        self._yield_anchor = "onset"      # exact viscous branch and plastic limit
+        self._yield_anchor = "onset"      # exact as f -> 0 and in the plastic limit
         self._yield_softness_expr = None  # constants[] δ atom (created lazily)
         self._yield_offset_expr = None    # onset-offset atom (created lazily)
         self._yield_sharpness_expr = None  # power-mean sharpness atom (created lazily)
@@ -2557,7 +2560,7 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
         self._check_order_supported(order)
         self._order = order
         self._yield_mode = "softmin"  # "min", "harmonic", "smooth", or "softmin"
-        self._yield_anchor = "onset"  # exact viscous branch and plastic limit
+        self._yield_anchor = "onset"  # exact as f -> 0 and in the plastic limit
         self._yield_softness = 0.1  # δ parameter for "softmin" mode
         self._yield_smoother = "sqrt"     # smooth-min family: "sqrt" | "powermean"
         self._yield_softness_expr = None  # constants[] δ atom (created lazily)

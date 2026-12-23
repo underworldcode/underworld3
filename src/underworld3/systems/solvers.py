@@ -116,6 +116,61 @@ def _history_record(constitutive_model):
     return flux if encode is None else encode(flux)
 
 
+def _models_on_a_smooth_yield_law(constitutive_model):
+    """The elastic, yielding models in ``constitutive_model`` (itself, or each
+    constituent of a multi-material model) whose yield law is the smooth one
+    (``yield_mode = "softmin"``, δ > 0)."""
+    models = getattr(constitutive_model, "_constitutive_models", None) or [constitutive_model]
+    return [m for m in models
+            if getattr(m, "yield_mode", None) == "softmin"
+            and float(getattr(m, "yield_softness", 0.0)) > 0.0
+            and getattr(m, "is_elastic", False) and getattr(m, "is_viscoplastic", False)]
+
+
+def _notice_smooth_yield_loses_stress_each_step(solver):
+    """Tell the run, once per constitutive model, that its smooth yield law is
+    paid for again at every step (#1432).
+
+    The smooth yield law differs from the exact one short of yield. With the
+    default sqrt smoother and ``"onset"`` anchor it sits below it: at a stress
+    ratio :math:`f = \\tau/\\tau_y` it gives up about
+    :math:`\\delta^2 f / (4(1 - f))` of the stress. A viscous model pays that
+    once, as a change of law. An elastic model pays it again at every step,
+    because its stress history keeps the stress the law produced, so the
+    difference grows with the number of steps rather than with time. The law is
+    the user's choice and is not changed here. Decided from the model's settings,
+    which are the same on every rank; said on rank 0. Called once the step's
+    elastic timestep is set, since a model without one is not elastic."""
+    cm = solver.constitutive_model
+    if getattr(solver, "_smooth_yield_notice_for", None) is cm:
+        return
+    flagged = _models_on_a_smooth_yield_law(cm)
+    if not flagged:
+        return
+    solver._smooth_yield_notice_for = cm
+    if uw.mpi.rank != 0:
+        return
+    m = flagged[0]
+    delta = float(m.yield_softness)
+    smoother = getattr(m, "yield_smoother", "sqrt")
+    anchor = getattr(m, "yield_anchor", "onset")
+    law = (f"yield_mode='softmin', yield_softness={delta:g}, "
+           f"yield_smoother={smoother!r}, yield_anchor={anchor!r}")
+    if smoother == "sqrt" and anchor == "onset":
+        size = (f"Below yield it gives up about delta^2 f / (4 (1 - f)) of the "
+                f"stress, f being the stress over the yield stress, and an elastic "
+                f"model gives that up again at every step: a stress held near 0.8 "
+                f"of yield loses 11 % over 16 steps at delta = 0.1, and 0.16 % at "
+                f"delta = 0.01.")
+    else:
+        size = ("This law differs from the exact one below yield, and an elastic "
+                "model carries that difference into its stress history again at "
+                "every step, so it grows with the number of steps.")
+    _warn_from_caller(
+        f"an elastic model here yields on the smooth yield law ({law}). {size} "
+        f"yield_mode='min' is exact. See #1432 and the plasticity-solvers guide.")
+
+
 def _history_psi_fn(constitutive_model):
     """:func:`_history_record`, transposed to the history's row layout."""
     return _history_record(constitutive_model).T
@@ -703,39 +758,7 @@ class _StressHistoryMixin:
             # D starts from the velocity as it is now, so the DEVSS pair
             # cancels on the first step as it does on every later one.
             self._devss_refresh()
-        self._notice_smooth_yield_loses_stress_each_step()
-
-    def _notice_smooth_yield_loses_stress_each_step(self):
-        """Tell the run, once, that its smooth yield law loses stress at every
-        step (#1432).
-
-        The smooth yield law (``yield_mode = "softmin"``, δ > 0) sits below the
-        exact law short of yield: at a stress ratio :math:`f = \\tau/\\tau_y` it
-        gives up about :math:`\\delta^2 f / (4(1 - f))` of the stress. A viscous
-        model gives that up once, as a change of law. An elastic model gives it up
-        again at every step, because its stress history keeps the lowered stress,
-        so the loss grows with the number of steps rather than with time. The law
-        is the user's choice and is not changed here. Decided from the model's
-        settings, which are the same on every rank; said on rank 0."""
-        if getattr(self, "_smooth_yield_notice_given", False):
-            return
-        cm = self.constitutive_model
-        if (getattr(cm, "yield_mode", None) != "softmin"
-                or not float(getattr(cm, "yield_softness", 0.0)) > 0.0
-                or not cm.is_elastic or not cm.is_viscoplastic):
-            return
-        self._smooth_yield_notice_given = True
-        if uw.mpi.rank == 0:
-            delta = float(cm.yield_softness)
-            _warn_from_caller(
-                f"this elastic model yields on the smooth yield law "
-                f"(yield_mode='softmin', yield_softness={delta:g}). Below yield it "
-                f"gives up about delta^2 f / (4 (1 - f)) of the stress, f being "
-                f"the stress over the yield stress, and an elastic model gives "
-                f"that up again at every step: a stress held at 0.8 of yield "
-                f"loses 11 % over 16 steps at delta = 0.1, and 0.16 % at "
-                f"delta = 0.01. yield_mode='min' is exact. See #1432 and the "
-                f"plasticity-solvers guide.")
+        _notice_smooth_yield_loses_stress_each_step(self)
 
     def _stress_history_advance(self, timestep, verbose=False, evalf=False):
         """Carry the stress history to where the momentum solve will read it.
@@ -6809,6 +6832,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         if getattr(_cm, "requires_stress_history", False) and hasattr(_cm.Parameters, "dt_elastic"):
             _cm.Parameters.dt_elastic = timestep
             _cm._update_history_coefficients()
+        _notice_smooth_yield_loses_stress_each_step(self)
 
         # Through _build, which destroys the old SNES before it makes a new one;
         # the setup run here before left it alive, a whole SNES per rebuild (#1026).

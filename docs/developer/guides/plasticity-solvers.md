@@ -165,8 +165,10 @@ the substrate is three model properties; δ is a `constants[]` atom, so changing
 never recompiles:
 
 - **`yield_mode`**: `"softmin"`, the δ-parameterised family below (DEFAULT since
-  2026-10-05: `sqrt` smoother, `"onset"` anchor, δ = 0.1 — the viscous branch and
-  the plastic limit exact, the yield point itself 4.5 % under-stressed, the yielded
+  2026-10-05: `sqrt` smoother, `"onset"` anchor, δ = 0.1 — the viscous branch exact
+  as f → 0 and the plastic limit exact, short of yield a stress deficit of about
+  δ² f / (4(1 − f)) (paid at every step with elasticity, below), the yield point
+  itself 4.5 % under-stressed, the yielded
   tangent ≥ −1e-4 of the viscous one); `"min"` (exact hard `Min`, an explicit choice,
   the default until 2026-10-05); `"harmonic"` (a **distinct physical model**, a
   parallel blend — not an approximation to `Min`).
@@ -178,7 +180,8 @@ never recompiles:
   tolerance.
 - **`yield_anchor`**: which point is pinned to the exact law — the SIDE of `Min`
   belongs to the anchor, not the family. `"onset"` (default) is exact on the
-  unyielded branch but sits BELOW `Min` at and above yield — a *weaker* problem than
+  unyielded branch only as f → 0 (short of yield it sits below `Min` by about
+  δ² f / (4(1 − f)) of the stress), and sits further BELOW `Min` at and above yield — a *weaker* problem than
   the sharp one, by 4.5 % at the yield point at δ = 0.1 and by a third at δ = 64.
   `"yield"` pins τ/τ_y = 1 exactly and sits on-or-above `Min` everywhere; the cost is
   stiffer unyielded material EVERYWHERE below yield, not just near it (×1/(1 − δ/2)
@@ -196,8 +199,11 @@ stress, where $f$ is the trial stress over the yield stress (1 % at $f = 0.8$ an
 model gives it up again at every step, because its stress history stores the
 lowered stress and the next step starts from it, so the loss grows with the
 number of steps, not with time. A yielding fault slips a little extra at every
-step for the same reason, and more in total at a smaller time step. Measured on a
-box strained to 0.8 of yield and then held (VEP and TI-VEP alike):
+step for the same reason: as the time step halves, the slip moves by 2.2 % and
+then 3.4 % with softmin, where with `"min"` the change shrinks (0.74 %, then
+0.51 %). Measured on a box strained toward 0.8 of yield in one step and then held
+(VEP and TI-VEP alike); the loss is relative to the stress after loading, 0.793
+with softmin at δ = 0.1:
 
 | law | stress lost, 4 steps | 8 steps | 16 steps |
 |---|---|---|---|
@@ -205,19 +211,24 @@ box strained to 0.8 of yield and then held (VEP and TI-VEP alike):
 | softmin, δ = 0.01 | 0.04 % | 0.08 % | 0.16 % |
 | `"min"` | 0 | 0 | 0 |
 
-An elastic yielding model on softmin with δ > 0 is told so, once, on its first
-step. The options:
+An elastic yielding model on softmin with δ > 0 is told so once, at the first
+step it runs with that law (each model put on a solver is told; a multi-material
+model is told when any constituent qualifies). With the `"yield"` anchor the law
+sits above `Min` below yield instead, so the held stress rises rather than falls;
+the notice names the anchor and does not quote the loss above. The options:
 
 - `yield_mode = "min"` is exact, at about the same Newton cost on the fault and
-  held-box fixtures. It can fail where a step starts far from its answer: on a box
-  loaded in one step and then held, every step after the first started from the
-  loading velocity, the hard-`Min` tangent was singular there, and 11 of 12 steps
-  failed. Solved from zero (`zero_init_guess=True`), every step converged in one
+  held-box fixtures. It can fail where a step starts far from its answer: on the
+  box in #1432, held by a constant traction at 0.95 of yield for 12 steps
+  (dt = 0.01), every step after the first started from the loading velocity, the
+  hard-`Min` tangent was singular there, and 11 of 12 steps failed. Solved from zero (`zero_init_guess=True`), every step converged in one
   Newton iteration.
-- A smaller δ loses about δ² less, and keeps a smooth tangent.
+- A smaller δ loses less in proportion to δ² (δ = 0.01 loses 100 times less
+  than 0.1), and keeps a smooth tangent.
 - A δ march inside each step (0.1, 0.01, then 0, the history kept until the last
-  solve) gives the `"min"` answer and never failed, at 5–7 times the Newton cost
-  on a yielding fault. `stokes.solve(homotopy=True)` refuses a model with a
+  solve) gives the `"min"` answer and never failed, at 4.7–7.2 times the Newton
+  cost of `"min"` on a yielding fault and 36 times on the traction box (437
+  Newton iterations against 12 from zero). `stokes.solve(homotopy=True)` refuses a model with a
   stress history, so it is not packaged.
 
 **If you march δ toward the sharp law, the only sound discipline is multi-solve:**
