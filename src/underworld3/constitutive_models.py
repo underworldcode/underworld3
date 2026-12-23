@@ -1582,7 +1582,10 @@ class ViscousFlowModel(Constitutive_Model):
 
         ``"onset"`` (default)
             Pins the unyielded limit :math:`f \to 0`, where :math:`\eta = \eta_{ve}`
-            exactly, so a material that never yields gives the viscous answer. At the
+            exactly. Short of yield the sqrt law sits below the exact one by about
+            :math:`\delta^2 f / (4(1 - f))` of the stress, so a material well below
+            yield gives the viscous answer to that fraction; with elasticity the
+            fraction is lost again at every step (#1432). At the
             default δ = 0.1 the sqrt law under-stresses the yield point by 4.5%
             (:math:`\tau/\tau_y = 0.955` at :math:`f = 1`), recovers the plastic limit
             :math:`\tau \to \tau_y` from within 0.04%, and its tangent above yield is
@@ -2006,8 +2009,9 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         # longer the default. The kink broke the consistent tangent at the yield corner
         # (and sympy's fuzzy comparisons on UWexpressions), and every hard case in the
         # Spiegelman campaign had to set these by hand. The "onset" anchor keeps the
-        # viscous branch exact (a material that never yields is unchanged) and the
-        # plastic limit exact; delta = 0.1 under-stresses the yield point itself by
+        # viscous branch exact as f -> 0 (short of yield it gives up about
+        # delta^2 f / (4 (1 - f)) of the stress, paid again every step with
+        # elasticity, #1432) and the plastic limit exact; delta = 0.1 under-stresses the yield point itself by
         # 4.5% and leaves the yielded tangent at >= -1e-4 of the viscous one. (The
         # "yield" anchor was tried as the default and refused in review: 5% stiffer
         # unyielded material everywhere and a negative yielded tangent.) yield_mode =
@@ -2015,7 +2019,7 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         self._yield_mode = "softmin"
         self._yield_softness = 0.1        # δ (sqrt family: width of the rounding in f)
         self._yield_smoother = "sqrt"     # smooth-min family: "sqrt" | "powermean"
-        self._yield_anchor = "onset"      # exact viscous branch and plastic limit
+        self._yield_anchor = "onset"      # exact as f -> 0 and in the plastic limit
         self._yield_softness_expr = None  # constants[] δ atom (created lazily)
         self._yield_offset_expr = None    # onset-offset atom (created lazily)
         self._yield_sharpness_expr = None  # power-mean sharpness atom (created lazily)
@@ -2557,7 +2561,7 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
         self._check_order_supported(order)
         self._order = order
         self._yield_mode = "softmin"  # "min", "harmonic", "smooth", or "softmin"
-        self._yield_anchor = "onset"  # exact viscous branch and plastic limit
+        self._yield_anchor = "onset"  # exact as f -> 0 and in the plastic limit
         self._yield_softness = 0.1  # δ parameter for "softmin" mode
         self._yield_smoother = "sqrt"     # smooth-min family: "sqrt" | "powermean"
         self._yield_softness_expr = None  # constants[] δ atom (created lazily)
@@ -3577,6 +3581,10 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
             Recommended default: with the "onset" anchor it under-stresses the
             yield point itself by 4.5 % and recovers the plastic limit to
             0.04 %, while avoiding the SNES kink penalties of ``"min"``.
+            With elasticity, the stress it gives up short of yield (about
+            δ² f / (4(1 − f)) at a trial-stress ratio f) is given up again at
+            every step, since the stress history keeps the lowered stress: 11 %
+            of a stress held at 0.8 of yield over 16 steps at δ = 0.1 (#1432).
         ``"harmonic"``: parallel blending — ``1/(1/η_ve + 1/η_pl)``.
             Smooth but undershoots τ_y for soft materials.
         ``"min"``: sharp cutoff — ``Min(η_ve, η_pl)``.
@@ -3654,6 +3662,9 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
     def is_elastic(self):
         """True if elastic behavior is active (finite dt_elastic and shear_modulus)."""
         # If any of these is not defined, elasticity is switched off
+        # TODO(BUG): `.sym is sympy.oo` misses a parameter given as an expression of
+        # oo (its .sym is the expression), so such a model counts as elastic /
+        # yielding and builds those terms. The #1432 notice looks through it.
 
         if self.Parameters.dt_elastic.sym is sympy.oo:
             return False
@@ -4596,6 +4607,9 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
     @property
     def is_elastic(self):
         """True if elastic behavior is active (finite shear_modulus)."""
+        # TODO(BUG): `.sym is sympy.oo` misses a parameter given as an expression of
+        # oo (its .sym is the expression), so such a model counts as elastic /
+        # yielding and builds those terms. The #1432 notice looks through it.
         if self.Parameters.shear_modulus.sym is sympy.oo:
             return False
         return True
