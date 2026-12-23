@@ -2009,8 +2009,9 @@ class ViscoPlasticFlowModel(ViscousFlowModel):
         # longer the default. The kink broke the consistent tangent at the yield corner
         # (and sympy's fuzzy comparisons on UWexpressions), and every hard case in the
         # Spiegelman campaign had to set these by hand. The "onset" anchor keeps the
-        # viscous branch exact (a material that never yields is unchanged) and the
-        # plastic limit exact; delta = 0.1 under-stresses the yield point itself by
+        # viscous branch exact as f -> 0 (short of yield it gives up about
+        # delta^2 f / (4 (1 - f)) of the stress, paid again every step with
+        # elasticity, #1432) and the plastic limit exact; delta = 0.1 under-stresses the yield point itself by
         # 4.5% and leaves the yielded tangent at >= -1e-4 of the viscous one. (The
         # "yield" anchor was tried as the default and refused in review: 5% stiffer
         # unyielded material everywhere and a negative yielded tangent.) yield_mode =
@@ -3661,6 +3662,9 @@ class ViscoElasticPlasticFlowModel(_ExponentialCoefficients, ViscousFlowModel):
     def is_elastic(self):
         """True if elastic behavior is active (finite dt_elastic and shear_modulus)."""
         # If any of these is not defined, elasticity is switched off
+        # TODO(BUG): `.sym is sympy.oo` misses a parameter given as an expression of
+        # oo (its .sym is the expression), so such a model counts as elastic /
+        # yielding and builds those terms. The #1432 notice looks through it.
 
         if self.Parameters.dt_elastic.sym is sympy.oo:
             return False
@@ -4603,6 +4607,9 @@ class TransverseIsotropicVEPFlowModel(_ExponentialCoefficients, TransverseIsotro
     @property
     def is_elastic(self):
         """True if elastic behavior is active (finite shear_modulus)."""
+        # TODO(BUG): `.sym is sympy.oo` misses a parameter given as an expression of
+        # oo (its .sym is the expression), so such a model counts as elastic /
+        # yielding and builds those terms. The #1432 notice looks through it.
         if self.Parameters.shear_modulus.sym is sympy.oo:
             return False
         return True

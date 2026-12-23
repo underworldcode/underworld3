@@ -122,10 +122,12 @@ def _models_on_a_smooth_yield_law(constitutive_model):
     (``yield_mode = "softmin"``, δ > 0)."""
     from underworld3.function.expressions import _unwrap_for_compilation
 
-    def finite_yield_stress(m):
+    def finite(m, name):
         # is_viscoplastic reads .sym, which for a yield stress given as an
-        # expression is the expression, never oo: look through it
-        sym = _unwrap_for_compilation(m.Parameters.yield_stress.sym,
+        # expression is the expression, never oo: look through it. (A shear
+        # modulus of oo given that way cannot be solved at all: is_elastic builds
+        # the elastic terms with it.)
+        sym = _unwrap_for_compilation(getattr(m.Parameters, name).sym,
                                       keep_constants=False, return_self=False)
         return sym is not sympy.oo
 
@@ -134,17 +136,18 @@ def _models_on_a_smooth_yield_law(constitutive_model):
             if getattr(m, "yield_mode", None) == "softmin"
             and float(getattr(m, "yield_softness", 0.0)) > 0.0
             and getattr(m, "is_elastic", False) and getattr(m, "is_viscoplastic", False)
-            and finite_yield_stress(m)]
+            and finite(m, "yield_stress")]
 
 
 def _notice_smooth_yield_loses_stress_each_step(solver):
-    """Tell the run, once per constitutive model, that its smooth yield law is
-    paid for again at every step (#1432).
+    """Tell the run that its smooth yield law is paid for again at every step
+    (#1432): once for the model on the solver, and again when another model is
+    put on it.
 
     The smooth yield law differs from the exact one short of yield. With the
     default sqrt smoother and ``"onset"`` anchor it sits below it: at a stress
     ratio :math:`f = \\tau/\\tau_y` it gives up about
-    :math:`\\delta^2 f / (4(1 - f))` of the stress. A viscous model pays that
+    :math:`\\delta^2 f / (4(1 - f))` of the stress, for :math:`\\delta \\ll 1 - f`. A viscous model pays that
     once, as a change of law. An elastic model pays it again at every step,
     because its stress history keeps the stress the law produced, so the
     difference grows with the number of steps rather than with time. The law is
@@ -168,7 +171,8 @@ def _notice_smooth_yield_loses_stress_each_step(solver):
            f"yield_smoother={smoother!r}, yield_anchor={anchor!r}")
     if smoother == "sqrt" and anchor == "onset":
         size = (f"Below yield it gives up about delta^2 f / (4 (1 - f)) of the "
-                f"stress, f being the stress over the yield stress, and an elastic "
+                f"stress (for delta well below 1 - f), f being the stress over the "
+                f"yield stress, and an elastic "
                 f"model gives that up again at every step: a stress held near 0.8 "
                 f"of yield loses 11 % over 16 steps at delta = 0.1, and 0.16 % at "
                 f"delta = 0.01.")
