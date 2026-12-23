@@ -14,16 +14,22 @@ closed form (so the solution itself shows the compiled stress, and a step that
 unloads must stay elastic).
 """
 
+import warnings
+
 import numpy as np
 import pytest
 import sympy
 
 import underworld3 as uw
+from underworld3.systems._integration_point_state import (evaluate_at_integration_points,
+                                                          integration_points)
 
 pytestmark = pytest.mark.level_2
 
 MU, K = 1.0, 5.0 / 3.0
 COHESION = 1.0e-2
+# the SNES reasons that say the residual met its target (PETSc's 4 is the step norm)
+ON_THE_RESIDUAL = (2, 3)
 
 
 def _global_max(local):
@@ -67,12 +73,14 @@ def _invariant(tau):
 
 
 def _return(E, plastic, accumulated, friction_angle, hardening, mu=MU, bulk=K,
-            cohesion=COHESION):
+            cohesion=COHESION, pressure=None):
     """The scalar radial return at a uniform strain E: the plastic strain and the
-    accumulated plastic strain at the end of the step."""
+    accumulated plastic strain at the end of the step. The pressure is the strain's
+    unless it is given (the mixed form's is a field of its own)."""
     dim = E.shape[0]
     e = E - np.trace(E) / 3 * np.eye(dim)
-    pressure = -bulk * np.trace(E)
+    if pressure is None:
+        pressure = -bulk * np.trace(E)
     trial = 2 * mu * (e - plastic)
     T = _invariant(trial)
     # past the apex the cohesion-and-pressure part is zero; the hardening stands
@@ -261,6 +269,39 @@ def test_past_the_apex_the_yield_stress_is_the_hardening(form):
 
 
 @pytest.mark.tier_b
+@pytest.mark.parametrize("form,friction_angle,hardening,past", [
+    ("displacement", 0.4, 0.0, True), ("displacement", 0.4, 0.3, False),
+    ("displacement", 0.0, 0.0, False), ("mixed", 0.4, 0.0, True), ("mixed", 0.4, 0.3, False)])
+def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction_angle,
+                                                                  hardening, past):
+    """Past the apex with no hardening the yield stress is zero whatever the strain,
+    so the solution is not unique. The displacement form converges to one of them and
+    warns; the mixed form's step raises. Neither is silent, and with hardening, in J2,
+    or above the apex neither says anything."""
+    mesh, solver = _solver(form, 2)
+    _law(solver, friction_angle, hardening)
+    strain = [uw.function.expression(rf"E_{{{name}}}", 0.0, "a strain") for name in "abc"]
+    exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
+             * sympy.Matrix(mesh.X).reshape(2, 1))
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc(exact.T, wall)
+    said = []
+    for values in ((0.004, 0.012, -0.010), (0.020, 0.012, 0.008)):     # squeezed, then pulled
+        for symbol, value in zip(strain, values):
+            symbol.sym = value
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                solver.solve(timestep=1.0)
+            except RuntimeError as error:
+                assert form == "mixed" and "did not converge" in str(error)
+                said.append("raised")
+                continue
+        said.append(any("past the apex" in str(w.message) for w in caught))
+    assert said == [False, {"displacement": True, "mixed": "raised"}[form] if past else False]
+
+
+@pytest.mark.tier_b
 @pytest.mark.parametrize("form,friction_angle", [("displacement", 0.0), ("mixed", 0.0),
                                                  ("mixed", 0.4)])
 def test_pure_shear_under_constant_tractions_hardens_at_the_closed_form(form, friction_angle):
@@ -353,7 +394,6 @@ def test_between_steps_a_solve_is_elastic_about_the_state():
     """A solve without a time step neither yields nor changes the state: loaded
     further after a step, the stress is 2 mu (e - eps_p) of the state the step
     left, past the yield stress."""
-    from underworld3.systems._integration_point_state import evaluate_at_integration_points
     mesh, solver = _solver("mixed", 2)
     law = _law(solver)
     scale = uw.function.expression(r"s_{\rm between}", 2.0, "the strain's scale")
@@ -426,11 +466,37 @@ def test_newton_converges_on_the_consistent_tangent(form, friction_angle, penalt
         half.sym = s * COHESION * np.cos(friction_angle) / 2
         solver.solve(timestep=1.0)
         iterations.append(solver.snes.getIterationNumber())
-    # measured 2 to 6 a step, both forms, J2 and Drucker-Prager: the first
-    # iterate of a step that yields is elastic (the state starts on the yield
-    # surface), then the convergence is quadratic. With the elastic tangent a
-    # step past yield does not converge in 50.
-    assert max(iterations) <= 7, iterations
+    # measured 1 or 2 a step, both forms, J2 and Drucker-Prager: the strain is uniform,
+    # and a point that yielded in the last step starts this one on the plastic tangent.
+    # With the elastic tangent a step past yield does not converge in 50.
+    assert max(iterations) <= 4, iterations
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form,most", [("displacement", 14), ("mixed", 10)])
+def test_newton_converges_on_a_partly_yielding_box_with_no_hardening(form, most):
+    """Drucker-Prager with no hardening in a box sheared and squeezed by its top, its
+    sides free: the strain is not uniform, and the zone that yields grows a step at a
+    time, so Newton finds the set of points that yield before it converges
+    quadratically. Measured on this mesh, 8 to 11 iterations a step in the displacement
+    form and 6 to 7 in the mixed; it takes more on a finer mesh (see the guide)."""
+    mesh, solver = _solver(form, 2, 0.25)
+    law = _law(solver, friction_angle=0.3)
+    solver.tolerance = 1.0e-10
+    push = uw.function.expression(rf"a_{{\rm {form} box}}", 0.0, "the top's displacement")
+    solver.add_essential_bc((0.0, 0.0), "Bottom")
+    solver.add_essential_bc((push, -0.5 * push), "Top")
+    iterations, yielded = [], []
+    for amount in (0.004, 0.008, 0.012, 0.016):
+        push.sym = amount
+        solver.solve(timestep=1.0)
+        assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
+        iterations.append(solver.snes.getIterationNumber())
+        accumulated = _stored(law.law_state["accumulated_plastic_strain"])
+        counts = uw.mpi.comm.allgather((np.count_nonzero(accumulated > 0.0), accumulated.size))
+        yielded.append(sum(n for n, _ in counts) / sum(size for _, size in counts))
+    assert max(iterations) <= most, iterations
+    assert 0.3 < yielded[-1] < 0.9, yielded                 # some of it, not all
 
 
 @pytest.mark.tier_b
@@ -503,6 +569,8 @@ def test_in_a_units_model_a_cohesion_or_hardening_that_is_not_a_stress_is_refuse
                 solver.solve(timestep=timestep)
         P.cohesion = uw.quantity(200, "MPa")
         solver.solve(timestep=step)
+        P.friction_angle = 0.5                  # a number is in radians here too
+        assert float(P.friction_angle.sym) == 0.5
     finally:
         uw.reset_default_model()
         uw.use_nondimensional_scaling(False)
@@ -552,3 +620,188 @@ def test_the_strip_footing_levels_near_prandtls_limit_load():
     prandtl = 2.0 + np.pi
     assert prandtl < levels["mixed"] < 1.05 * prandtl, levels
     assert levels["displacement"] - prandtl > 2.0 * (levels["mixed"] - prandtl), levels
+
+
+def _thick_cylinder(form, cell, bulk):
+    """A quarter of a thick cylinder (inner radius 1/2, outer 1, plane strain, J2,
+    no hardening) under an internal pressure: the solver, the pressure to set and
+    the collapse pressure 2 C ln(b/a) of the rigid-plastic limit analysis."""
+    inner, outer = 0.5, 1.0
+    mesh = uw.meshing.QuarterAnnulus(radiusOuter=outer, radiusInner=inner, angle=0, cellSize=cell)
+    solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+    P = solver.constitutive_model.Parameters
+    P.shear_modulus, P.bulk_modulus, P.cohesion = MU, bulk, COHESION
+    solver.tolerance = 1.0e-9
+    if form == "mixed":     # near collapse the tangent is near singular: a direct solve
+        solver.petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"
+        solver.petsc_options["fieldsplit_velocity_pc_type"] = "lu"
+    x, y = mesh.X
+    r = sympy.sqrt(x**2 + y**2)
+    pressure = uw.function.expression(r"p_{\rm in}", 0.0, "the internal pressure")
+    solver.add_natural_bc(-pressure * sympy.Matrix([[x / r, y / r]]), "Lower")
+    solver.add_essential_bc([None, 0.0], "Left")        # the edge on y = 0
+    solver.add_essential_bc([0.0, None], "Right")       # the edge on x = 0
+    return solver, pressure, 2.0 * COHESION * np.log(outer / inner)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("cell", [0.1, 0.07])
+def test_a_step_past_the_limit_load_raises_and_is_not_taken(cell):
+    """At 0.97 of the collapse pressure the step converges on its residual. Past
+    collapse there is no solution, and the step raises, with the displacement and the
+    plastic strain bit for bit what they were and no step recorded. (A step accepted
+    while Newton stalls is tested in test_1405: whether it stalls here or creeps to the
+    iteration limit depends on the mesh.)"""
+    solver, pressure, collapse = _thick_cylinder("mixed", cell, bulk=1000.0)
+    for fraction in (0.5, 0.75, 0.9, 0.97):
+        pressure.sym = fraction * collapse
+        solver.solve(timestep=0.5)
+        assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
+    state = solver.law_state
+    kept = [solver.u, solver.p] + [state[name] for name in state.names]
+    before = [np.array(var.data, copy=True) for var in kept]
+    assert _global_max(_stored(state["accumulated_plastic_strain"]).max(initial=0.0)) > 0.0
+    pressure.sym = 1.02 * collapse
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solver.solve(timestep=2.0)
+    for var, held in zip(kept, before):
+        assert np.array_equal(np.asarray(var.data), held), var.name
+    assert solver.previous_time_step == 0.5
+
+
+def _across(solver, below, above, condition="coordinate"):
+    """A parameter that jumps across y = 1/2: ``below`` it and ``above`` it. The
+    condition is on the mesh's coordinate, on its N, or on a field that marks the cells."""
+    mesh = solver.mesh
+    if condition == "coordinate":
+        lower = mesh.X[1] < 0.5
+    elif condition == "N":
+        lower = mesh.N.y < 0.5
+    else:
+        mark = uw.discretisation.MeshVariable("layer", mesh, 1, degree=0, continuous=False)
+        mark.data[:, 0] = np.where(np.asarray(mark.coords)[:, 1] < 0.5, 1.0, 0.0)
+        lower = mark.sym[0] > 0.5
+    return sympy.Piecewise((below, lower), (above, True))
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+@pytest.mark.parametrize("parameter,below,above,condition", [
+    ("cohesion", COHESION, 100 * COHESION, "coordinate"),
+    ("cohesion", COHESION, 1.2 * COHESION, "field"),
+    ("friction_angle", 0.6, 0.1, "N"),
+    ("hardening_modulus", 0.1, 0.4, "coordinate"),
+])
+def test_a_weak_layer_shears_at_the_closed_form(form, parameter, below, above, condition):
+    """A weak zone is a parameter that jumps, a Piecewise. In simple shear by a
+    traction the shear stress is the same in both layers, s, and the pressure is
+    zero, so each hardens to its own (s - C cos phi)/H, and the top moves by the two
+    layers' strains: the compiled stress reads the jump, and so does the state."""
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4))      # cells meet the jump
+    solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
+    law = _law(solver, friction_angle=0.3, hardening=0.2)
+    values = {"cohesion": (COHESION,) * 2, "friction_angle": (0.3,) * 2,
+              "hardening_modulus": (0.2,) * 2, parameter: (below, above)}
+    setattr(law.Parameters, parameter, _across(solver, below, above, condition))
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    for wall in ("Left", "Right", "Top"):
+        solver.add_essential_bc([None, 0.0], wall)
+    shear = uw.function.expression(rf"s_{{\rm {form} {parameter} {condition}}}", 0.0, "the shear")
+    solver.add_natural_bc(shear * sympy.Matrix([[-1, 0]]), "Top")       # minus the traction
+    lower = integration_points(mesh)[..., 1].reshape(-1) < 0.5
+    for s in (0.8 * COHESION, 1.5 * COHESION, 2.0 * COHESION, 0.5 * COHESION):
+        if s > shear.sym:                                       # the last step unloads
+            slips = [max(s - C * np.cos(phi), 0.0) / H for C, phi, H in zip(*values.values())]
+        shear.sym = s
+        solver.solve(timestep=1.0)
+        assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
+        accumulated = _stored(law.law_state["accumulated_plastic_strain"])[:, 0, 0]
+        error = np.abs(accumulated - np.where(lower, *slips))
+        assert _global_max(error.max(initial=0.0)) < 1.0e-8 * COHESION
+        top = _global_max(np.asarray(solver.u.data)[:, 0].max(initial=0.0))
+        assert top == pytest.approx(s / MU + sum(slips), rel=1.0e-7)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_where_every_parameter_jumps_each_point_takes_its_own_return(form):
+    """Cohesion, friction angle and hardening that all jump, in compression on a mesh
+    whose cells straddle the jump: at each integration point the state is the scalar
+    return of that point's strain with its own side's parameters."""
+    mesh, solver = _solver(form, 2, 0.25)
+    law = _law(solver)
+    sides = {"cohesion": (COHESION, 2 * COHESION), "friction_angle": (0.5, 0.1),
+             "hardening_modulus": (0.1, 0.4)}
+    for (name, values), condition in zip(sides.items(), ("coordinate", "N", "field")):
+        setattr(law.Parameters, name, _across(solver, *values, condition))
+    scale = uw.function.expression(rf"a_{{\rm {form} jump}}", 0.0, "the strain's scale")
+    u = scale * sympy.Matrix(STRAIN[2]) * sympy.Matrix(mesh.X).reshape(2, 1)
+    for wall in ("Left", "Right", "Top", "Bottom"):
+        solver.add_essential_bc(u.T, wall)
+    lower = integration_points(mesh)[..., 1].reshape(-1) < 0.5
+    # the field marks whole cells: the hardening's side is its cell's
+    marked = evaluate_at_integration_points(law.Parameters.hardening_modulus.sym, mesh).reshape(-1)
+    plastic = np.zeros((lower.size, 2, 2))
+    accumulated = np.zeros(lower.size)
+    for a in (0.5, 1.5, 2.5, 1.0):
+        scale.sym = a
+        solver.solve(timestep=1.0)
+        strain = evaluate_at_integration_points(law.strain, mesh).reshape(-1, 2, 2)
+        pressure = evaluate_at_integration_points(law._pressure(), mesh).reshape(-1)
+        for k in range(lower.size):
+            C, phi = (sides[name][0 if lower[k] else 1] for name in ("cohesion", "friction_angle"))
+            plastic[k], accumulated[k] = _return(strain[k], plastic[k], accumulated[k], phi,
+                                                 marked[k], cohesion=C, pressure=pressure[k])
+        error = max(np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0),
+                    np.abs(_stored(law.law_state["accumulated_plastic_strain"])[:, 0, 0]
+                           - accumulated).max(initial=0.0))
+        assert _global_max(error) < 1.0e-12
+    assert _global_max(accumulated[lower].max(initial=0.0)) > 1.0e-3
+    assert _global_max(accumulated[~lower].max(initial=0.0)) > 1.0e-3
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_in_a_units_model_a_weak_layer_is_given_in_quantities(form):
+    """With reference quantities, each side of the jump is an expression that holds a
+    quantity: 200 MPa below 500 m and 400 MPa above. Each integration point's
+    accumulated plastic strain is its own strain's return in SI. A side in metres is
+    refused when it is set."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh, solver = _solver(form, 2, 0.25)
+        solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+        law = solver.constitutive_model
+        law.Parameters.shear_modulus = uw.quantity(30, "GPa")
+        law.Parameters.bulk_modulus = uw.quantity(50, "GPa")
+        law.Parameters.hardening_modulus = uw.quantity(3, "GPa")
+
+        def quantity(name, value, units):
+            return uw.function.expression(rf"{name}_{{\rm {form}}}", uw.quantity(value, units), name)
+
+        height = mesh.X[1] < quantity("y_w", 500, "m")
+        weak, strong = quantity("C_w", 200, "MPa"), quantity("C_s", 400, "MPa")
+        with pytest.raises(ValueError, match="dimension"):
+            law.Parameters.cohesion = sympy.Piecewise((weak, height), (quantity("L", 400, "m"), True))
+        law.Parameters.cohesion = sympy.Piecewise((weak, height), (strong, True))
+        x, y = mesh.X
+        for wall in ("Left", "Right", "Bottom", "Top"):
+            solver.add_essential_bc((0.008 * y, 0.008 * x), wall)
+        solver.solve(timestep=uw.quantity(1, "year"))
+        strain = evaluate_at_integration_points(law.strain, mesh).reshape(-1, 2, 2)
+        lower = integration_points(mesh)[..., 1].reshape(-1) < 0.5
+        expected = np.array([_return(E, np.zeros((2, 2)), 0.0, 0.0, 3.0e9, mu=30.0e9, bulk=50.0e9,
+                                     cohesion=200.0e6 if low else 400.0e6)[1]
+                             for E, low in zip(strain, lower)])
+        stored = _stored(law.law_state["accumulated_plastic_strain"])[:, 0, 0]
+        assert _global_max(np.abs(stored - expected).max(initial=0.0)) < 1.0e-12
+        assert _global_max(expected[lower].max(initial=0.0)) > 1.0e-3
+        assert _global_max(expected[~lower].max(initial=0.0)) > 1.0e-3
+    finally:
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(False)

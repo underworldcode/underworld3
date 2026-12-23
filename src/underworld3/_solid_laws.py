@@ -44,7 +44,7 @@ class _SolidParameters(_ParameterBase):
     ``30.0e9`` is 3e10 reference moduli, not 30 GPa. A *quantity* without units
     is refused in such a model as ambiguous (the 2026-11-13 units ruling)."""
 
-    #: Parameters a law needs positive (a viscosity): a number that is not is
+    #: Parameters a law needs positive (a modulus, a viscosity): a number that is not is
     #: refused when set; an expression or a field is not checked.
     _positive = ()
 
@@ -255,6 +255,8 @@ class LinearElastic(SolidLaw):
 
         import underworld3.utilities._api_tools as api_tools
 
+        _positive = ("shear_modulus", "bulk_modulus")
+
         shear_modulus = api_tools.Parameter(
             r"\mu", lambda inner_self: 1, "Shear modulus", units="Pa")
         bulk_modulus = api_tools.Parameter(
@@ -404,7 +406,7 @@ class MaxwellViscoelastic(LinearElastic):
 
         import underworld3.utilities._api_tools as api_tools
 
-        _positive = ("shear_viscosity",)
+        _positive = LinearElastic._Parameters._positive + ("shear_viscosity",)
 
         shear_viscosity = api_tools.Parameter(
             r"\eta", lambda inner_self: 1, "Shear viscosity", units="Pa*s")
@@ -624,7 +626,7 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
 
         import underworld3.utilities._api_tools as api_tools
 
-        _positive = ("shear_viscosity", "reference_stress")
+        _positive = MaxwellViscoelastic._Parameters._positive + ("reference_stress",)
 
         reference_stress = api_tools.Parameter(
             r"\tau_0", lambda inner_self: 1, "Reference stress of the creep law",
@@ -686,6 +688,44 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
         return {"viscous_strain": _deviator(self.strain)
                 - self.flux / (2 * self.Parameters.shear_modulus),
                 "viscous_strain_previous": sympy.Matrix(self.law_state["viscous_strain"].sym)}
+
+
+#: A point this close below the yield surface, as a fraction of the yield stress
+#: squared, counts as on it. A yielding step leaves its points on the surface to
+#: round-off, so without a margin round-off chose, point by point, whether the next
+#: step's first tangent was elastic or plastic. An elastic start fails the line search
+#: at loads the body can carry; a plastic one is right wherever loading goes on.
+ON_THE_SURFACE = 1.0e-12
+
+
+def _is_positive_numpy(x):
+    return np.where(np.asarray(x, dtype=float) > 0.0, 1.0, 0.0)
+
+
+class IsPositive(sympy.Function):
+    r"""1 where its argument is positive and 0 elsewhere, with derivative zero: the
+    switch of a yield, as a number.
+
+    A ``sympy.Piecewise`` cannot hold the yield test. The test reads the user's
+    cohesion, friction angle and hardening, and a weak zone is one of those given as a
+    ``Piecewise``; sympy folds a ``Piecewise`` inside a condition into a condition of
+    its own (an ``ITE``), which numpy cannot evaluate. As the argument of a function it
+    stays whole. Printed to C as a comparison, evaluated in numpy by the same one."""
+
+    nargs = 1
+    _imp_ = staticmethod(_is_positive_numpy)
+
+    @classmethod
+    def eval(cls, x):
+        if x.is_Number:
+            return sympy.Integer(1 if x > 0 else 0)
+        return None
+
+    def fdiff(self, argindex=1):
+        return sympy.Integer(0)
+
+    def _ccode(self, printer):
+        return f"((({printer._print(self.args[0])}) > 0.0) ? 1.0 : 0.0)"
 
 
 def _friction_angle(value):
@@ -753,9 +793,18 @@ class ElastoPlastic(LinearElastic):
     non-associated). In tension beyond the apex, :math:`P = -C\cot\phi`, the
     cohesion-and-pressure part is zero and the hardening alone holds the stress.
     With no hardening a point there carries no deviatoric stress and has no shear
-    stiffness: the tangent is singular (measured: the displacement form converged
-    to a solution that is not unique, the mixed form's linear solve failed). Keep
-    the pressure above the apex, or give a hardening modulus.
+    stiffness, so its plastic strain is not unique. The displacement form can still
+    converge, to one answer of many, and then warns, with the number of such points;
+    the mixed form's linear solve fails and the step raises. Keep the pressure above
+    the apex, or give a hardening modulus.
+
+    **Mohr-Coulomb.** The cone meets Mohr-Coulomb's surface, with the same :math:`C`
+    and :math:`\phi`, where the intermediate principal stress is the mean of the other
+    two: in plane strain once the stress in the flow is steady, and in pure shear. It
+    is not the cone through the triaxial compression corners, where Mohr-Coulomb is
+    stronger, by 1.15 (:math:`\phi = 0`) to 1.39 (30 degrees). For that cone set
+    :math:`\sin\phi^* = 2\sqrt3\sin\phi/(3 - \sin\phi)` and :math:`C^*\cos\phi^* =
+    2\sqrt3\,C\cos\phi/(3 - \sin\phi)` (:math:`\phi` below 42 degrees).
 
     **The step** is a radial return, in closed form. With the trial stress
     :math:`\boldsymbol\tau^{\rm tr} = 2\mu(\mathbf e - \boldsymbol\varepsilon^p_n)`, its
@@ -786,8 +835,10 @@ class ElastoPlastic(LinearElastic):
     ``Parameters.cohesion`` (:math:`C`, Pa, positive), ``Parameters.friction_angle``
     (:math:`\phi`, in :math:`[0, \pi/2)`: a number of radians, or an angle quantity,
     ``uw.quantity(30, "degree")``) and ``Parameters.hardening_modulus`` (:math:`H`,
-    Pa, not negative). The ranges are checked when a parameter is set and again at
-    every solve.
+    Pa, not negative). A plain number is radians in a model with reference
+    quantities too. The ranges are checked when a parameter is set and again at
+    every solve. Any of them can vary in space; a weak zone is a ``sympy.Piecewise``
+    of the coordinates or of a field, whose values' ranges are not checked.
     :math:`H` is the slope of :math:`\tau_{II}` against :math:`\bar\varepsilon^p`; in
     simple shear :math:`\bar\varepsilon^p` is half the plastic engineering shear
     strain. ``Parameters.in_step`` is set by the solver.
@@ -818,7 +869,7 @@ class ElastoPlastic(LinearElastic):
 
         import underworld3.utilities._api_tools as api_tools
 
-        _positive = ("cohesion",)
+        _positive = LinearElastic._Parameters._positive + ("cohesion",)
 
         cohesion = api_tools.Parameter(
             r"C", lambda inner_self: 1, "Cohesion", units="Pa")
@@ -888,16 +939,40 @@ class ElastoPlastic(LinearElastic):
         if trial.shape[0] == 2:
             J2 = J2 + trial.trace() ** 2 / 2            # tau_zz = -tr tau
         strength, hardening = self._strength()
-        yield_stress = sympy.Piecewise((strength, strength > 0), (0, True)) + hardening
-        T = sympy.sqrt(J2)
-        increment = (T - yield_stress) / (2 * P.shear_modulus + P.hardening_modulus)
-        # T <= max(strength, 0) + hardening, in relations of the unknowns alone: a
-        # Piecewise in the condition is folded into a condition that is not a boolean
-        elastic = sympy.Or(sympy.And(strength >= 0, J2 <= (strength + hardening) ** 2),
-                           sympy.And(strength < 0, J2 <= hardening ** 2))
-        ratio = sympy.Piecewise((1, elastic), (1 - 2 * P.shear_modulus * increment / T, True))
-        plastic = sympy.Piecewise((0, elastic), (increment, True))
-        return 1 - P.in_step * (1 - ratio), P.in_step * plastic
+        # the switches read ratios to the modulus: the argument of a function has no units
+        yield_stress = strength * IsPositive(strength / P.shear_modulus) + hardening
+        yields = IsPositive((J2 - (1 - ON_THE_SURFACE) * yield_stress ** 2)
+                            / P.shear_modulus ** 2)
+        # the trial stress's invariant where it yields; elsewhere, where it may be zero
+        # and is not read, a number the root and its derivative can take
+        T = sympy.sqrt(J2 + (1 - yields) * P.shear_modulus ** 2)
+        increment = P.in_step * yields * (T - yield_stress) / (
+            2 * P.shear_modulus + P.hardening_modulus)
+        return 1 - 2 * P.shear_modulus * increment / T, increment
+
+    def _warn_of_points_past_the_apex(self, mesh):
+        """Warn if a step ended with points past the apex and no hardening: their
+        yield stress is zero whatever the strain, so nothing there fixes how the
+        strain is shared, and a solve that converges has found one answer of many.
+        COLLECTIVE: every rank warns, or none."""
+        from underworld3.cython.generic_solvers import _warn_from_caller
+        from underworld3.systems._integration_point_state import evaluate_at_integration_points
+
+        P = self.Parameters
+        if P.friction_angle.sym == 0:            # J2: the cohesion alone, never zero
+            return
+        strength, _ = self._strength()
+        values = evaluate_at_integration_points(
+            sympy.Matrix([[strength, P.hardening_modulus]]), mesh)
+        past = int(np.count_nonzero((values[..., 0, 0] <= 0) & (values[..., 0, 1] == 0)))
+        past, points = (uw.mpi.comm.allreduce(n) for n in (past, values[..., 0, 0].size))
+        if past:
+            _warn_from_caller(
+                f"ElastoPlastic: {past} of {points} integration points ended the step in "
+                "tension past the apex (C cos(phi) + P sin(phi) <= 0) with no hardening. They "
+                "carry no deviatoric stress and have no shear stiffness, so their plastic "
+                "strain, and the displacement if they join up, is not unique. Keep the "
+                "pressure above the apex, or give a hardening modulus.", UserWarning)
 
     @property
     def K(self):

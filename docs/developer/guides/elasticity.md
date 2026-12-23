@@ -21,7 +21,10 @@ a vector Poisson problem with no Schur complement. A purely elastic problem is
 linear: one Newton step, with no time step, its linear solve iterative (GMRES with
 algebraic multigrid by default). The solver's tolerance defaults to 1e-6 (at the
 solvers' shared 1e-4 the solver error on Lamé's cylinder exceeded the P2
-discretisation error).
+discretisation error). It is relative to the loads: a solve has converged only when
+its residual meets it or is at round-off, not when Newton's step is small or the
+residual is small in the model's units. PETSc's `snes_stol`, `snes_atol` and `ksp_atol` are zero unless
+you set them.
 
 ```python
 solver = uw.systems.Elasticity(mesh, degree=2)
@@ -209,8 +212,9 @@ exact (`evaluate_at_integration_points` in
 the strain onto a continuous field first, which near a fixed corner moved the
 stress by 11% of its largest value. A step is a positive, finite quantity of
 time (a plain number only without reference quantities); a step that does not
-converge raises and leaves the state as it was. Giving a solver the law it holds
-keeps the state; a new law starts from zero; a law held by another solver is
+converge raises, and the displacement, the pressure and the state are as they were
+before it, so a smaller load or step can be tried at once. Giving a solver the law
+it holds keeps the state; a new law starts from zero; a law held by another solver is
 refused. Inside `model.step` the solve records the step length, and the state
 update is an event of its own, whose adjoint the transcript walk does not
 differentiate.
@@ -409,7 +413,7 @@ law = solver.constitutive_model
 law.Parameters.shear_modulus = uw.quantity(30.0, "GPa")
 law.Parameters.bulk_modulus = uw.quantity(50.0, "GPa")
 law.Parameters.cohesion = uw.quantity(20.0, "MPa")
-law.Parameters.friction_angle = uw.quantity(30.0, "degree")   # or a number of radians
+law.Parameters.friction_angle = uw.quantity(30.0, "degree")   # a plain number is radians
 law.Parameters.hardening_modulus = 0.0
 for load in loads:
     ...                                             # set the step's load
@@ -419,7 +423,27 @@ for load in loads:
 - **Defaults.** $C = 1$, $\phi = 0$ (J2) and $H = 0$ (perfectly plastic). Set the
   cohesion: 1 is a value in the model's own numbers, and in a model with reference
   quantities, where a bare 1 is no stress, the first solve refuses it. A cohesion or
-  a hardening modulus with another dimension is refused when it is set.
+  a hardening modulus with another dimension is refused when it is set. A plain
+  number is accepted for the friction angle in such a model too: it is radians.
+- **Weak zones.** The cohesion, the friction angle and the hardening modulus can each
+  vary in space. A zone that differs is a `sympy.Piecewise` of the coordinates or of a
+  field; with reference quantities, give each value as an expression that holds one:
+
+  ```python
+  weak = uw.expression("C_w", uw.quantity(5.0, "MPa"), "cohesion of the weak zone")
+  strong = uw.expression("C_s", uw.quantity(20.0, "MPa"), "cohesion elsewhere")
+  top = uw.expression("y_w", uw.quantity(500.0, "m"), "top of the weak zone")
+  law.Parameters.cohesion = sympy.Piecewise((weak, mesh.X[1] < top), (strong, True))
+  ```
+
+  The values' ranges are checked for a number, not for an expression in space.
+- **From Mohr-Coulomb parameters.** With the same $C$ and $\phi$ the law is
+  Mohr-Coulomb's where the intermediate principal stress is the mean of the other two:
+  in plane strain once the stress in the flow is steady, with no dilatancy. In 3-D it
+  is not the cone through the triaxial compression corners, where Mohr-Coulomb is
+  stronger, by 1.15 ($\phi = 0$) to 1.39 ($30°$). For that cone, set
+  $\sin\phi^* = 2\sqrt3\sin\phi/(3-\sin\phi)$ and
+  $C^*\cos\phi^* = 2\sqrt3\,C\cos\phi/(3-\sin\phi)$, for $\phi$ below $42°$.
 - **Steps.** The law has no rate: `solve(timestep=...)` takes a step (any
   positive length; it is not read), and only a step yields and updates the state
   (`plastic_strain`, `accumulated_plastic_strain`). Between steps, and in a
@@ -431,17 +455,38 @@ for load in loads:
   the yield reads, so one can be set with a friction angle.
 - **The apex.** In tension past $P = -C\cot\phi$ the cohesion-and-pressure part
   of the yield stress is zero and the hardening alone holds the stress. With no
-  hardening a point there carries no deviatoric stress and has no shear stiffness,
-  so the tangent is singular: the displacement form converged to a solution that
-  is not unique, the mixed form's linear solve failed. Keep the pressure above the
-  apex, or give a hardening modulus.
-- **Newton.** On a box loaded a little past yield at each step, a step that yields
-  takes 2 to 6 iterations (both forms, J2 and Drucker-Prager): the first iterate
-  is elastic, since the state starts on the yield surface, and then the
-  convergence is quadratic. With the elastic tangent such a step does not converge
-  in 50. Near a limit load, where the tangent becomes singular, it takes more: 6
-  to 14 a step on the strip footing below with small steps, and up to 28 with
-  large ones at collapse.
+  hardening a point there carries no deviatoric stress and has no shear stiffness, so
+  its plastic strain is not unique. The displacement form can still converge, to one
+  answer of many: the step then warns, on every rank, with the number of such points.
+  The mixed form's linear solve fails, and the step raises. Keep the pressure above
+  the apex, or give a hardening modulus.
+- **Newton.** The return's derivative is the consistent tangent, so the convergence is
+  quadratic once the set of points that yield has settled. How long that takes depends
+  on how much of the body changes from elastic to yielding in the step, and on the
+  hardening:
+
+  | iterations a step | displacement form | mixed form |
+  |---|---|---|
+  | uniform strain, $H = 0.25\mu$ | 1 to 2 | 1 to 2 |
+  | sheared box, $h = 1/4$, $\phi = 0.3$, $H = 0$ | 8 to 11 | 6 to 7 |
+  | the same, $h = 1/12$ | 13 to 24 | 22 to 34 |
+  | the same, $h = 1/12$, $H = 0.2\mu$ | 5 to 9 | 13 to 20 |
+  | the same, $h = 1/12$, $\phi = 0$, $H = 0$ | 19 to 49 | 24 to 33 |
+  | the same, $h = 1/12$, $\phi = 0$, $H = 0.2\mu$ | 7 to 9 | 5 to 8 |
+
+  The box is held at its base and moved at its top, in four steps that end with half
+  to two thirds of it yielding. With $\phi = 0$ and $H = 0$ the displacement form's
+  four large steps failed in the line search at $h = 1/8$ and $1/24$. Sixteen smaller
+  ones converged, in 6 to 12 iterations at $h = 1/8$ and 14 to 53 at $1/24$, where
+  PETSc's limit of 50 had to be raised (`petsc_options["snes_max_it"]`). Take smaller
+  steps, or give a little hardening. With the elastic tangent a step past yield does
+  not converge.
+- **Past the limit load** there is no solution, and the step raises: the displacement,
+  the pressure and the law's state are as they were before it, and no step is
+  recorded. Near the limit the tangent is nearly singular, so the linear solves are
+  slow; in 2-D a direct solve of the displacement block helps
+  (`petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
+  `["fieldsplit_velocity_pc_type"] = "lu"`, mixed form).
 - **Use the mixed form.** Prandtl's strip footing (a smooth rigid footing of
   half-width $b$ pushed into a weightless J2 half-space, limit pressure
   $(2+\pi)C = 5.142\,C$) levels, in a half model:
@@ -476,16 +521,23 @@ Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
 - a 3-D bar with friction and hardening, squeezed on rollers on three walls that
   meet at a corner, in the mixed form with a penalty, against its closed form;
 - past the apex with hardening, against the same return, with a second step at
-  the same strain elastic;
+  the same strain elastic; with none, the displacement form's warning and the mixed
+  form's failure, and the warning on every rank when the points are on one;
+- a weak layer, by a `Piecewise` in each of the three parameters, sheared under a
+  traction to its closed form; all three jumping inside cells, against the scalar
+  return at each point; and one given in MPa and metres;
 - pure shear under constant tractions with hardening, whose displacement is
   affine and in closed form, so the solution shows the compiled stress, through
   loading and an elastic unloading;
+- a thick cylinder under an internal pressure: a step to 0.97 of the collapse
+  pressure converges, and one to 1.02 raises with everything restored, on two meshes;
 - the strip footing at two elements across the half-footing: the mixed form
   within 5% above Prandtl's load, the displacement form's excess at least twice
   the mixed form's;
 - below yield, the linear elastic law's solution; between steps, elastic about
-  the state; Newton's iteration count; the refusals, at the setter and at the
-  solve;
+  the state; Newton's iteration count, for a uniform strain and on the sheared box;
+  the refusals, at the setter and at the solve, and on every rank when the value is
+  wrong on one;
 - in a units model, a cohesion or a hardening modulus of another dimension, or a
   cohesion left at its default, refused;
 - after the first step, no step and no solve between steps sets the solver up
@@ -497,7 +549,11 @@ dropped, the solved $p$ read in place of the mechanical pressure, nothing
 accumulated, the plastic strain not stored, the return applied between steps, the
 return never applied, the step's switch set as a parameter (the solver set up again
 at every step), and, at the apex, no floor, the floor's sign guard dropped, and the
-hardening inside the floor. The units refusals fail with either check removed.
+hardening inside the floor. The units refusals fail with either check removed. The
+tests also fail with the elastic tangent, with the parameters inside a sympy
+condition, with the yield surface's round-off margin on the other side, with PETSc's
+step-norm exit left on, with a failed step not restored, and with the refusal or the
+warning not agreed between ranks.
 
 ## Not here yet
 

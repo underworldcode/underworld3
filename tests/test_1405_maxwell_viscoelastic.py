@@ -418,3 +418,131 @@ def test_a_mixed_model_at_rest_takes_its_first_step_and_is_then_loaded():
         solver.solve(timestep=0.5)
         assert solver.snes.getConvergedReason() > 0
     assert _global_max(np.abs(_stored(viscous)).max(initial=0.0)) > 0.0
+
+
+LAWS_WITH_STATE = ("MaxwellViscoelastic", "PowerLawViscoelastic", "ElastoPlastic")
+
+
+def _with_law(solver, law):
+    """``solver`` with the named law, its inelastic strain a good part of the strain
+    at stresses of 1e-2."""
+    solver.constitutive_model = getattr(uw.constitutive_models.solid, law)
+    P = solver.constitutive_model.Parameters
+    P.shear_modulus, P.bulk_modulus = MU, 5.0 / 3.0
+    if law == "ElastoPlastic":
+        P.cohesion, P.hardening_modulus = 1.0e-2, 0.2
+    elif law != "LinearElastic":
+        P.shear_viscosity = ETA
+    if law == "PowerLawViscoelastic":
+        P.reference_stress = 1.0e-2
+    return solver
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", list(FORMS))
+@pytest.mark.parametrize("law", LAWS_WITH_STATE)
+def test_a_uniform_state_returned_to_no_strain_converges_from_rest(law, form):
+    """A step under a uniform strain leaves a uniform inelastic strain. With the
+    walls then brought back, a solve from a zero guess starts at the answer: the
+    stress is uniform, so the residual is near its round-off and there is little or
+    nothing to reduce. It converges on that residual, and the state steps."""
+    from petsc4py import PETSc
+    mesh = _box(2, 0.2)
+    solver = _with_law(FORMS[form](mesh), law)
+    shear = uw.function.expression(rf"\gamma_{{\rm {law} {form}}}", 0.0, "the imposed shear")
+    x, y = mesh.X
+    for wall in _walls(2):
+        solver.add_essential_bc([shear * y, shear * x], wall)
+    for tolerance in (1.0e-6, 1.0e-12):
+        solver.tolerance = tolerance
+        shear.sym = 0.012
+        solver.solve(timestep=0.1)
+        shear.sym = 0.0
+        solver.solve(timestep=0.1, zero_init_guess=True)
+        assert solver.snes.getConvergedReason() == PETSc.SNES.ConvergedReason.CONVERGED_FNORM_ABS
+        # The answer is zero to the state's own non-uniformity (the first step's
+        # tolerance left it, and later steps carry it): measured, 0.3 of it at most.
+        inelastic = np.asarray(solver.law_state[solver.law_state.names[0]].data)
+        spread = max(_global_max(inelastic[:, k].max(initial=-np.inf))
+                     + _global_max((-inelastic[:, k]).max(initial=-np.inf))
+                     for k in range(inelastic.shape[1]))
+        assert spread < 1.0e-4 * 0.012
+        assert _global_max(np.abs(np.asarray(solver.u.data)).max(initial=0.0)) < spread
+        assert _global_max(np.abs(inelastic).max(initial=0.0)) > 1.0e-4
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", list(FORMS))
+@pytest.mark.parametrize("law", LAWS_WITH_STATE)
+def test_a_step_that_fails_raises_and_nothing_of_it_is_kept(law, form, monkeypatch):
+    """Newton's step is scaled to nothing, as a line search leaves it where the tangent
+    is singular: the residual stays at the load's. PETSc's step-norm test calls that
+    converged. The step raises instead, with the displacement, the pressure, the state
+    and the step's record as they were. So does a step that converges and whose state
+    update then fails. The same step then converges."""
+    solver = _with_law(FORMS[form](_box(2, 0.25)), law)
+    solver.tolerance = 1.0e-9
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    shear = uw.function.expression(rf"q_{{\rm {law} {form}}}", 0.0, "the shear traction")
+    solver.add_natural_bc(shear * sympy.Matrix([[-1, 0]]), "Top")        # minus the traction
+    shear.sym = 0.012
+    solver.solve(timestep=0.1)
+    state = solver.law_state
+    kept = [solver.u] + ([solver.p] if form == "mixed" else []) + [state[n] for n in state.names]
+    before = [np.array(var.data, copy=True) for var in kept]
+    assert _global_max(np.abs(before[-len(state.names)]).max(initial=0.0)) > 0.0
+
+    def as_they_were():
+        for var, values in zip(kept, before):
+            assert np.array_equal(np.asarray(var.data), values), var.name
+        assert solver.previous_time_step == 0.1
+
+    shear.sym = 0.015
+    # one iteration of Richardson's, scaled: the linear solve's answer times 1e-10
+    for name, value in {"ksp_type": "richardson", "ksp_richardson_scale": 1.0e-10,
+                        "ksp_norm_type": "none", "ksp_max_it": 1, "snes_max_it": 3}.items():
+        solver.petsc_options[name] = value
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solver.solve(timestep=0.2)
+    as_they_were()
+    for name, value in {"ksp_type": "fgmres", "ksp_norm_type": "unpreconditioned",
+                        "ksp_max_it": 1000, "snes_max_it": 50}.items():
+        solver.petsc_options[name] = value
+
+    def fails():
+        raise TypeError("the update cannot be evaluated")
+    # the solve converges, then the state's update fails
+    monkeypatch.setattr(solver.constitutive_model, "state_update", fails)
+    with pytest.raises(TypeError, match="cannot be evaluated"):
+        solver.solve(timestep=0.2)
+    as_they_were()
+    monkeypatch.undo()
+    solver.solve(timestep=0.2)
+    assert solver.snes.getConvergedReason() in (2, 3)                    # on the residual
+    assert solver.previous_time_step == 0.2
+    assert not np.array_equal(np.asarray(solver.u.data), before[0])
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("law", ("LinearElastic",) + LAWS_WITH_STATE)
+def test_a_value_out_of_range_that_never_met_the_setter_is_refused_by_the_solve(law):
+    """A modulus, a viscosity, a reference stress or a cohesion set through its
+    expression is checked when the solve starts, and the solve runs once it is put
+    right."""
+    mesh = _box(2, 0.5)
+    solver = _with_law(uw.systems.Elasticity_Mixed(mesh), law)
+    x, y = mesh.X
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc((1.0e-3 * y, 0.0), wall)
+    P = solver.constitutive_model.Parameters
+    names = {"LinearElastic": (), "MaxwellViscoelastic": ("shear_viscosity",),
+             "PowerLawViscoelastic": ("shear_viscosity", "reference_stress"),
+             "ElastoPlastic": ("cohesion", "hardening_modulus", "friction_angle")}[law]
+    for name in ("shear_modulus", "bulk_modulus") + names:
+        value = getattr(P, name).sym
+        getattr(P, name).sym = -1.0
+        with pytest.raises(ValueError, match=name):
+            solver.solve(timestep=0.1)
+        getattr(P, name).sym = value
+    solver.solve(timestep=0.1)
+    assert solver.snes.getConvergedReason() > 0
