@@ -221,13 +221,18 @@ the notice names the anchor and does not quote the loss above. `yield_mode =
 pays its difference from `Min` at every step: the same held box loses 64 % of its
 stress in 4 steps. The options:
 
-- `yield_mode = "min"` is exact, at about the same Newton cost on the fault and
-  held-box fixtures. It can fail where a step starts far from its answer: on the
-  box in #1432, held by a constant traction at 0.95 of yield for 12 steps
-  (dt = 0.01), every step after the first started from the loading velocity, its
-  linear solves failed (about 14,000 Krylov iterations over the run), and 11 of 12
-  steps failed. Solved from zero (`zero_init_guess=True`), every step converged in
-  one Newton iteration.
+- `yield_mode = "min"` is exact, at about the same Newton cost as softmin on the
+  fault, band and held-box fixtures. It fails from a warm start where the whole
+  domain yields together at the guess. After a held traction changes, the second
+  step under the new load starts from the loading step's velocity, about twice
+  the stress the step needs; where every point is then past yield, nothing stiffer
+  is left to carry the load and the solve fails. A uniform box held by a traction
+  failed on that step at 0.83 and at 0.95 of yield, as did the box in #1432. A
+  weak band across the box, or a yielding region inside stronger material,
+  converged warm in every case measured, in 2-D and in 3-D. Where the whole domain
+  can yield at once, start the first two steps under each new load from zero
+  (`zero_init_guess=True`). Through a load, unload, reverse and reload cycle of the
+  uniform box, every step then converged in one Newton iteration.
 - A smaller δ loses less, roughly as δ² (δ = 0.01 lost 68 to 83 times less than
   0.1 over 16 to 4 steps in the table), and keeps a smooth tangent.
 - A δ march inside each step (0.1, 0.01, then 0, the history kept until the last

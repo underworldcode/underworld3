@@ -125,6 +125,10 @@ def test_an_elastic_yielding_model_on_the_default_law_is_told_once(build):
     notices = _notices(build())
     assert len(notices) == 1
     assert "yield_mode='min'" in notices[0] and "delta^2 f / (4 (1 - f))" in notices[0]
+    # "min" fails from a warm start where the whole domain yields at the guess, on
+    # the second step under a new load: the notice gives the remedy with the advice
+    assert "first two steps under each new load" in notices[0]
+    assert "zero_init_guess=True" in notices[0]
 
 
 @pytest.mark.parametrize("setting", ["min", "delta_zero", "no_yield", "no_yield_in_an_expression",
@@ -155,6 +159,7 @@ def test_the_yield_anchor_is_not_described_as_losing_stress():
     solver.constitutive_model.yield_anchor = "yield"
     (notice,) = _notices(solver)
     assert "yield_anchor='yield'" in notice and "11 %" not in notice
+    assert "zero_init_guess=True" in notice
 
 
 def test_each_model_put_on_the_solver_is_told():
