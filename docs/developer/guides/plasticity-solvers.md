@@ -245,10 +245,12 @@ stress in 4 steps. The options:
   cut the first failed step to 61 s. Every converged step measured took one outer
   Krylov iteration per Newton step (869 steps in 2-D serially, and the 3-D runs at
   np 4). That count reflects the adaptive (Eisenstat-Walker) linear tolerance the
-  Stokes solver uses, not an easy linear solve: with it switched off, or under
-  `ksponly`, the counts rise and the cap must rise with them. Compare
-  `solve_report.ksp_its / solve_report.nl_its` (the total is over the whole solve)
-  with the cap on your own problem. The `nonlinear-solver` guide's general advice
+  Stokes solver uses, not an easy linear solve: with it switched off
+  (`petsc_options["snes_ksp_ew"] = "false"`; `ksponly` keeps it on), the counts
+  rise and the cap must rise with them. On your own problem,
+  `solve_report.ksp_its / solve_report.nl_its` gives the mean outer count per
+  Newton step (`ksp_its` is the total over the solve); set the cap well above
+  it. The `nonlinear-solver` guide's general advice
   is a cap of about 80; 30 is the value measured here. A rotated free-slip solve
   builds its own linear solver with a fixed cap of 300 and does not read
   `ksp_max_it`.
