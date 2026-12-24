@@ -221,13 +221,39 @@ the notice names the anchor and does not quote the loss above. `yield_mode =
 pays its difference from `Min` at every step: the same held box loses 64 % of its
 stress in 4 steps. The options:
 
-- `yield_mode = "min"` is exact, at about the same Newton cost on the fault and
-  held-box fixtures. It can fail where a step starts far from its answer: on the
-  box in #1432, held by a constant traction at 0.95 of yield for 12 steps
-  (dt = 0.01), every step after the first started from the loading velocity, its
-  linear solves failed (about 14,000 Krylov iterations over the run), and 11 of 12
-  steps failed. Solved from zero (`zero_init_guess=True`), every step converged in
-  one Newton iteration.
+- `yield_mode = "min"` is exact, at about the same Newton cost as softmin on the
+  fault, band and held-box fixtures. It fails from a warm start where the whole
+  domain yields together at the guess. After a held traction changes, the second
+  step under it starts from the first step's velocity, which carries at least
+  twice the stress the step needs (three times after a symmetric reversal); where
+  every point is then past yield, nothing stiffer is left to carry the load and
+  the solve fails. A uniform box (yield stress 0.3, a traction on three sides, a
+  fixed base, viscosity 1e4, dt 0.05) failed on that step at 0.83 and at 0.95 of
+  yield, as did the box in #1432. A weak band across the box, or a yielding region
+  inside stronger material, converged warm in every case measured, in 2-D and in
+  3-D. Where the whole domain can yield at once, solve the first two steps after
+  each change of a held traction from zero (`zero_init_guess=True`, which adds one
+  Picard step). Through a load, unload, reverse and reload cycle of the uniform
+  box, every step then converged in one nonlinear iteration. These measurements
+  are of Stokes under traction loading; loading by a wall velocity, and a load
+  that changes at every step, were not measured.
+
+  A step that fails this way is slow. On the uniform box the first failed step
+  took 814 s, and two later steps, started from a history two steps stale, took
+  more than 5 h each, all under the standard solve path's default linear-solve
+  cap (PETSc's 10,000 outer iterations). `solver.petsc_options["ksp_max_it"] = 30`
+  cut the first failed step to 61 s. Every converged step measured took one outer
+  Krylov iteration per Newton step (869 steps in 2-D serially, and the 3-D runs at
+  np 4). That count reflects the adaptive (Eisenstat-Walker) linear tolerance the
+  Stokes solver uses, not an easy linear solve: with it switched off
+  (`petsc_options["snes_ksp_ew"] = "false"`; `ksponly` keeps it on), the counts
+  rise and the cap must rise with them. On your own problem,
+  `solve_report.ksp_its / solve_report.nl_its` gives the mean outer count per
+  Newton step (`ksp_its` is the total over the solve); set the cap well above
+  it. The `nonlinear-solver` guide's general advice
+  is a cap of about 80; 30 is the value measured here. A rotated free-slip solve
+  builds its own linear solver with a fixed cap of 300 and does not read
+  `ksp_max_it`.
 - A smaller δ loses less, roughly as δ² (δ = 0.01 lost 68 to 83 times less than
   0.1 over 16 to 4 steps in the table), and keeps a smooth tangent.
 - A δ march inside each step (0.1, 0.01, then 0, the history kept until the last
