@@ -697,6 +697,13 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
 #: at loads the body can carry; a plastic one is right wherever loading goes on.
 ON_THE_SURFACE = 1.0e-12
 
+#: A trial stress whose invariant is below this fraction of the shear modulus does not
+#: yield: it is the round-off of a strain. Past the apex with no hardening the yield
+#: stress is zero, and a step repeated at the same strain starts from such a stress. Read
+#: as a yield, its invariant, evaluated again for the return, could be exactly zero, and
+#: the return divides by it.
+ROUND_OFF_OF_A_STRAIN = 1.0e-14
+
 
 def _is_positive_numpy(x):
     return np.where(np.asarray(x, dtype=float) > 0.0, 1.0, 0.0)
@@ -942,7 +949,7 @@ class ElastoPlastic(LinearElastic):
         # the switches read ratios to the modulus: the argument of a function has no units
         yield_stress = strength * IsPositive(strength / P.shear_modulus) + hardening
         yields = IsPositive((J2 - (1 - ON_THE_SURFACE) * yield_stress ** 2)
-                            / P.shear_modulus ** 2)
+                            / P.shear_modulus ** 2 - ROUND_OFF_OF_A_STRAIN ** 2)
         # the trial stress's invariant where it yields; elsewhere, where it may be zero
         # and is not read, a number the root and its derivative can take
         T = sympy.sqrt(J2 + (1 - yields) * P.shear_modulus ** 2)

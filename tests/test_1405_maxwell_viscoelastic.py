@@ -239,6 +239,18 @@ def test_a_step_records_its_length_and_the_state_update(tmp_path):
         assert updates[0]["state"] == ["viscous_strain", "viscous_strain_previous"]
         assert updates[0]["order"] == 1
         assert updates[0]["dt"] == pytest.approx(0.5)
+        # a step that fails, caught inside the block, is recorded as a solve that did
+        # not converge, with no step length: only a step that was taken has one
+        solver.petsc_options["snes_max_it"] = 0
+        with model.step(0.5) as step:
+            with pytest.raises(RuntimeError, match="did not converge"):
+                solver.solve(timestep=0.4, zero_init_guess=True)
+            solver.petsc_options["snes_max_it"] = 50
+            solver.solve(timestep=0.5)
+        solves = [ev for ev in step.events if ev.get("kind") == "solve"]
+        assert [(ev["converged"], ev.get("timestep")) for ev in solves] == [
+            (False, None), (True, pytest.approx(0.5))]
+        assert len([ev for ev in step.events if ev.get("kind") == "state_update"]) == 1
     finally:
         uw.reset_default_model()
 
@@ -479,14 +491,26 @@ def test_a_step_that_fails_raises_and_nothing_of_it_is_kept(law, form, monkeypat
     is singular: the residual stays at the load's. PETSc's step-norm test calls that
     converged. The step raises instead, with the displacement, the pressure, the state
     and the step's record as they were. So does a step that converges and whose state
-    update then fails. The same step then converges."""
+    update then fails. The same step then converges. Whether the solver holds a
+    solution to start the next solve from is put back too: none before the first step."""
     solver = _with_law(FORMS[form](_box(2, 0.25)), law)
     solver.tolerance = 1.0e-9
     solver.add_essential_bc([0.0, 0.0], "Bottom")
     shear = uw.function.expression(rf"q_{{\rm {law} {form}}}", 0.0, "the shear traction")
     solver.add_natural_bc(shear * sympy.Matrix([[-1, 0]]), "Top")        # minus the traction
     shear.sym = 0.012
+
+    def fails():
+        raise TypeError("the update cannot be evaluated")
+    # the first step's solve converges, then the state's update fails
+    monkeypatch.setattr(solver.constitutive_model, "state_update", fails)
+    with pytest.raises(TypeError, match="cannot be evaluated"):
+        solver.solve(timestep=0.1)
+    assert not solver.has_solution
+    monkeypatch.undo()
     solver.solve(timestep=0.1)
+    steers = solver.state
+    assert steers.has_solution
     state = solver.law_state
     kept = [solver.u] + ([solver.p] if form == "mixed" else []) + [state[n] for n in state.names]
     before = [np.array(var.data, copy=True) for var in kept]
@@ -496,6 +520,7 @@ def test_a_step_that_fails_raises_and_nothing_of_it_is_kept(law, form, monkeypat
         for var, values in zip(kept, before):
             assert np.array_equal(np.asarray(var.data), values), var.name
         assert solver.previous_time_step == 0.1
+        assert solver.state == steers
 
     shear.sym = 0.015
     # one iteration of Richardson's, scaled: the linear solve's answer times 1e-10
@@ -508,9 +533,6 @@ def test_a_step_that_fails_raises_and_nothing_of_it_is_kept(law, form, monkeypat
     for name, value in {"ksp_type": "fgmres", "ksp_norm_type": "unpreconditioned",
                         "ksp_max_it": 1000, "snes_max_it": 50}.items():
         solver.petsc_options[name] = value
-
-    def fails():
-        raise TypeError("the update cannot be evaluated")
     # the solve converges, then the state's update fails
     monkeypatch.setattr(solver.constitutive_model, "state_update", fails)
     with pytest.raises(TypeError, match="cannot be evaluated"):

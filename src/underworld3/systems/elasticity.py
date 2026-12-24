@@ -369,7 +369,10 @@ class _SolidMechanics:
         integration points, and the law goes back to between steps (a zero
         step). A step that does not converge raises, and nothing of it is kept: the
         displacement (and pressure) and the law's state are as they were, no step is
-        recorded, and a smaller load or step can be tried at once. The state update
+        recorded, and a smaller load or step can be tried at once, from the last
+        converged displacement. Past a limit load Newton can take all of
+        ``petsc_options["snes_max_it"]`` (50) iterations before the step raises, each
+        slow, since the tangent is nearly singular. The state update
         reads only a step whose residual met its
         target; set your own ``petsc_options["snes_stol"]`` and a step that PETSc's
         step-norm test stops is accepted too. A law with no state takes a step as an
@@ -399,11 +402,10 @@ class _SolidMechanics:
         steps_state = stepping and law is not None and bool(type(law).state_declaration)
         if steps_state:
             held = self._hold_the_unknowns()
+            held_a_solution = self._has_solution
             order = law._begin_step(length, timestep, self.previous_time_step)
         try:
             result = super().solve(*args, **kwargs)
-            if stepping:
-                self._annotate_the_solve_event(timestep=length)
             if steps_state:
                 if self.snes.getConvergedReason() <= 0:
                     raise RuntimeError(
@@ -413,9 +415,12 @@ class _SolidMechanics:
                 self.law_state.update(law.state_update())
                 self._previous_time_step = float(length)
                 self._record_state_update(length, order)
+            if stepping:                         # a step that was taken, not one that failed
+                self._annotate_the_solve_event(timestep=length)
         except Exception:
             if steps_state:                      # a step is taken whole, or not at all
                 self._restore_the_unknowns(held)
+                self._has_solution = held_a_solution     # the next solve starts from it
             raise
         finally:
             if steps_state:

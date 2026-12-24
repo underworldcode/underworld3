@@ -24,7 +24,7 @@ solvers' shared 1e-4 the solver error on Lamé's cylinder exceeded the P2
 discretisation error). It is relative to the loads: a solve has converged only when
 its residual meets it or is at round-off, not when Newton's step is small or the
 residual is small in the model's units. PETSc's `snes_stol`, `snes_atol` and `ksp_atol` are zero unless
-you set them.
+you set them (`ksp_atol` after the tolerance, which sets it back to zero).
 
 ```python
 solver = uw.systems.Elasticity(mesh, degree=2)
@@ -469,9 +469,9 @@ for load in loads:
   |---|---|---|
   | uniform strain, $H = 0.25\mu$ | 1 to 2 | 1 to 2 |
   | sheared box, $h = 1/4$, $\phi = 0.3$, $H = 0$ | 8 to 11 | 6 to 7 |
-  | the same, $h = 1/12$ | 13 to 24 | 22 to 34 |
+  | the same, $h = 1/12$ | 13 to 24 | 17 to 34 |
   | the same, $h = 1/12$, $H = 0.2\mu$ | 5 to 9 | 13 to 20 |
-  | the same, $h = 1/12$, $\phi = 0$, $H = 0$ | 19 to 49 | 24 to 33 |
+  | the same, $h = 1/12$, $\phi = 0$, $H = 0$ | 19 to 49 | 23 to 33 |
   | the same, $h = 1/12$, $\phi = 0$, $H = 0.2\mu$ | 7 to 9 | 5 to 8 |
 
   The box is held at its base and moved at its top, in four steps that end with half
@@ -484,10 +484,13 @@ for load in loads:
   With the elastic tangent a step past yield does not converge.
 - **Past the limit load** there is no solution, and the step raises: the displacement,
   the pressure and the law's state are as they were before it, and no step is
-  recorded. Near the limit the tangent is nearly singular, so the linear solves are
-  slow; in 2-D a direct solve of the displacement block helps
-  (`petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
-  `["fieldsplit_velocity_pc_type"] = "lu"`, mixed form).
+  recorded. The next step starts from that displacement. Near the limit the tangent is
+  nearly singular, so the linear solves are slow, and past it Newton can take all of its
+  `snes_max_it` (50) iterations before the step raises. With the default options that
+  can take more than an hour, even in 2-D. A direct solve of the displacement block
+  brought it down to seconds (2-D, mixed form):
+  `petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
+  `["fieldsplit_velocity_pc_type"] = "lu"`. Lowering `snes_max_it` also ends it sooner.
 - **Use the mixed form.** Prandtl's strip footing (a smooth rigid footing of
   half-width $b$ pushed into a weightless J2 half-space, limit pressure
   $(2+\pi)C = 5.142\,C$) levels, in a half model:

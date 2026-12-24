@@ -302,6 +302,35 @@ def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction
 
 
 @pytest.mark.tier_b
+def test_a_step_repeated_past_the_apex_changes_nothing():
+    """Past the apex with no hardening the yield stress is zero, and a step repeated at
+    the same strain starts from a trial stress of round-off. It is not a yield: the step
+    converges, warns as the first did, and leaves the plastic strain as it was. (Read as
+    one, the return divided by an invariant that evaluated to exactly zero, 2026-12-24.)"""
+    mesh, solver = _solver("displacement", 2)
+    law = _law(solver, friction_angle=0.4)
+    strain = [uw.function.expression(rf"E^{{\rm rep}}_{{{name}}}", 0.0, "a strain") for name in "abc"]
+    exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
+             * sympy.Matrix(mesh.X).reshape(2, 1))
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc(exact.T, wall)
+    for values in ((0.004, 0.012, -0.010), (0.020, 0.012, 0.008), (0.031, -0.007, 0.002)):
+        for symbol, value in zip(strain, values):
+            symbol.sym = value
+        solver.solve(timestep=1.0)
+        plastic = _stored(law.law_state["plastic_strain"])
+        for _repeat in range(2):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                solver.solve(timestep=1.0)
+            assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
+            past = -K * (values[0] + values[2]) < -COHESION / np.tan(0.4)
+            assert any("past the apex" in str(w.message) for w in caught) == past
+            moved = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
+            assert _global_max(moved) < 1.0e-14
+
+
+@pytest.mark.tier_b
 @pytest.mark.parametrize("form,friction_angle", [("displacement", 0.0), ("mixed", 0.0),
                                                  ("mixed", 0.4)])
 def test_pure_shear_under_constant_tractions_hardens_at_the_closed_form(form, friction_angle):
