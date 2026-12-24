@@ -88,7 +88,7 @@ def _follow_the_advice(capfd, solver, mesh):
     return field
 
 
-def test_the_gamg_advice_on_a_refined_stokes_mesh_works(capfd):
+def test_a_refined_stokes_mesh_takes_its_levels_and_a_faulted_one_the_advice(capfd):
     mesh = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.4,
                               refinement=1, qdegree=3)
     x, y = mesh.X
@@ -102,8 +102,16 @@ def test_the_gamg_advice_on_a_refined_stokes_mesh_works(capfd):
         s.add_rotated_freeslip_bc(0, "Upper")
         s.petsc_use_pressure_nullspace = True
         return s
+    # a refined Stokes mesh now takes its own levels without being told to
     s = stokes("a")
-    # development's advice left out field_id=0: CollectiveBuildError
+    s.solve()
+    assert s._rotated_freeslip_info["converged"]
+    assert s._rotated_freeslip_info["velocity_pc_type"] == "mg"
+    assert "falls back to GAMG" not in uw.mpi.comm.bcast(capfd.readouterr().out, root=0)
+    # a faulted mesh is left out of that choice and still gets the advice, which
+    # must carry field_id=0 (development's once left it out: CollectiveBuildError)
+    mesh._fault_specs = [("stand-in", None)]
+    s = stokes("b")
     assert _follow_the_advice(capfd, s, mesh)
     s.solve()
     assert s._rotated_freeslip_info["converged"]

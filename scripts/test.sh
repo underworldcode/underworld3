@@ -532,6 +532,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   batch 4 tests/test_140*py
   batch 4 tests/test_143*py
   batch 4 tests/test_1450*py
+  batch 4 tests/test_1451*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
   batch 4 tests/test_docstring_utils.py tests/test_jit_cache.py \
