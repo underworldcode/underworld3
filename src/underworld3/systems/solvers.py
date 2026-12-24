@@ -183,8 +183,9 @@ def _notice_smooth_yield_loses_stress_each_step(solver):
     _warn_from_caller(
         f"an elastic model here yields on the smooth yield law ({law}). {size} "
         f"yield_mode='min' is exact; where the whole domain can yield at once, "
-        f"solve the first two steps under each new load with zero_init_guess=True "
-        f"(the second would otherwise start from the loading step's velocity). "
+        f"solve the first two steps after each change of a held traction with "
+        f"zero_init_guess=True (the second would otherwise start from the first "
+        f"step's velocity). "
         f"See #1432 and the plasticity-solvers guide.")
 
 

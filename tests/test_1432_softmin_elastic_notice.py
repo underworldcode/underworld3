@@ -126,8 +126,8 @@ def test_an_elastic_yielding_model_on_the_default_law_is_told_once(build):
     assert len(notices) == 1
     assert "yield_mode='min'" in notices[0] and "delta^2 f / (4 (1 - f))" in notices[0]
     # "min" fails from a warm start where the whole domain yields at the guess, on
-    # the second step under a new load: the notice gives the remedy with the advice
-    assert "first two steps under each new load" in notices[0]
+    # the second step after a held traction changes: the notice gives the remedy
+    assert "first two steps after each change of a held traction" in notices[0]
     assert "zero_init_guess=True" in notices[0]
 
 
