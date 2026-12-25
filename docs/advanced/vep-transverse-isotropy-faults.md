@@ -27,7 +27,7 @@ $$
 \dot\varepsilon_{ij}^{\text{total}} = \frac{\sigma_{ij}}{2\eta} + \frac{c_0 \sigma_{ij} + c_1 \sigma_{ij}^{*} + c_2 \sigma_{ij}^{**} + \cdots}{2\mu\Delta t}
 $$
 
-where $\sigma^{*}$ and $\sigma^{**}$ are the stress at the previous and second-previous timesteps, carried to the current positions by the solver's stress history (`stress_transport`: by default a semi-Lagrangian trace-back; particles with `"lagrangian"`; on a mesh with a split-node fault, the grid history). Solving for the current stress:
+where $\sigma^{*}$ and $\sigma^{**}$ are the stress at the previous and second-previous timesteps, carried to the current positions by the solver's stress history (`stress_transport`: by default a semi-Lagrangian trace-back; particles with `"lagrangian"`; on a mesh with a split-node fault, the discontinuous store, held where it was made at the stress's own degree and not carried). Solving for the current stress:
 
 $$
 \sigma_{ij} = 2\eta_{\text{ve}}\,\dot\varepsilon_{ij}^{\text{eff}}
@@ -218,7 +218,7 @@ The `"softmin"` yield mode (default) uses a smooth approximation to $\min(\eta_{
 
 $$g(f) = 1 + \text{softplus}(f-1) - \text{softplus}(-1), \qquad \eta_{\text{eff}} = \eta_{\text{ve}} / g(f)$$
 
-where $\text{softplus}(x) = (x + \sqrt{x^2 + \delta^2})/2$ and $f = \eta_{\text{ve}}/\eta_{\text{pl}}$. The offset correction ensures $g(0) = 1$ exactly, so there is no spurious yield correction when the material is below yield.
+where $\text{softplus}(x) = (x + \sqrt{x^2 + \delta^2})/2$ and $f = \eta_{\text{ve}}/\eta_{\text{pl}}$. The offset correction ensures $g(0) = 1$ exactly, so a material at rest carries no yield correction. Between rest and yield the correction is small but not zero: about $\delta^2 f / (4(1 - f))$ of the stress for $\delta \ll 1 - f$ (1 % at $f = 0.8$ and $\delta = 0.1$). An elastic model loses that fraction again at every step, because its stress history keeps the lowered stress: a stress held near 0.8 of yield loses 11 % over 16 steps at $\delta = 0.1$ and 0.16 % at $\delta = 0.01$, while `yield_mode = "min"` loses nothing (#1432; the plasticity-solvers guide has the options).
 
 The sharpness parameter $\delta$ (default 0.1) controls the width of the smooth transition around the yield point. Smaller $\delta$ gives a sharper cap (closer to the true $\min$) but a stiffer nonlinearity for the solver.
 
@@ -236,7 +236,7 @@ The softmin is accurate when $\delta \ll f_{ss}$, i.e., when the viscous stress 
 | 0.1 | ~99% of $\tau_y$ | ~100% | low |
 | 0.01 | ~100% | ~100% | moderate |
 
-The default $\delta = 0.1$ is accurate for all cases where the viscous stress exceeds the yield stress by at least 50% ($f_{ss} > 1.5$). For problems where SNES convergence is difficult at yield onset, increase $\delta$ toward 0.3--0.5 as a relaxation parameter. Set it via `cm.yield_softness = 0.1`.
+The default $\delta = 0.1$ is accurate for all cases where the viscous stress exceeds the yield stress by at least 50% ($f_{ss} > 1.5$). For problems where SNES convergence is difficult at yield onset, increase $\delta$ toward 0.3--0.5 as a relaxation parameter. With elasticity this raises the per-step loss below yield: on a box held near 0.8 of yield the first held step lost 0.9 % at $\delta = 0.1$, 4.7 % at 0.3 and 8.1 % at 0.5, and 3.3 %, 15 % and 24 % over 4 steps. Prefer it for a single viscous solve or a δ march, not for a time-stepped run. Set it via `cm.yield_softness = 0.1`.
 
 ## Benchmark Results
 
