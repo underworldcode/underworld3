@@ -163,6 +163,109 @@ def test_along_a_strain_path_each_step_is_the_radial_return(form, dim, friction_
     assert accumulated > 0.0                     # the path yields
 
 
+def _held_at(mesh, solver, name):
+    """A uniform strain held on every wall: its three components, expressions to set."""
+    strain = [uw.function.expression(rf"E^{{\rm {name}}}_{{{c}}}", 0.0, "a strain") for c in "abc"]
+    exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
+             * sympy.Matrix(mesh.X).reshape(2, 1))
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc(exact.T, wall)
+    return strain
+
+
+def _law_in_pascal(solver, shear_GPa, bulk_GPa, cohesion_Pa):
+    solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+    law = solver.constitutive_model
+    law.Parameters.shear_modulus = uw.quantity(shear_GPa, "GPa")
+    law.Parameters.bulk_modulus = uw.quantity(bulk_GPa, "GPa")
+    law.Parameters.cohesion = uw.quantity(cohesion_Pa, "Pa")
+    solver.tolerance = 1.0e-11
+    return law
+
+
+def _steps_are_the_return(solver, law, strain, path, friction_angle, cohesion, mu, bulk,
+                          timestep=1.0):
+    """Take each strain of ``path`` and compare the plastic strain with the scalar
+    return's, relative to that strain; Newton's iterations for each step."""
+    plastic, accumulated, iterations = np.zeros((2, 2)), 0.0, []
+    for E in path:
+        for symbol, value in zip(strain, (E[0, 0], E[0, 1], E[1, 1])):
+            symbol.sym = value
+        solver.solve(timestep=timestep)
+        iterations.append(solver.snes.getIterationNumber())
+        before = accumulated
+        plastic, accumulated = _return(E, plastic, accumulated, friction_angle, 0.0, mu=mu,
+                                       bulk=bulk, cohesion=cohesion)
+        assert accumulated > before                                     # it yields
+        error = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
+        assert _global_max(error) < 1.0e-8 * np.abs(E).max()
+        stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
+        assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) < 1.0e-8 * np.abs(E).max()
+    return iterations
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("modulus", ["a number", "an expression"])
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+@pytest.mark.parametrize("ratio", [1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6])
+def test_a_yield_stress_far_below_the_modulus_is_kept(ratio, form, modulus):
+    """The cohesion is ``ratio`` times the shear modulus, and the strain as small. With the
+    modulus a number or an expression, the invariant was evaluated as (J2 + mu^2) - mu^2:
+    not finite at 1e-9, and the plastic strain wrong by 2% at 1e-8 and 3e-7 at 1e-6, with no
+    message (2026-12-25). Newton takes 6 to 8 iterations, as at a cohesion of 1e-2."""
+    mu = 3.0
+    mesh, solver = _solver(form, 2)
+    law = _law(solver)
+    law.Parameters.shear_modulus = mu if modulus == "a number" else uw.function.expression(
+        rf"\mu_{{\rm {form} {ratio:g}}}", mu, "the shear modulus")
+    law.Parameters.cohesion = ratio * mu
+    strain = _held_at(mesh, solver, "small")
+    path = [scale * ratio / COHESION * STRAIN[2] for scale in (1.0, 2.0, -1.2)]
+    iterations = _steps_are_the_return(solver, law, strain, path, 0.0, ratio * mu, mu, K)
+    assert max(iterations) <= 10
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+@pytest.mark.parametrize("cohesion", [1.0e-7, 1.0e-2])
+def test_a_frictional_yield_stress_falls_to_the_return_towards_the_apex(cohesion, form):
+    """Pulled towards the apex, to 1e-4 of the way from it, where the yield stress is
+    1e-4 of the cohesion's: each step is the scalar return, at an ordinary cohesion and
+    at a small one."""
+    mu, angle = 3.0, 0.4
+    mesh, solver = _solver(form, 2)
+    law = _law(solver, angle)
+    law.Parameters.shear_modulus, law.Parameters.cohesion = mu, cohesion
+    strain = _held_at(mesh, solver, "apex")
+    trace = cohesion / np.tan(angle) / K                     # the apex: P = -C cot(phi)
+    shape = np.array([[0.7, 0.4], [0.4, 0.3]])
+    path = [(1.0 - left) * trace * shape for left in (0.5, 0.1, 1.0e-2, 1.0e-3, 1.0e-4)]
+    _steps_are_the_return(solver, law, strain, path, angle, cohesion, mu, K)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["displacement", "mixed"])
+def test_in_a_units_model_a_cohesion_far_below_the_modulus_is_kept(form):
+    """A cohesion of 300 Pa with a modulus of 30 GPa, 1e-8 of it. A step at zero strain
+    first, where every point is elastic and its trial stress zero, then two that yield."""
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+            loading_time=uw.quantity(1, "kyr"))
+        uw.use_nondimensional_scaling(True)
+        mesh, solver = _solver(form, 2)
+        law = _law_in_pascal(solver, 30, 50, 300)
+        strain = _held_at(mesh, solver, "Pa")
+        solver.solve(timestep=uw.quantity(1, "kyr"))
+        assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
+        assert _global_max(np.abs(_stored(law.law_state["plastic_strain"])).max(initial=0.0)) == 0.0
+        _steps_are_the_return(solver, law, strain, [1.0e-6 * STRAIN[2], 2.0e-6 * STRAIN[2]],
+                              0.0, 300.0, 30.0e9, 50.0e9, timestep=uw.quantity(1, "kyr"))
+    finally:
+        uw.reset_default_model()
+
+
 @pytest.mark.tier_b
 @pytest.mark.parametrize("form,degrees,hardening_GPa,penalty",
                          [("displacement", 0, None, None), ("mixed", 0, 3, 0.0),

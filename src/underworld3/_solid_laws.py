@@ -951,8 +951,10 @@ class ElastoPlastic(LinearElastic):
         yields = IsPositive((J2 - (1 - ON_THE_SURFACE) * yield_stress ** 2)
                             / P.shear_modulus ** 2 - ROUND_OFF_OF_A_STRAIN ** 2)
         # the trial stress's invariant where it yields; elsewhere, where it may be zero
-        # and is not read, a number the root and its derivative can take
-        T = sympy.sqrt(J2 + (1 - yields) * P.shear_modulus ** 2)
+        # and is not read, a number the root and its derivative can take. The second
+        # switch is exactly zero where the point yields. Written as (1 - yields), sympy
+        # multiplied it out, to (J2 + mu^2) - mu^2, which loses a J2 below round-off of mu^2
+        T = sympy.sqrt(J2 + IsPositive(1 - 2 * yields) * P.shear_modulus ** 2)
         increment = P.in_step * yields * (T - yield_stress) / (
             2 * P.shear_modulus + P.hardening_modulus)
         return 1 - 2 * P.shear_modulus * increment / T, increment
