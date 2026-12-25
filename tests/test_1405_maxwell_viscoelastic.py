@@ -550,8 +550,10 @@ def test_a_step_that_fails_raises_and_nothing_of_it_is_kept(law, form, monkeypat
 @pytest.mark.parametrize("law", LAWS_WITH_STATE)
 def test_a_step_after_a_failed_one_gives_the_bits_of_a_run_that_never_failed(law, form):
     """Two runs take the same two steps; between them one of the runs tries a larger load
-    and fails. The displacement, the pressure and the state end the same, bit for bit."""
-    ends = []
+    and fails. The displacement, the pressure and the state end the same: bit for bit in
+    serial, and to round-off in parallel, where two runs that never failed differ by as much
+    (1e-14 at np 4). Newton takes the same iterations."""
+    ends, iterations = [], []
     for a_step_fails in (False, True):
         solver = _with_law(FORMS[form](_box(2, 0.25)), law)
         solver.add_essential_bc([0.0, 0.0], "Bottom")
@@ -568,11 +570,18 @@ def test_a_step_after_a_failed_one_gives_the_bits_of_a_run_that_never_failed(law
             solver.petsc_options["snes_max_it"] = 50
         shear.sym = 0.013
         solver.solve(timestep=0.1)
+        iterations.append(solver.snes.getIterationNumber())
         ends.append([np.array(solver.u.data)]
                     + ([np.array(solver.p.data)] if form == "mixed" else [])
                     + [np.array(solver.law_state[n].data) for n in solver.law_state.names])
+    assert iterations[0] == iterations[1]
     for never, after in zip(*ends):
-        assert np.array_equal(never, after)
+        if uw.mpi.size == 1:
+            assert np.array_equal(never, after)
+        else:
+            apart, largest = (max(uw.mpi.comm.allgather(np.abs(v).max(initial=0.0)))
+                              for v in (never - after, never))
+            assert apart <= 1.0e-12 * largest
 
 
 @pytest.mark.tier_b

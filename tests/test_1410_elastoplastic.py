@@ -371,6 +371,11 @@ def test_past_the_apex_the_yield_stress_is_the_hardening(form):
     assert accumulated > 0.0
 
 
+def _told_of_the_apex(caught):
+    """Whether any rank was warned: rank 0 alone is told, and the ranks must agree."""
+    return any(uw.mpi.comm.allgather(any("past the apex" in str(w.message) for w in caught)))
+
+
 @pytest.mark.tier_b
 @pytest.mark.parametrize("form,friction_angle,hardening,past", [
     ("displacement", 0.4, 0.0, True), ("displacement", 0.4, 0.3, False),
@@ -400,7 +405,7 @@ def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction
                 assert form == "mixed" and "did not converge" in str(error)
                 said.append("raised")
                 continue
-        said.append(any("past the apex" in str(w.message) for w in caught))
+        said.append(_told_of_the_apex(caught))
     assert said == [False, {"displacement": True, "mixed": "raised"}[form] if past else False]
 
 
@@ -449,7 +454,7 @@ def test_a_step_repeated_past_the_apex_changes_nothing(form, where, size):
                 solver.solve(timestep=1.0)
             assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
             past = -K * size * (values[0] + values[2]) < -COHESION / np.tan(0.4)
-            assert any("past the apex" in str(w.message) for w in caught) == past
+            assert _told_of_the_apex(caught) == past
             moved = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
             assert _global_max(moved) < 1.0e-14 * max(size, 1.0)
 
