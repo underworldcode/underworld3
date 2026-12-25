@@ -301,14 +301,35 @@ def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction
     assert said == [False, {"displacement": True, "mixed": "raised"}[form] if past else False]
 
 
+def _corner(mesh, weak, strong):
+    """``weak`` in a corner of the box and ``strong`` elsewhere: a Piecewise in a Piecewise."""
+    x, y = mesh.X
+    return sympy.Piecewise((sympy.Piecewise((weak, y < 0.3), (strong, True)), x < 0.3),
+                           (strong, True))
+
+
 @pytest.mark.tier_b
-def test_a_step_repeated_past_the_apex_changes_nothing():
+@pytest.mark.parametrize("form,where,size", [
+    ("displacement", "everywhere", 1.0), ("displacement", "everywhere", 1.0e4),
+    ("displacement", "a corner", 1.0), ("mixed", "everywhere", 1.0),
+    ("mixed", "everywhere", 1.0e4), ("mixed", "a corner", 1.0)])
+def test_a_step_repeated_past_the_apex_changes_nothing(form, where, size):
     """Past the apex with no hardening the yield stress is zero, and a step repeated at
     the same strain starts from a trial stress of round-off. It is not a yield: the step
     converges, warns as the first did, and leaves the plastic strain as it was. (Read as
-    one, the return divided by an invariant that evaluated to exactly zero, 2026-12-24.)"""
-    mesh, solver = _solver("displacement", 2)
+    one, the return divided by an invariant that evaluated to exactly zero, 2026-12-24.)
+    The round-off is a fraction of the strain, and an answer that is not unique can have
+    a strain in the hundreds: ``size`` imposes one. The mixed form converges here with a
+    penalty; the corner's cohesion, friction angle and hardening are each a Piecewise."""
+    mesh, solver = _solver(form, 2, 0.5 if where == "everywhere" else 0.25)
     law = _law(solver, friction_angle=0.4)
+    if where == "a corner":
+        P = law.Parameters
+        P.cohesion = _corner(mesh, COHESION, 1.5 * COHESION)
+        P.friction_angle = _corner(mesh, 0.4, 0.1)
+        P.hardening_modulus = _corner(mesh, 0.0, 0.3)
+    if form == "mixed":
+        solver.penalty = 1.0
     strain = [uw.function.expression(rf"E^{{\rm rep}}_{{{name}}}", 0.0, "a strain") for name in "abc"]
     exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
              * sympy.Matrix(mesh.X).reshape(2, 1))
@@ -316,7 +337,7 @@ def test_a_step_repeated_past_the_apex_changes_nothing():
         solver.add_essential_bc(exact.T, wall)
     for values in ((0.004, 0.012, -0.010), (0.020, 0.012, 0.008), (0.031, -0.007, 0.002)):
         for symbol, value in zip(strain, values):
-            symbol.sym = value
+            symbol.sym = size * value
         solver.solve(timestep=1.0)
         plastic = _stored(law.law_state["plastic_strain"])
         for _repeat in range(2):
@@ -324,10 +345,37 @@ def test_a_step_repeated_past_the_apex_changes_nothing():
                 warnings.simplefilter("always")
                 solver.solve(timestep=1.0)
             assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
-            past = -K * (values[0] + values[2]) < -COHESION / np.tan(0.4)
+            past = -K * size * (values[0] + values[2]) < -COHESION / np.tan(0.4)
             assert any("past the apex" in str(w.message) for w in caught) == past
             moved = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
-            assert _global_max(moved) < 1.0e-14
+            assert _global_max(moved) < 1.0e-14 * max(size, 1.0)
+
+
+@pytest.mark.tier_b
+def test_a_step_that_fails_past_the_apex_fails_the_same_way_again():
+    """With no penalty and no hardening the mixed form's step past the apex raises.
+    Repeated it raises the same error, with the state as it was, and a step that unloads
+    is then taken."""
+    mesh, solver = _solver("mixed", 2, 0.25)
+    law = _law(solver, friction_angle=0.4)
+    strain = [uw.function.expression(rf"E^{{\rm again}}_{{{name}}}", 0.0, "a strain") for name in "abc"]
+    exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
+             * sympy.Matrix(mesh.X).reshape(2, 1))
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc(exact.T, wall)
+
+    def pull(values):
+        for symbol, value in zip(strain, values):
+            symbol.sym = value
+        solver.solve(timestep=1.0)
+    pull((0.004, 0.012, -0.010))
+    plastic = _stored(law.law_state["plastic_strain"])
+    for _again in range(3):
+        with pytest.raises(RuntimeError, match="did not converge"):
+            pull((0.020, 0.012, 0.008))
+        assert np.array_equal(_stored(law.law_state["plastic_strain"]), plastic)
+    pull((0.0036, 0.0108, -0.009))                       # unloads
+    assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
 
 
 @pytest.mark.tier_b

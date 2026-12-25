@@ -697,11 +697,12 @@ class PowerLawViscoelastic(MaxwellViscoelastic):
 #: at loads the body can carry; a plastic one is right wherever loading goes on.
 ON_THE_SURFACE = 1.0e-12
 
-#: A trial stress whose invariant is below this fraction of the shear modulus does not
-#: yield: it is the round-off of a strain. Past the apex with no hardening the yield
-#: stress is zero, and a step repeated at the same strain starts from such a stress. Read
-#: as a yield, its invariant, evaluated again for the return, could be exactly zero, and
-#: the return divides by it.
+#: A trial stress whose invariant is below this fraction of the shear modulus, or of the
+#: modulus times the strain where that is above one, does not yield: it is the round-off
+#: of a strain (1.7 to 2.4 machine epsilon of it, measured). Past the apex with no
+#: hardening the yield stress is zero, and a step repeated at the same strain starts from
+#: such a stress. Read as a yield, its invariant, evaluated again for the return, could be
+#: exactly zero, and the return divides by it.
 ROUND_OFF_OF_A_STRAIN = 1.0e-14
 
 
@@ -948,8 +949,9 @@ class ElastoPlastic(LinearElastic):
         strength, hardening = self._strength()
         # the switches read ratios to the modulus: the argument of a function has no units
         yield_stress = strength * IsPositive(strength / P.shear_modulus) + hardening
+        round_off = ROUND_OFF_OF_A_STRAIN ** 2 * (1 + sum(e ** 2 for e in self.strain))
         yields = IsPositive((J2 - (1 - ON_THE_SURFACE) * yield_stress ** 2)
-                            / P.shear_modulus ** 2 - ROUND_OFF_OF_A_STRAIN ** 2)
+                            / P.shear_modulus ** 2 - round_off)
         # the trial stress's invariant where it yields; elsewhere, where it may be zero
         # and is not read, a number the root and its derivative can take
         T = sympy.sqrt(J2 + (1 - yields) * P.shear_modulus ** 2)
@@ -961,7 +963,9 @@ class ElastoPlastic(LinearElastic):
         """Warn if a step ended with points past the apex and no hardening: their
         yield stress is zero whatever the strain, so nothing there fixes how the
         strain is shared, and a solve that converges has found one answer of many.
-        COLLECTIVE: every rank warns, or none."""
+        COLLECTIVE: decided from every rank's points, and said once, by rank 0. The
+        largest plastic strain is given: an answer that is not unique can be far too
+        large for a small-strain law."""
         from underworld3.cython.generic_solvers import _warn_from_caller
         from underworld3.systems._integration_point_state import evaluate_at_integration_points
 
@@ -973,12 +977,17 @@ class ElastoPlastic(LinearElastic):
             sympy.Matrix([[strength, P.hardening_modulus]]), mesh)
         past = int(np.count_nonzero((values[..., 0, 0] <= 0) & (values[..., 0, 1] == 0)))
         past, points = (uw.mpi.comm.allreduce(n) for n in (past, values[..., 0, 0].size))
-        if past:
+        if not past:
+            return
+        accumulated = np.asarray(self.law_state["accumulated_plastic_strain"].data)
+        largest = uw.mpi.comm.allreduce(float(accumulated.max(initial=0.0)), op=uw.MPI.MAX)
+        if uw.mpi.rank == 0:
             _warn_from_caller(
                 f"ElastoPlastic: {past} of {points} integration points ended the step in "
                 "tension past the apex (C cos(phi) + P sin(phi) <= 0) with no hardening. They "
                 "carry no deviatoric stress and have no shear stiffness, so their plastic "
-                "strain, and the displacement if they join up, is not unique. Keep the "
+                "strain, and the displacement if they join up, is not unique. The largest "
+                f"accumulated plastic strain is now {largest:.2g}. Keep the "
                 "pressure above the apex, or give a hardening modulus.", UserWarning)
 
     @property

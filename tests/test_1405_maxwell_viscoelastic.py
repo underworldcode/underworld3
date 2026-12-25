@@ -546,6 +546,36 @@ def test_a_step_that_fails_raises_and_nothing_of_it_is_kept(law, form, monkeypat
 
 
 @pytest.mark.tier_b
+@pytest.mark.parametrize("form", list(FORMS))
+@pytest.mark.parametrize("law", LAWS_WITH_STATE)
+def test_a_step_after_a_failed_one_gives_the_bits_of_a_run_that_never_failed(law, form):
+    """Two runs take the same two steps; between them one of the runs tries a larger load
+    and fails. The displacement, the pressure and the state end the same, bit for bit."""
+    ends = []
+    for a_step_fails in (False, True):
+        solver = _with_law(FORMS[form](_box(2, 0.25)), law)
+        solver.add_essential_bc([0.0, 0.0], "Bottom")
+        shear = uw.function.expression(rf"q_{{\rm {law} {form} {a_step_fails}}}", 0.0,
+                                       "the shear traction")
+        solver.add_natural_bc(shear * sympy.Matrix([[-1, 0]]), "Top")
+        shear.sym = 0.012
+        solver.solve(timestep=0.1)
+        if a_step_fails:
+            shear.sym = 0.015
+            solver.petsc_options["snes_max_it"] = 0
+            with pytest.raises(RuntimeError, match="did not converge"):
+                solver.solve(timestep=0.2)
+            solver.petsc_options["snes_max_it"] = 50
+        shear.sym = 0.013
+        solver.solve(timestep=0.1)
+        ends.append([np.array(solver.u.data)]
+                    + ([np.array(solver.p.data)] if form == "mixed" else [])
+                    + [np.array(solver.law_state[n].data) for n in solver.law_state.names])
+    for never, after in zip(*ends):
+        assert np.array_equal(never, after)
+
+
+@pytest.mark.tier_b
 @pytest.mark.parametrize("law", ("LinearElastic",) + LAWS_WITH_STATE)
 def test_a_value_out_of_range_that_never_met_the_setter_is_refused_by_the_solve(law):
     """A modulus, a viscosity, a reference stress or a cohesion set through its
