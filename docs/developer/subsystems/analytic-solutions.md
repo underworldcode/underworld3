@@ -311,15 +311,15 @@ which hid that. Leaving it out on an enclosed domain is the failure this whole
 suite exists to catch: a direct solve on the singular saddle returns a quiet,
 wrong answer that only an exact solution exposes.
 
-**Curved boundaries.** `free_slip` takes an optional `normal=`. Leave it out —
-the solver's geometric facet normal is measure-weighted to match the
-straight-facet integral the assembler evaluates, and keeps the constant pressure
-a null vector to machine precision. Pass an analytic normal such as `X/|X|` only
-when the constraint must follow the *true* surface rather than the mesh; it is
-exact for the geometry but keeps a consistency error that grows with facet
-non-uniformity. `CylindricalStokes`, the one curved-geometry solution here, uses
-the default deliberately. See
-[rotated-freeslip.md](rotated-freeslip.md) ("Which normal to use").
+**Curved boundaries.** `free_slip` takes an optional `normal=`. The wall is
+constrained along the solver's geometric facet normal either way (#1168): it is
+measure-weighted to match the straight-facet integral the assembler evaluates,
+and keeps the constant pressure a null vector to machine precision. An analytic
+normal such as `X/|X|` sets the normal's sense and is the direction the declared
+rigid-rotation modes are tested against; it does not move the constraint onto the
+true surface. `CylindricalStokes`, the one curved-geometry solution here, uses
+the default. See [rotated-freeslip.md](rotated-freeslip.md) ("What a given
+normal does").
 
 ## The stress convention is not uniform across the family
 

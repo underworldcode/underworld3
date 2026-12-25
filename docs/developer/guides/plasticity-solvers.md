@@ -1,7 +1,7 @@
 ---
 name: plasticity-solvers
 description: How to get hard-Min viscoplastic / visco-elastic-plastic (VEP) Stokes solves to CONVERGE in Underworld3 — Newton (solver.consistent_jacobian) warmed by real Picard steps via solve(picard=N) (one is automatic on a cold start), which tangent per model, grid sequencing for the hard cases, and the δ-soft-min substrate (yield_mode / yield_smoother / yield_anchor) as a modelling choice. Reach for THIS first when a Drucker-Prager / yield-stress Stokes solve stalls, diverges (DIVERGED_LINEAR_SOLVE / line-search fail), or grinds through ~20+ nonlinear iterations. Tells you which tangent to use per model, how to confirm you are actually running Newton, and the measured failure modes. For the solver-config trap list and multigrid, see `nonlinear-solver`.
-families: [Stokes, ViscoPlasticFlowModel, ViscoElasticPlasticFlowModel]
+families: [Stokes, ViscoPlasticFlowModel, ViscoElasticPlasticFlowModel, TransverseIsotropicVEPFlowModel]
 kind: recipe
 ---
 
@@ -165,8 +165,10 @@ the substrate is three model properties; δ is a `constants[]` atom, so changing
 never recompiles:
 
 - **`yield_mode`**: `"softmin"`, the δ-parameterised family below (DEFAULT since
-  2026-10-05: `sqrt` smoother, `"onset"` anchor, δ = 0.1 — the viscous branch and
-  the plastic limit exact, the yield point itself 4.5 % under-stressed, the yielded
+  2026-10-05: `sqrt` smoother, `"onset"` anchor, δ = 0.1 — the viscous branch exact
+  as f → 0 and the plastic limit exact, short of yield a stress deficit of about
+  δ² f / (4(1 − f)) for δ ≪ 1 − f, paid again at every step with elasticity, the yield point
+  itself 4.5 % under-stressed, the yielded
   tangent ≥ −1e-4 of the viscous one); `"min"` (exact hard `Min`, an explicit choice,
   the default until 2026-10-05); `"harmonic"` (a **distinct physical model**, a
   parallel blend — not an approximation to `Min`).
@@ -178,7 +180,8 @@ never recompiles:
   tolerance.
 - **`yield_anchor`**: which point is pinned to the exact law — the SIDE of `Min`
   belongs to the anchor, not the family. `"onset"` (default) is exact on the
-  unyielded branch but sits BELOW `Min` at and above yield — a *weaker* problem than
+  unyielded branch only as f → 0 (short of yield it sits below `Min` by about
+  δ² f / (4(1 − f)) of the stress), and sits further BELOW `Min` at and above yield — a *weaker* problem than
   the sharp one, by 4.5 % at the yield point at δ = 0.1 and by a third at δ = 64.
   `"yield"` pins τ/τ_y = 1 exactly and sits on-or-above `Min` everywhere; the cost is
   stiffer unyielded material EVERYWHERE below yield, not just near it (×1/(1 − δ/2)
@@ -186,6 +189,78 @@ never recompiles:
   to τ_y from 1.033 τ_y above yield, i.e. a NEGATIVE yielded tangent (−0.029 of the
   viscous slope at δ = 0.1). A δ-march entry, not a single-solve law; it was refused
   as the default in review (PR #794).
+
+### With elasticity, the rounding is paid at every step (#1432)
+
+The `"onset"` anchor keeps the viscous branch exact only in the limit: short of
+yield the sqrt law sits below `Min` by about $\delta^2 f / (4(1 - f))$ of the
+stress for $\delta \ll 1 - f$, where $f$ is the trial stress over the yield stress (1 % at $f = 0.8$ and
+δ = 0.1). A viscous model gives that up once, as a change of law. A visco-elastic
+model gives it up again at every step, because its stress history stores the
+lowered stress and the next step starts from it, so the loss grows with the
+number of steps, not with time. A yielding fault slips a little extra at every
+step for the same reason: as the time step halves, the slip moves by 2.2 % and
+then 3.4 % with softmin, where with `"min"` the change shrinks (0.74 %, then
+0.51 %). Measured on a box strained toward 0.8 of yield in one step and then held
+(VEP and TI-VEP alike); the loss is relative to the stress after loading, 0.793
+with softmin at δ = 0.1:
+
+| law | stress lost, 4 steps | 8 steps | 16 steps |
+|---|---|---|---|
+| softmin, δ = 0.1 (default) | 3.3 % | 6.1 % | 10.8 % |
+| softmin, δ = 0.01 | 0.04 % | 0.08 % | 0.16 % |
+| `"min"` | 0 | 0 | 0 |
+
+An elastic yielding model on softmin with δ > 0 is told so at the first step it
+runs with that law (a model put on a solver is told when it arrives; a
+multi-material model is told when any constituent qualifies). With the `"yield"`
+anchor the law sits above `Min` below yield instead, and the held stress rises to
+the yield stress (0.832 after loading, 0.99997 after 16 held steps at δ = 0.1);
+the notice names the anchor and does not quote the loss above. `yield_mode =
+"harmonic"` is a different law, not an approximation, and is not told, but it too
+pays its difference from `Min` at every step: the same held box loses 64 % of its
+stress in 4 steps. The options:
+
+- `yield_mode = "min"` is exact, at about the same Newton cost as softmin on the
+  fault, band and held-box fixtures. It fails from a warm start where the whole
+  domain yields together at the guess. After a held traction changes, the second
+  step under it starts from the first step's velocity, which carries at least
+  twice the stress the step needs (three times after a symmetric reversal); where
+  every point is then past yield, nothing stiffer is left to carry the load and
+  the solve fails. A uniform box (yield stress 0.3, a traction on three sides, a
+  fixed base, viscosity 1e4, dt 0.05) failed on that step at 0.83 and at 0.95 of
+  yield, as did the box in #1432. A weak band across the box, or a yielding region
+  inside stronger material, converged warm in every case measured, in 2-D and in
+  3-D. Where the whole domain can yield at once, solve the first two steps after
+  each change of a held traction from zero (`zero_init_guess=True`, which adds one
+  Picard step). Through a load, unload, reverse and reload cycle of the uniform
+  box, every step then converged in one nonlinear iteration. These measurements
+  are of Stokes under traction loading; loading by a wall velocity, and a load
+  that changes at every step, were not measured.
+
+  A step that fails this way is slow. On the uniform box the first failed step
+  took 814 s, and two later steps, started from a history two steps stale, took
+  more than 5 h each, all under the standard solve path's default linear-solve
+  cap (PETSc's 10,000 outer iterations). `solver.petsc_options["ksp_max_it"] = 30`
+  cut the first failed step to 61 s. Every converged step measured took one outer
+  Krylov iteration per Newton step (869 steps in 2-D serially, and the 3-D runs at
+  np 4). That count reflects the adaptive (Eisenstat-Walker) linear tolerance the
+  Stokes solver uses, not an easy linear solve: with it switched off
+  (`petsc_options["snes_ksp_ew"] = "false"`; `ksponly` keeps it on), the counts
+  rise and the cap must rise with them. On your own problem,
+  `solve_report.ksp_its / solve_report.nl_its` gives the mean outer count per
+  Newton step (`ksp_its` is the total over the solve); set the cap well above
+  it. The `nonlinear-solver` guide's general advice
+  is a cap of about 80; 30 is the value measured here. A rotated free-slip solve
+  builds its own linear solver with a fixed cap of 300 and does not read
+  `ksp_max_it`.
+- A smaller δ loses less, roughly as δ² (δ = 0.01 lost 68 to 83 times less than
+  0.1 over 16 to 4 steps in the table), and keeps a smooth tangent.
+- A δ march inside each step (0.1, 0.01, then 0, the history kept until the last
+  solve) gives the `"min"` answer and never failed, at 4.7–7.2 times the Newton
+  cost of `"min"` on a yielding fault and about 36 times on the traction box
+  (some 440 Newton iterations against 12 from zero). `stokes.solve(homotopy=True)`
+  refuses a model with a stress history, so it is not packaged.
 
 **If you march δ toward the sharp law, the only sound discipline is multi-solve:**
 hold δ constant for a full solve to tolerance, warm-start the next smaller δ,
@@ -229,6 +304,56 @@ the last converged rung, and warns. The summary carries `scale0`, `rungs`,
 `reached_one`, `converged`. Measured on the notch: the equivalent ladder keeps the
 velocity block healthy on every rung and reaches a converged state no single solve
 could.
+
+## A length scale: `plastic_regularisation = Micromorphic(...)`
+
+Rate strengthening bounds the tangent but gives a band no width of its own: the band
+narrows with the mesh. The micromorphic regularisation gives the yield law a length
+scale:
+
+```python
+cm.Parameters.yield_stress_min = uw.quantity(1, "MPa")      # residual strength, > 0
+cm.Parameters.plastic_regularisation = uw.constitutive_models.Micromorphic(
+    length=uw.quantity(1, "km"))                   # modulus default 0.1 x a constant shear_viscosity_0
+```
+
+The model owns a field chi, the strain-rate invariant smoothed over `length`, and the
+solver solves it with the flow: `H (chi - m edot) - div(H l^2 grad chi) = 0`, with the
+yield stress shifted by `m H (edot - chi)` before its floor. Modes longer than `l` see
+no extra stiffness; a collapsing band (shorter than `l`) sees about `H`. On ViscoPlastic,
+VEP (the effective strain rate, elastic history included) and TI-VEP (the in-plane shear
+rate on the weak plane). In a `MultiMaterialConstitutiveModel` each material's chi
+source is masked by its own indicator; `mask=` overrides.
+
+The default modulus is 0.1 x `shear_viscosity_0` and needs that viscosity to be a
+constant. With a viscosity that reads a field, the coordinates or the model time,
+state the modulus,
+a constant: `Micromorphic(length=..., modulus=uw.quantity(1e22, "Pa*s"))`.
+
+The shift can lower the yield stress, so a floor that is not positive is refused, as
+for a yield stress that reads a field (#759): state the residual strength, or set
+`yield_stress_min = -sympy.oo` if the yield stress is known to stay positive.
+
+What comes with it, without being asked for:
+- chi is a coupled field (`add_coupled_field`), registered at the first solve and
+  kept in step with the regularisation at every solve (replace it or set it to
+  `None` and the field follows).
+- Newton only, with the automatic cold Picard warm-up; `consistent_jacobian = False`
+  is refused for the regularisation.
+- The default fieldsplit groups velocity and chi in split 0 under the velocity
+  multigrid; native nested FMG and custom non-nested FMG (`set_custom_fmg`) both
+  build the multi-field transfer.
+- Rotated free-slip and fault contact carry chi, with the automatic warm-up; a
+  rigid-rotation null mode is completed on every coupled field from the operator
+  (zero for chi).
+- The adjoint (`adjoint_solve`) transposes the whole coupled operator, through the
+  assembled matrix. Under rotated free-slip the adjoint with coupled fields is refused
+  until a finite-difference test covers it.
+
+The setting the shear-band campaign uses (`uw3-campaigns/notch_length_scale`): `H =
+0.1 eta_bg`, `l` physical (1 km on the 30 km Spiegelman notch), capped Eisenstat-Walker
+(`snes_ksp_ew` with rtol0 = rtolmax = 1e-2). Design record:
+`docs/developer/design/micromorphic-plasticity.md`.
 
 ## Floors
 

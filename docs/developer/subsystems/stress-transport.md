@@ -26,7 +26,7 @@ stokes.constitutive_model.Parameters.dt_elastic = dt
 | `forward` | discontinuous P1 per cell, fitted from the arrivals | fixed launch set of interior points (the integration points), one forward trajectory a step; the flux is read back at the launch points through a continuous P1 projection; an inflow cell's uncovered share is filled with the inflow value | the cylinder walls at dt 0.04; below Courant one with `flux_smoothing` at c = 0.023 (Waters-King 1/16, dt 0.0125: 0.9543 at t 1 and 0.5185 at t 6.5, against nodal 0.9622 and 0.5171) | the same cell-scale mode as the integration-point history without that smoothing (diverges at t 2.4 there); first order only; does not cross a periodic seam or follow a moving mesh |
 | `lagrangian` (particles) | a swarm the solver owns and advects, one value per particle, read through a discontinuous cells proxy | the material points themselves: the constitutive flux is evaluated at the particles each step and never projected back to the mesh; a particle that entered through an inflow takes the inflow value | any Courant number; no numerical diffusion of the history | the cost and bookkeeping of a swarm, and a proxy that needs its cells kept populated (population control refills them); the conformation check does not read a per-point tensor from it |
 | `eulerian` (SUPG grid) | continuous P1 | assembled transport equation with streamline upwinding | with DEVSS | without DEVSS the velocity block loses its preconditioner as the stress grows |
-| `none` (grid, untransported) | continuous P1 | nothing: the history stays at its node | any step whose displacement is far below a cell (a tidal or seismic cycle: the box fault model moves 1e-3 of a cell a step) | it is not a transport at all, so it is wrong as soon as material moves by a cell; a traced-back history on a split-node fault reads the other side of the slit (measured: a quarter of the slip rate on the second step), which this flavour avoids by not tracing |
+| `none` (grid, untransported) | continuous P1; on a mesh with a split-node fault, discontinuous P1 (the default there) | nothing: the history stays where it was made | any step whose displacement is far below a cell (a tidal or seismic cycle: the box fault model moves 1e-3 of a cell a step) | it is not a transport at all, so it is wrong as soon as material moves by a cell (a faulted run is told once the material has moved half a cell); a traced-back history on a split-node fault reads the other side of the slit (measured: a quarter of the slip rate on the second step), which this flavour avoids by not tracing |
 
 ```{warning}
 From beb4f2e3 (2026-04-25) until this fix (2026-11) the nodal history did not
@@ -64,6 +64,46 @@ $\nabla u$ every step while the memory part decays on the relaxation time. That
 is why an interpolating history that would be too diffusive for temperature or
 velocity is acceptable for stress. Where it fails is where the projection itself
 is wrong: sub-cell layers and no-slip walls.
+
+### On a mesh with a split-node fault: the discontinuous store
+
+A continuous store cannot hold a stress that jumps between cells. Each save
+projects the step's stress onto it and drops the part it cannot hold, a stress
+$\delta\sigma$ that the next step makes again by deforming: a strain of about
+$\delta\sigma/2G$ each step, so a creep rate of about $\delta\sigma/(2G\,\Delta t)$,
+a fixed deformation per step whatever the step. The loss is largest where the
+stress is singular or under-resolved. At the tips of a split-node fault it is a
+spurious slip. On a frictionless fault in a Maxwell host with a held load
+(`tests/test_1314_split_fault_ve_slip_is_dt_independent.py`), the slip grew by
+17 % over four steps of 0.05 and by 29 % over eight steps of 0.025, while the
+host's own creep is about 1e-4 of the slip over that time (#1314). The mechanism
+is not the fault's: a continuous store drops stress the same way on an unfaulted
+mesh wherever the stress is singular or under-resolved, at a corner or in a
+sub-cell layer. The defaults there are unchanged.
+
+So on a mesh with a split-node fault the default history is the **discontinuous store**:
+`"none"`, held at the stress's own degree, discontinuous, never transported. With
+a P2 velocity on simplex cells, the stress of a law that is linear with
+coefficients constant in each cell, and with no objective-rate term, is
+discontinuous P1, and the store holds the solve's stress to the projection's
+tolerance: saving it loses nothing (measured on the same fixture: 1.5e-4 of growth
+at both steps, and the same slip to seven digits). Where the stress is not in that
+space (a field-dependent viscosity, yielding, a Jaumann rate, the tangent rewrite
+of a curved thin sheet) the projection is cell by cell, and what it drops does not
+couple neighbouring cells. Keeping a history in its own discontinuous space,
+rather than projecting it onto a continuous field, is the standard practice of
+integration-point history (Simo and Hughes). The store does not cure a yielding
+fault: the default yield law (`yield_mode = "softmin"`) gives up a little of the
+stress below yield, an elastic model gives it up again at every step, and the
+fault slips a little extra at each step (#1432).
+
+`"eulerian"` is refused on a faulted mesh, as the tracing flavours are (#871).
+`"lagrangian"` stays available for a deformation large enough that the stress
+must move with the material (first order in time). Since the store places a
+stress no better than about a cell, a faulted run is told, once, when the
+material has moved half a cell diameter (the longest edge of the largest cell at
+the node) from where its stress was stored: the net displacement since the
+history was made, a vector sum, so a cyclic load does not add up.
 
 ### Units
 
@@ -289,3 +329,15 @@ smoothing below Courant one), `test_1061` (the forward flavour on Waters and
 King), `tests/parallel/test_1062` (the forward flavour at np 2), `test_1063`
 (save and restore), `test_1106` (a stored stress carried by a rigid rotation:
 the trace-back itself, which the uniform benchmarks cannot see).
+
+## A smooth yield law in the history
+
+Every history stores the stress the law produced, so a law that sits below the
+exact one is paid for again at every step. The default smooth yield law
+(`yield_mode = "softmin"`, δ = 0.1) gives up about $\delta^2 f/(4(1-f))$ of the
+stress short of yield, $f$ being the trial stress over the yield stress: a stress
+held near 0.8 of yield loses a further 10.8 % over 16 steps (VEP and TI-VEP
+measured). An elastic yielding model on softmin is told so at the first step it
+runs with that law, by every solver that carries a stress history (#1432). The
+measurements and the options (`"min"`, a smaller δ, a δ march inside each step)
+are in the plasticity-solvers guide.

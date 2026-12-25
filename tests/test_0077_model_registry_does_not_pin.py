@@ -154,7 +154,8 @@ def test_a_snapshot_does_not_visit_a_dropped_mesh():
         state = uw.get_default_model().save_state()
     finally:
         gc.enable()
-    assert state.mesh_names == [kept.name]
+    # in-memory meshes are keyed by name and instance number (#1436)
+    assert state.mesh_names == [f"{kept.name}#{kept.instance_number}"]
 
 
 def test_a_swarm_keeps_its_mesh():

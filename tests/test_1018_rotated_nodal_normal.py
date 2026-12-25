@@ -119,13 +119,24 @@ class _CaptureOperator:
 class _BisectorNormals:
     """Run the enclosed solves with the pre-#560 bisector nodal normal."""
 
+    # The control is installed under ``_wall_nodes_and_normals``, the facet
+    # accumulation that ``build_rotation`` and ``_boundary_velocity_nodes`` both read
+    # since #1168 (before, it replaced ``_boundary_velocity_nodes``, which
+    # ``build_rotation`` no longer calls). A given normal goes to the real function.
+
     def __enter__(self):
-        self._orig = rbc._boundary_velocity_nodes
-        rbc._boundary_velocity_nodes = _bisector_nodes
+        self._orig = orig = rbc._wall_nodes_and_normals
+
+        def _control(solver, boundary, normal=None):
+            if normal is not None:
+                return orig(solver, boundary, normal)
+            return _bisector_nodes(solver, boundary)
+
+        rbc._wall_nodes_and_normals = _control
         return self
 
     def __exit__(self, *exc):
-        rbc._boundary_velocity_nodes = self._orig
+        rbc._wall_nodes_and_normals = self._orig
         return False
 
 
