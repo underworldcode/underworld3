@@ -187,3 +187,60 @@ def test_a_reassignment_reaches_the_next_solve(route, model):
         assert float(np.asarray(u.data).max()) == pytest.approx(first * 5.0, rel=1e-9)
     finally:
         uw.use_jit_route(None)
+
+
+# --- every way a named operand's value is written reaches the product ------------
+
+def _by_setter(L, new):
+    L.sym = new
+
+
+def _by_direct_assignment(L, new):
+    # as constitutive models, snapshots and the parameter descriptor write it
+    L._sym = new
+
+
+def _by_copy(L, new):
+    L.copy(_expr(f"src_{id(new)}", new))
+
+
+def _by_redeclaring_the_name(L, new):
+    # uw.expression with an existing name returns that expression, re-initialised
+    uw.expression(L.name, new, L.name)
+
+
+@pytest.mark.parametrize("write", [_by_setter, _by_direct_assignment, _by_copy,
+                                   _by_redeclaring_the_name],
+                         ids=["setter", "direct-assignment", "copy", "redeclared-name"])
+def test_every_writer_of_an_operand_reaches_the_product(write):
+    """The folded value is cached against the operands' held values: each
+    writer replaces that object, so the next read folds afresh. Read before the
+    write, so a stale cache would show."""
+    L = _expr("L_writer", _BEFORE)
+    e = (L * 2) / q(4, "s")                      # a product of a product
+    assert _si(q(e.value, str(e.units))) == pytest.approx(_si(_BEFORE * 2 / q(4, "s")))
+    write(L, _AFTER)
+    want = _AFTER * 2 / q(4, "s")
+    assert _si(q(e.value, str(e.units))) == pytest.approx(_si(want))
+    assert _reduce(e) == pytest.approx(_reduced(want))
+
+
+def test_a_constitutive_parameter_set_again_reaches_the_product(model):
+    """A product of a model parameter follows the parameter when it is set again
+    (the descriptor writes the parameter's value in place)."""
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    v = uw.discretisation.MeshVariable("v_param", mesh, 2, degree=2,
+                                       units="m/s" if model == "references" else None)
+    p = uw.discretisation.MeshVariable("p_param", mesh, 1, degree=1,
+                                       units="Pa" if model == "references" else None)
+    stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    params = stokes.constitutive_model.Parameters
+    params.shear_viscosity_0 = q(1e21, "Pa*s")
+    eta = params.shear_viscosity_0
+    e = eta * 2
+    assert _si(q(e.value, str(e.units))) == pytest.approx(2e21)
+    params.shear_viscosity_0 = q(3e21, "Pa*s")
+    assert params.shear_viscosity_0 is eta
+    assert _si(q(e.value, str(e.units))) == pytest.approx(6e21)

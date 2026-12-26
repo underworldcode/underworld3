@@ -2054,24 +2054,32 @@ class _NamedProduct(UWexpression):
     never stale. Assigning ``.sym`` makes it an ordinary named expression."""
 
     _recipe = None          # (the folding method, its two operands)
-    # the folds made while one outer read is folding: a nested product's fold
-    # reads its operand's .units and .value, each a fold, so without this a
-    # chain of n products cost 2**n folds; with it, n
-    _folds_in_progress = None
+    _cached = None          # (the operands' held values when folded, the fold)
+
+    def _held_values(self):
+        """The objects the fold reads: each named operand's held value, through
+        nested products. A writer of any of them (the .sym setter, or a direct
+        ._sym assignment, as constitutive models and snapshots make) replaces
+        the object, so a fold cached against these identities is current."""
+        method, a, b = self._recipe
+        held = []
+        for operand in (a, b):
+            if isinstance(operand, _NamedProduct) and operand._recipe is not None:
+                held.extend(operand._held_values())
+            elif isinstance(operand, UWexpression):
+                held.append(operand._sym)
+        return held
 
     def _folded(self):
-        outer = _NamedProduct._folds_in_progress is None
-        if outer:
-            _NamedProduct._folds_in_progress = {}
-        try:
-            folds = _NamedProduct._folds_in_progress
-            if id(self) not in folds:
-                method, a, b = self._recipe
-                folds[id(self)] = method(a, b)._sym
-            return folds[id(self)]
-        finally:
-            if outer:
-                _NamedProduct._folds_in_progress = None
+        held = self._held_values()
+        cached = self._cached
+        if cached is not None and len(cached[0]) == len(held) \
+                and all(x is y for x, y in zip(cached[0], held)):
+            return cached[1]
+        method, a, b = self._recipe
+        fold = method(a, b)._sym
+        self._cached = (held, fold)
+        return fold
 
     def _snapshot(self):
         return UWexpression(self.name, self._folded(), _unique_name_generation=True)
@@ -2083,6 +2091,7 @@ class _NamedProduct(UWexpression):
     @sym.setter
     def sym(self, new_value):
         self._recipe = None
+        self._cached = None
         UWexpression.sym.fset(self, new_value)
 
     @property
