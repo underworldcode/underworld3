@@ -184,10 +184,12 @@ def _law_in_pascal(solver, shear_GPa, bulk_GPa, cohesion_Pa):
 
 
 def _steps_are_the_return(solver, law, strain, path, friction_angle, cohesion, mu, bulk,
-                          timestep=1.0):
+                          timestep=1.0, start=None):
     """Take each strain of ``path`` and compare the plastic strain with the scalar
-    return's, relative to that strain; Newton's iterations for each step."""
-    plastic, accumulated, iterations = np.zeros((2, 2)), 0.0, []
+    return's, relative to that strain. ``start`` is the plastic strain and its
+    accumulation before the path (none). Returns Newton's iterations for each step and
+    the two at the end."""
+    (plastic, accumulated), iterations = start or (np.zeros((2, 2)), 0.0), []
     for E in path:
         for symbol, value in zip(strain, (E[0, 0], E[0, 1], E[1, 1])):
             symbol.sym = value
@@ -201,15 +203,15 @@ def _steps_are_the_return(solver, law, strain, path, friction_angle, cohesion, m
         assert _global_max(error) < 1.0e-8 * np.abs(E).max()
         stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
         assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) < 1.0e-8 * np.abs(E).max()
-    return iterations
+    return iterations, (plastic, accumulated)
 
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("modulus", ["a number", "an expression"])
 @pytest.mark.parametrize("form", ["displacement", "mixed"])
-@pytest.mark.parametrize("ratio", [1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6])
-def test_a_yield_stress_far_below_the_modulus_is_kept(ratio, form, modulus):
-    """The cohesion is ``ratio`` times the shear modulus, and the strain as small. With the
+def test_a_yield_stress_far_below_the_modulus_is_kept(form, modulus):
+    """The cohesion is 1e-9 to 1e-6 of the shear modulus, and the strain as small. One
+    solver takes them in turn, each from the plastic strain the last one left. With the
     modulus a number or an expression, the invariant was evaluated as (J2 + mu^2) - mu^2:
     not finite at 1e-9, and the plastic strain wrong by 2% at 1e-8 and 3e-7 at 1e-6, with no
     message (2026-12-25). Newton takes 6 to 8 iterations, as at a cohesion of 1e-2."""
@@ -217,30 +219,39 @@ def test_a_yield_stress_far_below_the_modulus_is_kept(ratio, form, modulus):
     mesh, solver = _solver(form, 2)
     law = _law(solver)
     law.Parameters.shear_modulus = mu if modulus == "a number" else uw.function.expression(
-        rf"\mu_{{\rm {form} {ratio:g}}}", mu, "the shear modulus")
-    law.Parameters.cohesion = ratio * mu
-    strain = _held_at(mesh, solver, "small")
-    path = [scale * ratio / COHESION * STRAIN[2] for scale in (1.0, 2.0, -1.2)]
-    iterations = _steps_are_the_return(solver, law, strain, path, 0.0, ratio * mu, mu, K)
-    assert max(iterations) <= 10
+        rf"\mu_{{\rm {form}}}", mu, "the shear modulus")
+    # a named cohesion: its value changes with no new kernel
+    cohesion = law.Parameters.cohesion = uw.function.expression(
+        rf"C_{{\rm {form} {modulus}}}", COHESION, "the cohesion")
+    strain, state = _held_at(mesh, solver, "small"), None
+    for ratio in (1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6):
+        cohesion.sym = ratio * mu
+        path = [scale * ratio / COHESION * STRAIN[2] for scale in (1.0, 2.0, -1.2)]
+        iterations, state = _steps_are_the_return(solver, law, strain, path, 0.0, ratio * mu,
+                                                  mu, K, start=state)
+        assert max(iterations) <= 10
 
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("form", ["displacement", "mixed"])
-@pytest.mark.parametrize("cohesion", [1.0e-7, 1.0e-2])
-def test_a_frictional_yield_stress_falls_to_the_return_towards_the_apex(cohesion, form):
+def test_a_frictional_yield_stress_falls_to_the_return_towards_the_apex(form):
     """Pulled towards the apex, to 1e-4 of the way from it, where the yield stress is
-    1e-4 of the cohesion's: each step is the scalar return, at an ordinary cohesion and
-    at a small one."""
+    1e-4 of the cohesion's: each step is the scalar return, at a small cohesion and then,
+    in the same solver, at an ordinary one."""
     mu, angle = 3.0, 0.4
     mesh, solver = _solver(form, 2)
     law = _law(solver, angle)
-    law.Parameters.shear_modulus, law.Parameters.cohesion = mu, cohesion
-    strain = _held_at(mesh, solver, "apex")
-    trace = cohesion / np.tan(angle) / K                     # the apex: P = -C cot(phi)
+    law.Parameters.shear_modulus = mu
+    named = law.Parameters.cohesion = uw.function.expression(
+        rf"C_{{\rm apex {form}}}", COHESION, "the cohesion")
+    strain, state = _held_at(mesh, solver, "apex"), None
     shape = np.array([[0.7, 0.4], [0.4, 0.3]])
-    path = [(1.0 - left) * trace * shape for left in (0.5, 0.1, 1.0e-2, 1.0e-3, 1.0e-4)]
-    _steps_are_the_return(solver, law, strain, path, angle, cohesion, mu, K)
+    for cohesion in (1.0e-7, 1.0e-2):
+        named.sym = cohesion
+        trace = cohesion / np.tan(angle) / K                 # the apex: P = -C cot(phi)
+        path = [(1.0 - left) * trace * shape for left in (0.5, 0.1, 1.0e-2, 1.0e-3, 1.0e-4)]
+        _, state = _steps_are_the_return(solver, law, strain, path, angle, cohesion, mu, K,
+                                         start=state)
 
 
 @pytest.mark.tier_b
@@ -388,6 +399,9 @@ def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction
     or above the apex neither says anything."""
     mesh, solver = _solver(form, 2)
     _law(solver, friction_angle, hardening)
+    if form == "mixed":        # the iterative solve of a block with no stiffness is slow to fail
+        solver.petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"
+        solver.petsc_options["fieldsplit_velocity_pc_type"] = "lu"
     strain = [uw.function.expression(rf"E_{{{name}}}", 0.0, "a strain") for name in "abc"]
     exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
              * sympy.Matrix(mesh.X).reshape(2, 1))
