@@ -4573,6 +4573,28 @@ class Mesh(Stateful, uw_object):
     def return_coords_to_bounds(self, fn):
         self._analytic_return_coords_to_bounds = fn
 
+    def _declare_analytic_closure_exact(self):
+        """Record that the constructor's analytic closure puts a point exactly on
+        the mesh's boundary facets (a box: flat faces, clamped onto their planes),
+        so swarm advection need not test its particles against the facets. Holds
+        for the closure and geometry it was declared with: see
+        :attr:`_analytic_closure_is_exact`."""
+        self._exact_closure_at = (self._analytic_return_coords_to_bounds,
+                                  self._geometry_version)
+
+    @property
+    def _analytic_closure_is_exact(self):
+        """True while the closure declared exact is the mesh's restore and the
+        geometry has not changed since: any deform, direct coordinate write,
+        mover or remesh (each bumps ``_geometry_version`` or sets
+        ``_geometry_deformed``) and any assigned closure turn it off, and an
+        adapted mesh is a new mesh that was never declared."""
+        declared = getattr(self, "_exact_closure_at", None)
+        return (declared is not None
+                and not getattr(self, "_geometry_deformed", False)
+                and declared[0] is self._analytic_return_coords_to_bounds
+                and declared[1] == getattr(self, "_geometry_version", None))
+
     def _boundary_facet_geometry(self, with_corner_normals=False):
         """Boundary facets of the CURRENT geometry of the whole mesh, gathered from
         every rank, as ``(facet_pts, outward_normals)``: the same arrays, in the same

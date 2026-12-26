@@ -144,3 +144,122 @@ def test_the_cache_key_reads_no_deprecated_accessor():
         warnings.simplefilter("always")
         mesh._boundary_facet_geometry()
     assert not [w for w in caught if "mesh.data" in str(w.message)]
+
+
+# --- a box's face clamp is exact, so the facet test is skipped until the mesh moves ---
+
+
+def _box_with_a_dented_right_wall(move):
+    """A box whose right wall is pushed in by up to 0.1 at mid-height (a concave
+    dent: a point to the right of the dent has x < 1, so the face clamp leaves it
+    outside the mesh), moved through ``move(mesh, new_coords)``."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1, qdegree=2)
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=3)
+    assert mesh._analytic_closure_is_exact
+    X = np.array(mesh.X.coords, copy=True)
+    X[:, 0] -= 0.1 * X[:, 0] * np.sin(np.pi * X[:, 1])
+    move(mesh, X)
+    return mesh, swarm
+
+
+@pytest.mark.parametrize("move", [
+    pytest.param(lambda mesh, X: mesh.deform(X), id="deform"),
+    pytest.param(lambda mesh, X: mesh._deform_mesh(X), id="mover"),   # what the movers call
+])
+def test_a_box_with_a_moved_wall_keeps_every_particle(move):
+    mesh, swarm = _box_with_a_dented_right_wall(move)
+    assert not mesh._analytic_closure_is_exact
+    n0 = _total(swarm)
+    for _ in range(5):
+        swarm.advection(sympy.Matrix([[1, 0]]), 0.04)
+    assert _total(swarm) == n0
+
+
+def test_an_assigned_closure_is_not_taken_as_exact():
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1, qdegree=2)
+    assert mesh._analytic_closure_is_exact
+    mesh.return_coords_to_bounds = lambda coords: np.clip(coords, 0.0, 1.0)
+    assert not mesh._analytic_closure_is_exact
+
+
+def test_an_undeformed_box_skips_the_facet_test(monkeypatch):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0, 0.0),
+                                             maxCoords=(1.0, 1.0, 1.0), cellSize=0.25,
+                                             qdegree=2)
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=2)
+    calls = []
+    monkeypatch.setattr(type(swarm), "_facet_restore_candidates",
+                        lambda self, *a, **k: calls.append(1))
+    n0 = _total(swarm)
+    swarm.advection(sympy.Matrix([[0, 0, 1]]), 0.2)
+    assert calls == [] and _total(swarm) == n0
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda: uw.meshing.Annulus(radiusInner=0.55, radiusOuter=1.0,
+                                            cellSize=1.0 / 16, qdegree=2), id="annulus"),
+    pytest.param(lambda: uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0.0, 0.0, 0.0), maxCoords=(1.0, 1.0, 1.0), cellSize=0.1, qdegree=2),
+        id="box3d"),
+])
+def test_the_interior_grid_sets_aside_only_points_far_inside(make):
+    """A point the grid calls interior is inside the mesh and beyond reach of
+    every facet centroid; a good share of the points is set aside."""
+    from underworld3.swarm import _FACET_REACH, _facet_search_structures
+
+    mesh = make()
+    fpts, normals = mesh._boundary_facet_geometry()
+    centroids, extent, _, grid = _facet_search_structures(fpts, normals)
+    rng = np.random.default_rng(3)
+    lo, hi = fpts.reshape(-1, mesh.cdim).min(axis=0), fpts.reshape(-1, mesh.cdim).max(axis=0)
+    pts = lo - 0.2 + (hi - lo + 0.4) * rng.random((40000, mesh.cdim))
+    held = grid.holds_interior(pts)
+    _, _, _, outside = mesh._nearest_boundary_facets(np.ascontiguousarray(pts[held]))
+    assert not outside.any()
+    d, _ = uw.kdtree.KDTree(np.ascontiguousarray(centroids)).query(
+        np.ascontiguousarray(pts[held]), k=1, sqr_dists=False)
+    assert np.all(np.asarray(d) > _FACET_REACH * extent)
+    # the padded grid's volume is about 1.4^dim times the mesh's bounding box
+    assert held.sum() > 0.05 * len(pts)
+
+
+@pytest.mark.parametrize("uneven", [False, True], ids=["even edges", "uneven edges"])
+def test_every_point_in_the_gap_between_a_facet_and_the_circle_is_a_candidate(uneven):
+    """Points between each outer-wall edge of an annulus and the circle (r < R, but
+    outside the mesh), all along the edge and up to its ends, where the nearest
+    centroid can be the next edge's, are all passed to the facet restore. With
+    uneven edges (alternate wall nodes slid along the circle, long and short edges
+    in turn) the nearest centroid near a vertex is often the neighbour's, and the
+    point is inside that edge's line: only the reach finds it."""
+    R = 1.0
+    mesh = uw.meshing.Annulus(radiusInner=0.55, radiusOuter=R, cellSize=1.0 / 16, qdegree=2)
+    swarm = uw.swarm.Swarm(mesh)
+    if uneven:
+        X = np.array(mesh.X.coords, copy=True)
+        r = np.linalg.norm(X, axis=1)
+        wall = np.flatnonzero(np.abs(r - R) < 1.0e-9)
+        th = np.arctan2(X[wall, 1], X[wall, 0])
+        wall = wall[np.argsort(th)]
+        th = np.sort(th)
+        step = 2.0 * np.pi / wall.size
+        th[::2] += 0.35 * step                 # alternate nodes, along the circle
+        X[wall] = R * np.c_[np.cos(th), np.sin(th)]
+        mesh._deform_mesh(X)
+    fpts, _ = mesh._boundary_facet_geometry()
+    outer = fpts[np.all(np.abs(np.linalg.norm(fpts, axis=2) - R) < 1.0e-6, axis=1)]
+    t = np.r_[np.linspace(0.002, 0.998, 60), 1.0e-4, 1.0 - 1.0e-4]
+    pts = []
+    for a, b in outer:
+        chord = a[None, :] + t[:, None] * (b - a)[None, :]
+        rc = np.linalg.norm(chord, axis=1)
+        for depth in (0.1, 0.5, 0.9):         # fraction of the way from edge to circle
+            pts.append(chord * (1.0 + depth * (R / rc - 1.0))[:, None])
+    pts = np.concatenate(pts)
+    _, _, _, outside = mesh._nearest_boundary_facets(np.ascontiguousarray(pts))
+    assert outside.mean() > 0.9                  # (a few round to the edge itself)
+    near = swarm._facet_restore_candidates(pts, within_reach=True)
+    assert near[outside].all()

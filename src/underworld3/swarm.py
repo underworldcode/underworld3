@@ -3788,6 +3788,63 @@ class IndexSwarmVariable(SwarmVariable):
 ##  - No automatic definition of coordinate fields (need to add by hand)
 
 
+# How far from a facet centroid, in facet extents (the largest centroid-to-corner
+# distance), a point the analytic closure did not restore can still be outside the
+# mesh: it lies in the gap between a flat facet and the curved wall, within an
+# extent of that facet's centroid plus the gap's depth (the sagitta, a small
+# fraction of an extent). Half an extent of margin.
+_FACET_REACH = 1.5
+
+
+class _InteriorGrid:
+    """A uniform grid over a mesh's boundary facets marking the cells that lie
+    wholly inside the mesh and beyond reach of every facet, for setting interior
+    points aside with one array lookup (#1446)."""
+
+    # cells at most: the grid is built once per facet geometry, one tree query
+    # per cell; cells of half an extent where that allows
+    MAX_CELLS = 200_000
+
+    def __init__(self, fpts, normals, centroids, extent, tree):
+        corners = fpts.reshape(-1, fpts.shape[-1])
+        dim = corners.shape[1]
+        span = corners.max(axis=0) - corners.min(axis=0)
+        cell = max(0.5 * extent, float(np.prod(span) / self.MAX_CELLS) ** (1.0 / dim))
+        self.lo = corners.min(axis=0) - cell
+        self.cell = cell
+        self.shape = tuple(int(n) for n in np.ceil((span + 2.0 * cell) / cell).astype(int))
+        centres = self.lo + (np.indices(self.shape).reshape(dim, -1).T + 0.5) * cell
+        dc, ic = tree.query(np.ascontiguousarray(centres), k=1, sqr_dists=False)
+        dc = np.asarray(dc, dtype=float).reshape(-1)
+        ic = np.asarray(ic).reshape(-1)
+        side = np.einsum("pd,pd->p", centres - centroids[ic], normals[ic])
+        half_diagonal = 0.5 * cell * np.sqrt(dim)
+        # every point of such a cell is beyond reach (_FACET_REACH) of every
+        # centroid, and the cell's centre is inside its nearest facet's plane by
+        # more than the cell's half diagonal
+        self.interior = ((dc > _FACET_REACH * extent + half_diagonal)
+                         & (side < -half_diagonal)).reshape(self.shape)
+
+    def holds_interior(self, pts):
+        """True for each point in an interior cell (False off the grid)."""
+        g = np.floor((pts - self.lo) / self.cell).astype(np.int64)
+        on = np.all((g >= 0) & (g < np.array(self.shape)), axis=1)
+        out = np.zeros(pts.shape[0], dtype=bool)
+        out[on] = self.interior[tuple(g[on].T)]
+        return out
+
+
+def _facet_search_structures(fpts, normals):
+    """``(centroids, extent, tree, grid)`` for a facet geometry: the facet
+    centroids, the largest centroid-to-corner distance, a kd-tree on the
+    centroids and an :class:`_InteriorGrid`."""
+    centroids = fpts.mean(axis=1)
+    extent = float(np.max(np.linalg.norm(fpts - centroids[:, None, :], axis=2)))
+    tree = uw.kdtree.KDTree(np.ascontiguousarray(centroids))
+    grid = _InteriorGrid(fpts, normals, centroids, extent, tree)
+    return centroids, extent, tree, grid
+
+
 class Swarm(Stateful, uw_object):
     """
     A basic particle swarm implementation for Lagrangian particle tracking and data storage.
@@ -6491,7 +6548,9 @@ class Swarm(Stateful, uw_object):
         inside the mesh (the mesh's ``return_coords_to_bounds``, then its
         boundary facets). A particle that crosses a wall named in
         :attr:`outflow_boundaries` is removed at the end of the step and
-        counted in :attr:`left_through`.
+        counted in :attr:`left_through`. Nothing enters through an outflow
+        wall, so where flow comes in through one the region behind it empties
+        of particles (see :attr:`outflow_boundaries`).
 
         Parameters
         ----------
@@ -6666,7 +6725,9 @@ class Swarm(Stateful, uw_object):
         # The boundary facets are checked once, collectively, for the whole step
         # (the mesh does not move during it), not on every restore.
         facet_hold = contextlib.ExitStack()
-        if self.mesh.dim == self.mesh.cdim and (outflow or self._restore_against_facets):
+        if self.mesh.dim == self.mesh.cdim and (
+                outflow or (self._restore_against_facets
+                            and not self.mesh._analytic_closure_is_exact)):
             facet_hold.enter_context(self.mesh._facet_geometry_held())
         try:
             for step in range(0, substeps):
@@ -6780,6 +6841,14 @@ class Swarm(Stateful, uw_object):
         closed one a particle goes the way of the wall it is nearer. The walls
         are the mesh's current facets, so an open wall follows a deformed mesh.
         Only walls on the outside of the mesh can be named.
+
+        Nothing comes in through an outflow wall: particles only leave. Where
+        the flow enters through it (all of it, or part, as on a wall with
+        recirculation), no new particles arrive to fill the space, so the
+        region behind that part of the wall empties of particles as the
+        material there is carried inward. Inflow, which adds particles at a
+        wall, is not built yet; until it is, name only walls the flow leaves
+        through, or use population control to refill emptied cells.
         """
         return list(self._outflow_boundaries)
 
@@ -6872,9 +6941,9 @@ class Swarm(Stateful, uw_object):
         """Points that may lie outside the mesh's boundary facets, found without
         the facet restore's per-point loop: on the outer side of the plane of one
         of the nearest facets (by centroid). With ``within_reach``, also within
-        two facet extents of a centroid, which is where a point left by an
-        analytic closure can be. None where the mesh has no facets. Collective
-        (the facet geometry is)."""
+        reach of a centroid (``_FACET_REACH`` extents), which is where a point left by an
+        analytic closure can be, or outside its nearest facet's plane. None
+        where the mesh has no facets. Collective (the facet geometry is)."""
         fpts, normals = self.mesh._boundary_facet_geometry()
         if fpts is None:
             return None
@@ -6882,24 +6951,39 @@ class Swarm(Stateful, uw_object):
         # identity keys the centroid tree
         cached = getattr(self, "_facet_centroid_tree", None)
         if cached is None or cached[0] is not fpts:
-            centroids = fpts.mean(axis=1)
-            extent = float(np.max(np.linalg.norm(fpts - centroids[:, None, :], axis=2)))
-            tree = uw.kdtree.KDTree(np.ascontiguousarray(centroids))
-            self._facet_centroid_tree = cached = (fpts, centroids, extent, tree)
-        _, centroids, extent, tree = cached
+            cached = self._facet_centroid_tree = (fpts,) + _facet_search_structures(fpts, normals)
+        _, centroids, extent, tree, grid = cached
         near = np.zeros(pts.shape[0], dtype=bool)
+        rows = np.arange(pts.shape[0])
         if pts.shape[0]:
+            # a point in a grid cell that lies wholly inside the mesh, beyond
+            # reach of every facet, is no candidate: one array lookup sets most
+            # interior points aside before any tree query
+            rows = rows[~grid.holds_interior(pts)]
+        if within_reach and rows.size:
+            # One query with k = 1 for the rest, and the wider query below only
+            # for the points it keeps: those in the
+            # boundary layer (within reach of a centroid, where an
+            # analytic closure leaves a point it did not restore) and those on
+            # the outer side of their nearest facet's plane, wherever they are
+            # (a closure that no longer matches the walls, after a mover has
+            # moved one, can leave a point farther out).
+            sub = np.ascontiguousarray(pts[rows])
+            d1, i1 = tree.query(sub, k=1, sqr_dists=False)
+            d1 = np.asarray(d1, dtype=float).reshape(-1)
+            i1 = np.asarray(i1).reshape(-1)
+            side1 = np.einsum("pd,pd->p", sub - centroids[i1], normals[i1])
+            rows = rows[(d1 <= _FACET_REACH * extent) | (side1 > -1.0e-6 * extent)]
+        if rows.size:
             # the nearest facet is among the 2 dim nearest centroids; a point
             # outside it is on the outer side of its plane (a round-off margin
             # keeps a point on the plane)
+            sub = np.ascontiguousarray(pts[rows])
             k = min(2 * self.mesh.cdim, centroids.shape[0])
-            d, idx = tree.query(np.ascontiguousarray(pts), k=k, sqr_dists=False)
-            d = np.asarray(d, dtype=float).reshape(pts.shape[0], -1)
-            idx = np.asarray(idx).reshape(pts.shape[0], -1)
-            side = np.einsum("pkd,pkd->pk", pts[:, None, :] - centroids[idx], normals[idx])
-            near = side.max(axis=1) > -1.0e-6 * extent
-            if within_reach:
-                near &= d[:, 0] <= 2.0 * extent
+            _, idx = tree.query(sub, k=k, sqr_dists=False)
+            idx = np.asarray(idx).reshape(rows.size, -1)
+            side = np.einsum("pkd,pkd->pk", sub[:, None, :] - centroids[idx], normals[idx])
+            near[rows] = side.max(axis=1) > -1.0e-6 * extent
         return near
 
     def _return_particles_to_mesh(self, coords):
@@ -6932,8 +7016,9 @@ class Swarm(Stateful, uw_object):
         facet_restore = mesh._facet_return_coords_to_bounds
         # a surface mesh (dimension below its coordinate dimension) has no
         # facets in this sense: its own closure, if any, is the whole restore
+        # nor needs one where the closure is exact (an undeformed box)
         if (not self._restore_against_facets or fn == facet_restore
-                or mesh.dim != mesh.cdim):
+                or mesh.dim != mesh.cdim or mesh._analytic_closure_is_exact):
             return coords
         pts = np.asarray(coords, dtype=float)
         near = self._facet_restore_candidates(pts, within_reach=True)

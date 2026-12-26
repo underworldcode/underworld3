@@ -365,6 +365,10 @@ def UnstructuredSimplexBox(
     from underworld3.meshing.bounding_surface import register_box_face_surfaces
     register_box_face_surfaces(new_mesh, minCoords, maxCoords)
 
+    # Its face clamp puts a point exactly on the flat faces, so swarm advection
+    # skips the facet test until the mesh moves (#1446).
+    new_mesh._declare_analytic_closure_exact()
+
     return new_mesh
 
 
@@ -968,6 +972,10 @@ def BoxInternalBoundary(
                     inner_label.setValue(cell, new_mesh.regions.Inner.value)
                 else:
                     outer_label.setValue(cell, new_mesh.regions.Outer.value)
+
+    # Its face clamp puts a point exactly on the flat faces, so swarm advection
+    # skips the facet test until the mesh moves (#1446).
+    new_mesh._declare_analytic_closure_exact()
 
     return new_mesh
 
@@ -1684,5 +1692,9 @@ def StructuredQuadBox(
     # planes (see docs/developer/design/boundary-slip-strategy.md).
     from underworld3.meshing.bounding_surface import register_box_face_surfaces
     register_box_face_surfaces(new_mesh, minCoords, maxCoords)
+
+    # Its face clamp puts a point exactly on the flat faces, so swarm advection
+    # skips the facet test until the mesh moves (#1446).
+    new_mesh._declare_analytic_closure_exact()
 
     return new_mesh
