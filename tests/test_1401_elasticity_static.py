@@ -25,8 +25,10 @@ Every test asserts against a closed form:
 
 Baselines measured 2026-12-10 with a hand-written elastic flux on the generic
 vector solver, before the solver class existed (gmsh meshes; serial). The class
-reproduces them to 0.02%; the bounds allow 5% for another platform's gmsh:
-Lamé P1 2.375e-3 (h = 0.1) and 7.539e-4 (h = 0.05); P2 2.950e-4 and 6.932e-5.
+reproduces them to 0.02%; the bounds allow 5% for another platform's gmsh.
+Lamé, re-measured 2026-12-26 on SegmentofAnnulus(angleExtent=90), the quarter
+annulus (the earlier QuarterAnnulus region was skewed, #1442): P1 4.461e-3
+(h = 0.1) and 1.069e-3 (h = 0.05); P2 1.111e-3 and 2.782e-4.
 Manufactured P1 9.673e-3 (n = 8) and 2.527e-3 (n = 16); P2 2.711e-4 and 3.553e-5.
 """
 
@@ -141,14 +143,16 @@ def test_affine_displacement_with_tractions_is_exact_in_3d():
 # ----------------------------------------------------------------------------
 
 A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
-# second order expected; against the meshes' own size ratio (1.85 for cell sizes
-# asked to halve) measured 1.86 at P1 and 2.35 at P2 (2026-12-11)
+# second order expected, against the meshes' own size ratio: cell sizes asked to
+# halve give 154 and 590 cells on a macOS laptop (158 coarse cells on a Linux
+# server). Measured 2.13 at P1 and 2.06 at P2 on SegmentofAnnulus(angleExtent=90)
+# (2026-12-26).
 LAME_ORDER = 1.7
 
 
 def _lame(h, degree):
-    mesh = uw.meshing.QuarterAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angle=45,
-                                     cellSize=h, qdegree=max(2, 2 * degree))
+    mesh = uw.meshing.SegmentofAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angleExtent=90.0,
+                                       cellSize=h, qdegree=max(2, 2 * degree))
     x, y = mesh.X
     r = sympy.sqrt(x**2 + y**2)
     A = P_IN * A_IN**2 / (B_OUT**2 - A_IN**2)
@@ -168,8 +172,8 @@ def _lame(h, degree):
 
 
 @pytest.mark.tier_b
-@pytest.mark.parametrize("degree,coarse,fine", [(1, 2.375e-3, 7.539e-4),
-                                                 (2, 2.950e-4, 6.932e-5)])
+@pytest.mark.parametrize("degree,coarse,fine", [(1, 4.461e-3, 1.069e-3),
+                                                 (2, 1.111e-3, 2.782e-4)])
 def test_lame_cylinder_matches_the_closed_form(degree, coarse, fine):
     """Errors within 5% of the measured baselines, and about second order
     (the polygonal boundary limits P2 to the same order as P1), measured

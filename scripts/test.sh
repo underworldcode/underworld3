@@ -533,7 +533,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # cancelled at its 80-minute limit twice (run 51790572588). Shard 6 took 23 there.
   batch 6 tests/test_140*py tests/test_1410*py
   batch 4 tests/test_142*py
-  batch 4 tests/test_143*py
+  batch 4 tests/test_143*py tests/test_144*py
   batch 4 tests/test_1450*py
 
   # Named (un-numbered) test files - JIT, docstrings, projections
