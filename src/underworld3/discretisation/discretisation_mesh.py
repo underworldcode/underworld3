@@ -4607,8 +4607,12 @@ class Mesh(Stateful, uw_object):
         # A rank whose own coordinates did not change rebuilds with the others:
         # the gather below is collective.
         stale = cache is None or cache[0] != stamp
+        # Inside _facet_geometry_held the geometry was checked, collectively, on
+        # entry and cannot change, so the per-call reduction is skipped.
+        if getattr(self, "_facet_geometry_hold", False) and cache is not None:
+            return cache[1:4] if with_corner_normals else cache[1:3]
         if not uw.mpi.comm.allreduce(stale, op=MPI.LOR):
-            return cache[1:] if with_corner_normals else cache[1:3]
+            return cache[1:4] if with_corner_normals else cache[1:3]
 
         cdim = self.cdim
         # The DM's boundary label separates domain faces from partition faces;
@@ -4616,16 +4620,18 @@ class Mesh(Stateful, uw_object):
         # on a distributed mesh would restore every foot crossing a rank seam to
         # that seam. Only a mesh without the label falls back to the search.
         facets, opp = self._labelled_boundary_facets()
+        values = self._labelled_facet_values
         if facets is None:
             # TODO(BUG): on a distributed mesh without the All_Boundaries label the
             # topological search also returns partition faces, and gathering them
             # restores interior points to a seam (#1176).
             facets, opp = _boundary_facets(self, cdim)
+            values = None
         # Non-simplicial: no general restore. Agreed over ranks, so that every rank
         # takes the same path (a rank with no cells finds no facets, not None).
         if uw.mpi.comm.allreduce(facets is None, op=MPI.LOR):
-            self._bnd_restore_cache = (stamp, None, None, None)
-            return self._bnd_restore_cache[1:] if with_corner_normals else (None, None)
+            self._bnd_restore_cache = (stamp, None, None, None, None)
+            return self._bnd_restore_cache[1:4] if with_corner_normals else (None, None)
         fpts = coords[facets]                   # (nf, k, cdim)
         numbering = numpy.asarray(self.dm.getVertexNumbering().getIndices(), dtype=numpy.int64)
         gid = numpy.where(numbering < 0, -numbering - 1, numbering)[facets]
@@ -4649,26 +4655,58 @@ class Mesh(Stateful, uw_object):
         fpts = numpy.concatenate(uw.mpi.comm.allgather(fpts.reshape(-1, k, cdim)))
         n = numpy.concatenate(uw.mpi.comm.allgather(n.reshape(-1, cdim)))
         gid = numpy.concatenate(uw.mpi.comm.allgather(gid.reshape(-1, k)))
+        # each facet's boundaries, as bits over list(self.boundaries) (none where
+        # the mesh has no UW_Boundaries label, or the facets came from the
+        # topological search)
+        if values is None or len(values) != len(facets):
+            values = numpy.zeros(len(facets), dtype=numpy.int64)
+        values = numpy.concatenate(uw.mpi.comm.allgather(values.reshape(-1)))
         # A facet two ranks both hold is gathered twice: keep its first copy, so
         # that the facets meeting at a corner each count once in its normal.
         _, first = numpy.unique(numpy.sort(gid, axis=1), axis=0, return_index=True)
         keep = numpy.sort(first)
-        fpts, n, gid = fpts[keep], n[keep], gid[keep]
+        fpts, n, gid, values = fpts[keep], n[keep], gid[keep], values[keep]
         # The normals at the boundary's vertices and edges are built here, once per
         # geometry, not on every call.
         corners = _corner_normals(fpts, n, gid)
-        self._bnd_restore_cache = (stamp, fpts, n, corners)
+        self._bnd_restore_cache = (stamp, fpts, n, corners, values)
         return (fpts, n, corners) if with_corner_normals else (fpts, n)
+
+    @contextmanager
+    def _facet_geometry_held(self):
+        """Check the boundary facet geometry once, collectively, and use it as it is
+        for the rest of the block: for an operation (a swarm advection step) that
+        reads it many times and does not move the mesh. Collective on entry."""
+        self._boundary_facet_geometry()
+        held, self._facet_geometry_hold = getattr(self, "_facet_geometry_hold", False), True
+        try:
+            yield
+        finally:
+            self._facet_geometry_hold = held
+
+    def _boundary_facet_labels(self):
+        """Each boundary facet's boundaries, as bits over ``list(self.boundaries)``
+        (bit k for member k), aligned with :meth:`_boundary_facet_geometry`, or
+        None where the mesh has no facet geometry. Collective."""
+        fpts, _ = self._boundary_facet_geometry()
+        return None if fpts is None else self._bnd_restore_cache[4]
 
     def _labelled_boundary_facets(self):
         """Boundary facets and the opposite cell vertex from the DM's own
         ``All_Boundaries`` label: ``(facets, opp)`` as :func:`_boundary_facets`
         returns them (vertex indices in point order), or ``(None, None)`` when
-        the label is absent or the mesh is not simplicial."""
+        the label is absent or the mesh is not simplicial. Which boundaries each
+        facet belongs to is kept in ``self._labelled_facet_values``, in the same
+        order: bit k set for ``list(self.boundaries)[k]`` (a face is in its own
+        wall and in ``All_Boundaries`` at once, so one label value cannot say)."""
         dm = self.dm
+        self._labelled_facet_values = None
         if not dm.hasLabel("All_Boundaries"):
             return None, None
         label = dm.getLabel("All_Boundaries")
+        named = dm.getLabel("UW_Boundaries") if dm.hasLabel("UW_Boundaries") else None
+        members = list(self.boundaries) if named is not None else []
+        values = []
         d = self.dim
         f0, f1 = dm.getHeightStratum(1)
         v0, v1 = dm.getDepthStratum(0)
@@ -4682,6 +4720,9 @@ class Mesh(Stateful, uw_object):
                 return None, None
             facets.append([p - v0 for p in fverts])
             opp.append([p for p in cverts if p not in fverts][0] - v0)
+            values.append(sum(1 << k for k, b in enumerate(members)
+                              if named.stratumHasPoint(b.value, f)))
+        self._labelled_facet_values = numpy.array(values, dtype=numpy.int64)
         return (numpy.array(facets, dtype=int).reshape(-1, d),
                 numpy.array(opp, dtype=int).reshape(-1))
 
@@ -4693,15 +4734,30 @@ class Mesh(Stateful, uw_object):
         The facets are those of the whole mesh, so a point gets the same answer on
         every rank that asks about it. Collective: every rank calls it, with or
         without points of its own."""
-        from underworld3.meshing.smoothing.graph import (
-            _nearest_on_facets_2d, _nearest_on_facets_3d)
-
-        fpts, nrm, corners = self._boundary_facet_geometry(with_corner_normals=True)
+        fpts, _, _ = self._boundary_facet_geometry(with_corner_normals=True)
         if fpts is None:                        # fall back to the analytic closure
             fn = self._analytic_return_coords_to_bounds
             return fn(coords) if fn is not None else coords
 
         pts = numpy.ascontiguousarray(numpy.asarray(coords, dtype=float))
+        closest, found, nvec, outside = self._nearest_boundary_facets(pts)
+        # get_min_radius is collective: read it on every rank, not only on the
+        # ranks that have a point to restore
+        eps = 1.0e-3 * float(self.get_min_radius())
+        if numpy.any(outside):
+            pts[outside] = closest[outside] - eps * nvec[outside]
+        return pts
+
+    def _nearest_boundary_facets(self, pts):
+        """For each point: the nearest point on the boundary, the index of the facet
+        it lies on, the outward normal there, and whether the point is outside (the
+        side test). Facets are those of :meth:`_boundary_facet_geometry`, which must
+        exist. Collective."""
+        from underworld3.meshing.smoothing.graph import (
+            _nearest_on_facets_2d, _nearest_on_facets_3d)
+
+        fpts, nrm, corners = self._boundary_facet_geometry(with_corner_normals=True)
+        pts = numpy.ascontiguousarray(numpy.asarray(pts, dtype=float))
         cdim = self.cdim
         nearest_on = _nearest_on_facets_2d if cdim == 2 else _nearest_on_facets_3d
         centroids = numpy.ascontiguousarray(fpts.mean(axis=1))
@@ -4718,12 +4774,7 @@ class Mesh(Stateful, uw_object):
         closest, nvec = _outward_normals_at_nearest_points(
             closest, nrm, corners, found, span)
         outside = numpy.einsum("ij,ij->i", pts - closest, nvec) > 0.0
-        # get_min_radius is collective: read it on every rank, not only on the
-        # ranks that have a point to restore
-        eps = 1.0e-3 * float(self.get_min_radius())
-        if numpy.any(outside):
-            pts[outside] = closest[outside] - eps * nvec[outside]
-        return pts
+        return closest, found, nvec, outside
 
     @property
     def bounding_surfaces(self):

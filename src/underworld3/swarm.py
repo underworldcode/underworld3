@@ -23,6 +23,7 @@ underworld3.discretisation : Mesh discretisation classes.
 underworld3.systems.ddt : Time derivative schemes using swarms.
 """
 from posixpath import pardir
+import contextlib
 import petsc4py.PETSc as PETSc
 
 import numpy as np
@@ -3962,6 +3963,11 @@ class Swarm(Stateful, uw_object):
         # None). When set, advection() ends with repopulate(**population_control)
         # so no cell is left starved before the next fit of a cells proxy.
         self.population_control = None
+        # Outflow walls (#1446): boundary names a particle may leave through,
+        # and the counts of those that did (cumulative, and in the last step).
+        self._outflow_boundaries = ()
+        self.left_through = {}
+        self.left_through_last_step = {}
         self._index = None
         # Particle -> proxy-node transfer operators, keyed by geometry and
         # stencil and shared by every proxied variable of this swarm. Entries
@@ -6453,9 +6459,13 @@ class Swarm(Stateful, uw_object):
         are resolved collectively), so the call is MPI-collective: every
         rank must make it, including ranks holding no particles. On
         completion the swarm is migrated so each particle lands on the
-        rank owning its new location; particles that leave the domain
-        are removed (unless ``restore_points_to_domain_func`` or the
-        mesh's own ``return_coords_to_bounds`` returns them).
+        rank owning its new location.
+
+        Walls are closed by default: a particle that crosses one is put back
+        inside the mesh (the mesh's ``return_coords_to_bounds``, then its
+        boundary facets). A particle that crosses a wall named in
+        :attr:`outflow_boundaries` is removed at the end of the step and
+        counted in :attr:`left_through`.
 
         Parameters
         ----------
@@ -6477,10 +6487,10 @@ class Swarm(Stateful, uw_object):
             corrector block is disabled). Retained for call
             compatibility. Default ``False``.
         restore_points_to_domain_func : callable, optional
-            Maps an ``(n, dim)`` coordinate array back into the domain
-            (periodic wrap, boundary projection, ...). Applied to the
-            updated positions each substep, in addition to the mesh's
-            own ``return_coords_to_bounds``.
+            Deprecated and ignored (it has not been applied since 2024):
+            assign ``mesh.return_coords_to_bounds`` to change how a
+            particle is put back, or name the walls it may leave through
+            in :attr:`outflow_boundaries`.
         evalf : bool, optional
             Historical flag selecting RBF (``evalf``) velocity
             sampling; currently inert — velocity is always sampled with
@@ -6511,6 +6521,14 @@ class Swarm(Stateful, uw_object):
             raise RuntimeError(
                 "This swarm has never been populated (no particles were added on any "
                 "rank): call populate() or add_particles_with_coordinates() before advection."
+            )
+        if restore_points_to_domain_func is not None:
+            import warnings
+            warnings.warn(
+                "Swarm.advection(restore_points_to_domain_func=...) is deprecated "
+                "and has no effect: assign mesh.return_coords_to_bounds, or name "
+                "the walls particles may leave through in swarm.outflow_boundaries.",
+                DeprecationWarning, stacklevel=2,
             )
         # Convert delta_t to model units if it has units
         # This ensures consistent arithmetic: velocity is in model units, so time must be too
@@ -6549,6 +6567,14 @@ class Swarm(Stateful, uw_object):
         X0 = self._X0
 
         V_fn_matrix = self.mesh.vector.to_matrix(V_fn)
+
+        # Particles that crossed an outflow wall: held where the closed restore
+        # puts them for the rest of the step (so every later evaluation is
+        # inside the mesh), then removed once, after the substep loop. Rows keep
+        # their order through the loop (migration is suspended).
+        outflow = self._outflow_values()
+        parked = np.zeros(max(self.local_size, 0), dtype=bool)
+        parked_label = np.full(parked.shape[0], -1, dtype=np.int64)
 
         # Use current velocity to estimate where the particles would have
         # landed in an implicit step. WE CANT DO THIS WITH SUB-STEPPING unless
@@ -6611,87 +6637,98 @@ class Swarm(Stateful, uw_object):
         self._deferred_migration_suspended = True
 
         # Wrap this whole thing in sub-stepping loop
-        for step in range(0, substeps):
+        # The boundary facets are checked once, collectively, for the whole step
+        # (the mesh does not move during it), not on every restore.
+        facet_hold = contextlib.ExitStack()
+        if self.mesh.dim == self.mesh.cdim and (outflow or self._restore_against_facets):
+            facet_hold.enter_context(self.mesh._facet_geometry_held())
+        try:
+            for step in range(0, substeps):
 
-            X0.array[:, 0, :] = self._particle_coordinates.data[...]
+                X0.array[:, 0, :] = self._particle_coordinates.data[...]
 
-            # Mid point algorithm (2nd order)
+                # Mid point algorithm (2nd order)
 
-            if order == 2:
-                if self.verbose:
-                    print(f"Advection (2nd): {self.local_size} - swarm points", flush=True)
+                if order == 2:
+                    if self.verbose:
+                        print(f"Advection (2nd): {self.local_size} - swarm points", flush=True)
 
-                # Use internal model-unit coordinates directly (no conversion needed)
-                v_at_Vpts = np.zeros_like(self._particle_coordinates.data[...])
+                    # Use internal model-unit coordinates directly (no conversion needed)
+                    v_at_Vpts = np.zeros_like(self._particle_coordinates.data[...])
 
-                # First evaluate the velocity at the launch points. This must
-                # be a GLOBAL evaluation: no migration happens inside the
-                # substep loop (deferred migration is suspended above, so
-                # arrays keep a stable row order), which means from substep 2
-                # onward a particle can sit outside this rank's domain — a
-                # rank-local evaluation silently extrapolates wrong values
-                # for it (SWARM-16 / BF-16).
+                    # First evaluate the velocity at the launch points. This must
+                    # be a GLOBAL evaluation: no migration happens inside the
+                    # substep loop (deferred migration is suspended above, so
+                    # arrays keep a stable row order), which means from substep 2
+                    # onward a particle can sit outside this rank's domain — a
+                    # rank-local evaluation silently extrapolates wrong values
+                    # for it (SWARM-16 / BF-16).
 
-                v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(
-                    V_fn_matrix, self._particle_coordinates.data
-                ))
+                    v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(
+                        V_fn_matrix, self._particle_coordinates.data
+                    ))
 
-                mid_pt_coords = (
-                    self._particle_coordinates.data[...]
-                    + 0.5 * delta_t_model * v_at_Vpts / substeps
-                )
+                    mid_pt_coords = (
+                        self._particle_coordinates.data[...]
+                        + 0.5 * delta_t_model * v_at_Vpts / substeps
+                    )
 
-                # This will re-position particles in periodic domains (etc)
-                mid_pt_coords = self._return_particles_to_mesh(mid_pt_coords)
+                    # This will re-position particles in periodic domains (etc)
+                    mid_pt_coords = self._return_particles_to_mesh(mid_pt_coords)
 
-                # Now do a **Global** evaluation
-                # (since the mid-points might have moved off-proc)
-                #
+                    # Now do a **Global** evaluation
+                    # (since the mid-points might have moved off-proc)
+                    #
 
-                v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(v_mid_matrix, mid_pt_coords))
+                    v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(v_mid_matrix, mid_pt_coords))
 
-                new_coords = X0.array[:, 0, :] + delta_t_model * v_at_Vpts / substeps
+                    new_coords = X0.array[:, 0, :] + delta_t_model * v_at_Vpts / substeps
 
-                new_coords = self._return_particles_to_mesh(new_coords)
+                    new_coords = self._land(new_coords, outflow, parked, parked_label)
 
-                # Set the new particle positions (and automatically migrate)
-                self._particle_coordinates.data[...] = new_coords[...]
+                    # Set the new particle positions (and automatically migrate)
+                    self._particle_coordinates.data[...] = new_coords[...]
 
-                del new_coords
-                del v_at_Vpts
+                    del new_coords
+                    del v_at_Vpts
 
-            # forward Euler (1st order)
-            else:
-                coords = self._particle_coordinates.data
-                if self.verbose:
-                    print(f"1. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
+                # forward Euler (1st order)
+                else:
+                    coords = self._particle_coordinates.data
+                    if self.verbose:
+                        print(f"1. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
 
-                v_at_Vpts = np.zeros_like(coords)
-                v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(V_fn_matrix, coords[...]))
+                    v_at_Vpts = np.zeros_like(coords)
+                    v_at_Vpts[...] = _nondim_velocity(uw.function.global_evaluate(V_fn_matrix, coords[...]))
 
-                if self.verbose:
-                    print(f"2. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
+                    if self.verbose:
+                        print(f"2. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
 
-                new_coords = coords[...] + delta_t_model * v_at_Vpts / substeps
+                    new_coords = coords[...] + delta_t_model * v_at_Vpts / substeps
 
-                if self.verbose:
-                    print(f"3. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
+                    if self.verbose:
+                        print(f"3. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
 
-                new_coords = self._return_particles_to_mesh(new_coords)
+                    new_coords = self._land(new_coords, outflow, parked, parked_label)
 
-                self._particle_coordinates.data[...] = new_coords[...]
+                    self._particle_coordinates.data[...] = new_coords[...]
 
-        ## End of substepping loop
-        self._deferred_migration_suspended = False
-        if owns_trace:
-            trace.finish_step(delta_t_model)   # the velocity used this step becomes v^{n-1}
+            ## End of substepping loop
+            self._deferred_migration_suspended = False
+            if owns_trace:
+                trace.finish_step(delta_t_model)   # the velocity used this step becomes v^{n-1}
 
-        # Re-route particles to their owning ranks and remove any that
-        # have genuinely left the domain. Use the default max_its so that
-        # boundary particles whose owner is the 2nd/3rd-closest centroid
-        # get reclaimed via the kdtree retry — max_its=1 here was an
-        # accidental regression that deleted boundary particles (issue #175,
-        # reported by @bknight1).
+            # Re-route particles to their owning ranks and remove any that
+            # have genuinely left the domain. Use the default max_its so that
+            # boundary particles whose owner is the 2nd/3rd-closest centroid
+            # get reclaimed via the kdtree retry — max_its=1 here was an
+            # accidental regression that deleted boundary particles (issue #175,
+            # reported by @bknight1).
+            if outflow:
+                self._remove_the_particles_that_left(outflow, parked, parked_label)
+        finally:
+            facet_hold.close()
+
         self.migrate(
             delete_lost_points=True,
         )
@@ -6702,10 +6739,142 @@ class Swarm(Stateful, uw_object):
         self._note_advection(delta_t_model, substeps, order, n_before)
         return
 
+    @property
+    def outflow_boundaries(self):
+        """Names of the walls particles may leave through (#1446).
+
+        A particle that ends a step outside the mesh, nearest a boundary facet
+        of one of these walls, is removed at the end of the step and counted in
+        :attr:`left_through` (cumulative) and :attr:`left_through_last_step`,
+        per wall. Every other wall is closed: a particle crossing it is put back
+        inside. Set it once, as a list of boundary names or ``mesh.boundaries``
+        members; every advection uses it. Empty (the default) changes nothing.
+
+        The nearest facet decides, so at a corner where an open wall meets a
+        closed one a particle goes the way of the wall it is nearer. The walls
+        are the mesh's current facets, so an open wall follows a deformed mesh.
+        Only walls on the outside of the mesh can be named.
+        """
+        return list(self._outflow_boundaries)
+
+    @outflow_boundaries.setter
+    def outflow_boundaries(self, names):
+        names = [getattr(n, "name", n) for n in (names or [])]
+        mesh = self.mesh
+        exterior = [b.name for b in mesh._boundaries_that_mark_faces()
+                    if not mesh._boundary_is_internal(b.name)]
+        unknown = [n for n in names if n not in exterior]
+        if unknown:
+            raise ValueError(
+                f"outflow_boundaries: {unknown} are not walls on the outside of "
+                f"this mesh; the walls are {exterior}."
+            )
+        self._outflow_boundaries = tuple(dict.fromkeys(names))
+        self.left_through = {n: 0 for n in self._outflow_boundaries}
+        self.left_through_last_step = {n: 0 for n in self._outflow_boundaries}
+
+    def _outflow_values(self):
+        """``{facet bit: name}`` of the outflow walls (bit k for member k of
+        ``mesh.boundaries``, as the facet labels carry them); empty if none."""
+        if not self._outflow_boundaries:
+            return {}
+        bit = {b.name: 1 << k for k, b in enumerate(self.mesh.boundaries)}
+        return {bit[n]: n for n in self._outflow_boundaries}
+
+    def _land(self, coords, outflow, parked, parked_label):
+        """End-of-substep positions: particles that crossed an outflow wall are
+        parked (first crossing only) with that wall's label; every particle is
+        then put back inside by the closed restore; parked particles keep the
+        position they were parked at. Collective."""
+        if outflow:
+            mesh = self.mesh
+            labels = mesh._boundary_facet_labels()
+            if labels is None:
+                raise NotImplementedError(
+                    "outflow_boundaries needs the mesh's boundary facets, which "
+                    "this mesh does not provide (not simplicial, or a surface mesh)."
+                )
+            pts = np.asarray(coords, dtype=float)
+            candidates = np.flatnonzero(self._facet_restore_candidates(pts))
+            _, found, _, outside = mesh._nearest_boundary_facets(pts[candidates])
+            # the first outflow wall the nearest facet belongs to
+            first = np.zeros(found.shape[0], dtype=np.int64)
+            for b in outflow:
+                first = np.where((first == 0) & ((labels[found] & b) != 0), b, first)
+            hit = candidates[outside & (first != 0)]
+            hit_label = first[outside & (first != 0)]
+            newly = np.zeros(pts.shape[0], dtype=bool)
+            newly[hit] = True
+            newly &= ~parked
+            parked_label[newly] = hit_label[~parked[hit]]
+        coords = self._return_particles_to_mesh(coords)
+        if outflow:
+            held = parked & ~newly
+            if held.any():
+                coords[held] = np.asarray(self._particle_coordinates.data)[held]
+            parked |= newly
+        return coords
+
+    def _remove_the_particles_that_left(self, outflow, parked, parked_label):
+        """Remove this rank's parked particles, once, and count them per outflow
+        wall with one reduction over the ranks. Collective."""
+        import underworld3 as uw
+        names = list(outflow.values())
+        local = np.array([int(np.count_nonzero(parked_label[parked] == b)) for b in outflow],
+                         dtype=np.int64)
+        total = np.zeros_like(local)
+        uw.mpi.comm.Allreduce(local, total, op=uw.MPI.SUM)
+        self.left_through_last_step = {n: int(c) for n, c in zip(names, total)}
+        for n, c in zip(names, total):
+            self.left_through[n] = self.left_through.get(n, 0) + int(c)
+        drop = np.flatnonzero(parked)
+        # the flush is collective: every rank, whether or not it removes any
+        self._flush_pending_petsc_sync()
+        if drop.size:
+            # descending, so that a point moved into a removed slot (PETSc copies
+            # the last point there) is never one still to be removed
+            for index in drop[::-1]:
+                self.dm.removePointAtIndex(int(index))
+            self._invalidate_canonical_data()
+
     #: Swarm advection restores particles against the mesh's real boundary facets
     #: as well as its analytic closure (#1446). The nodal-point swarm keeps the
     #: mesh's restore alone, as the semi-Lagrangian trace-back does.
     _restore_against_facets = True
+
+    def _facet_restore_candidates(self, pts, within_reach=False):
+        """Points that may lie outside the mesh's boundary facets, found without
+        the facet restore's per-point loop: on the outer side of the plane of one
+        of the nearest facets (by centroid). With ``within_reach``, also within
+        two facet extents of a centroid, which is where a point left by an
+        analytic closure can be. None where the mesh has no facets. Collective
+        (the facet geometry is)."""
+        fpts, normals = self.mesh._boundary_facet_geometry()
+        if fpts is None:
+            return None
+        # the facet arrays are replaced whenever the boundary moves, so their
+        # identity keys the centroid tree
+        cached = getattr(self, "_facet_centroid_tree", None)
+        if cached is None or cached[0] is not fpts:
+            centroids = fpts.mean(axis=1)
+            extent = float(np.max(np.linalg.norm(fpts - centroids[:, None, :], axis=2)))
+            tree = uw.kdtree.KDTree(np.ascontiguousarray(centroids))
+            self._facet_centroid_tree = cached = (fpts, centroids, extent, tree)
+        _, centroids, extent, tree = cached
+        near = np.zeros(pts.shape[0], dtype=bool)
+        if pts.shape[0]:
+            # the nearest facet is among the 2 dim nearest centroids; a point
+            # outside it is on the outer side of its plane (a round-off margin
+            # keeps a point on the plane)
+            k = min(2 * self.mesh.cdim, centroids.shape[0])
+            d, idx = tree.query(np.ascontiguousarray(pts), k=k, sqr_dists=False)
+            d = np.asarray(d, dtype=float).reshape(pts.shape[0], -1)
+            idx = np.asarray(idx).reshape(pts.shape[0], -1)
+            side = np.einsum("pkd,pkd->pk", pts[:, None, :] - centroids[idx], normals[idx])
+            near = side.max(axis=1) > -1.0e-6 * extent
+            if within_reach:
+                near &= d[:, 0] <= 2.0 * extent
+        return near
 
     def _return_particles_to_mesh(self, coords):
         """Put particles that left the mesh back inside it.
@@ -6740,30 +6909,10 @@ class Swarm(Stateful, uw_object):
         if (not self._restore_against_facets or fn == facet_restore
                 or mesh.dim != mesh.cdim):
             return coords
-        fpts, normals = mesh._boundary_facet_geometry()
-        if fpts is None:
-            return coords
-        # the facet arrays are replaced whenever the boundary moves, so their
-        # identity keys the centroid tree
-        cached = getattr(self, "_facet_centroid_tree", None)
-        if cached is None or cached[0] is not fpts:
-            centroids = fpts.mean(axis=1)
-            extent = float(np.max(np.linalg.norm(fpts - centroids[:, None, :], axis=2)))
-            tree = uw.kdtree.KDTree(np.ascontiguousarray(centroids))
-            self._facet_centroid_tree = cached = (fpts, centroids, extent, tree)
-        _, centroids, extent, tree = cached
         pts = np.asarray(coords, dtype=float)
-        near = np.zeros(pts.shape[0], dtype=bool)
-        if pts.shape[0]:
-            # the nearest facet is among the 2 dim nearest centroids; a point in
-            # the gap beside it is on the outer side of its plane (a round-off
-            # margin keeps a point on the plane)
-            k = min(2 * mesh.cdim, centroids.shape[0])
-            d, idx = tree.query(np.ascontiguousarray(pts), k=k, sqr_dists=False)
-            d = np.asarray(d, dtype=float).reshape(pts.shape[0], -1)
-            idx = np.asarray(idx).reshape(pts.shape[0], -1)
-            side = np.einsum("pkd,pkd->pk", pts[:, None, :] - centroids[idx], normals[idx])
-            near = (d[:, 0] <= 2.0 * extent) & (side.max(axis=1) > -1.0e-6 * extent)
+        near = self._facet_restore_candidates(pts, within_reach=True)
+        if near is None:
+            return coords
         restored = facet_restore(np.ascontiguousarray(pts[near]))
         if near.any():
             coords = np.array(pts, copy=True)

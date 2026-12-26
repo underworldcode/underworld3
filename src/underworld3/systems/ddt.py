@@ -4657,11 +4657,7 @@ class Lagrangian(_DDtBase):
 
         # Now update the swarm locations
 
-        self.swarm.advection(
-            self.V_fn,
-            delta_t=dt,
-            restore_points_to_domain_func=self.mesh.return_coords_to_bounds,
-        )
+        self.swarm.advection(self.V_fn, delta_t=dt)
         created, _ = self.swarm.repopulate(**self._population_control)
         self._apply_inflow_value(dt, created)
 
