@@ -400,7 +400,8 @@ $$
 
 with $M_1$ the pressure mass matrix and $M_\eta$ the same weighted by the
 viscosity. It costs two mass-matrix solves per Stokes solve (0.05 s on a box
-with 525 pressure nodes, where the Stokes solve took 0.3-0.9 s) and a one-off compile of two projections.
+with 525 pressure nodes, where the Stokes solve took 0.3-0.9 s; 0.63 s on a 3-D
+box with 1,361 pressure nodes, where it took 32 s) and a one-off compile of two projections.
 
 It is reported relative to the dynamic pressure (the pressure with its depth
 profile removed) where the mesh has a depth direction, and to the total pressure
@@ -424,8 +425,17 @@ Limits of the estimate. It is an estimate, not the error:
 - It covers the linear solve. The momentum residual an unfinished nonlinear
   iteration leaves is not part of it.
 - Where a viscosity jump cuts through elements, or the viscosity is smooth, it
-  reads within about 1.5 times the true error (0.75 to 1.46 on 15 cases, box and
-  annulus, jumps of $10^2$ to $10^6$).
+  read 0.75 to 1.46 times the true error on 15 cases (box and annulus, jumps of
+  $10^2$ to $10^6$), and 0.86 to 1.49 on one box at 1, 2 and 4 ranks: the
+  partition changes the error and the estimate together. With a free top
+  surface moved by the flow it read 1.7 to 2.2 times high over three steps, on
+  a 3-D box with a jump of $10^4$ 1.25, and with a piecewise-constant pressure
+  0.98 to 1.14.
+- It reads low with some discretisations, measured on one box each with a jump
+  of $10^2$ or $10^4$: a discontinuous linear pressure 0.17, the penalty
+  formulation 0.12 to 0.30, a viscoelastic step 0.49, and a 3-D box with
+  constant viscosity 0.19. Where the error was large (0.18 and 0.64) the
+  estimate still passed the 1 % threshold.
 - Where a jump follows element edges (a conforming layer, inclusion or fault
   ribbon) it reads high, up to 8 times: the viscosity is averaged over each
   node's support, so a node on the interface takes about the stiff viscosity

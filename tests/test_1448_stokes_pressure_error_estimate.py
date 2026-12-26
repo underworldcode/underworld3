@@ -107,7 +107,6 @@ def _dynamic(p):
     return values - np.polynomial.legendre.legval(depth, fit)
 
 
-@pytest.mark.tier_b
 def _true_error(loose, reference):
     """||p - p_ref|| over the reference's dynamic pressure, means removed."""
     difference = _demeaned(np.asarray(loose.p.array).reshape(-1)) - _demeaned(
@@ -115,6 +114,7 @@ def _true_error(loose, reference):
     return float(np.linalg.norm(difference) / np.linalg.norm(_dynamic(reference.p)))
 
 
+@pytest.mark.tier_b
 def test_the_estimate_tracks_the_true_pressure_error():
     """Against the same solve at 1e-10, in the same norm (the reference's dynamic
     pressure). The jump at x = 0.5 cuts through the elements of this unstructured

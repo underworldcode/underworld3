@@ -52,16 +52,58 @@ def _box():
                                              cellSize=0.1, refinement=1, qdegree=3)
 
 
+def _owned_pressure(stokes):
+    """The pressure and the depth at the pressure nodes this rank owns."""
+    from underworld3.utilities.rotated_bc import _gather_fields_to_global
+    pressure_is, pressure_dm = stokes._subdict["pressure"]
+    X = _gather_fields_to_global(stokes)
+    sub = X.getSubVector(pressure_is)
+    pressure, count = sub.getArray().copy(), sub.getSize()
+    local = stokes.p.vec.duplicate()
+    local.setArray(np.asarray(stokes.p.coords).reshape(-1, 2)[:, 1])
+    depth = sub.duplicate()
+    pressure_dm.localToGlobal(local, depth)
+    X.restoreSubVector(pressure_is, sub)     # sub is not to be touched after this
+    depth_values = depth.getArray().copy()
+    for vec in (depth, local, X):
+        vec.destroy()
+    return pressure, depth_values, count
+
+
+def _true_error(loose, reference):
+    """||p - p_ref|| over the reference's dynamic pressure, means removed, summed
+    over the ranks."""
+    from underworld3.utilities.pressure_error import _depth_profile_removed, _global_sum
+    a, _, count = _owned_pressure(loose)
+    b, depth, _ = _owned_pressure(reference)
+    a = a - _global_sum(a.sum()) / count
+    b = b - _global_sum(b.sum()) / count
+    dynamic = _depth_profile_removed(b, depth)
+    return float(np.sqrt(_global_sum(np.dot(a - b, a - b)) / _global_sum(np.dot(dynamic, dynamic))))
+
+
 def test_every_rank_holds_the_estimate_and_rank_0_alone_warns():
-    stokes = _stokes(_box(), "par")
+    """The partition changes the preconditioner, so the error the default
+    tolerance leaves changes with it (0.355 at np 1, 0.416 at np 2, 0.343 at
+    np 4): the estimate is checked against a solve at 1e-10 on the same mesh
+    and partition. It read 0.86, 1.49 and 1.09 times that error; the band is
+    0.5 to 2."""
+    mesh = _box()
+    stokes = _stokes(mesh, "par")
     warned = _solve(stokes)
     estimates = uw.mpi.comm.allgather(stokes.pressure_error_estimate)
     counts = uw.mpi.comm.allgather(warned)
 
     assert all(e == estimates[0] for e in estimates), estimates
-    # 0.306 in serial; the partition changes the preconditioner, not the size
-    assert 0.2 < estimates[0] < 0.45, estimates
     assert counts == [1] + [0] * (uw.mpi.size - 1), counts
+
+    reference = _stokes(mesh, "par_ref")
+    reference.tolerance = 1.0e-10
+    reference.check_pressure_error = False
+    _solve(reference)
+    error = _true_error(stokes, reference)
+    assert 0.2 < error < 0.6, error                # the fixture shows the effect
+    assert 0.5 < estimates[0] / error < 2.0, (estimates[0], error)
 
 
 def _fixed_fields(stokes):
