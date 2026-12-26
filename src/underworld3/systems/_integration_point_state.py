@@ -157,6 +157,7 @@ def _evaluate(mesh, matrices):
     mesh.update_lvec()                   # the one collective step
 
     failure, outputs = None, []
+    not_finite = entries_seen = 0
     try:
         from underworld3.function._dmfield_wrapper import cell_geometry
         points, inverse = cell_geometry(mesh, mesh.integration_rule)
@@ -187,20 +188,23 @@ def _evaluate(mesh, matrices):
                 for j in range(m.cols):
                     out[:, i, j] = np.broadcast_to(np.asarray(next(results), dtype=float), (n,))
             # numpy's warnings are off above, so a NaN or an infinity in a value
-            # (not in a branch not taken) is caught here, before any is written
-            bad = int(np.count_nonzero(~np.isfinite(out)))
-            if bad:
-                raise FloatingPointError(
-                    f"evaluate_at_integration_points: the value is not finite (NaN or "
-                    f"infinite) in {bad} of {out.size} entries on this rank.")
+            # (not in a branch not taken) is counted here, and raised below on every rank
+            not_finite += int(np.count_nonzero(~np.isfinite(out)))
+            entries_seen += out.size
             outputs.append(out.reshape((ncells, Nq) + m.shape))
     except Exception as error:           # agreed below, then raised on every rank
         failure = error
-    if uw.mpi.comm.allreduce(int(failure is not None), op=uw.MPI.MAX):
+    failed, not_finite, entries_seen = uw.mpi.comm.allreduce(
+        np.array([failure is not None, not_finite, entries_seen], dtype=int))
+    if failed:
         if failure is not None:
             raise failure
         raise RuntimeError("evaluate_at_integration_points: another rank failed "
                            "while evaluating; its error is raised there.")
+    if not_finite:                       # before any value is written, on every rank
+        raise FloatingPointError(
+            f"evaluate_at_integration_points: the value is not finite (NaN or "
+            f"infinite) in {not_finite} of {entries_seen} entries.")
     return outputs
 
 

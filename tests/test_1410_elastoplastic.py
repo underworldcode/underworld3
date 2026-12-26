@@ -184,10 +184,12 @@ def _law_in_pascal(solver, shear_GPa, bulk_GPa, cohesion_Pa):
 
 
 def _steps_are_the_return(solver, law, strain, path, friction_angle, cohesion, mu, bulk,
-                          timestep=1.0):
+                          timestep=1.0, start=None):
     """Take each strain of ``path`` and compare the plastic strain with the scalar
-    return's, relative to that strain; Newton's iterations for each step."""
-    plastic, accumulated, iterations = np.zeros((2, 2)), 0.0, []
+    return's, relative to that strain. ``start`` is the plastic strain and its
+    accumulation before the path (none). Returns Newton's iterations for each step and
+    the two at the end."""
+    (plastic, accumulated), iterations = start or (np.zeros((2, 2)), 0.0), []
     for E in path:
         for symbol, value in zip(strain, (E[0, 0], E[0, 1], E[1, 1])):
             symbol.sym = value
@@ -201,15 +203,15 @@ def _steps_are_the_return(solver, law, strain, path, friction_angle, cohesion, m
         assert _global_max(error) < 1.0e-8 * np.abs(E).max()
         stored = np.asarray(law.law_state["accumulated_plastic_strain"].data)
         assert _global_max(np.abs(stored - accumulated).max(initial=0.0)) < 1.0e-8 * np.abs(E).max()
-    return iterations
+    return iterations, (plastic, accumulated)
 
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("modulus", ["a number", "an expression"])
 @pytest.mark.parametrize("form", ["displacement", "mixed"])
-@pytest.mark.parametrize("ratio", [1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6])
-def test_a_yield_stress_far_below_the_modulus_is_kept(ratio, form, modulus):
-    """The cohesion is ``ratio`` times the shear modulus, and the strain as small. With the
+def test_a_yield_stress_far_below_the_modulus_is_kept(form, modulus):
+    """The cohesion is 1e-9 to 1e-6 of the shear modulus, and the strain as small. One
+    solver takes them in turn, each from the plastic strain the last one left. With the
     modulus a number or an expression, the invariant was evaluated as (J2 + mu^2) - mu^2:
     not finite at 1e-9, and the plastic strain wrong by 2% at 1e-8 and 3e-7 at 1e-6, with no
     message (2026-12-25). Newton takes 6 to 8 iterations, as at a cohesion of 1e-2."""
@@ -217,30 +219,39 @@ def test_a_yield_stress_far_below_the_modulus_is_kept(ratio, form, modulus):
     mesh, solver = _solver(form, 2)
     law = _law(solver)
     law.Parameters.shear_modulus = mu if modulus == "a number" else uw.function.expression(
-        rf"\mu_{{\rm {form} {ratio:g}}}", mu, "the shear modulus")
-    law.Parameters.cohesion = ratio * mu
-    strain = _held_at(mesh, solver, "small")
-    path = [scale * ratio / COHESION * STRAIN[2] for scale in (1.0, 2.0, -1.2)]
-    iterations = _steps_are_the_return(solver, law, strain, path, 0.0, ratio * mu, mu, K)
-    assert max(iterations) <= 10
+        rf"\mu_{{\rm {form}}}", mu, "the shear modulus")
+    # a named cohesion: its value changes with no new kernel
+    cohesion = law.Parameters.cohesion = uw.function.expression(
+        rf"C_{{\rm {form} {modulus}}}", COHESION, "the cohesion")
+    strain, state = _held_at(mesh, solver, "small"), None
+    for ratio in (1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6):
+        cohesion.sym = ratio * mu
+        path = [scale * ratio / COHESION * STRAIN[2] for scale in (1.0, 2.0, -1.2)]
+        iterations, state = _steps_are_the_return(solver, law, strain, path, 0.0, ratio * mu,
+                                                  mu, K, start=state)
+        assert max(iterations) <= 10
 
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("form", ["displacement", "mixed"])
-@pytest.mark.parametrize("cohesion", [1.0e-7, 1.0e-2])
-def test_a_frictional_yield_stress_falls_to_the_return_towards_the_apex(cohesion, form):
+def test_a_frictional_yield_stress_falls_to_the_return_towards_the_apex(form):
     """Pulled towards the apex, to 1e-4 of the way from it, where the yield stress is
-    1e-4 of the cohesion's: each step is the scalar return, at an ordinary cohesion and
-    at a small one."""
+    1e-4 of the cohesion's: each step is the scalar return, at a small cohesion and then,
+    in the same solver, at an ordinary one."""
     mu, angle = 3.0, 0.4
     mesh, solver = _solver(form, 2)
     law = _law(solver, angle)
-    law.Parameters.shear_modulus, law.Parameters.cohesion = mu, cohesion
-    strain = _held_at(mesh, solver, "apex")
-    trace = cohesion / np.tan(angle) / K                     # the apex: P = -C cot(phi)
+    law.Parameters.shear_modulus = mu
+    named = law.Parameters.cohesion = uw.function.expression(
+        rf"C_{{\rm apex {form}}}", COHESION, "the cohesion")
+    strain, state = _held_at(mesh, solver, "apex"), None
     shape = np.array([[0.7, 0.4], [0.4, 0.3]])
-    path = [(1.0 - left) * trace * shape for left in (0.5, 0.1, 1.0e-2, 1.0e-3, 1.0e-4)]
-    _steps_are_the_return(solver, law, strain, path, angle, cohesion, mu, K)
+    for cohesion in (1.0e-7, 1.0e-2):
+        named.sym = cohesion
+        trace = cohesion / np.tan(angle) / K                 # the apex: P = -C cot(phi)
+        path = [(1.0 - left) * trace * shape for left in (0.5, 0.1, 1.0e-2, 1.0e-3, 1.0e-4)]
+        _, state = _steps_are_the_return(solver, law, strain, path, angle, cohesion, mu, K,
+                                         start=state)
 
 
 @pytest.mark.tier_b
@@ -371,6 +382,11 @@ def test_past_the_apex_the_yield_stress_is_the_hardening(form):
     assert accumulated > 0.0
 
 
+def _told_of_the_apex(caught):
+    """Whether any rank was warned: rank 0 alone is told, and the ranks must agree."""
+    return any(uw.mpi.comm.allgather(any("past the apex" in str(w.message) for w in caught)))
+
+
 @pytest.mark.tier_b
 @pytest.mark.parametrize("form,friction_angle,hardening,past", [
     ("displacement", 0.4, 0.0, True), ("displacement", 0.4, 0.3, False),
@@ -383,6 +399,9 @@ def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction
     or above the apex neither says anything."""
     mesh, solver = _solver(form, 2)
     _law(solver, friction_angle, hardening)
+    if form == "mixed":        # the iterative solve of a block with no stiffness is slow to fail
+        solver.petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"
+        solver.petsc_options["fieldsplit_velocity_pc_type"] = "lu"
     strain = [uw.function.expression(rf"E_{{{name}}}", 0.0, "a strain") for name in "abc"]
     exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
              * sympy.Matrix(mesh.X).reshape(2, 1))
@@ -400,18 +419,41 @@ def test_a_step_that_ends_past_the_apex_with_no_hardening_says_so(form, friction
                 assert form == "mixed" and "did not converge" in str(error)
                 said.append("raised")
                 continue
-        said.append(any("past the apex" in str(w.message) for w in caught))
+        said.append(_told_of_the_apex(caught))
     assert said == [False, {"displacement": True, "mixed": "raised"}[form] if past else False]
 
 
+def _corner(mesh, weak, strong):
+    """``weak`` in a corner of the box and ``strong`` elsewhere: a Piecewise in a Piecewise."""
+    x, y = mesh.X
+    return sympy.Piecewise((sympy.Piecewise((weak, y < 0.3), (strong, True)), x < 0.3),
+                           (strong, True))
+
+
 @pytest.mark.tier_b
-def test_a_step_repeated_past_the_apex_changes_nothing():
+@pytest.mark.parametrize("form,where,size", [
+    ("displacement", "everywhere", 1.0), ("displacement", "everywhere", 1.0e4),
+    ("displacement", "a corner", 1.0), ("mixed", "everywhere", 1.0),
+    ("mixed", "everywhere", 1.0e4), ("mixed", "a corner", 1.0)])
+def test_a_step_repeated_past_the_apex_changes_nothing(form, where, size):
     """Past the apex with no hardening the yield stress is zero, and a step repeated at
     the same strain starts from a trial stress of round-off. It is not a yield: the step
-    converges, warns as the first did, and leaves the plastic strain as it was. (Read as
-    one, the return divided by an invariant that evaluated to exactly zero, 2026-12-24.)"""
-    mesh, solver = _solver("displacement", 2)
+    converges, warns as the first did, and leaves the plastic strain as it was, and the
+    accumulated plastic strain to the bit where the yield stress is zero. (Read as one, the
+    return divided by an invariant that evaluated to exactly zero, 2026-12-24; it would now
+    add round-off at each repeat.)
+    The round-off is a fraction of the strain, and an answer that is not unique can have
+    a strain in the hundreds: ``size`` imposes one. The mixed form converges here with a
+    penalty; the corner's cohesion, friction angle and hardening are each a Piecewise."""
+    mesh, solver = _solver(form, 2, 0.5 if where == "everywhere" else 0.25)
     law = _law(solver, friction_angle=0.4)
+    if where == "a corner":
+        P = law.Parameters
+        P.cohesion = _corner(mesh, COHESION, 1.5 * COHESION)
+        P.friction_angle = _corner(mesh, 0.4, 0.1)
+        P.hardening_modulus = _corner(mesh, 0.0, 0.3)
+    if form == "mixed":
+        solver.penalty = 1.0
     strain = [uw.function.expression(rf"E^{{\rm rep}}_{{{name}}}", 0.0, "a strain") for name in "abc"]
     exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
              * sympy.Matrix(mesh.X).reshape(2, 1))
@@ -419,18 +461,50 @@ def test_a_step_repeated_past_the_apex_changes_nothing():
         solver.add_essential_bc(exact.T, wall)
     for values in ((0.004, 0.012, -0.010), (0.020, 0.012, 0.008), (0.031, -0.007, 0.002)):
         for symbol, value in zip(strain, values):
-            symbol.sym = value
+            symbol.sym = size * value
         solver.solve(timestep=1.0)
         plastic = _stored(law.law_state["plastic_strain"])
+        accumulated = law.law_state["accumulated_plastic_strain"]
+        before = np.array(accumulated.data, copy=True)
         for _repeat in range(2):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 solver.solve(timestep=1.0)
             assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
-            past = -K * (values[0] + values[2]) < -COHESION / np.tan(0.4)
-            assert any("past the apex" in str(w.message) for w in caught) == past
+            past = -K * size * (values[0] + values[2]) < -COHESION / np.tan(0.4)
+            assert _told_of_the_apex(caught) == past
             moved = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
-            assert _global_max(moved) < 1.0e-14
+            assert _global_max(moved) < 1.0e-14 * max(size, 1.0)
+            # every point past the apex, at a strain the switch's floor is for
+            if past and where == "everywhere" and size == 1.0:
+                assert _global_max(np.abs(np.asarray(accumulated.data) - before).max(initial=0.0)) == 0
+
+
+@pytest.mark.tier_b
+def test_a_step_that_fails_past_the_apex_fails_the_same_way_again():
+    """With no penalty and no hardening the mixed form's step past the apex raises.
+    Repeated it raises the same error, with the state as it was, and a step that unloads
+    is then taken."""
+    mesh, solver = _solver("mixed", 2, 0.25)
+    law = _law(solver, friction_angle=0.4)
+    strain = [uw.function.expression(rf"E^{{\rm again}}_{{{name}}}", 0.0, "a strain") for name in "abc"]
+    exact = (sympy.Matrix([[strain[0], strain[1]], [strain[1], strain[2]]])
+             * sympy.Matrix(mesh.X).reshape(2, 1))
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        solver.add_essential_bc(exact.T, wall)
+
+    def pull(values):
+        for symbol, value in zip(strain, values):
+            symbol.sym = value
+        solver.solve(timestep=1.0)
+    pull((0.004, 0.012, -0.010))
+    plastic = _stored(law.law_state["plastic_strain"])
+    for _again in range(3):
+        with pytest.raises(RuntimeError, match="did not converge"):
+            pull((0.020, 0.012, 0.008))
+        assert np.array_equal(_stored(law.law_state["plastic_strain"]), plastic)
+    pull((0.0036, 0.0108, -0.009))                       # unloads
+    assert solver.snes.getConvergedReason() in ON_THE_RESIDUAL
 
 
 @pytest.mark.tier_b
@@ -759,7 +833,13 @@ def _thick_cylinder(form, cell, bulk):
     no hardening) under an internal pressure: the solver, the pressure to set and
     the collapse pressure 2 C ln(b/a) of the rigid-plastic limit analysis."""
     inner, outer = 0.5, 1.0
-    mesh = uw.meshing.QuarterAnnulus(radiusOuter=outer, radiusInner=inner, angle=0, cellSize=cell)
+    # SegmentofAnnulus spans 45 to 135 degrees; turned rigidly by -45 degrees it
+    # spans 0 to 90, with its Right edge (the smaller angle) on y = 0
+    mesh = uw.meshing.SegmentofAnnulus(radiusOuter=outer, radiusInner=inner, angleExtent=90.0,
+                                       cellSize=cell)
+    c, s = np.cos(np.pi / 4), np.sin(np.pi / 4)
+    xy = np.asarray(mesh.X.coords)
+    mesh.deform(np.column_stack((c * xy[:, 0] + s * xy[:, 1], -s * xy[:, 0] + c * xy[:, 1])))
     solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
     solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
     P = solver.constitutive_model.Parameters
@@ -772,8 +852,8 @@ def _thick_cylinder(form, cell, bulk):
     r = sympy.sqrt(x**2 + y**2)
     pressure = uw.function.expression(r"p_{\rm in}", 0.0, "the internal pressure")
     solver.add_natural_bc(-pressure * sympy.Matrix([[x / r, y / r]]), "Lower")
-    solver.add_essential_bc([None, 0.0], "Left")        # the edge on y = 0
-    solver.add_essential_bc([0.0, None], "Right")       # the edge on x = 0
+    solver.add_essential_bc([None, 0.0], "Right")       # the edge on y = 0
+    solver.add_essential_bc([0.0, None], "Left")        # the edge on x = 0
     return solver, pressure, 2.0 * COHESION * np.log(outer / inner)
 
 

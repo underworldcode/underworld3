@@ -700,8 +700,7 @@ ON_THE_SURFACE = 1.0e-12
 #: A trial stress whose invariant is below this fraction of the shear modulus does not
 #: yield: it is the round-off of a strain. Past the apex with no hardening the yield
 #: stress is zero, and a step repeated at the same strain starts from such a stress. Read
-#: as a yield, its invariant, evaluated again for the return, could be exactly zero, and
-#: the return divides by it.
+#: as a yield, each repeat would add round-off to the accumulated plastic strain.
 ROUND_OFF_OF_A_STRAIN = 1.0e-14
 
 
@@ -963,7 +962,9 @@ class ElastoPlastic(LinearElastic):
         """Warn if a step ended with points past the apex and no hardening: their
         yield stress is zero whatever the strain, so nothing there fixes how the
         strain is shared, and a solve that converges has found one answer of many.
-        COLLECTIVE: every rank warns, or none."""
+        COLLECTIVE: decided from every rank's points, and said once, by rank 0. The
+        largest plastic strain is given: an answer that is not unique can be far too
+        large for a small-strain law."""
         from underworld3.cython.generic_solvers import _warn_from_caller
         from underworld3.systems._integration_point_state import evaluate_at_integration_points
 
@@ -975,12 +976,17 @@ class ElastoPlastic(LinearElastic):
             sympy.Matrix([[strength, P.hardening_modulus]]), mesh)
         past = int(np.count_nonzero((values[..., 0, 0] <= 0) & (values[..., 0, 1] == 0)))
         past, points = (uw.mpi.comm.allreduce(n) for n in (past, values[..., 0, 0].size))
-        if past:
+        if not past:
+            return
+        accumulated = np.asarray(self.law_state["accumulated_plastic_strain"].data)
+        largest = uw.mpi.comm.allreduce(float(accumulated.max(initial=0.0)), op=uw.MPI.MAX)
+        if uw.mpi.rank == 0:
             _warn_from_caller(
                 f"ElastoPlastic: {past} of {points} integration points ended the step in "
                 "tension past the apex (C cos(phi) + P sin(phi) <= 0) with no hardening. They "
                 "carry no deviatoric stress and have no shear stiffness, so their plastic "
-                "strain, and the displacement if they join up, is not unique. Keep the "
+                "strain, and the displacement if they join up, is not unique. The largest "
+                f"accumulated plastic strain is now {largest:.2g}. Keep the "
                 "pressure above the apex, or give a hardening modulus.", UserWarning)
 
     @property
