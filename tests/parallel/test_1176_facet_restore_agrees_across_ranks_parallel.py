@@ -112,3 +112,46 @@ def test_a_rank_with_no_points_still_takes_part():
         r = np.linalg.norm(restored, axis=1)
         assert np.all(r <= SCALE * R_OUT) and np.all(r >= SCALE * R_OUT - 2.0 * sagitta)
 
+
+
+def test_a_move_by_the_internal_primitive_that_keeps_every_ranks_sum_restores_to_the_new_wall():
+    """The facet restore's cache of the whole boundary, after a move through
+    ``_deform_mesh`` (the movers' path) that keeps the sum of every rank's own
+    coordinates: every rank rebuilds it together (the rebuild gathers from every
+    rank) and returns a point between the old and the new top wall to the new wall's
+    side, the same on every rank. Keyed on the coordinates' sum, every rank kept the
+    old walls."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1)
+    mesh.deform(np.asarray(mesh.X.coords, dtype=float).copy())
+    probe = np.array([[0.5, 1.15], [0.5, 1.05]])
+    mesh.return_coords_to_bounds(probe.copy())
+    X = np.asarray(mesh.X.coords, dtype=float).copy()
+    d = 0.2 * (X[:, 1] - 0.5)          # walls to -0.1 and 1.1; each node's x + y kept
+    new = np.column_stack([X[:, 0] - d, X[:, 1] + d])
+    # The nudged node must be one no other rank holds: a shared node takes its owner's
+    # value when the coordinates are scattered, which would change this rank's sum.
+    numbering = np.asarray(mesh.dm.getVertexNumbering().getIndices(), dtype=np.int64)
+    gid = np.where(numbering < 0, -numbering - 1, numbering)
+    every = np.concatenate(uw.mpi.comm.allgather(gid))
+    ids, counts = np.unique(every, return_counts=True)
+    alone = np.isin(gid, ids[counts == 1])
+    assert alone.any()
+    k = np.flatnonzero(alone)[np.argmin(np.abs(X[alone, 0] - 0.5) + np.abs(X[alone, 1] - 0.5))]
+    for _ in range(400):               # a round-off nudge, one ulp at a time
+        gap = float(X.sum()) - float(new.sum())
+        if gap == 0.0:
+            break
+        new[k, 1] = np.nextafter(new[k, 1], np.inf if gap > 0 else -np.inf)
+    assert all(uw.mpi.comm.allgather(float(new.sum()) == float(X.sum())))
+
+    mesh._deform_mesh(new)
+    restored = np.asarray(mesh.return_coords_to_bounds(probe.copy()))
+
+    assert _same_on_every_rank(restored)
+    assert np.array_equal(restored[1], probe[1])
+    # the restore puts a point this far inside the wall it reaches (1e-3 of the
+    # smallest cell radius, read after the move)
+    inset = 1.0e-3 * float(mesh.get_min_radius())
+    assert abs(restored[0, 0] - 0.5) <= inset
+    assert 1.1 - 2.0 * inset <= restored[0, 1] <= 1.1 - 0.5 * inset, restored[0]   # the new wall
