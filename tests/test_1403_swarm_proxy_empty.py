@@ -166,8 +166,8 @@ def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
 
     A node just off the band's edge can have its whole stencil inside the radius yet lie
     outside it, all six particles to one side: its fit amplifies past the proxy's limit
-    (#1443) and takes bounded weights instead, so it is held to the particles' range,
-    not to the linear field."""
+    (#1443) and is re-solved on a wider stencil (linear-exact again) or takes
+    inverse-distance weights (within its own particles' range)."""
     points, _ = band_points(mesh, diagonal_band)
     swarm, var = nodal_swarm(mesh, points, proxy_empty=EMPTY, proxy_empty_radius=RADIUS)
     nodes, values = proxy_by_node(var)
@@ -184,7 +184,12 @@ def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
     assert np.allclose(values[fits], field(nodes[fits]), atol=1e-8), \
         np.abs(values[fits] - field(nodes[fits])).max()
     fp = field(points)
-    assert np.all((values[gated] >= fp.min()) & (values[gated] <= fp.max())), values[gated]
+    # a gated node is linear-exact (the wider stencil recovered it) or within its own
+    # six particles' range (inverse-distance weights)
+    own = fp[np.argsort(d, axis=1)[:, :6]]
+    exact = np.abs(values - field(nodes)) <= 1e-8
+    held = (values >= own.min(axis=1) - 1e-12) & (values <= own.max(axis=1) + 1e-12)
+    assert np.all((exact | held)[gated]), values[gated & ~exact & ~held]
     lo = np.array([fp[row <= RADIUS].min() for row in d[partial]])
     hi = np.array([fp[row <= RADIUS].max() for row in d[partial]])
     assert np.all((values[partial] >= lo - 1e-12) & (values[partial] <= hi + 1e-12))

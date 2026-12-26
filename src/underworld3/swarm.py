@@ -1969,7 +1969,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         return np.vstack(parts_x), np.vstack(parts_d)
 
     def _rbf_to_meshVar(self, meshVar, nnn=None, verbose=False, order=1,
-                        monotone=False):
+                        monotone=False, gated=True):
         """
         Refresh a proxy mesh variable from the particles.
 
@@ -1977,6 +1977,11 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         default weights reproduce linear fields exactly (``order=1``), so a
         field with a uniform gradient transfers without smearing; ``nnn`` and
         ``order`` are resolved in :meth:`rbf_interpolate`.
+
+        ``gated`` applies the proxy's amplification limit
+        (``rbf_stencil.PROXY_AMPLIFICATION_LIMIT``, order 1 only). A transfer
+        that is not a swarm proxy (``adaptivity.mesh2mesh_meshVariable``)
+        passes ``False`` and keeps the plain linear-exact weights.
 
         Todo: caching the k-d trees etc for the proxy-mesh-variable nodal points
         Todo: some form of global fall-back for when there are no particles on a processor
@@ -2051,7 +2056,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                         coords[full], np.ascontiguousarray(D), full_nnn,
                         order=full_order, monotone=monotone,
                         amplification_limit=(rbf_stencil.PROXY_AMPLIFICATION_LIMIT
-                                             if full_order == 1 else None),
+                                             if gated and full_order == 1 else None),
                     )).reshape(-1, Values.shape[1])
                 if partial.any():
                     d = dist[partial]
@@ -2094,7 +2099,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 nnn, order, raw_data.shape[0]
             )
             operator = self.swarm._proxy_interpolation_operator(
-                meshVar, resolved_nnn, 2, resolved_order
+                meshVar, resolved_nnn, 2, resolved_order, gated=gated
             )
             Values = operator @ raw_data
 
@@ -4260,8 +4265,12 @@ class Swarm(Stateful, uw_object):
                 var._proxy_stale = True  # align ranks before the collective refresh
                 var._update_proxy_if_stale()
 
-    def _proxy_interpolation_operator(self, meshVar, nnn, p, order):
+    def _proxy_interpolation_operator(self, meshVar, nnn, p, order, gated=True):
         """Sparse particle -> proxy-node transfer, shared across variables.
+
+        ``gated`` applies the proxy's amplification limit at order 1 (#1443);
+        the limit is part of the cache key, so gated and plain operators are
+        cached apart.
 
         The weights depend only on geometry, so every proxied variable whose
         proxy has the same degree and continuity on the same mesh needs the
@@ -4301,7 +4310,7 @@ class Swarm(Stateful, uw_object):
         from underworld3.utilities import rbf_stencil
 
         kdtree = self._get_kdtree()
-        limit = rbf_stencil.PROXY_AMPLIFICATION_LIMIT if order == 1 else None
+        limit = rbf_stencil.PROXY_AMPLIFICATION_LIMIT if gated and order == 1 else None
         key = (meshVar.degree, meshVar.continuous, nnn, p, order, limit)
 
         cached = self._proxy_interpolation_cache.get(key)

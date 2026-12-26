@@ -78,6 +78,60 @@ def test_only_the_rows_past_the_limit_change_and_none_is_left_past_it():
     linear = 0.3 + 2.0 * X[:, 0] - 1.5 * X[:, 1]
     expect = 0.3 + 2.0 * nodes[:, 0] - 1.5 * nodes[:, 1]
     assert np.allclose((gated @ linear)[within], expect[within], rtol=0, atol=1e-10)
+    # a gated row that the wider stencil brought under the limit is linear-exact too
+    widened = np.diff(gated.indptr) > nnn_of(S, swarm)
+    assert np.allclose((gated @ linear)[widened], expect[widened], rtol=0, atol=1e-10)
+
+
+def nnn_of(S, swarm):
+    return S._resolve_stencil(None, 1, swarm.local_size)[0]
+
+
+def test_in_3d_a_freshly_filled_swarm_recovers_its_boundary_rows_on_the_wider_stencil():
+    """The limit was calibrated in 2-D, where a freshly filled swarm's rows stay near 2.
+    In 3-D a few boundary rows of a fresh swarm pass it (6 of 232 here); each is
+    re-solved on the wider stencil, comes back under the limit and still reproduces a
+    linear field, and every other row is the one it was, bit for bit."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0, 0.0), maxCoords=(1.0, 1.0, 1.0),
+                                             cellSize=0.2, qdegree=2)
+    swarm = uw.swarm.Swarm(mesh)
+    S = uw.swarm.SwarmVariable("S", swarm, 1, proxy_degree=1)
+    swarm.populate(fill_param=2)
+    gated, plain = _proxy_operators(swarm, S)
+    A_plain = np.asarray(abs(plain).sum(axis=1)).ravel()
+    past = A_plain > LIMIT
+    widened = np.diff(gated.indptr) > nnn_of(S, swarm)
+    assert past.any()
+    assert np.array_equal(widened, past)
+    for i in np.flatnonzero(~past):
+        a, b = gated.getrow(i), plain.getrow(i)
+        assert np.array_equal(a.indices, b.indices) and np.array_equal(a.data, b.data), i
+    X = np.asarray(swarm._particle_coordinates.data)
+    nodes = np.asarray(S._meshVar.coords_nd)
+    linear = 0.3 + 2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.7 * X[:, 2]
+    expect = 0.3 + 2.0 * nodes[:, 0] - 1.5 * nodes[:, 1] + 0.7 * nodes[:, 2]
+    assert np.allclose(gated @ linear, expect, rtol=0, atol=1e-10)
+
+
+def test_a_transfer_that_is_not_a_proxy_keeps_the_plain_weights(monkeypatch):
+    """``gated=False`` (what adaptivity.mesh2mesh_meshVariable asks for) takes no limit:
+    with the limit forced down to 1, which gates almost every row, the plain transfer
+    still reproduces a linear field and the gated one does not."""
+    monkeypatch.setattr(rbf_stencil, "PROXY_AMPLIFICATION_LIMIT", 1.0)
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1, qdegree=3)
+    swarm = uw.swarm.Swarm(mesh)
+    S = uw.swarm.SwarmVariable("S", swarm, 1, proxy_degree=1)
+    target = uw.discretisation.MeshVariable("target", mesh, 1, degree=1)
+    swarm.populate(fill_param=3)
+    X = np.asarray(swarm._particle_coordinates.data)
+    S.data[:, 0] = 0.3 + 2.0 * X[:, 0] - 1.5 * X[:, 1]
+    nodes = np.asarray(target.coords_nd)
+    expect = 0.3 + 2.0 * nodes[:, 0] - 1.5 * nodes[:, 1]
+    S._rbf_to_meshVar(target, gated=False)
+    assert np.allclose(np.asarray(target.data)[:, 0], expect, rtol=0, atol=1e-10)
+    S._rbf_to_meshVar(target, gated=True)
+    assert not np.allclose(np.asarray(target.data)[:, 0], expect, rtol=0, atol=1e-10)
 
 
 def test_a_thickness_peaked_in_the_emptied_corner_stays_positive():

@@ -64,7 +64,11 @@ _CHUNK_BYTES = 64 * 1024 * 1024
 #
 # Why 10: in thermochemical convection the rows past 3 reach about 7% of the
 # proxy by 60 steps, and gating them moves vrms by about 5e-4, more than the
-# change from one rank to two; at 10 the change is within that spread.
+# change from one rank to two; at 10 the change is within that spread. The
+# calibration is 2-D, where a freshly filled swarm's rows stay near 2. In 3-D a
+# freshly filled swarm already has a few boundary rows past 10 (0.4-2.6%
+# measured); the wider stencil brings them back under it, linear-exact, at the
+# cost of the retry.
 PROXY_AMPLIFICATION_LIMIT = 10.0
 
 
