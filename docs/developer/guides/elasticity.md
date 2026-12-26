@@ -457,9 +457,11 @@ for load in loads:
   of the yield stress is zero and the hardening alone holds the stress. With no
   hardening a point there carries no deviatoric stress and has no shear stiffness, so
   its plastic strain is not unique. The displacement form can still converge, to one
-  answer of many: the step then warns, on every rank, with the number of such points.
-  The mixed form's linear solve fails, and the step raises. Keep the pressure above
-  the apex, or give a hardening modulus.
+  answer of many, and so can the mixed form with a penalty: the step then warns, once,
+  with the number of such points and the largest accumulated plastic strain, which can
+  be far beyond small strain (147 in one test). The mixed form with no penalty does not
+  converge, and the step raises. Keep the pressure above the apex, or give a hardening
+  modulus.
 - **Newton.** The return's derivative is the consistent tangent, so the convergence is
   quadratic once the set of points that yield has settled. How long that takes depends
   on how much of the body changes from elastic to yielding in the step, and on the
@@ -487,10 +489,19 @@ for load in loads:
   recorded. The next step starts from that displacement. Near the limit the tangent is
   nearly singular, so the linear solves are slow, and past it Newton can take all of its
   `snes_max_it` (50) iterations before the step raises. With the default options that
-  can take more than an hour, even in 2-D. A direct solve of the displacement block
-  brought it down to seconds (2-D, mixed form):
-  `petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
-  `["fieldsplit_velocity_pc_type"] = "lu"`. Lowering `snes_max_it` also ends it sooner.
+  can take hours, even in 2-D: a thick cylinder at 1.02 of its collapse pressure had
+  not raised after 115 minutes. Two settings end it sooner. The times are for that step
+  (mixed form, $h = 0.1$ and $0.07$). They depend on the machine, and two runs differed
+  by a factor of 2 to 3; what matters is their order:
+  - a direct solve of the displacement block,
+    `petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
+    `["fieldsplit_velocity_pc_type"] = "lu"`: 2 to 10 s, and every step that converged
+    with the default solver still did. Use this one in 2-D;
+  - `petsc_options["snes_max_it"] = 15`, with the default linear solver: 11 to 200 s.
+    It gives up good steps near the limit. Loaded through 0.5, 0.75, 0.9 and 0.97 to
+    0.995, the cylinder took 10 and 13 iterations for the step to 0.97, and 20 to 34 for
+    the step to 0.995, which 15 refuses. A limit that lets that step through gives up the
+    saving: at 25 the step to 1.02 had not raised after 10 minutes.
 - **Use the mixed form.** Prandtl's strip footing (a smooth rigid footing of
   half-width $b$ pushed into a weightless J2 half-space, limit pressure
   $(2+\pi)C = 5.142\,C$) levels, in a half model:
@@ -526,7 +537,8 @@ Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
   meet at a corner, in the mixed form with a penalty, against its closed form;
 - past the apex with hardening, against the same return, with a second step at
   the same strain elastic; with none, the displacement form's warning and the mixed
-  form's failure, and the warning on every rank when the points are on one;
+  form's failure with no penalty; the warning said once, by rank 0, wherever the points
+  are;
 - a weak layer, by a `Piecewise` in each of the three parameters, sheared under a
   traction to its closed form; all three jumping inside cells, against the scalar
   return at each point; and one given in MPa and metres;
