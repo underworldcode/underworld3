@@ -38,6 +38,9 @@ That is the whole story for the common case. When the mesh carries a hierarchy,
 the solver **automatically** uses geometric Full Multigrid on the velocity block
 (for Stokes) or the top-level preconditioner (for scalar/vector solvers). When it
 does not, the solver falls back to GAMG. You do not need to set any PETSc options.
+This holds for a Stokes solve with rotated free-slip walls too: it builds its own
+linear solver, and takes the mesh's levels through custom transfers, since native
+multigrid cannot express the rotation.
 
 ## The `preconditioner` knob
 

@@ -291,9 +291,10 @@ Requirements and traps, all measured:
   The exact ½,½ vertex prolongation survives, because flips move no vertex.
 - Under **rotated free-slip** the mesh-owned adapt tail is picked up automatically
   too — the rotated KSP resolves hierarchies through the same
-  `custom_mg.build_transfers` rule (#467 fixed the old silent GAMG fallback). See
-  the `adapt-on-top-faults` skill for the plain-refined-mesh case, which still
-  needs `set_custom_fmg`.
+  `custom_mg.build_transfers` rule (#467 fixed the old silent GAMG fallback). A
+  Stokes solve on a plain refined mesh takes the mesh's own levels automatically;
+  see the `adapt-on-top-faults` skill for what is left out (faulted meshes, the
+  mixed elasticity solver).
 
 Companion skills: **`adapt-on-top-faults`** (building the child, engines, repair,
 band sizing), **`adaptive-meshing`** (the mover, and `relax(pin_bands=...)` for

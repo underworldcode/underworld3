@@ -10,8 +10,9 @@ no separate linear path and no up-front nonlinearity probe.
 
 Each increment is solved by a self-contained fieldsplit-Schur KSP by default: the
 velocity block is geometric FMG on the custom prolongation whenever this solver has a
-hierarchy — registered by ``set_custom_fmg`` or owned by an ``adapt()`` child mesh —
-which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
+hierarchy — registered by ``set_custom_fmg``, owned by an ``adapt()`` child mesh, or,
+for a Stokes solve, the mesh's own refinement levels (``_rotated_mesh_levels_wanted``)
+— which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
 in ``underworld3.utilities.multigrid_options``, so the rotated velocity block is
 configured identically to the native and standard custom-P routes.
 The Schur complement is preconditioned by the native 1/mu pressure mass (plus the
@@ -2790,6 +2791,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     if xhat is not None:
         xhat.destroy()                       # unused lift vector (loop exited before it)
 
+    _say_velocity_pc_option_is_unread(
+        solver, "direct-LU" if use_lu else (ctx or {}).get("velocity_pc"))
     return {"Q": Q, "Qt": Qt, "reaction": reaction, "U": u,
             # the message the solver raises, after recording this result (#907)
             "linear_failure": linear_failure,
@@ -3096,6 +3099,75 @@ def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained)
     solver._rotated_adjoint_gauge_report = gauge
 
 
+def _say_velocity_pc_option_is_unread(solver, velocity_pc):
+    """Say once per solver and value that a ``fieldsplit_velocity_pc_type`` of the
+    user's own is not read by the rotated route, and which method the solve used
+    (``velocity_pc``, as ``_rotated_freeslip_info`` records it). Its velocity
+    block is built here, from index sets, as geometric multigrid on a hierarchy
+    or GAMG; the choice is made with ``solver.preconditioner`` or
+    ``custom_mg.set_custom_fmg``. A value set before the first solve also turns
+    the automatic mesh levels off (the option counts as the user's own
+    preconditioner), so a refined mesh then gets GAMG; set after an automatic
+    solve, the levels already taken are kept.
+
+    A value is the user's when it differs from the one UW3 recorded writing
+    (``_user_overridden_pc_options``), the same test the option bundles use, so a
+    user's "gamg" is not told: it is the value UW3 writes there itself. The value
+    is the same on every rank, so rank 0 alone prints and the record is kept on
+    every rank."""
+    if getattr(solver, "_pc_option_prefix", None) != "fieldsplit_velocity_":
+        return
+    value = dict(solver._user_overridden_pc_options).get("pc_type")
+    if value is None or getattr(solver, "_velocity_pc_option_told", None) == value:
+        return
+    from underworld3 import mpi
+    used = {"custom-FMG": "geometric multigrid on the levels it was given",
+            "GAMG": "GAMG (the option turns the mesh's automatic levels off)",
+            "direct-LU": "a direct LU solve"}.get(velocity_pc, str(velocity_pc))
+    mpi.pprint(
+        f"[rotated_bc] NOTICE: fieldsplit_velocity_pc_type = {value!r} is not read by "
+        f"a solve with rotated free slip, which builds its velocity block itself; "
+        f"this solve used {used}. Choose with solver.preconditioner = 'gamg' or "
+        f"'fmg', or register levels with custom_mg.set_custom_fmg.")
+    solver._velocity_pc_option_told = value
+
+
+def _rotated_mesh_levels_wanted(solver):
+    """Whether a rotated solve takes its mesh's own refinement levels as its
+    velocity block's geometric multigrid without being asked.
+
+    Native FMG cannot serve a rotated solve (its fieldsplit is built from index
+    sets, not the DM), so before this a Stokes solve on a refined mesh ran its
+    velocity block on GAMG unless the levels were registered by hand. On a
+    spherical shell at np 4, GAMG reached its 200-iteration cap where the
+    registered levels took 9 iterations. The automatic choice is limited to
+    what was measured and approved: a Stokes velocity block (the mixed
+    elasticity solver, a Stokes subclass, is left out on purpose), a mesh with
+    refinement levels and no split-node fault, and a solver whose preconditioner
+    is "auto" or "fmg" and not set by the user's own options. A registration
+    (set_custom_fmg) and an adapt child's own tail are resolved before this is
+    read. A failed build of these levels is not tried again until the mesh
+    moves. Every input is a setting every rank holds, so the answer is agreed.
+    """
+    from underworld3.systems.solvers import SNES_Stokes
+    from underworld3.systems.elasticity import SNES_Elasticity_Mixed
+    if not isinstance(solver, SNES_Stokes) or isinstance(solver, SNES_Elasticity_Mixed):
+        return False
+    mesh = solver.mesh
+    if len(getattr(mesh, "dm_hierarchy", None) or ()) < 2:
+        return False
+    if getattr(mesh, "_fault_specs", None):
+        return False
+    if (getattr(solver, "_preconditioner", "auto") not in ("auto", "fmg")
+            or getattr(solver, "_pc_user_override", False)
+            or getattr(solver, "_pc_option_prefix", "") is None):
+        return False
+    failed_at = getattr(solver, "_auto_mesh_levels_failed_at", "never")
+    if failed_at != "never" and failed_at == getattr(mesh, "_move_version", None):
+        return False
+    return True
+
+
 def _build_rotated_custom_Pl(solver, Q, normal_rows):
     """The rotated custom-FMG prolongation list [*coarse, Q_v·P_fine] for the
     velocity block, or None if this solver has no hierarchy. Depends only on Q and
@@ -3113,7 +3185,16 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
     from underworld3.utilities import custom_mg
     # Same None discipline as auto_inject_custom_mg: the contract is a 2-tuple,
     # but "no hierarchy" must degrade to the default preconditioner, never raise.
-    resolved = custom_mg.build_transfers(solver, field_id=0)
+    # An automatic pickup kept from an earlier solve stands for the levels as
+    # they were: after a move it is dropped and resolved again, so the levels
+    # follow the finest mesh and the transfers are rebuilt on them.
+    cached = getattr(solver, "_custom_mg", None)
+    if (isinstance(cached, dict) and cached.get("auto_cached")
+            and cached.get("move_version") is not None
+            and cached["move_version"] != getattr(solver.mesh, "_move_version", None)):
+        solver._custom_mg = None
+    resolved = custom_mg.build_transfers(
+        solver, field_id=0, prefer_mesh_levels=_rotated_mesh_levels_wanted(solver))
     h, Ps = resolved if resolved is not None else (None, None)
     if h is None or Ps is None:
         # Loud, not silent: a GAMG velocity block on a fault or free-slip mesh is
@@ -3121,7 +3202,15 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         # conforming patch, a split that dropped the tail), not a configuration
         # anyone chooses — it crawls against the sub-solve cap on 3-D fault
         # meshes. Ruling 2026-10-17: flag the fallback every time it happens.
-        if not getattr(solver, "_rotated_gamg_fallback_warned", False):
+        explicit_gamg = getattr(solver, "_preconditioner", "auto") == "gamg"
+        if explicit_gamg or getattr(solver, "_pc_user_override", False):
+            # GAMG was chosen, or the user's own velocity pc_type, which
+            # _say_velocity_pc_option_is_unread has told is not read: not a symptom
+            pass
+        elif getattr(solver, "_auto_mesh_levels_failure_told", "never") == \
+                getattr(solver.mesh, "_move_version", None):
+            pass                    # the failed build already said what happened
+        elif not getattr(solver, "_rotated_gamg_fallback_warned", False):
             # the advice fits the mesh (#887): a mesh built with refinement=N
             # carries its coarse levels without this solver having registered
             # them, and adapt() on a manifold does not keep its vertices on the
@@ -3131,8 +3220,15 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
             # field_id=0 the registration builds for the full DOF set and fails
             field = (", field_id=0" if "pressure" in (getattr(solver, "_subdict", None) or {})
                      else "")
-            if len(getattr(mesh, "dm_hierarchy", None) or ()) > 1:
-                advice = ("This mesh was refined and carries its coarse levels: "
+            if getattr(solver, "_preconditioner", "auto") == "fmg" and len(
+                    getattr(mesh, "dm_hierarchy", None) or ()) < 2:
+                advice = ("preconditioner='fmg' was asked for, but this mesh has no "
+                          "refinement levels: build it with refinement=N, or "
+                          "register levels with custom_mg.set_custom_fmg.")
+            elif len(getattr(mesh, "dm_hierarchy", None) or ()) > 1:
+                advice = ("This mesh was refined and carries its coarse levels, "
+                          "which a rotated solve does not take automatically here "
+                          "(a faulted mesh, or a solver other than Stokes): "
                           "register them with custom_mg.set_custom_fmg(solver, "
                           f"mesh.multigrid_levels[:-1]{field}).")
             elif mesh.dim < mesh.cdim:
@@ -3176,8 +3272,7 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         Pl = rotated_split_transfers(solver, h, Ps, Q, normal_rows)
         solver._custom_mg_rotated_levels = True
         if getattr(solver, "_custom_mg", None) is None:
-            solver._custom_mg = {"mode": "hierarchy", "hierarchy": h,
-                                 "verbose": False}
+            solver._custom_mg = _kept_pickup(solver, h)
         return Pl
     # split 0: velocity plus any coupled fields, in the numbering the multi-field
     # transfer was built in; Q is the identity on the coupled rows
@@ -3220,8 +3315,20 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
     # Remember an opportunistic mesh-owned pickup, so a later solve on this solver
     # (rotated or not) reuses the hierarchy instead of re-resolving it.
     if getattr(solver, "_custom_mg", None) is None:
-        solver._custom_mg = {"mode": "hierarchy", "hierarchy": h, "verbose": False}
+        solver._custom_mg = _kept_pickup(solver, h)
     return Pl
+
+
+def _kept_pickup(solver, h):
+    """The record a resolved hierarchy is kept under on the solver. An automatic
+    pickup of the mesh's own levels is marked as a resolution product
+    (``auto_cached``, which a later explicit preconditioner choice drops) and
+    carries the mesh's move count, so a move resolves it again."""
+    keep = {"mode": "hierarchy", "hierarchy": h, "verbose": False}
+    if getattr(h, "_automatic_source", False):
+        keep["auto_cached"] = True
+        keep["move_version"] = getattr(solver.mesh, "_move_version", None)
+    return keep
 
 
 def _pressure_mass_schur_pmat(solver):
