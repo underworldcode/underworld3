@@ -421,6 +421,33 @@ continues; a genuine stall ends the loop with an explicit warning). An
 unconverged exit warns and leaves the last iterate in the fields, except for the
 one case that raises, below.
 
+**The absolute floor follows the problem's size (#1423).** With no `snes_atol`
+set, `atol = c·S` with `c = min(1e-9, rtol)` and `S` the residual of the problem
+at rest: zero velocity and pressure, the wall datum imposed, the stress history
+in the fields. On a cold start and on a warm start of a stationary equation,
+`S = max(r0, ‖F̂(0)‖)` (a cold start's `r0` is `‖F̂(0)‖`, with a lifted datum's
+forcing joined to it); a warm start of an equation with memory, or with a datum,
+evaluates one more residual, at zero velocity and pressure with the datum
+imposed, and takes the larger of it and the reference. The loop's target is
+then `T = rtol·ref + c·S <= 2 rtol max(ref, S)`. A linear problem therefore gives the same answer,
+divided by its load, at every load. The fixed floor it replaces, 1e-11, decided
+alone below a load of about 1e-7 and accepted the zero guess as converged from
+1e-10, and a warm viscoelastic step was accepted unchanged once its residual fell
+below it. A user's `snes_atol` is absolute and used as given; an explicit zero
+(the elasticity solvers set one) is a zero floor. A tolerance of 0 now gives a
+zero target, so the loop runs to its iteration cap (the old fixed floor stopped
+it at 1e-11). The result dictionary reports `atol_floor` and `floor_scale`.
+
+The constant was set from the round-off a converged solve reaches, `‖F̂‖/S`:
+1e-15 to 1e-13 at viscosity contrasts up to 1e4, 2e-12 to 2e-11 at 1e6 and
+8e-11 at 1e8 (annuli at three mesh sizes, a spherical shell, a large hydrostatic
+pressure, a wall datum, a viscoelastic split fault near steady state). 1e-9 is
+ten times the worst, and at load 1 it is looser than the old floor on those
+meshes, never tighter. Round-off grows with the contrast and with refinement:
+**viscosity contrasts of 1e8 to 1e10 may need a user `snes_atol`**. A solve that
+ends above its target but within 100 times the floor says so and points at
+`snes_atol`.
+
 A cold start whose only forcing is the prescribed datum has a zero residual at
 `u = 0`, before the lift. Its reference is then taken from the lifted iterate:
 `rnorm0`, and so `ref`, is the residual measured after the first increment, and

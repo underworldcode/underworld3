@@ -144,6 +144,21 @@ def _point_coord(dm, dim, cvec, csec, v0, v1, q):
 _NET_FLUX_REFUSE = 2.0e-2
 _NET_FLUX_WARN = 1.0e-3
 
+# The loop's absolute floor when the user sets no snes_atol (#1423): c·S, with S
+# the residual of the problem at rest (zero velocity and pressure, the wall datum
+# in place, the stress history in the fields) and c = min(this, rtol), so a
+# tolerance tighter than the constant is honoured. A fixed floor of 1e-11 made a
+# linear problem's answer depend on its load: below a load of about 1e-7 the floor
+# alone decided, and from 1e-10 the zero guess was accepted as converged.
+# Measured, the smallest ||F̂||/S a converged solve reaches: 1e-15 to 1e-13 at
+# viscosity contrasts up to 1e4, 2e-12 to 2e-11 at 1e6, 8e-11 at 1e8 (annuli, a
+# shell, a large hydrostatic pressure, a datum, a viscoelastic fault near steady
+# state); 1e-9 is ten times the worst. At load 1, S was 1e-2 to 1e-1 on those
+# meshes, so the floor is looser than the old one there, never tighter. Round-off
+# grows with the contrast and the refinement: contrasts of 1e8 to 1e10 may need a
+# user snes_atol.
+_ROTATED_FLOOR_RELATIVE = 1.0e-9
+
 
 def _datum_net_flux(solver, datum_specs):
     """``(F, S)`` for the datums in ``datum_specs`` ({boundary: g}); collective."""
@@ -1745,7 +1760,7 @@ def _backtracking_line_search(u, d, rnorm, rotated_residual, Q, Qt, normal_rows,
 
 def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            verbose=False, zero_init_guess=True, picard=0,
-                           rtol=None, atol=1.0e-11, stol=1.0e-8, max_it=50,
+                           rtol=None, atol=None, stol=1.0e-8, max_it=50,
                            force_operator_refresh=False):
     """THE rotated strong-free-slip solve (linear and nonlinear models alike): a
     manual outer Newton/Picard loop that rotates the residual F(u), the Jacobian
@@ -1843,6 +1858,12 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
           measured, and, on a cold start that lifts a datum, the norm of the
           lifted right-hand side on the free rows (the forcing the datum exerts
           on the interior, #883);
+        * ``"atol_floor"``, ``"floor_scale"`` — the absolute floor of the test
+          ``‖F̂‖ <= rtol·ref + atol`` and its scale S (#1423): with no user
+          ``snes_atol`` the floor is ``min(1e-9, rtol)·S``, S the residual at rest
+          (zero velocity and pressure, the wall datum imposed, the stress history
+          in the fields); a user's ``snes_atol``, zero included, is the floor as
+          given and S is None;
         * ``"fnorm_rest"`` — the rest-state residual ‖F̂(0)‖, measured only for a
           warm start of a stationary equation; ``None`` otherwise;
         * ``"rnorm_history"`` — the residual norm at each pass of the loop, the
@@ -1905,6 +1926,10 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     solver._update_constants(record=False)
     if rtol is None:
         rtol = float(solver.tolerance)
+    # atol=None: the absolute floor follows the problem's size (#1423); a number
+    # (a user's snes_atol, zero included) is absolute and used as given
+    atol_user = atol
+    floor_c = min(_ROTATED_FLOOR_RELATIVE, rtol)
     # A negative cap carries PETSc's meaning. PETSC_UNLIMITED lifts the cap;
     # PETSc still stops at its function-count limit (snes_max_funcs, 10000),
     # and this loop evaluates one residual per increment, so it stops there
@@ -2295,6 +2320,37 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         Fz.destroy()
         dm.restoreGlobalVec(z)
 
+    # The scale S of the absolute floor (#1423): the residual at rest, with the
+    # wall datum imposed and the history in the fields. A cold start's r0 is that
+    # residual (a lifted datum joins below), and so is a stationary warm start's
+    # rest-state residual; a warm start of an equation with memory (whose
+    # reference is the step's own r0) or one with a datum (which F̂(0) ignores)
+    # measures it here, one residual more. Collective: every rank takes the same
+    # branch (zero_init_guess, the reference rule and the datum flag agree).
+    def rest_scale():
+        z = dm.getGlobalVec()
+        z.set(0.0)
+        if datum_active:
+            _impose_normal_constraint(z, Q, Qt, normal_rows, datum_map)
+        Fz = rotated_residual(z)
+        n = Fz.norm()
+        Fz.destroy()
+        dm.restoreGlobalVec(z)
+        return n
+
+    s_rest = None
+    if atol_user is None and not zero_init_guess and (fnorm_rest is None or datum_active):
+        s_rest = rest_scale()
+
+    def floor_for(ref_now):
+        """``(atol, S)`` for the current reference: the user's floor as given, or
+        ``min(1e-9, rtol)·S``."""
+        if atol_user is not None:
+            return atol_user, None
+        scale = ref_now if s_rest is None else max(ref_now, s_rest)
+        return floor_c * scale, scale
+
+    atol, floor_scale = atol_user, None
     r0 = None
     ref = None
     last_reason = 0
@@ -2333,11 +2389,13 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             round_off = getattr(solver, "_residual_round_off", None)
             if round_off is not None and rtol > 0:
                 ref = max(ref, round_off(u.getSize()) / rtol)
+            atol, floor_scale = floor_for(ref)
         if verbose:
             mpi.pprint(f"[rotated_bc] nonlinear iter {iters:2d}  |F̂|={rnorm:.6e}  "
                        f"rel={rnorm/(ref+1e-300):.3e}  [{phase}]")
         # residual convergence (relative to the reference scale, plus an absolute
-        # floor so an already-converged warm start does not chase machine noise).
+        # floor, relative to the problem's size, so an already-converged warm start
+        # does not chase machine noise).
         if rnorm <= rtol * ref + atol and not (lift_datum and iters == 0):
             # (the lift of a cold-start datum rides the first increment, so a
             # zero residual at u = 0 is not convergence until it has been applied)
@@ -2463,7 +2521,10 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                     fnorm_rest = Fz.norm()
                     Fz.destroy()
                     dm.restoreGlobalVec(z)
+                if s_rest is not None:
+                    s_rest = rest_scale()
                 ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
+                atol, floor_scale = floor_for(ref)
         if diag_scale is None:
             diag_scale = _velocity_diag_scale(Aop, solver)
         bhat = Fhat.copy()
@@ -2487,6 +2548,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             _zero_rows_local(lifted, normal_rows)
             ref = max(ref, lifted.norm())
             lifted.destroy()
+            atol, floor_scale = floor_for(ref)
             # A declared pressure null space says the domain is enclosed, so the
             # datum's net normal flux must vanish: one with a real net flux has no
             # solution, and was only warned about after the solve (#1296).
@@ -2659,6 +2721,11 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         mpi.pprint(f"[rotated_bc] WARNING: nonlinear rotated free-slip did NOT converge "
                    f"in {newton_its} iterations (rel |F̂| = {rel:.2e} of the reference "
                    f"residual); the fields hold the last (unconverged) iterate.")
+        if ref is not None and 0.0 < atol and rnorm <= 100.0 * atol:
+            mpi.pprint(f"[rotated_bc] note: the residual ({rnorm:.2e}) is within 100 "
+                       f"times the absolute floor ({atol:.2e}); the solve may have "
+                       f"reached rounding level (high viscosity contrasts can). "
+                       f"snes_atol sets the floor.")
 
     # The quotient projection makes the outer test blind to the pressure-gauge
     # component. A COMPATIBLE datum leaves that component at discretisation
@@ -2805,6 +2872,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             # the rest-state residual ‖F̂(0)‖ (warm starts only; None cold) and the
             # reference the convergence and switch tests compare against
             "fnorm_rest": fnorm_rest, "ref": ref,
+            # the absolute floor of this solve and its scale S, the rest-state
+            # residual (None when the user set snes_atol, which is used as given)
+            "atol_floor": atol, "floor_scale": floor_scale,
             "rnorm_history": rnorm_history, "line_search_alpha": line_search_alpha,
             "vel_its_last": vel_its_last, "pres_its_last": pres_its_last,
             # applications of each sub-solve that stopped at its cap, over the
