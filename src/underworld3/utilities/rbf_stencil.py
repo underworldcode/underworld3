@@ -48,13 +48,24 @@ _REPRODUCTION_TOL = 1.0e-6  # residual of the two reproduction identities
 # gigabytes.
 _CHUNK_BYTES = 64 * 1024 * 1024
 
-# The amplification limit of a swarm variable's order-1 nodal proxy (#1443):
-# a proxy row whose weights have sum_j |w_j| above this bounds the node's
-# departure from its neighbours' values by more than this many times their
-# spread, the sign of a node outside its stencil (a corner the flow emptied),
-# where the affine fit extrapolates without bound. Such a row takes the
-# bounded inverse-distance weights instead; every other row is unchanged.
-PROXY_AMPLIFICATION_LIMIT = 3.0
+# The amplification limit of a swarm variable's order-1 nodal proxy (#1443).
+# A row's weights sum to 1, so with A = sum_j |w_j| its node lies within
+# (A - 1) / 2 times its neighbours' spread outside their range. A row with A
+# above this limit (a node outside its stencil, in a corner the flow emptied,
+# where the affine fit extrapolates without bound) is re-solved on a wider
+# stencil and, if that is still past the limit, takes the bounded
+# inverse-distance weights; every other row is unchanged, bit for bit.
+#
+# What it does not do: a row within the limit can still put its node up to
+# 4.5 times its stencil's spread outside the stencil's range, and the ordinary
+# overshoot of a linear-exact fit at a sharp interface (about 10-25% of the
+# step in thermochemical convection) is untouched. A field that must stay in
+# range (a thickness, damage) needs proxy_order=0 or proxy_sampling="project".
+#
+# Why 10: in thermochemical convection the rows past 3 reach about 7% of the
+# proxy by 60 steps, and gating them moves vrms by about 5e-4, more than the
+# change from one rank to two; at 10 the change is within that spread.
+PROXY_AMPLIFICATION_LIMIT = 10.0
 
 
 def affine_trend(target_coords, neighbour_coords, values):

@@ -80,6 +80,27 @@ def test_only_the_rows_past_the_limit_change_and_none_is_left_past_it():
     assert np.allclose((gated @ linear)[within], expect[within], rtol=0, atol=1e-10)
 
 
+def test_a_thickness_peaked_in_the_emptied_corner_stays_positive():
+    """The thin-sheet kind of case in #1443: a particle-carried thickness, 0.95 to 1.5,
+    largest at the corner the flow empties. Without the gate, one step put a node
+    near -2474 (measured on this fixture), a negative thickness for the next solve;
+    with it, every node stays positive for three steps."""
+    cell = 0.1
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=cell, qdegree=3)
+    v = uw.discretisation.MeshVariable("v", mesh, 2, degree=1)
+    v.data[:, :] = [0.7, -0.7]
+    swarm = uw.swarm.Swarm(mesh)
+    H = uw.swarm.SwarmVariable("H", swarm, 1, proxy_degree=2)
+    swarm.populate(fill_param=3)
+    xy = np.asarray(swarm._particle_coordinates.data)
+    H.data[:, 0] = 0.95 + 0.55 * np.exp(-((xy[:, 0] - 0.9) ** 2 + (xy[:, 1] - 0.9) ** 2) / 0.02)
+    for step in range(3):
+        swarm.advection(v.sym, cell)
+        nodes = np.asarray(uw.function.evaluate(H.sym[0], np.asarray(H._meshVar.coords_nd))).ravel()
+        assert nodes.min() > 0.0, (step, nodes.min(), nodes.max())
+
+
 def test_a_well_filled_swarm_has_the_proxy_it_had():
     """Freshly filled: no row is near the limit, and the operator is today's, bit for bit."""
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),

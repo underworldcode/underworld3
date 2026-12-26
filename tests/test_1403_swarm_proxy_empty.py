@@ -23,6 +23,7 @@ import pytest
 
 import underworld3 as uw
 from underworld3.utilities.cell_polynomial_projection import CellPolynomialProjector
+from underworld3.utilities import rbf_stencil
 
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
 
@@ -161,7 +162,12 @@ def nearest_particle(nodes, particles):
 def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
     """Each node reads only the particles within the radius: with its whole stencil (the
     6 nearest) inside, the fit, which reproduces the linear field; with some inside, their
-    bounded mean; with none, the stated value."""
+    bounded mean; with none, the stated value.
+
+    A node just off the band's edge can have its whole stencil inside the radius yet lie
+    outside it, all six particles to one side: its fit amplifies past the proxy's limit
+    (#1443) and takes bounded weights instead, so it is held to the particles' range,
+    not to the linear field."""
     points, _ = band_points(mesh, diagonal_band)
     swarm, var = nodal_swarm(mesh, points, proxy_empty=EMPTY, proxy_empty_radius=RADIUS)
     nodes, values = proxy_by_node(var)
@@ -170,9 +176,15 @@ def test_nodes_clear_of_a_sparse_band_read_the_stated_value(mesh):
     full, none = ds[:, 5] <= RADIUS, ds[:, 0] > RADIUS
     partial = ~full & ~none
     assert full.any() and none.any() and partial.any()
-    assert np.allclose(values[full], field(nodes[full]), atol=1e-8), \
-        np.abs(values[full] - field(nodes[full])).max()
+    stencil = points[np.argsort(d, axis=1)[:, :6]]
+    w, _ = rbf_stencil.linear_exact_weights(nodes, stencil)
+    fits = full & (np.abs(w).sum(axis=1) <= rbf_stencil.PROXY_AMPLIFICATION_LIMIT)
+    gated = full & ~fits
+    assert fits.any()
+    assert np.allclose(values[fits], field(nodes[fits]), atol=1e-8), \
+        np.abs(values[fits] - field(nodes[fits])).max()
     fp = field(points)
+    assert np.all((values[gated] >= fp.min()) & (values[gated] <= fp.max())), values[gated]
     lo = np.array([fp[row <= RADIUS].min() for row in d[partial]])
     hi = np.array([fp[row <= RADIUS].max() for row in d[partial]])
     assert np.all((values[partial] >= lo - 1e-12) & (values[partial] <= hi + 1e-12))

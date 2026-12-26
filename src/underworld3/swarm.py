@@ -447,12 +447,19 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         default) reproduces linear fields exactly, and its affine tail can
         extrapolate past the neighbouring values where the field steps
         sharply. A node whose fit would amplify its particles' values by more
-        than ``rbf_stencil.PROXY_AMPLIFICATION_LIMIT`` (the sum of the
+        than ``rbf_stencil.PROXY_AMPLIFICATION_LIMIT`` (10; the sum of the
         magnitudes of its weights: a node outside its particles, in a corner
-        the flow emptied) takes the bounded weights of order 0 instead; every
-        other node keeps the linear fit. ``0``, bounded Shepard weights, keeps every node within its
-        neighbours' range: what a history field (damage, accumulated strain)
-        wants, as ``Swarm.repopulate`` uses for new particles. Any other
+        the flow emptied) is refitted on a wider stencil, or else takes the
+        bounded weights of order 0; every other node keeps the linear fit.
+        The limit stops runaway values, not overshoot: a node within it can
+        still lie up to 4.5 times its neighbours' spread outside their
+        range, and the ordinary overshoot at a sharp interface is
+        unchanged. A field that must stay in range (a thickness, damage)
+        needs ``proxy_order=0`` or ``proxy_sampling="project"`` (a lumped
+        weighted mean, with ``proxy_degree=1``). ``0``, bounded Shepard
+        weights, keeps every node within its neighbours' range: what a
+        history field (damage, accumulated strain) wants, as
+        ``Swarm.repopulate`` uses for new particles. Any other
         ``proxy_location`` refuses ``proxy_order=0``.
     proxy_empty_radius : float, optional
         ``proxy_location="nodes"`` with ``proxy_empty``: the distance (model
