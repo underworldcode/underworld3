@@ -1884,6 +1884,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # this solve's verdict on the declared modes: from the null space it builds, or from
     # the cached one it reuses; None until either is known
     solver._rotated_declared_modes_exempt = None
+    _say_velocity_pc_option_is_unread(solver)
     if getattr(solver, "snes", None) is None:
         solver._setup_pointwise_functions()
         solver._setup_discretisation()
@@ -3097,6 +3098,32 @@ def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained)
     solver._rotated_adjoint_gauge_report = gauge
 
 
+def _say_velocity_pc_option_is_unread(solver):
+    """Say once per solver and value that a ``fieldsplit_velocity_pc_type`` of the
+    user's own is not read by the rotated route. Its velocity block is built here,
+    from index sets, as geometric multigrid on a hierarchy or GAMG; the choice is
+    made with ``solver.preconditioner`` or ``custom_mg.set_custom_fmg``.
+
+    A value is the user's when it differs from the one UW3 recorded writing
+    (``_user_overridden_pc_options``), the same test the option bundles use, so a
+    user's "gamg" is not told: it is the value UW3 writes there itself. The value
+    is the same on every rank, so rank 0 alone prints and the record is kept on
+    every rank."""
+    if getattr(solver, "_pc_option_prefix", None) != "fieldsplit_velocity_":
+        return
+    value = dict(solver._user_overridden_pc_options).get("pc_type")
+    if value is None or getattr(solver, "_velocity_pc_option_told", None) == value:
+        return
+    from underworld3 import mpi
+    mpi.pprint(
+        f"[rotated_bc] NOTICE: fieldsplit_velocity_pc_type = {value!r} is not read by "
+        f"a solve with rotated free slip, which builds its velocity block itself: "
+        f"geometric multigrid on the mesh's levels or a registered hierarchy, else "
+        f"GAMG. Choose with solver.preconditioner = 'gamg' or 'fmg', or register "
+        f"levels with custom_mg.set_custom_fmg.")
+    solver._velocity_pc_option_told = value
+
+
 def _rotated_mesh_levels_wanted(solver):
     """Whether a rotated solve takes its mesh's own refinement levels as its
     velocity block's geometric multigrid without being asked.
@@ -3169,7 +3196,8 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         # meshes. Ruling 2026-10-17: flag the fallback every time it happens.
         explicit_gamg = getattr(solver, "_preconditioner", "auto") == "gamg"
         if explicit_gamg or getattr(solver, "_pc_user_override", False):
-            # GAMG, or a preconditioner of the user's own, was chosen: not a symptom
+            # GAMG was chosen, or the user's own velocity pc_type, which
+            # _say_velocity_pc_option_is_unread has told is not read: not a symptom
             pass
         elif getattr(solver, "_auto_mesh_levels_failure_told", "never") == \
                 getattr(solver.mesh, "_move_version", None):

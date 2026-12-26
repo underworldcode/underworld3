@@ -129,6 +129,48 @@ def test_fmg_asked_for_without_levels_says_so(capsys):
     assert ("no refinement levels" in out) == (uw.mpi.rank == 0), out
 
 
+UNREAD = "is not read by a solve with rotated free slip"
+
+
+def test_a_velocity_pc_type_of_the_users_own_is_told_once(capsys):
+    # the rotated route builds its velocity block itself and never read the
+    # option; with the automatic levels it also dropped the fallback warning, so
+    # "lu" gave GAMG and said nothing
+    s, v, p = _annulus_stokes(_annulus(1), tag="lu")
+    s.petsc_options["fieldsplit_velocity_pc_type"] = "lu"
+    s.solve()
+    s.solve()
+    assert s._rotated_freeslip_info["velocity_pc"] == "GAMG"
+    out = capsys.readouterr().out
+    assert out.count(UNREAD) == _on_rank_0(1), out
+    assert ("fieldsplit_velocity_pc_type = 'lu'" in out) == (uw.mpi.rank == 0), out
+    assert ("solver.preconditioner" in out) == (uw.mpi.rank == 0), out
+
+
+def test_a_users_gamg_option_is_the_value_uw3_writes_and_takes_the_levels(capsys):
+    # UW3 writes "gamg" there itself, so a user's "gamg" cannot be told apart
+    # from it (ownership is recorded, not inferred): the levels are taken, as on
+    # the standard route, and nothing is said. preconditioner="gamg" is the way
+    # to choose GAMG.
+    s, v, p = _annulus_stokes(_annulus(1), tag="og")
+    s.petsc_options["fieldsplit_velocity_pc_type"] = "gamg"
+    s.solve()
+    assert s._rotated_freeslip_info["velocity_pc"] == "custom-FMG"
+    assert UNREAD not in capsys.readouterr().out
+
+
+def test_a_velocity_pc_type_set_after_an_automatic_solve_is_told_and_changes_nothing(capsys):
+    s, v, p = _annulus_stokes(_annulus(1), tag="la")
+    s.solve()
+    assert s._rotated_freeslip_info["velocity_pc"] == "custom-FMG"
+    assert UNREAD not in capsys.readouterr().out
+    s.petsc_options["fieldsplit_velocity_pc_type"] = "lu"
+    s.solve()
+    s.solve()
+    assert s._rotated_freeslip_info["velocity_pc"] == "custom-FMG"
+    assert capsys.readouterr().out.count(UNREAD) == _on_rank_0(1)
+
+
 def test_an_explicit_registration_still_wins():
     mesh = _annulus(1)
     s, v, p = _annulus_stokes(mesh, tag="r")
@@ -139,6 +181,10 @@ def test_an_explicit_registration_still_wins():
 
 
 def test_a_faulted_mesh_keeps_what_it_had():
+    """A mesh with split-node faults is left to the fault multigrid. No real split
+    mesh carrying a ``dm_hierarchy`` of refinement levels was found for this test,
+    so it puts the marker a split leaves (``_fault_specs``) on a refined annulus
+    as a stand-in."""
     mesh = _annulus(1)
     mesh._fault_specs = [("stand-in", None)]   # what a fault split leaves on its mesh
     s, v, p = _annulus_stokes(mesh, tag="x")
@@ -212,10 +258,22 @@ def test_a_build_that_still_fails_after_a_move_says_so_again(monkeypatch, capsys
     assert "falls back to GAMG" not in out, out
 
 
-def test_after_a_deform_the_levels_follow_the_finest_mesh():
+def test_after_a_deform_the_levels_follow_the_finest_mesh(monkeypatch):
+    builds = []
+    real_build = custom_mg.CustomMGHierarchy.build
+
+    def counted_build(self, solver):
+        builds.append(self)
+        return real_build(self, solver)
+
+    monkeypatch.setattr(custom_mg.CustomMGHierarchy, "build", counted_build)
     mesh = _annulus(1)
     s, v, p = _annulus_stokes(mesh, tag="d")
     s.solve()
+    s.solve()
+    kept = s._custom_mg
+    assert len(builds) == 1 and kept["hierarchy"] is builds[0]   # kept while unmoved
+    assert kept["auto_cached"] and kept["move_version"] == mesh._move_version
     # a smooth radial stretch that keeps both arcs circular
     X = np.asarray(mesh.X.coords)
     rr = np.hypot(X[:, 0], X[:, 1])
@@ -225,6 +283,12 @@ def test_after_a_deform_the_levels_follow_the_finest_mesh():
     info = s._rotated_freeslip_info
     assert info["velocity_pc"] == "custom-FMG"
     assert info["workspace_reused"] is False   # the geometry tier was rebuilt
+    # the kept pickup was dropped and the levels built again for the moved mesh:
+    # the iteration counts below cannot show this, since the stale transfers
+    # serve the mildly moved mesh in the same number of iterations
+    assert len(builds) == 2 and builds[1] is not builds[0], builds
+    assert s._custom_mg["hierarchy"] is builds[1]
+    assert s._custom_mg["move_version"] == mesh._move_version != kept["move_version"]
 
     # a solver built fresh on the deformed mesh takes the same inner velocity
     # iterations: the reused solver's transfers were rebuilt on the moved
