@@ -41,8 +41,11 @@ than the part the flow sets. Norms are of the nodal values, with the same weight
 in the numerator and the denominator.
 """
 
+import contextlib
+
 import numpy as np
 import sympy
+import xxhash
 from mpi4py import MPI
 from petsc4py import PETSc
 
@@ -88,20 +91,50 @@ def _depth_profile_removed(values, depth):
     return values - basis @ coefficients
 
 
-def _private_projection(solver, name, weight):
-    """A projection onto a private copy of the pressure space, whose Jacobian is
-    the pressure mass matrix weighted by ``weight``. The copy is made at the
-    first estimate; a fresh build of the model has none, so it is not part of a
-    snapshot (the mesh holds the base variable, so that is what is marked)."""
-    p = solver.p
-    work = uw.discretisation.MeshVariable(
-        f"_pressure_error_{name}_{solver.instance_number}", solver.mesh, 1,
-        degree=p.degree, continuous=p.continuous)
-    getattr(work, "_base_var", work)._snapshot_exempt = True
-    projection = uw.systems.Projection(solver.mesh, u_Field=work, degree=p.degree)
-    projection.uw_function = sympy.Matrix([0])
-    projection.uw_weighting_function = weight
-    projection.smoothing = 0.0
+# The estimate's projections take their object numbers from this range, so a
+# solver or variable built after the first estimate gets the number it gets with
+# the check off; a snapshot stores solver states under those numbers.
+_PRIVATE_NUMBERS = [2**40]
+
+
+@contextlib.contextmanager
+def _outside_the_numbering():
+    from underworld3.utilities._api_tools import uw_object
+    saved = uw_object._obj_count
+    uw_object._obj_count = _PRIVATE_NUMBERS[0]
+    try:
+        yield
+    finally:
+        _PRIVATE_NUMBERS[0] = uw_object._obj_count
+        uw_object._obj_count = saved
+
+
+def _mesh_state(mesh):
+    """What a projection's discretisation was built on: the coordinates and the
+    topology. A mesh move marks the solvers in its register for rebuild; these
+    projections are not in it."""
+    digest = xxhash.xxh64()
+    digest.update(np.ascontiguousarray(mesh.X.coords))
+    return digest.intdigest(), mesh._topology_version, id(mesh.dm)
+
+
+def _private_projection(solver, weight):
+    """A projection whose Jacobian is the pressure mass matrix weighted by
+    ``weight``. Its field is the solver's own pressure, which it never writes,
+    since it is assembled and never solved. It is made at the first estimate, so
+    it is kept out of the object numbering and out of the mesh's solver
+    register: a snapshot holds no state for it, and a fresh build of the model,
+    which has none, restores the same solvers under the same names."""
+    mesh = solver.mesh
+    with _outside_the_numbering():
+        projection = uw.systems.Projection(mesh, u_Field=solver.p, degree=solver.p.degree)
+        projection.uw_function = sympy.Matrix([0])
+        projection.uw_weighting_function = weight
+        projection.smoothing = 0.0
+    held = mesh._equation_systems_register._solvers
+    for key in [k for k, v in list(held.items()) if v is projection]:
+        del held[key]
+    projection._built_on = None
     return projection
 
 
@@ -109,16 +142,21 @@ def _assembled_mass(projection):
     """The projection's Jacobian at the current fields, assembled without a
     solve: a solve would be a step in the transcript and would pick up the
     mesh's multigrid levels. The setup is the one its solve does first."""
-    projection._build(False, False, None)
-    projection.mesh.update_lvec()
-    projection.dm.setAuxiliaryVec(projection.mesh.lvec, None)
-    projection._update_constants(record=False)
-    projection.snes.setUp()              # creates the Jacobian matrices
-    x = projection.dm.getGlobalVec()
-    x.set(0.0)                           # the operator is linear: any state will do
-    J, P = projection.snes.getJacobian()[:2]
-    projection.snes.computeJacobian(x, J, P)
-    projection.dm.restoreGlobalVec(x)
+    state = _mesh_state(projection.mesh)
+    if state != projection._built_on:
+        projection.is_setup = False
+        projection._built_on = state
+    with _outside_the_numbering():
+        projection._build(False, False, None)
+        projection.mesh.update_lvec()
+        projection.dm.setAuxiliaryVec(projection.mesh.lvec, None)
+        projection._update_constants(record=False)
+        projection.snes.setUp()          # creates the Jacobian matrices
+        x = projection.dm.getGlobalVec()
+        x.set(0.0)                       # the operator is linear: any state will do
+        J, P = projection.snes.getJacobian()[:2]
+        projection.snes.computeJacobian(x, J, P)
+        projection.dm.restoreGlobalVec(x)
     return J
 
 
@@ -138,8 +176,8 @@ class _PressureErrorMasses:
     def __init__(self, solver):
         self.solver = solver
         eta = self._viscosity()
-        self.plain = _private_projection(solver, "mass", sympy.Integer(1))
-        self.viscous = _private_projection(solver, "eta", eta)
+        self.plain = _private_projection(solver, sympy.Integer(1))
+        self.viscous = _private_projection(solver, eta)
         self._viscosity_key = _expression_key(eta)
 
     def _viscosity(self):
@@ -161,7 +199,7 @@ class _PressureErrorMasses:
     def apply(self, r_local, local):
         """:math:`M_1^{-1} M_\\eta M_1^{-1} r`: the values of ``r`` in the local
         layout of the pressure space in, the same layout out. ``local`` is a work
-        vector of that layout (both private spaces share it)."""
+        vector of that layout (both projections are on the pressure space)."""
         self._refresh_viscosity()
         M1 = _assembled_mass(self.plain)
         Me = _assembled_mass(self.viscous)

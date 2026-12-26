@@ -126,8 +126,6 @@ def _collect_metadata(model, meshes) -> dict:
     var_entries = []
     for m in meshes:
         for var in m.vars.values():
-            if getattr(var, "_snapshot_exempt", False):
-                continue
             kind = "vector" if var.num_components > 1 else "scalar"
             var_entries.append(
                 f"{m.name}.{var.clean_name} ({kind}, "
@@ -337,8 +335,6 @@ def write_snapshot(model, path: str) -> str:
         # Filter to allocated variables — same skip rule as the in-memory
         # path: lazy-allocated vars with _gvec == None have no data.
         mesh_vars = [v for v in mesh_vars if v._gvec is not None]
-        # nor a solver's working variables, which a fresh build does not have
-        mesh_vars = [v for v in mesh_vars if not getattr(v, "_snapshot_exempt", False)]
 
         # write_checkpoint is user-deprecated in favour of write_timestep, but
         # the snapshot backend is a legitimate internal user: it relies on the

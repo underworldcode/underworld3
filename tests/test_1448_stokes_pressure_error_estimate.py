@@ -233,59 +233,91 @@ import numpy as np
 import sympy
 import underworld3 as uw
 
+mode, check, path = sys.argv[1], sys.argv[2] == "on", sys.argv[3]
 mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                          cellSize=0.2, qdegree=3)
 x, y = mesh.X
-v = uw.discretisation.MeshVariable("V", mesh, 2, degree=2)
-p = uw.discretisation.MeshVariable("P", mesh, 1, degree=1, continuous=True)
-stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
-stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
-stokes.bodyforce = sympy.Matrix([[0, -sympy.sin(sympy.pi * x)]])
-for wall in ("Left", "Right", "Bottom", "Top"):
-    stokes.add_dirichlet_bc((0.0, 0.0), wall)
-if sys.argv[1] == "save":
-    stokes.solve()
-    assert stokes.pressure_error_estimate is not None
-    uw.get_default_model().save_state(file=sys.argv[2])
-    print("SNAPSHOT saved", repr(float(abs(np.asarray(p.array)).max())))
+
+
+def stokes(tag, viscoelastic):
+    v = uw.discretisation.MeshVariable("V" + tag, mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("P" + tag, mesh, 1, degree=1, continuous=True)
+    s = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    if viscoelastic:
+        s.constitutive_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
+            s.Unknowns, order=1)
+        s.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+        s.constitutive_model.Parameters.shear_modulus = 1.0
+        s.constitutive_model.Parameters.dt_elastic = 0.1
+    else:
+        s.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    s.bodyforce = sympy.Matrix([[0, -sympy.sin(sympy.pi * x)]])
+    for wall in ("Left", "Right", "Bottom", "Top"):
+        s.add_dirichlet_bc((0.0, 0.0), wall)
+    s.check_pressure_error = check
+    return s
+
+
+def history(s):
+    return repr(float(np.abs(np.asarray(s.Unknowns.DFDt.psi_star[0].array)).max()))
+
+
+# A solves before B is built, so A's first estimate comes before B's number.
+A = stokes("A", False)
+A.solve()
+B = stokes("B", True)
+# The first viscoelastic step makes mesh variables of its own (a trace, a
+# history copy, a tensor evaluation), some named by object number; a snapshot
+# carries them and an unstepped build lacks them, so the restoring build steps
+# once too, and a shifted number would make the restore refuse.
+B.solve(timestep=0.1)
+if mode == "save":
+    B.solve(timestep=0.1)
+    uw.get_default_model().save_state(file=path)
 else:
-    if sys.argv[1] == "load_off":          # a restart with the check switched off
-        stokes.check_pressure_error = False
-    uw.get_default_model().load_state(sys.argv[2])
-    print("SNAPSHOT loaded", repr(float(abs(np.asarray(p.array)).max())))
-    stokes.solve()                         # and the restored model solves on
-    print("SNAPSHOT solved", stokes.pressure_error_estimate is None)
+    print("BEFORE", history(B))
+    uw.get_default_model().load_state(path)
+print("SNAPSHOT", B.name, B.state.has_solution, history(B), A.name)
+B.solve(timestep=0.1)                      # and the restored model steps on
+print("SNAPSHOT stepped", B.pressure_error_estimate is None)
 """
 
 
 @pytest.mark.tier_b
 @pytest.mark.skipif(uw.mpi.size > 1, reason="runs its own serial processes")
-def test_a_snapshot_after_a_solve_restores_into_a_fresh_build(tmp_path):
-    """The estimate works in variables of its own, made at the first solve. A
-    snapshot taken after a solve must not carry them: a fresh build of the same
-    model in a new process, not yet solved, has none, and the restore refused
-    ("snapshot variable '_pressure_error_eta_7' not registered on mesh ...
-    Nothing was loaded"). The restore is checked into a build with the check on
-    and one with it off, and each restored model solves on."""
+def test_a_snapshot_restores_a_later_solver_whatever_the_check(tmp_path):
+    """The estimate's two projections are made at the first solve. Numbered like
+    any object, they moved every solver built after that solve to another name
+    (a viscoelastic solver was Solver_28_ with the check on, Solver_18_ with it
+    off), and a snapshot stores each solver's state under its name: restored
+    into a build with the check the other way, the state was dropped without a
+    word, and a history variable named by number refused the restore. Held in
+    variables of their own, the snapshot also carried those variables, and a
+    fresh build that had none refused the restore. Each pair of builds saves in
+    one process and restores in a fresh one."""
     import os
     import subprocess
     import sys
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OMPI_", "PMI", "PMIX"))}
     env["OMP_NUM_THREADS"] = "1"
-    path = str(tmp_path / "after_a_solve.snap.h5")
-    outputs = []
-    for mode in ("save", "load", "load_off"):
-        out = subprocess.run([sys.executable, "-c", _SNAPSHOT_SCRIPT, mode, path], env=env,
-                             cwd=str(tmp_path), capture_output=True, text=True, timeout=240)
-        assert out.returncode == 0, (mode, out.stdout[-1000:], out.stderr[-2000:])
-        outputs.append([line for line in out.stdout.splitlines() if line.startswith("SNAPSHOT")])
-    saved = outputs[0][-1].split()[-1]
-    assert float(saved) > 0.0
-    for lines, off in ((outputs[1], False), (outputs[2], True)):
-        loaded = [line for line in lines if line.startswith("SNAPSHOT loaded")][0]
-        assert loaded.split()[-1] == saved      # the pressure came back
-        # it solved on, with the estimate made or not as the build asked
-        assert lines[-1] == f"SNAPSHOT solved {off}", lines
+
+    def run(mode, check, path):
+        out = subprocess.run([sys.executable, "-c", _SNAPSHOT_SCRIPT, mode, check, path],
+                             env=env, cwd=str(tmp_path), capture_output=True, text=True,
+                             timeout=300)
+        assert out.returncode == 0, (mode, check, out.stdout[-1000:], out.stderr[-2000:])
+        return [line.split()[1:] for line in out.stdout.splitlines()
+                if line.startswith(("SNAPSHOT", "BEFORE"))]
+
+    for saved_with, loaded_with in (("on", "off"), ("off", "on"), ("on", "on")):
+        path = str(tmp_path / f"{saved_with}_{loaded_with}.snap.h5")
+        saved = run("save", saved_with, path)
+        loaded = run("load", loaded_with, path)
+        assert saved[0][1] == "True"
+        assert loaded[0] != saved[0][2:3]          # one step's history is not two
+        # B kept its name, and its step state and stress history came back to it
+        assert loaded[1] == saved[0], (saved_with, loaded_with, saved, loaded)
+        assert loaded[2] == ["stepped", str(loaded_with == "off")]
 
 
 @pytest.mark.tier_b
