@@ -438,8 +438,10 @@ def _corner(mesh, weak, strong):
 def test_a_step_repeated_past_the_apex_changes_nothing(form, where, size):
     """Past the apex with no hardening the yield stress is zero, and a step repeated at
     the same strain starts from a trial stress of round-off. It is not a yield: the step
-    converges, warns as the first did, and leaves the plastic strain as it was. (Read as
-    one, the return divided by an invariant that evaluated to exactly zero, 2026-12-24.)
+    converges, warns as the first did, and leaves the plastic strain as it was, and the
+    accumulated plastic strain to the bit where the yield stress is zero. (Read as one, the
+    return divided by an invariant that evaluated to exactly zero, 2026-12-24; it would now
+    add round-off at each repeat.)
     The round-off is a fraction of the strain, and an answer that is not unique can have
     a strain in the hundreds: ``size`` imposes one. The mixed form converges here with a
     penalty; the corner's cohesion, friction angle and hardening are each a Piecewise."""
@@ -462,6 +464,8 @@ def test_a_step_repeated_past_the_apex_changes_nothing(form, where, size):
             symbol.sym = size * value
         solver.solve(timestep=1.0)
         plastic = _stored(law.law_state["plastic_strain"])
+        accumulated = law.law_state["accumulated_plastic_strain"]
+        before = np.array(accumulated.data, copy=True)
         for _repeat in range(2):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -471,6 +475,9 @@ def test_a_step_repeated_past_the_apex_changes_nothing(form, where, size):
             assert _told_of_the_apex(caught) == past
             moved = np.abs(_stored(law.law_state["plastic_strain"]) - plastic).max(initial=0.0)
             assert _global_max(moved) < 1.0e-14 * max(size, 1.0)
+            # every point past the apex, at a strain the switch's floor is for
+            if past and where == "everywhere" and size == 1.0:
+                assert _global_max(np.abs(np.asarray(accumulated.data) - before).max(initial=0.0)) == 0
 
 
 @pytest.mark.tier_b

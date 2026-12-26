@@ -490,14 +490,18 @@ for load in loads:
   nearly singular, so the linear solves are slow, and past it Newton can take all of its
   `snes_max_it` (50) iterations before the step raises. With the default options that
   can take hours, even in 2-D: a thick cylinder at 1.02 of its collapse pressure had
-  not raised after 115 minutes. Two settings that end it sooner, on that cylinder
-  (mixed form, $h = 0.1$ and $0.07$):
+  not raised after 115 minutes. Two settings end it sooner. The times are for that step
+  (mixed form, $h = 0.1$ and $0.07$). They depend on the machine, and two runs differed
+  by a factor of 2 to 3; what matters is their order:
   - a direct solve of the displacement block,
     `petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
-    `["fieldsplit_velocity_pc_type"] = "lu"`: 4 and 10 s;
-  - `petsc_options["snes_max_it"] = 15`, with the default linear solver: 29 and 198 s.
-    The step to 0.97 needs 5 or 6 iterations there; allow for the harder steps in the
-    table above.
+    `["fieldsplit_velocity_pc_type"] = "lu"`: 2 to 10 s, and every step that converged
+    with the default solver still did. Use this one in 2-D;
+  - `petsc_options["snes_max_it"] = 15`, with the default linear solver: 11 to 200 s.
+    It gives up good steps near the limit. Loaded through 0.5, 0.75, 0.9 and 0.97 to
+    0.995, the cylinder took 10 and 13 iterations for the step to 0.97, and 20 to 34 for
+    the step to 0.995, which 15 refuses. A limit that lets that step through gives up the
+    saving: at 25 the step to 1.02 had not raised after 10 minutes.
 - **Use the mixed form.** Prandtl's strip footing (a smooth rigid footing of
   half-width $b$ pushed into a weightless J2 half-space, limit pressure
   $(2+\pi)C = 5.142\,C$) levels, in a half model:

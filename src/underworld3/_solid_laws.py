@@ -700,8 +700,7 @@ ON_THE_SURFACE = 1.0e-12
 #: A trial stress whose invariant is below this fraction of the shear modulus does not
 #: yield: it is the round-off of a strain. Past the apex with no hardening the yield
 #: stress is zero, and a step repeated at the same strain starts from such a stress. Read
-#: as a yield, its invariant, evaluated again for the return, could be exactly zero, and
-#: the return divides by it.
+#: as a yield, each repeat would add round-off to the accumulated plastic strain.
 ROUND_OFF_OF_A_STRAIN = 1.0e-14
 
 
