@@ -3343,11 +3343,14 @@ def build_transfers(solver, field_id=None, prefer_mesh_levels=False):
                 detail=str(exc))
             if automatic:
                 # The verdict is agreed (CollectiveBuildError in parallel), so
-                # every rank records it; rank 0 says it, once per solver, and
-                # the build is not tried again until the mesh moves.
-                solver._auto_mesh_levels_failed_at = getattr(
-                    solver.mesh, "_move_version", None)
-                if not getattr(solver, "_auto_mesh_levels_failure_told", False):
+                # every rank records it; rank 0 says it once per solver and mesh
+                # position, and the build is not tried again until the mesh
+                # moves. A moved mesh that still fails is told again: a
+                # fallback is never silent.
+                position = getattr(solver.mesh, "_move_version", None)
+                solver._auto_mesh_levels_failed_at = position
+                if getattr(solver, "_auto_mesh_levels_failure_told",
+                           "never") != position:
                     from underworld3 import mpi
                     mpi.pprint(
                         f"[custom_mg] NOTICE: the mesh's refinement levels could "
@@ -3355,7 +3358,7 @@ def build_transfers(solver, field_id=None, prefer_mesh_levels=False):
                         f"velocity block uses GAMG. Register levels with "
                         f"custom_mg.set_custom_fmg to insist, or set "
                         f"preconditioner='gamg' to choose GAMG.")
-                    solver._auto_mesh_levels_failure_told = True
+                    solver._auto_mesh_levels_failure_told = position
                 return None, None
             warnings.warn(
                 f"custom_mg: opportunistic custom-P FMG build failed ({exc}); "

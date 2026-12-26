@@ -3171,7 +3171,8 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         if explicit_gamg or getattr(solver, "_pc_user_override", False):
             # GAMG, or a preconditioner of the user's own, was chosen: not a symptom
             pass
-        elif getattr(solver, "_auto_mesh_levels_failure_told", False):
+        elif getattr(solver, "_auto_mesh_levels_failure_told", "never") == \
+                getattr(solver.mesh, "_move_version", None):
             pass                    # the failed build already said what happened
         elif not getattr(solver, "_rotated_gamg_fallback_warned", False):
             # the advice fits the mesh (#887): a mesh built with refinement=N

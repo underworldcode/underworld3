@@ -249,8 +249,9 @@ path uses**:
    and no split-node fault, and a preconditioner that is `"auto"` or `"fmg"` and
    not the user's own options. The build is barycentric only. A failure goes
    straight to GAMG with one notice on rank 0, is recorded in `pc_fallbacks`,
-   and is not tried again until the mesh moves; no RBF retry, whose wider
-   stencils are a poorer transfer. The pickup is kept on the solver as a
+   and is not tried again until the mesh moves; a moved mesh that fails again
+   gives the notice again, so the fallback is never silent. There is no RBF
+   retry, whose wider stencils are a poorer transfer. The pickup is kept on the solver as a
    resolution product (`auto_cached`): an explicit preconditioner choice drops
    it, and after a move of the mesh it is resolved again, so the levels follow
    the finest mesh and the transfers are rebuilt on them.

@@ -246,7 +246,7 @@ adapt tail, then, for a Stokes solve, the mesh's own refinement levels. So:
   children — was #467, fixed).
 - On a mesh built with **`refinement=N`** (an `Annulus`, a `SphericalShell`, a box),
   a Stokes solve with rotated free-slip takes the mesh's own levels automatically:
-  nothing to call. A failed transfer build falls back to GAMG with one notice.
+  nothing to call. A failed transfer build falls back to GAMG with one notice, given again if the mesh moves and the build fails again.
   `preconditioner="gamg"` chooses GAMG; `set_custom_fmg(stokes, levels,
   field_id=0)` insists on a hierarchy of your own. A faulted (split-node) mesh, the
   mixed elasticity solver and single-field solvers are left out of the automatic

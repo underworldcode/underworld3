@@ -168,6 +168,33 @@ def test_a_failed_build_goes_to_gamg_once_without_rbf(monkeypatch, capsys):
     assert rec is not None and rec["reason"] == "build_failed", s.pc_fallbacks
 
 
+def test_a_build_that_still_fails_after_a_move_says_so_again(monkeypatch, capsys):
+    # a fallback is never silent: the notice is once per solver per mesh
+    # position, so a mesh that moves and still cannot serve is told again
+    builders = []
+
+    def failing_build(self, solver):
+        builders.append(getattr(self.builder, "__name__", str(self.builder)))
+        raise RuntimeError("stand-in transfer failure")
+
+    monkeypatch.setattr(custom_mg.CustomMGHierarchy, "build", failing_build)
+    mesh = _annulus(1)
+    s, v, p = _annulus_stokes(mesh, tag="m")
+    s.solve()
+    X = np.asarray(mesh.X.coords)
+    rr = np.hypot(X[:, 0], X[:, 1])
+    mesh.deform(X * (1.0 + 0.05 * (rr - RI) * (RO - rr) / ((RO - RI) / 2) ** 2)[:, None])
+    s.solve()
+    s.solve()
+    assert s._rotated_freeslip_info["velocity_pc"] == "GAMG"
+    # one attempt per mesh position, the second solve after the move not retrying
+    assert len(builders) == 2, builders
+    out = capsys.readouterr().out
+    assert out.count("stand-in transfer failure") == 2, out
+    # and the generic GAMG advice stays out of it: the notice already said why
+    assert "falls back to GAMG" not in out, out
+
+
 def test_after_a_deform_the_levels_follow_the_finest_mesh():
     mesh = _annulus(1)
     s, v, p = _annulus_stokes(mesh, tag="d")
