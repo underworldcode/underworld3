@@ -112,6 +112,17 @@ def test_a_reassignment_to_degC_is_refused_when_read(form):
         uw.unwrap(e, keep_constants=False)
 
 
+def test_a_matrix_of_lone_degC_temperatures_is_read_and_one_in_arithmetic_is_not():
+    Tb, Tt = _expr("Tb_m", q(20, "degC")), _expr("Tt_m", q(30, "degC"))
+    read = uw.function.evaluate(sympy.Matrix([[Tb, Tt]]), _POINT)
+    values = np.asarray(read.to("K").magnitude if hasattr(read, "to") else read).ravel()
+    if uw.get_default_model().has_units_active() and not hasattr(read, "to"):
+        pytest.fail(f"no units on {read!r}")
+    assert np.allclose(values, [293.15, 303.15])
+    with pytest.raises(ValueError, match=_REFUSED):
+        uw.unwrap(sympy.Matrix([[Tb, 2 * sympy.Symbol("x") * Tt]]), keep_constants=False)
+
+
 def test_a_named_degC_temperature_alone_is_read():
     """No arithmetic: a named temperature read alone is its kelvin value."""
     T = _expr("T_alone", q(20, "degC"))
@@ -225,19 +236,24 @@ def test_setting_a_field_s_units_to_degC_is_refused():
         uw.use_strict_units(strict)
 
 
-def test_a_degC_boundary_value_on_a_kelvin_field_converts(model):
-    """A boundary value given in degC on a field in K converts, as before."""
+@pytest.mark.parametrize("named", [False, True], ids=["plain", "named"])
+def test_a_degC_boundary_value_on_a_kelvin_field_converts(model, named):
+    """A boundary value given in degC on a field in K converts, as before, plain
+    or as a named expression."""
     if model == "no-references":
         pytest.skip("a field with units needs reference quantities (strict units)")
     mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
                                         maxCoords=(q(1, "km"), q(1, "km")))
-    T = uw.discretisation.MeshVariable("Tbc", mesh, 1, degree=1, units="K")
+    T = uw.discretisation.MeshVariable(f"Tbc{int(named)}", mesh, 1, degree=1, units="K")
     p = uw.systems.Poisson(mesh, u_Field=T)
     p.constitutive_model = uw.constitutive_models.DiffusionModel
     p.constitutive_model.Parameters.diffusivity = q(1, "m**2/s")
     p.f = 0.0 * q(1, "K/s")
-    p.add_dirichlet_bc(q(20, "degC"), "Bottom")
-    p.add_dirichlet_bc(q(30, "degC"), "Top")
+    bottom, top = q(20, "degC"), q(30, "degC")
+    if named:
+        bottom, top = _expr("Tbot", bottom), _expr("Ttop", top)
+    p.add_dirichlet_bc(bottom, "Bottom")
+    p.add_dirichlet_bc(top, "Top")
     p.solve()
     values = np.asarray(T.array).ravel()
     assert np.isclose(values.min(), 293.15, atol=1e-6)

@@ -774,6 +774,10 @@ def _refuse_degC_temperatures_in_arithmetic(expr):
     standing alone, is refused. The check when it was built cannot see a named
     expression reassigned afterwards (``T.sym = uw.quantity(20, "degC")``)."""
     from .quantities import _a_temperature_needs_kelvin
+    if isinstance(expr, sympy.MatrixBase):      # each entry stands on its own
+        for entry in expr:
+            _refuse_degC_temperatures_in_arithmetic(entry)
+        return
     if _a_held_degC_temperature(expr):
         return                                  # alone: its value, no arithmetic
     seen, stack = set(), [expr]
