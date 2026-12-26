@@ -322,8 +322,10 @@ def test_a_move_through_a_second_mesh_on_the_same_dm_lapses_the_exact_clamp():
 
 def test_reading_the_facet_geometry_leaves_the_coordinates_and_the_cache_alone():
     """The facets are read from the coordinate vector without a writable view (which
-    bumps its state): the geometry is cached across calls and nothing keyed on the
-    coordinates' state is invalidated by reading them."""
+    bumps its state when the view is released): the geometry is cached across calls
+    and nothing keyed on the coordinates' state is invalidated by reading them.
+    Reading through ``.array`` instead of ``.array_r`` fails both checks: the state
+    moves, and the cache, keyed on that state, rebuilds."""
     mesh = uw.meshing.Annulus(radiusInner=0.55, radiusOuter=1.0, cellSize=1.0 / 8, qdegree=2)
     first = mesh._boundary_facet_geometry()[0]
     state = mesh.dm.getCoordinatesLocal().stateGet()

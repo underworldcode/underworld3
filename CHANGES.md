@@ -17,8 +17,9 @@
       ``SemiLagrangian`` histories, the default ``semi_lagrangian`` stress
       history of viscoelastic solvers): one ``AdvDiffusionSLCN`` step on a
       ``SphericalShell`` differed from the same problem without units by up to
-      0.61 in a temperature of order 1 (mean 0.16), and on a deformed box by up
-      to 8e-4.
+      0.61 in a temperature of order 1 (mean temperature 0.16 against 0.32;
+      mean error over the nodes 0.16), and on a deformed box by up to 8e-4. A
+      viscoelastic stress history on the shell was off by up to 0.99 (53%).
 
     Models without reference quantities, and meshes whose analytic restore was in
     use (an undeformed box, annulus or ``CubedSphere``), were not affected. The
