@@ -943,7 +943,10 @@ def mesh2mesh_meshVariable(meshVar0, meshVar1, verbose=False):
     if hasattr(tmp_swarm1, "_meshVar"):
         raise RuntimeError("Swarm should not have a proxy on it !")
 
-    tmp_swarm1.vars[var_name]._rbf_to_meshVar(meshVar1)
+    # A mesh-to-mesh transfer, not a swarm proxy: the temporary swarm fills
+    # mesh0 and the targets are mesh1's nodes, so the plain linear-exact
+    # weights, without the proxy's amplification limit (#1443).
+    tmp_swarm1.vars[var_name]._rbf_to_meshVar(meshVar1, gated=False)
 
     del tmp_swarm, tmp_swarm1
 

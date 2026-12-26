@@ -11963,8 +11963,8 @@ class Mesh(Stateful, uw_object):
             n_nodes_new = new_dm.getChart()[1] - new_dm.getChart()[0]
             print(f"[{uw.mpi.rank}] Mesh adapted (nodes: ~{n_nodes_new})", flush=True)
 
-        # Create temporary mesh for interpolation
-        # (We need a full Mesh to use mesh2mesh_meshVariable)
+        # A temporary Mesh on the new DM: it supplies the new variables' DOF
+        # coordinates for the global_evaluate transfer below.
         temp_mesh = Mesh(
             new_dm,
             simplex=self.dm.isSimplex(),
