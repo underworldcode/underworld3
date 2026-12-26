@@ -4625,7 +4625,7 @@ class Mesh(Stateful, uw_object):
         # holds, so a move made through another Mesh on the same DM is seen).
         # Not mesh.X.coords, which is in metres when the model has reference
         # quantities: a facet geometry in metres put every particle outside the
-        # mesh, and one advection step deleted them all.
+        # mesh, and one advection step deleted them all (#1462).
         cvec = self.dm.getCoordinatesLocal()
         coords = numpy.ascontiguousarray(cvec.array_r.reshape(-1, self.cdim))
         # Keyed on the geometry counter, which every coordinate change through the
