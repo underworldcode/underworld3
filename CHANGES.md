@@ -1,5 +1,16 @@
 # CHANGES: Underworld3
 
+## 2026-12-27
+
+  - **``evaluate(..., evalf=True)`` flags only the points it could not locate
+    (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
+    warned that all its query points were "not located on this rank", and every
+    swarm advection (``Swarm.estimate_dt`` evaluates this way on the swarm's own
+    particles) printed the warning on every rank, every step. The values were
+    right. ``rbf=True`` still reports every point as extrapolated, which is what it
+    asks for. Under ``evalf``, ``global_evaluate`` no longer sends every point
+    through its all-rank fallback either.
+
 ## 2026-12-26
 
   - **QuarterAnnulus is removed in favour of SegmentofAnnulus (#1442)**: with an

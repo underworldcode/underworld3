@@ -1432,7 +1432,20 @@ def evaluate_nd(   expr,
     # does not need mesh information either.
 
     if evalf==True or rbf==True or mesh is None:
-        in_or_not = np.full((coords_array.shape[0]), False, dtype=bool )
+        if evalf and not rbf and mesh is not None and check_extrapolated:
+            # evalf only chooses how the value is computed; whether a point is
+            # in this rank's mesh is still asked, so the flag means what it
+            # means on the FE path. It flagged every point, and at np > 1 every
+            # rank warned that all its points were not located there (#798).
+            # Collective (the classification reduces the mesh's largest cell
+            # radius), as the FE path is.
+            in_or_not, _ = mesh._classify_points_in_domain(
+                coords_array, strict_validation=False, exact_location=True)
+        else:
+            # rbf=True asks for extrapolation everywhere, and its callers (the
+            # parallel fallback in global_evaluate) read every point as
+            # extrapolated
+            in_or_not = np.full((coords_array.shape[0]), False, dtype=bool )
         evaluation = rbf_evaluate( expr,
                             coords_array,
                             coord_sys,
