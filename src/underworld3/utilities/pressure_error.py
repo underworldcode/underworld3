@@ -88,55 +88,84 @@ def _depth_profile_removed(values, depth):
     return values - basis @ coefficients
 
 
-class _WeightedPressureMass:
-    """A pressure mass matrix with weight ``weight``, assembled through a
-    projection onto a private copy of the pressure space; its numbering is that
-    space's own."""
+def _private_projection(solver, name, weight):
+    """A projection onto a private copy of the pressure space, whose Jacobian is
+    the pressure mass matrix weighted by ``weight``. The copy is made at the
+    first estimate; a fresh build of the model has none, so it is not part of a
+    snapshot (the mesh holds the base variable, so that is what is marked)."""
+    p = solver.p
+    work = uw.discretisation.MeshVariable(
+        f"_pressure_error_{name}_{solver.instance_number}", solver.mesh, 1,
+        degree=p.degree, continuous=p.continuous)
+    getattr(work, "_base_var", work)._snapshot_exempt = True
+    projection = uw.systems.Projection(solver.mesh, u_Field=work, degree=p.degree)
+    projection.uw_function = sympy.Matrix([0])
+    projection.uw_weighting_function = weight
+    projection.smoothing = 0.0
+    return projection
 
-    def __init__(self, solver, weight, name):
-        p = solver.p
-        mesh = solver.mesh
-        self.work = uw.discretisation.MeshVariable(
-            f"_pressure_error_{name}_{solver.instance_number}", mesh, 1,
-            degree=p.degree, continuous=p.continuous)
-        # made at the first solve, so a fresh build of the model has none: not
-        # part of a snapshot. The mesh holds the base variable, so mark that.
-        getattr(self.work, "_base_var", self.work)._snapshot_exempt = True
-        self.projection = uw.systems.Projection(mesh, u_Field=self.work, degree=p.degree)
-        self.projection.uw_function = sympy.Matrix([0])
-        self.projection.uw_weighting_function = weight
-        self.projection.smoothing = 0.0
 
-    def assemble(self):
-        """The weighted mass matrix at the current solution, and its DM."""
-        self.projection.solve()          # a zero right-hand side: sets the solver up
-        snes = self.projection.snes
-        x = self.projection.dm.getGlobalVec()
-        self.projection.dm.localToGlobal(self.work.vec, x)
-        J, P = snes.getJacobian()[:2]
-        snes.computeJacobian(x, J, P)
-        self.projection.dm.restoreGlobalVec(x)
-        return J, self.projection.dm
+def _assembled_mass(projection):
+    """The projection's Jacobian at the current fields, assembled without a
+    solve: a solve would be a step in the transcript and would pick up the
+    mesh's multigrid levels. The setup is the one its solve does first."""
+    projection._build(False, False, None)
+    projection.mesh.update_lvec()
+    projection.dm.setAuxiliaryVec(projection.mesh.lvec, None)
+    projection._update_constants(record=False)
+    projection.snes.setUp()              # creates the Jacobian matrices
+    x = projection.dm.getGlobalVec()
+    x.set(0.0)                           # the operator is linear: any state will do
+    J, P = projection.snes.getJacobian()[:2]
+    projection.snes.computeJacobian(x, J, P)
+    projection.dm.restoreGlobalVec(x)
+    return J
+
+
+def _expression_key(expression):
+    """What the expression compiles to; it changes when a coefficient that was a
+    number becomes a field, which the compiled kernel cannot follow."""
+    from underworld3.function.expressions import _unwrap_for_compilation
+    return str(_unwrap_for_compilation(expression, keep_constants=False, return_self=False))
 
 
 class _PressureErrorMasses:
     """The two mass matrices of the estimate: unweighted, and weighted by the
     viscosity (the effective viscosity for a constraint that depends on the
-    pressure)."""
+    pressure). Their projections are kept on the solver; the viscous one is
+    rebuilt when the viscosity compiles to something new."""
 
     def __init__(self, solver):
+        self.solver = solver
+        eta = self._viscosity()
+        self.plain = _private_projection(solver, "mass", sympy.Integer(1))
+        self.viscous = _private_projection(solver, "eta", eta)
+        self._viscosity_key = _expression_key(eta)
+
+    def _viscosity(self):
+        solver = self.solver
         eta = solver.constitutive_model.K
         if solver._pp_J_G0 is not None:
             eta = 1 / (1 / eta + sympy.Abs(solver._pp_J_G0))
-        self.plain = _WeightedPressureMass(solver, sympy.Integer(1), "mass")
-        self.viscous = _WeightedPressureMass(solver, eta, "eta")
+        return eta
+
+    def _refresh_viscosity(self):
+        eta = self._viscosity()
+        key = _expression_key(eta)
+        if key != self._viscosity_key:
+            self.viscous.uw_weighting_function = eta
+            self.viscous.is_setup = False
+            self.viscous._needs_function_rewire = True
+            self._viscosity_key = key
 
     def apply(self, r_local, local):
         """:math:`M_1^{-1} M_\\eta M_1^{-1} r`: the values of ``r`` in the local
         layout of the pressure space in, the same layout out. ``local`` is a work
         vector of that layout (both private spaces share it)."""
-        M1, dm1 = self.plain.assemble()
-        Me, dme = self.viscous.assemble()
+        self._refresh_viscosity()
+        M1 = _assembled_mass(self.plain)
+        Me = _assembled_mass(self.viscous)
+        dm1, dme = self.plain.dm, self.viscous.dm
 
         def to_global(dm, values):
             local.setArray(values)

@@ -286,3 +286,25 @@ def test_a_snapshot_after_a_solve_restores_into_a_fresh_build(tmp_path):
         assert loaded.split()[-1] == saved      # the pressure came back
         # it solved on, with the estimate made or not as the build asked
         assert lines[-1] == f"SNAPSHOT solved {off}", lines
+
+
+@pytest.mark.tier_b
+def test_repeated_estimates_add_no_options_and_no_steps():
+    """The estimate's projections are built once and assembled without a solve.
+    Built afresh for every estimate, they added PETSc options at every solve
+    (73 to 346 over 40 solves) and about 1 MB each; solved, they were steps in
+    the transcript and picked up the mesh's multigrid levels."""
+    from petsc4py import PETSc
+    stokes = _stokes(_box(), 1.0e2, "repeat")
+    _solve(stokes)
+    _solve(stokes)
+    masses = stokes._pressure_error_mass
+    built = (masses.plain, masses.viscous, masses.plain.snes, masses.viscous.snes)
+    options = len(PETSc.Options().getAll())
+    for _ in range(10):
+        _solve(stokes)
+        assert stokes.pressure_error_estimate is not None
+    assert len(PETSc.Options().getAll()) == options
+    masses = stokes._pressure_error_mass
+    now = (masses.plain, masses.viscous, masses.plain.snes, masses.viscous.snes)
+    assert all(a is b for a, b in zip(built, now))   # built once, not per estimate
