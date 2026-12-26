@@ -101,8 +101,10 @@ def test_the_sector_marks_its_centre_vertex():
                                        angleExtent=90.0, cellSize=CELL)
     dm = mesh.dm
     assert dm.hasLabel("Centre")
-    points = dm.getLabel("Centre").getStratumIS(mesh.boundaries.Centre.value)
-    points = [] if points is None else points.getIndices()
+    label = dm.getLabel("Centre")
+    value = mesh.boundaries.Centre.value
+    # a rank without the vertex gets a null IS, not None, and reading it segfaults
+    points = label.getStratumIS(value).getIndices() if label.getStratumSize(value) > 0 else []
     v0, v1 = dm.getDepthStratum(0)
     vertices = [p - v0 for p in points if v0 <= p < v1]
     assert len(vertices) <= 1
