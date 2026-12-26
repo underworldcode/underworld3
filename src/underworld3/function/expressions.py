@@ -680,8 +680,18 @@ def unwrap_for_evaluate(expr, scaling_active=None):
             # UWexpression: nondimensionalize based on whether it has units
             elif isinstance(sym, UWexpression):
                 if sym.has_units:
+                    held = sym.sym
+                    while isinstance(held, UWexpression):
+                        held = held.sym
                     if should_scale:
                         substitutions[sym] = float(sym.data)
+                    elif isinstance(held, sympy.Basic) and not isinstance(held, sympy.Number):
+                        # a named product (#1447) holds its operands symbolically;
+                        # its .value is the fold's magnitude in the fold's own
+                        # unit (600 for 600 mm/s), not the SI number unwrap
+                        # gives, so it is unwrapped as unwrap does
+                        substitutions[sym], _ = unwrap_for_evaluate(
+                            held, scaling_active=should_scale)
                     else:
                         substitutions[sym] = float(unscaled(sym))
                 else:

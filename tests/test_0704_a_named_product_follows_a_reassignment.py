@@ -244,3 +244,92 @@ def test_a_constitutive_parameter_set_again_reaches_the_product(model):
     params.shear_viscosity_0 = q(3e21, "Pa*s")
     assert params.shear_viscosity_0 is eta
     assert _si(q(e.value, str(e.units))) == pytest.approx(6e21)
+
+
+# ----------------------------------------------------------------------------
+# Products and quotients as a class, against values worked out by hand
+# ----------------------------------------------------------------------------
+# Named operands (L, K, M, U), bare quantities (s5, km1, mm250) and a number,
+# prefixed and unprefixed, one and two deep. Each expected value is the plain
+# float arithmetic of the operands' SI magnitudes; its units are those of the
+# same arithmetic on pint quantities in SI. Nothing is compared with what
+# another build gives. A fold that picks a prefixed unit (3 m / 5 s folds to
+# 600 mm/s) must not change what evaluate, unwrap or .value report.
+
+_NAMED = {"L": ("3", "m"), "K": ("2", "km"), "M": ("2", "s"), "U": ("4", "ms")}
+_BARE = {"s5": ("5", "s"), "km1": ("1", "km"), "mm250": ("250", "mm")}
+_ALL = list(_NAMED) + list(_BARE) + ["2"]
+_PREFIXED = {"K", "U", "km1", "mm250"}
+
+
+def _one_deep():
+    return [f"{a}{op}{b}" for a in _ALL for b in _ALL for op in "*/"
+            if a in _NAMED or b in _NAMED]
+
+
+def _two_deep():
+    forms = []
+    for f in _one_deep():
+        # the inner product folds; the outer one reads the fold
+        forms += [f"({f}){op}{c}" for op in "*/" for c in ("M", "mm250", "2")]
+        forms += [f"{c}{op}({f})" for op in "*/" for c in ("K", "2")]
+    return forms[::5]           # every fifth: each operand, prefix and order still met
+
+
+_CLASS_FORMS = _one_deep() + _two_deep()
+
+
+def _hand(form):
+    """The SI value and the SI dimensionality of ``form``, by plain arithmetic."""
+    from underworld3.scaling import units as ureg
+    floats, pints = {}, {}
+    for name, (number, unit) in {**_NAMED, **_BARE}.items():
+        si = ureg.Quantity(float(number), unit).to_base_units()
+        floats[name], pints[name] = float(si.magnitude), si
+    value = eval(form, {}, floats)
+    dims = (1 * eval(form, {}, pints)).dimensionality
+    return float(value), dims
+
+
+def _operands(tag):
+    env = {name: _expr(f"{name}_{tag}", q(float(number), unit))
+           for name, (number, unit) in _NAMED.items()}
+    env.update({name: q(float(number), unit) for name, (number, unit) in _BARE.items()})
+    return env
+
+
+@pytest.mark.parametrize("form", _CLASS_FORMS)
+def test_products_of_prefixed_and_named_operands_give_the_hand_value(form, model):
+    """``evaluate`` (in SI), ``.value`` with ``.units`` and, without reference
+    quantities, ``unwrap`` (the SI number) each give the hand value and
+    dimension of the product or quotient."""
+    want, dims = _hand(form)
+    tag = abs(hash((form, model))) % 10**8
+    e = eval(form, {}, _operands(tag))
+    got = _evaluated_si(e)
+    assert got == pytest.approx(want, rel=1e-10), f"evaluate {form}: {got} against {want}"
+    units = uw.get_units(e)
+    if units is not None or dims:
+        assert (1 * units).dimensionality == dims
+    if getattr(e, "value", None) is not None and getattr(e, "units", None) is not None:
+        held = _si(q(e.value, str(e.units)))
+        assert held == pytest.approx(want, rel=1e-10), f".value {form}: {held} against {want}"
+    if model == "no-references":
+        assert _reduce(e) == pytest.approx(want, rel=1e-10), f"unwrap {form}"
+
+
+def test_a_named_product_inside_other_expressions_gives_the_hand_value(model):
+    """A fold with a prefixed unit (3 m / 5 s is 600 mm/s) read as an atom of a
+    larger expression: inside a named wrapper, and times a coordinate (no
+    reference quantities, where a coordinate is a plain number)."""
+    L = _expr(f"L_inside_{model}", q(3, "m"))
+    inner = L / q(5, "s")
+    wrapper = uw.expression(f"W_inside_{model}", inner * 2, "W")
+    assert _evaluated_si(wrapper) == pytest.approx(1.2, rel=1e-10)
+    if model == "no-references":
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.5)
+        e = inner * mesh.X[0]
+        r = uw.function.evaluate(e, _POINT)
+        got = float(np.asarray(getattr(r, "magnitude", r)).ravel()[0])
+        assert got == pytest.approx(0.6 * _POINT[0, 0], rel=1e-10)
