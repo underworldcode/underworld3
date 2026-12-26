@@ -6814,6 +6814,9 @@ class Swarm(Stateful, uw_object):
             if outflow:
                 self._remove_the_particles_that_left(outflow, parked, parked_label)
         finally:
+            # released however the step ends, so a refusal or a failure inside
+            # it does not leave the swarm's deferred migration switched off
+            self._deferred_migration_suspended = False
             facet_hold.close()
 
         self.migrate(
@@ -6840,7 +6843,10 @@ class Swarm(Stateful, uw_object):
         The nearest facet decides, so at a corner where an open wall meets a
         closed one a particle goes the way of the wall it is nearer. The walls
         are the mesh's current facets, so an open wall follows a deformed mesh.
-        Only walls on the outside of the mesh can be named.
+        Only walls on the outside of the mesh can be named; ``All_Boundaries``
+        opens every wall at once. The mesh must be simplicial (triangles or
+        tetrahedra) and of the same dimension as its coordinates; others are
+        refused when the walls are set. Setting it is collective.
 
         Nothing comes in through an outflow wall: particles only leave. Where
         the flow enters through it (all of it, or part, as on a wall with
@@ -6863,6 +6869,15 @@ class Swarm(Stateful, uw_object):
             raise ValueError(
                 f"outflow_boundaries: {unknown} are not walls on the outside of "
                 f"this mesh; the walls are {exterior}."
+            )
+        # refused now, not at the first advection: outflow reads which wall each
+        # boundary facet belongs to, which only a simplicial mesh of full
+        # dimension provides (collective, as the facet geometry is)
+        if names and (mesh.dim != mesh.cdim or mesh._boundary_facet_labels() is None):
+            raise NotImplementedError(
+                "outflow_boundaries needs the mesh's boundary facets, which this mesh "
+                "does not provide: it needs a simplicial mesh (triangles or "
+                "tetrahedra) of the same dimension as its coordinates."
             )
         self._outflow_boundaries = tuple(dict.fromkeys(names))
         self.left_through = {n: 0 for n in self._outflow_boundaries}

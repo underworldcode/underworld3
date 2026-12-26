@@ -146,3 +146,54 @@ def test_restore_points_to_domain_func_is_deprecated():
     with pytest.warns(DeprecationWarning, match="restore_points_to_domain_func"):
         swarm.advection(sympy.Matrix([[0, -1]]), 0.01,
                         restore_points_to_domain_func=lambda c: c)
+
+
+def test_the_issues_box_with_reference_quantities_loses_exactly_its_leavers():
+    """The open floor in model units, as the particles are. The box is off the origin,
+    so a wall in metres (the facets were built from mesh.X.coords) is nowhere near it."""
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        shell_thickness=uw.quantity(2200, "km"),
+        thermal_diffusivity=uw.quantity(1e-6, "m**2/s"),
+        mantle_viscosity=uw.quantity(1e22, "Pa*s"),
+        temperature_contrast=uw.quantity(2500, "K"))
+    try:
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.5, 0.5), maxCoords=(1.5, 1.5),
+                                                 cellSize=0.1, qdegree=3)
+        swarm = uw.swarm.Swarm(mesh)
+        swarm.populate(fill_param=3)
+        n0 = swarm.local_size
+        y0 = np.array(swarm._particle_coordinates.data)[:, 1]
+        leaving = int((y0 < 0.75).sum())
+        swarm.outflow_boundaries = ["Bottom"]
+        for _ in range(5):
+            swarm.advection(sympy.Matrix([[0, -1]]), 0.05)     # model units
+        assert swarm.local_size == n0 - leaving
+        assert swarm.left_through == {"Bottom": leaving}
+    finally:
+        uw.reset_default_model()
+
+
+def test_a_quad_mesh_is_refused_when_the_walls_are_set():
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(8, 8), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0), qdegree=2)
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=2)
+    with pytest.raises(NotImplementedError, match="simplicial"):
+        swarm.outflow_boundaries = ["Bottom"]
+    assert swarm.outflow_boundaries == []
+
+
+def test_a_failure_inside_the_step_releases_the_deferred_migration(monkeypatch):
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.2, qdegree=2)
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=2)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("inside the step")
+
+    monkeypatch.setattr(type(swarm), "_land", fail)
+    with pytest.raises(RuntimeError, match="inside the step"):
+        swarm.advection(sympy.Matrix([[0, -1]]), 0.01)
+    assert not swarm._deferred_migration_suspended

@@ -11,7 +11,9 @@
     ``mesh.return_coords_to_bounds = None``, which older docs gave as the way to
     delete leaving particles, has not done that since the facet restore became
     the fallback: it restores them against the facets. Use
-    ``outflow_boundaries``.
+    ``outflow_boundaries``. It needs a simplicial mesh (triangles or
+    tetrahedra) and is refused on others when the walls are set;
+    ``All_Boundaries`` opens every wall.
   - **A closed curved wall keeps its particles (#1446)**: an annulus or shell's
     outer wall is straight edges (flat faces) between nodes on the circle
     (sphere). A particle between an edge and the arc was not restored by the

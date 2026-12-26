@@ -189,11 +189,13 @@ def test_populate_after_add_raises(mesh):
 def test_re_add_after_particles_leave_domain(mesh):
     """Simulate update_swarm(): particles leave domain, re-add from initial snapshot.
 
-    This is the pattern from sandbox_wedge_model.py where return_coords_to_bounds=None
-    allows particles to escape. After advection, some cells become empty and need
-    re-population from the initial particle snapshot.
+    This is the pattern from sandbox_wedge_model.py, where particles leave the
+    domain. After advection, some cells become empty and need re-population from
+    the initial particle snapshot. (The particles are moved out directly below, so
+    the restore setting does not matter here; swarm.outflow_boundaries is how an
+    advection lets them leave.)
     """
-    mesh.return_coords_to_bounds = None  # allow particles to escape
+    mesh.return_coords_to_bounds = None
 
     swarm = uw.swarm.Swarm(mesh)
     material = swarm.add_variable(name="material", size=1, dtype=int)

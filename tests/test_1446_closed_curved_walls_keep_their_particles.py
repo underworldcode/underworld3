@@ -263,3 +263,70 @@ def test_every_point_in_the_gap_between_a_facet_and_the_circle_is_a_candidate(un
     assert outside.mean() > 0.9                  # (a few round to the edge itself)
     near = swarm._facet_restore_candidates(pts, within_reach=True)
     assert near[outside].all()
+
+
+# --- reference quantities: the facets are in model units, as the particles are ---
+
+
+@pytest.fixture
+def reference_quantities():
+    """A model with reference quantities, so mesh.X.coords is in metres while the
+    particles are in model units; the default model is restored afterwards."""
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        shell_thickness=uw.quantity(2200, "km"),
+        thermal_diffusivity=uw.quantity(1e-6, "m**2/s"),
+        mantle_viscosity=uw.quantity(1e22, "Pa*s"),
+        temperature_contrast=uw.quantity(2500, "K"))
+    yield
+    uw.reset_default_model()
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda: uw.meshing.Annulus(radiusInner=0.55, radiusOuter=1.0,
+                                            cellSize=1.0 / 16, qdegree=2), id="annulus"),
+    pytest.param(lambda: uw.meshing.SphericalShell(radiusInner=0.55, radiusOuter=1.0,
+                                                   cellSize=0.25, qdegree=2), id="shell"),
+])
+def test_a_closed_curved_mesh_with_reference_quantities_keeps_its_particles_still(
+        reference_quantities, make):
+    """At zero velocity no particle moves and none is lost (all were deleted when the
+    facets were built in metres)."""
+    mesh = make()
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=2)
+    X0 = np.array(swarm._particle_coordinates.data, copy=True)
+    swarm.advection(sympy.Matrix([[0] * mesh.cdim]), uw.quantity(1.0, "Myr"))
+    X1 = np.asarray(swarm._particle_coordinates.data)
+    assert X1.shape == X0.shape
+    assert np.max(np.abs(X1 - X0)) == 0.0
+
+
+def test_the_facet_geometry_is_in_model_units(reference_quantities):
+    mesh = uw.meshing.Annulus(radiusInner=0.55, radiusOuter=1.0, cellSize=1.0 / 16, qdegree=2)
+    fpts, _ = mesh._boundary_facet_geometry()
+    r = np.linalg.norm(fpts, axis=2)
+    assert r.max() <= 1.0 + 1.0e-9 and r.min() >= 0.55 - 1.0e-2
+
+
+def test_a_move_through_a_second_mesh_on_the_same_dm_lapses_the_exact_clamp():
+    m = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                          cellSize=0.1)
+    assert m._analytic_closure_is_exact
+    m2 = uw.discretisation.Mesh(m.dm)
+    X = np.array(m2.X.coords, dtype=float, copy=True)
+    X[:, 0] -= 0.1 * X[:, 0] * np.sin(np.pi * X[:, 1])
+    m2.deform(X)
+    assert not m._analytic_closure_is_exact
+
+
+def test_reading_the_facet_geometry_leaves_the_coordinates_and_the_cache_alone():
+    """The facets are read from the coordinate vector without a writable view (which
+    bumps its state): the geometry is cached across calls and nothing keyed on the
+    coordinates' state is invalidated by reading them."""
+    mesh = uw.meshing.Annulus(radiusInner=0.55, radiusOuter=1.0, cellSize=1.0 / 8, qdegree=2)
+    first = mesh._boundary_facet_geometry()[0]
+    state = mesh.dm.getCoordinatesLocal().stateGet()
+    second = mesh._boundary_facet_geometry()[0]
+    assert second is first
+    assert mesh.dm.getCoordinatesLocal().stateGet() == state

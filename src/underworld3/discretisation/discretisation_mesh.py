@@ -4579,21 +4579,28 @@ class Mesh(Stateful, uw_object):
         so swarm advection need not test its particles against the facets. Holds
         for the closure and geometry it was declared with: see
         :attr:`_analytic_closure_is_exact`."""
+        cvec = self.dm.getCoordinatesLocal()
         self._exact_closure_at = (self._analytic_return_coords_to_bounds,
-                                  self._geometry_version)
+                                  self._geometry_version, cvec.handle, cvec.stateGet())
 
     @property
     def _analytic_closure_is_exact(self):
         """True while the closure declared exact is the mesh's restore and the
         geometry has not changed since: any deform, direct coordinate write,
         mover or remesh (each bumps ``_geometry_version`` or sets
-        ``_geometry_deformed``) and any assigned closure turn it off, and an
-        adapted mesh is a new mesh that was never declared."""
+        ``_geometry_deformed``), a move through another Mesh on the same DM
+        (the coordinate vector's state) and any assigned closure turn it off,
+        and an adapted mesh is a new mesh that was never declared."""
         declared = getattr(self, "_exact_closure_at", None)
-        return (declared is not None
-                and not getattr(self, "_geometry_deformed", False)
-                and declared[0] is self._analytic_return_coords_to_bounds
-                and declared[1] == getattr(self, "_geometry_version", None))
+        if declared is None or getattr(self, "_geometry_deformed", False):
+            return False
+        # the coordinate vector's handle and state as well, as the facet cache
+        # keys on them: a move made through another Mesh on the same DM bumps
+        # neither this mesh's version nor its deformed flag
+        cvec = self.dm.getCoordinatesLocal()
+        return (declared[0] is self._analytic_return_coords_to_bounds
+                and declared[1:] == (getattr(self, "_geometry_version", None),
+                                     cvec.handle, cvec.stateGet()))
 
     def _boundary_facet_geometry(self, with_corner_normals=False):
         """Boundary facets of the CURRENT geometry of the whole mesh, gathered from
@@ -4613,7 +4620,14 @@ class Mesh(Stateful, uw_object):
                 f"return_coords_to_bounds a function that puts a point back on "
                 f"the surface."
             )
-        coords = numpy.ascontiguousarray(self.X.coords)
+        # Model coordinates, the units particles and trace-back feet are in, read
+        # from the DM's current local coordinate vector (the one the key below
+        # holds, so a move made through another Mesh on the same DM is seen).
+        # Not mesh.X.coords, which is in metres when the model has reference
+        # quantities: a facet geometry in metres put every particle outside the
+        # mesh, and one advection step deleted them all.
+        cvec = self.dm.getCoordinatesLocal()
+        coords = numpy.ascontiguousarray(cvec.array_r.reshape(-1, self.cdim))
         # Keyed on the geometry counter, which every coordinate change through the
         # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
         # the smoothing API, remesh, the old-frame trace-back), which does not clear
@@ -4622,7 +4636,6 @@ class Mesh(Stateful, uw_object):
         # key for a write that reaches the coordinates without the rebuild, and the
         # PETSc coordinate vector (its handle and object state, which reads leave
         # alone) for a move made through another Mesh on the same DM.
-        cvec = self.dm.getCoordinatesLocal()
         stamp = (getattr(self, "_geometry_version", 0), coords.shape, float(coords.sum()),
                  cvec.handle, cvec.stateGet())
         cache = self._bnd_restore_cache
