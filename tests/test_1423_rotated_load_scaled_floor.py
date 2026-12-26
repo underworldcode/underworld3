@@ -59,6 +59,8 @@ def _annulus_stokes(mesh, load, datum=None, tolerance=None, options=None):
 
 
 def _velocity(v):
+    """This rank's nodal values. Comparisons go through ``_rel``, which sums
+    over every rank, so each rank takes the same decision."""
     return np.asarray(v.array).ravel().copy()
 
 
@@ -68,7 +70,15 @@ def annulus():
 
 
 def _rel(a, b):
-    return np.linalg.norm(a - b) / np.linalg.norm(b)
+    """Relative L2 difference over every rank's values (collective)."""
+    num = uw.mpi.comm.allreduce(float(np.sum((a - b) ** 2)), uw.MPI.SUM)
+    den = uw.mpi.comm.allreduce(float(np.sum(b**2)), uw.MPI.SUM)
+    return np.sqrt(num / den)
+
+
+def _all_zero(u):
+    """True on every rank when every rank's values are zero (collective)."""
+    return uw.mpi.comm.allreduce(bool(np.all(u == 0.0)), uw.MPI.LAND)
 
 
 @pytest.mark.level_2
@@ -108,28 +118,39 @@ def test_user_snes_atol_is_absolute_and_wins(annulus):
 @pytest.mark.level_2
 def test_default_floor_is_relative_to_the_rest_state(annulus):
     """With no user ``snes_atol`` the floor is ``min(1e-9, rtol)`` times the
-    rest-state scale, reported with it."""
+    rest-state scale, reported with it. At load 1e-12 the residual at rest is
+    about 1e-13, far below the old fixed floor of 1e-11: the solve must still
+    take a step and leave a non-zero answer."""
     st, v = _annulus_stokes(annulus, 1.0e-12)
     st.solve()
     info = st._rotated_freeslip_info
+    assert info["converged"]
+    assert info["nonlinear_iterations"] >= 1
+    assert not _all_zero(_velocity(v))
     S = info["floor_scale"]
     assert S > 0.0
-    assert info["atol_floor"] == pytest.approx(min(1.0e-9, float(st.tolerance)) * S)
+    # abs=0: the floor is about 1e-22 here, which approx's default absolute
+    # tolerance (1e-12) would accept whatever its value
+    assert info["atol_floor"] == pytest.approx(
+        min(1.0e-9, float(st.tolerance)) * S, rel=1.0e-12, abs=0.0)
 
 
 @pytest.mark.level_2
 def test_a_tight_tolerance_is_honoured(annulus):
     """At tolerance 1e-10 the cold solve ends within about 2 * tol * S: the
-    floor does not loosen a tolerance tighter than its own constant."""
+    floor does not loosen a tolerance tighter than its own constant. At load
+    1e-3, S is about 1e-4, so 2 * tol * S is about 1e-14, below any fixed floor
+    of 1e-11."""
     tol = 1.0e-10
-    st, v = _annulus_stokes(annulus, 1.0, tolerance=tol)
+    st, v = _annulus_stokes(annulus, 1.0e-3, tolerance=tol)
     st.solve()
     info = st._rotated_freeslip_info
     assert info["converged"]
     S = info["ref"]
     assert info["rnorm"] <= 2.0 * tol * S, (info["rnorm"], 2.0 * tol * S)
     # the floor's constant is the tolerance here, not 1e-9
-    assert info["atol_floor"] == pytest.approx(tol * info["floor_scale"])
+    assert info["atol_floor"] == pytest.approx(tol * info["floor_scale"],
+                                               rel=1.0e-12, abs=0.0)
 
 
 @pytest.mark.level_2
@@ -141,7 +162,8 @@ def test_rest_state_converges_with_no_iterations(annulus):
     u = _velocity(v)
     assert info["converged"]
     assert info["nonlinear_iterations"] == 0
-    assert np.all(np.isfinite(u)) and np.all(u == 0.0)
+    assert uw.mpi.comm.allreduce(bool(np.all(np.isfinite(u))), uw.MPI.LAND)
+    assert _all_zero(u)
     assert np.isfinite(info["rnorm"])
 
 
@@ -150,7 +172,7 @@ def test_warm_start_with_a_datum_scales_with_the_datum(annulus):
     """A problem driven by its wall datum alone, warm-started from the
     solution for a nearby datum: the warm solve's answer, divided by the datum
     scale, is the same at scales 1 and 1e-9."""
-    answers = []
+    answers, scales = [], []
     for scale in (1.0, 1.0e-9):
         st, v = _annulus_stokes(annulus, 0.0, datum=0.1 * scale)
         st.solve()
@@ -160,8 +182,17 @@ def test_warm_start_with_a_datum_scales_with_the_datum(annulus):
         info = st2._rotated_freeslip_info
         assert info["converged"], scale
         assert info["nonlinear_iterations"] >= 1, scale
+        # the floor's scale includes the datum: the residual at rest with the
+        # datum imposed, which is the cold solve's reference for the same datum
+        # (about 8 times this warm start's own r0)
+        cold, _ = _annulus_stokes(annulus, 0.0, datum=0.11 * scale)
+        cold.solve()
+        scales.append((info.get("floor_scale"), cold._rotated_freeslip_info["ref"],
+                       info["ref"]))
         answers.append(_velocity(v2) / scale)
     assert _rel(answers[1], answers[0]) < 1.0e-8, _rel(answers[1], answers[0])
+    for S_warm, S_cold, ref_warm in scales:
+        assert S_warm == pytest.approx(S_cold, rel=1.0e-3), (S_warm, S_cold, ref_warm)
 
 
 def _maxwell_fault_slip(scale, dt=0.05, steps=30):
@@ -197,11 +228,14 @@ def _maxwell_fault_slip(scale, dt=0.05, steps=30):
     for k in range(steps):
         st.solve(timestep=dt, zero_init_guess=(k == 0))
         info = st._rotated_freeslip_info
-        c, j, n = FC.fault_pair_jumps(st, "Fault", info)
+        # gathered: the pairs are rank-local, and a rank without any would
+        # raise at the argmin while the others wait in the next solve
+        c, j, n = FC.fault_pair_jumps(st, "Fault", info, gather=True)
         tangent = np.column_stack([-n[:, 1], n[:, 0]])
         V = np.einsum("ij,ij->i", j, tangent)[np.argmin(np.abs(c[:, 0]))]
         slip += V * dt
-        out.append((slip / scale, info["nonlinear_iterations"], info["converged"]))
+        out.append((slip / scale, info["nonlinear_iterations"], info["converged"],
+                    info["rnorm0"], info.get("floor_scale")))
     return out
 
 
@@ -211,7 +245,27 @@ def test_maxwell_fault_steps_scale_with_the_load():
     divided by the load, and the same iteration count at every step."""
     a = _maxwell_fault_slip(1.0)
     b = _maxwell_fault_slip(1.0e-6)
-    for k, ((s1, i1, ok1), (s2, i2, ok2)) in enumerate(zip(a, b)):
+    for k, ((s1, i1, ok1, _, _), (s2, i2, ok2, _, _)) in enumerate(zip(a, b)):
         assert ok1 and ok2, k
         assert i1 == i2, (k, i1, i2)
         assert abs(s2 - s1) <= 1.0e-8 * abs(s1), (k, s1, s2)
+
+
+@pytest.mark.level_3
+def test_steady_viscoelastic_steps_are_still_solved():
+    """Warm-started viscoelastic steps run into steady creep (dt = 0.5), where
+    each step's own starting residual falls to about 2e-8 of the residual at
+    rest. Every step must still take a Newton step: the floor is measured
+    against the residual at rest (with the stress history in place), not the
+    step's own small r0, and its constant is small enough to leave such a step
+    to the tolerance."""
+    out = _maxwell_fault_slip(1.0, dt=0.5, steps=15)
+    S0 = out[0][4]
+    for k, (_, its, ok, r0, S) in enumerate(out):
+        assert ok, k
+        assert its >= 1, (k, its, r0 / S)
+        # the scale on a warm step is the residual at rest, which stays near
+        # the cold step's (1.5e-2 to 1.7e-2 here), not the step's own r0
+        assert S >= 0.5 * S0, (k, S, S0, r0)
+    # the run reaches the regime this test is about
+    assert out[-1][3] / out[-1][4] < 1.0e-6, out[-1][3] / out[-1][4]
