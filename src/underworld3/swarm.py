@@ -286,6 +286,11 @@ def _proxy_scalar_in_model_units(value, target_units, what, meaning):
     if q is None:
         return float(value)
     from underworld3.scaling import units as ureg
+    if not uw.get_default_model().has_units():
+        raise ValueError(
+            f"{what} is given with units ({q.units}), but the model has no reference "
+            f"quantities, so it has no units to read them in: give {what} as a plain "
+            f"number in model units, or set the model's reference quantities")
     if target_units is None:
         raise ValueError(
             f"{what} is given with units ({q.units}), but the variable has none: give "
@@ -1524,6 +1529,47 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             else:
                 return i + j * self.shape[0]
 
+    @property
+    def _proxy_stale(self):
+        """Whether the proxy mesh variable is behind the particles."""
+        return getattr(self, "_proxy_stale_flag", False)
+
+    @_proxy_stale.setter
+    def _proxy_stale(self, value):
+        """Set staleness; each proxy mesh variable keeps a copy, with a weak
+        reference to the swarm and to this variable, so an evaluation that
+        reads it can tell a proxy that can never be refreshed (its swarm or
+        this variable gone) and is behind the particles (#1398), without
+        holding either. A fresh proxy also records the swarm's population
+        generation it was fitted at."""
+        self._proxy_stale_flag = bool(value)
+        owner = weakref.ref(self)
+        swarm_ref = getattr(self, "_swarm_ref", None)
+        swarm = swarm_ref() if swarm_ref is not None else None
+        for proxy in self._proxy_mesh_variables():
+            proxy._proxy_stale_mirror = bool(value)
+            proxy._proxy_swarm_ref = swarm_ref
+            proxy._proxy_owner_ref = owner
+            if not value and swarm is not None:
+                # the particles it was fitted from: once this variable is gone,
+                # a later population (a migration, an add) is what says the
+                # proxy is behind, as nothing is left to mark it (#1398)
+                proxy._proxy_fitted_generation = swarm._population_generation
+
+    def _proxy_mesh_variables(self):
+        """The proxy mesh variables this variable refreshes (and their base
+        variables, which is what an expression's symbols name)."""
+        found = []
+        for proxy in [getattr(self, "_meshVar", None)] + list(
+                getattr(self, "_meshLevelSetVars", None) or []):
+            if proxy is None:
+                continue
+            found.append(proxy)
+            base = getattr(proxy, "_base_var", None)
+            if base is not None:
+                found.append(base)
+        return found
+
     def _create_proxy_variable(self):
         # release if defined
         old_meshVar = getattr(self, "_meshVar", None)
@@ -1604,6 +1650,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             base = getattr(self._meshVar, "_base_var", None)
             if base is not None:
                 base._remesh_reinit_callback = _mark_proxy_stale
+            self._proxy_stale = True     # not yet projected; marks the new proxy (#1398)
 
     def _update(self):
         """
@@ -1642,10 +1689,13 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         warnings.warn(
             f"{type(self).__name__} '{self.clean_name}': the parent swarm no longer "
             "exists; the proxy mesh variable retains its last projection and "
-            "cannot be refreshed.",
+            "cannot be refreshed. It is behind the particles, so evaluating it is "
+            "refused (#1398).",
             stacklevel=3,
         )
-        self._proxy_stale = False  # nothing can ever refresh it again
+        # Never try to refresh it again, but leave the proxies marked stale:
+        # the symbol may still be taken, and evaluation refuses it (#1398).
+        self._proxy_stale_flag = False
         return True
 
     @uw.collective_operation
@@ -1968,17 +2018,26 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             if X.shape[0] > 0:
                 coords = np.ascontiguousarray(new_coords)
                 r = float(radius)
-                resolved_nnn, resolved_order = self._resolve_stencil(nnn, order, X.shape[0])
+                # The stencil size that makes a node "full" is the same on every rank
+                # (2(dim+1), or nnn if given), not capped by how many particles this
+                # rank happens to see: capped, a rank holding fewer particles than the
+                # stencil would fit nodes another rank (or one rank) averages.
+                k_full = nnn if nnn is not None else 2 * (self.swarm.mesh.dim + 1)
+                full_nnn, full_order = self._resolve_stencil(k_full, order, max(X.shape[0], k_full))
+                k_query = min(k_full, X.shape[0])
                 kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
-                dist, idx = kdt.query(coords, k=resolved_nnn, sqr_dists=False)
+                dist, idx = kdt.query(coords, k=k_query, sqr_dists=False)
                 dist = np.asarray(dist, dtype=np.float64).reshape(coords.shape[0], -1)
                 idx = np.asarray(idx).reshape(coords.shape[0], -1)
-                full = dist[:, -1] <= r
+                if X.shape[0] >= k_full:
+                    full = dist[:, k_full - 1] <= r
+                else:
+                    full = np.zeros(coords.shape[0], dtype=bool)
                 partial = (dist[:, 0] <= r) & ~full
                 if full.any():
                     Values[full] = np.asarray(kdt.rbf_interpolator_local(
-                        coords[full], np.ascontiguousarray(D), resolved_nnn,
-                        order=resolved_order, monotone=monotone,
+                        coords[full], np.ascontiguousarray(D), full_nnn,
+                        order=full_order, monotone=monotone,
                     )).reshape(-1, Values.shape[1])
                 if partial.any():
                     d = dist[partial]
@@ -4322,8 +4381,11 @@ class Swarm(Stateful, uw_object):
         """
         Assign swarm to a new mesh with dimensional validation and proxy updates.
 
-        Collective: every rank sets it, together, because the proxy mesh
-        variables are made again on the new mesh.
+        Collective: every rank sets it, together. The particles are migrated
+        onto the new mesh's partition, inside ``migration_disabled()`` too (each rank then holds the particles in
+        its part of the new mesh; any outside the new mesh are handled as
+        ``migrate()`` handles them), cells found on the old mesh are dropped,
+        and the proxy mesh variables are made again on the new mesh.
 
         Parameters
         ----------
@@ -4387,6 +4449,25 @@ class Swarm(Stateful, uw_object):
         # Update swarm's cached dimensions
         self.dim = new_mesh.dim
         self.cdim = new_mesh.cdim
+
+        # Move the particles onto the new mesh (#1396). A swarm's DMSwarm has
+        # no cell DM to re-point (DMSWARM_BASIC); what tied it to the old mesh
+        # was each particle's rank (the old mesh's partition) and its cached
+        # owning cell. Drop what was found on the old mesh, then migrate,
+        # collectively as this setter is, so each rank holds the particles in
+        # its part of the new mesh, before the proxies are made there.
+        # Migrate inside migration_disabled() too, as
+        # _force_migration_after_mesh_change does: migrate() would return at
+        # once, and the geometry version stamped below would stop anything
+        # from moving the swarm later, leaving particles outside the new mesh
+        # with no cell, and proxies that are never fitted there.
+        self._owning_cells_cache = None
+        self._kdtree = None
+        disabled, self._migration_disabled = self._migration_disabled, False
+        try:
+            self.migrate()
+        finally:
+            self._migration_disabled = disabled
 
         # Recreate all proxy variables for new mesh
         for var in self._vars.values():
@@ -6946,6 +7027,87 @@ def _proxy_ids(var):
     return _ids_of(meshvars)
 
 
+def _refuse_proxies_never_refreshed(meshvars):
+    """Refuse, on every rank together, reading a swarm proxy that can never be
+    refreshed and is behind its particles (#1398).
+
+    A swarm variable holds its swarm by weak reference, and the swarm holds
+    its variables the same way. Once either has been collected while the
+    proxy was behind (never projected, or the particles changed since), its
+    numbers never match the particles again. Each rank says, per proxy read,
+    whether its swarm or variable is gone there and whether it is behind
+    there; a proxy that is gone on any rank and behind on any rank is refused.
+    Where only the variable is gone, the proxy is behind once the live
+    swarm's population generation has moved on since the fit (a migration
+    bumps it, whether or not a particle moved: refused on the safe side), or
+    while a coordinate write waits for its migration.
+    The decision is agreed before any refresh: a refresh is collective, and a
+    rank whose swarm is gone takes no part in it.
+
+    Collective whenever ``meshvars`` holds a swarm proxy. Every caller runs on
+    every rank with the same ``meshvars`` (an evaluate or a gradient that
+    reads a proxy, a solve), so every rank agrees, in the same order.
+    """
+    proxies = [mv for mv in meshvars if hasattr(mv, "_proxy_owner_ref")]
+    if not proxies:
+        return
+    state = {}
+    for mv in proxies:
+        swarm_ref = getattr(mv, "_proxy_swarm_ref", None)
+        owner_ref = mv._proxy_owner_ref
+        swarm = swarm_ref() if swarm_ref is not None else None
+        variable_gone = owner_ref() is None
+        gone = (swarm_ref is not None and swarm is None) or variable_gone
+        behind = bool(getattr(mv, "_proxy_stale_mirror", False))
+        if variable_gone and swarm is not None:
+            # nothing marks it behind once its variable is gone; the live
+            # swarm's population moving on since the fit does, and so does a
+            # coordinate write still waiting for its migration (swarm.coords =,
+            # a plain write, a write inside migration_disabled()), which has
+            # not moved the population on yet
+            fitted = getattr(mv, "_proxy_fitted_generation", None)
+            behind = (behind or fitted is None
+                      or swarm._population_generation > fitted
+                      or bool(getattr(swarm, "_needs_migration", False)))
+        name = getattr(mv, "clean_name", getattr(mv, "name", "?"))
+        was_gone, was_behind = state.get(name, (False, False))
+        state[name] = (was_gone or gone, was_behind or behind)
+    if uw.mpi.size > 1:
+        agreed = {}
+        for rank_state in uw.mpi.comm.allgather(state):
+            for name, (gone, behind) in rank_state.items():
+                was_gone, was_behind = agreed.get(name, (False, False))
+                agreed[name] = (was_gone or gone, was_behind or behind)
+        state = agreed
+    refused = sorted(name for name, (gone, behind) in state.items() if gone and behind)
+    if refused:
+        raise RuntimeError(
+            f"reading the proxy {', '.join(refused)} of a swarm variable that, or whose "
+            "swarm, has been garbage collected while the proxy was not up to date: it "
+            "can never be refreshed, and its values do not match the particles. "
+            "Variables cannot outlive their parent swarm: keep the swarm and the "
+            "variable while an expression that reads it is used.")
+
+
+def _meshvars_read_by(exprs):
+    """The mesh variables the expressions read, found as ``extract_meshes``
+    finds their meshes: by the applied functions' variable references."""
+    import sympy
+    from underworld3.function.expressions import UWexpression
+    found = []
+    for fn in exprs:
+        if isinstance(fn, UWexpression):
+            fn = fn.sym
+        if not hasattr(fn, "atoms"):
+            continue
+        for atom in fn.atoms(sympy.Function):
+            ref = getattr(type(atom), "meshvar", None)
+            var = ref() if callable(ref) else ref
+            if var is not None and all(var is not v for v in found):
+                found.append(var)
+    return found
+
+
 def _sync_swarms_holding(mesh, meshvars):
     """Refresh, agreed over the ranks, every swarm on ``mesh`` whose proxy is
     one of ``meshvars``, and every surface variable whose proxy is; nothing
@@ -6958,6 +7120,7 @@ def _sync_swarms_holding(mesh, meshvars):
     """
     if mesh is None:
         return
+    _refuse_proxies_never_refreshed(meshvars)       # agreed, before any refresh (#1398)
     wanted = _ids_of(meshvars)
     for swarm in sorted(getattr(mesh, "_registered_swarms", ()),
                         key=lambda s: s._instance_number):

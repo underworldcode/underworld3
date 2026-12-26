@@ -316,6 +316,21 @@ def test_a_radius_that_is_not_positive_is_refused(mesh, radius):
     with pytest.raises(ValueError, match="must be positive"):
         uw.swarm.SwarmVariable("r", swarm, 1, proxy_location="nodes", proxy_empty=0.0,
                                proxy_empty_radius=radius)
+
+
+def test_a_quantity_is_refused_without_reference_quantities(mesh):
+    """With no reference quantities there are no units to read a quantity in: a radius of
+    1 km would silently become 1000 model units. Refused, as a variable with units is."""
+    swarm = uw.swarm.Swarm(mesh)
+    with pytest.raises(ValueError, match="no reference"):
+        uw.swarm.SwarmVariable("q1", swarm, 1, proxy_location="nodes", proxy_empty=0.0,
+                               proxy_empty_radius=uw.quantity(1, "km"))
+    with pytest.raises(ValueError, match="no reference"):
+        uw.swarm.SwarmVariable("q2", swarm, 1, proxy_location="cells", proxy_empty=uw.quantity(2, "MPa"))
+    # plain numbers are model units, as before
+    uw.swarm.SwarmVariable("q3", swarm, 1, proxy_location="nodes", proxy_empty=0.0, proxy_empty_radius=0.08)
+
+
 # --- proxy_sampling="project": the lumped projection --------------------------------
 
 

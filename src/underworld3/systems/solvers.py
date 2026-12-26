@@ -116,6 +116,79 @@ def _history_record(constitutive_model):
     return flux if encode is None else encode(flux)
 
 
+def _models_on_a_smooth_yield_law(constitutive_model):
+    """The elastic, yielding models in ``constitutive_model`` (itself, or each
+    constituent of a multi-material model) whose yield law is the smooth one
+    (``yield_mode = "softmin"``, δ > 0)."""
+    from underworld3.function.expressions import _unwrap_for_compilation
+
+    def finite(m, name):
+        # is_viscoplastic reads .sym, which for a yield stress given as an
+        # expression is the expression, never oo: look through it. (A shear
+        # modulus of oo given that way cannot be solved at all: is_elastic builds
+        # the elastic terms with it.)
+        sym = _unwrap_for_compilation(getattr(m.Parameters, name).sym,
+                                      keep_constants=False, return_self=False)
+        return sym is not sympy.oo
+
+    models = getattr(constitutive_model, "_constitutive_models", None) or [constitutive_model]
+    return [m for m in models
+            if getattr(m, "yield_mode", None) == "softmin"
+            and float(getattr(m, "yield_softness", 0.0)) > 0.0
+            and getattr(m, "is_elastic", False) and getattr(m, "is_viscoplastic", False)
+            and finite(m, "yield_stress")]
+
+
+def _notice_smooth_yield_loses_stress_each_step(solver):
+    """Tell the run that its smooth yield law is paid for again at every step
+    (#1432): once for the model on the solver, and again when another model is
+    put on it.
+
+    The smooth yield law differs from the exact one short of yield. With the
+    default sqrt smoother and ``"onset"`` anchor it sits below it: at a stress
+    ratio :math:`f = \\tau/\\tau_y` it gives up about
+    :math:`\\delta^2 f / (4(1 - f))` of the stress, for :math:`\\delta \\ll 1 - f`. A viscous model pays that
+    once, as a change of law. An elastic model pays it again at every step,
+    because its stress history keeps the stress the law produced, so the
+    difference grows with the number of steps rather than with time. The law is
+    the user's choice and is not changed here. Decided from the model's settings,
+    which are the same on every rank; said on rank 0. Called once the step's
+    elastic timestep is set, since a model without one is not elastic."""
+    cm = solver.constitutive_model
+    if getattr(solver, "_smooth_yield_notice_for", None) is cm:
+        return
+    flagged = _models_on_a_smooth_yield_law(cm)
+    if not flagged:
+        return
+    solver._smooth_yield_notice_for = cm
+    if uw.mpi.rank != 0:
+        return
+    m = flagged[0]
+    delta = float(m.yield_softness)
+    smoother = getattr(m, "yield_smoother", "sqrt")
+    anchor = getattr(m, "yield_anchor", "onset")
+    law = (f"yield_mode='softmin', yield_softness={delta:g}, "
+           f"yield_smoother={smoother!r}, yield_anchor={anchor!r}")
+    if smoother == "sqrt" and anchor == "onset":
+        size = (f"Below yield it gives up about delta^2 f / (4 (1 - f)) of the "
+                f"stress (for delta well below 1 - f), f being the stress over the "
+                f"yield stress, and an elastic "
+                f"model gives that up again at every step: a stress held near 0.8 "
+                f"of yield loses 11 % over 16 steps at delta = 0.1, and 0.16 % at "
+                f"delta = 0.01.")
+    else:
+        size = ("This law differs from the exact one below yield, and an elastic "
+                "model carries that difference into its stress history again at "
+                "every step, so it grows with the number of steps.")
+    _warn_from_caller(
+        f"an elastic model here yields on the smooth yield law ({law}). {size} "
+        f"yield_mode='min' is exact; where the whole domain can yield at once, "
+        f"solve the first two steps after each change of a held traction with "
+        f"zero_init_guess=True (the second would otherwise start from the first "
+        f"step's velocity). "
+        f"See #1432 and the plasticity-solvers guide.")
+
+
 def _history_psi_fn(constitutive_model):
     """:func:`_history_record`, transposed to the history's row layout."""
     return _history_record(constitutive_model).T
@@ -572,6 +645,16 @@ class _StressHistoryMixin:
     here; the Stokes solver, which carries the split, overrides it.
     """
 
+    #: The stress history on a mesh without a split-node fault (see
+    #: :attr:`stress_transport`); the thin sheet's is the grid.
+    _default_stress_transport = "semi_lagrangian"
+
+    #: On a faulted mesh, whose stress history is not transported, a run is told
+    #: (once) when the material has moved this many cell diameters since the
+    #: history was made: the store places a stress no better than about a cell,
+    #: so this is where its not moving begins to matter.
+    _UNMOVED_STORE_NOTICE_CELLS = 0.5
+
     def _devss_refresh(self, verbose=False):
         """No DEVSS split on this solver."""
         return
@@ -582,10 +665,26 @@ class _StressHistoryMixin:
         (default), ``"integration_point"``, ``"forward"``, ``"lagrangian"`` or
         ``"eulerian"``.
 
-        On a mesh with a split-node fault the default is ``"eulerian"`` instead,
-        and the tracing flavours (``"semi_lagrangian"``, ``"integration_point"``,
-        ``"forward"``) are refused when the history is made: a trace next to the
-        slit can read the other side of it (#871).
+        On a mesh with a split-node fault the default is ``"none"`` instead, held
+        in the discontinuous store: the history at the stress's own degree,
+        never transported. With a P2 velocity on simplex cells, the stress of a
+        law that is linear with coefficients constant in each cell (and no
+        objective-rate term) is discontinuous P1, so the store holds the
+        solve's stress to the projection's tolerance and saving it loses
+        nothing; elsewhere its projection is cell by cell. Keeping a history in
+        its own discontinuous space is the standard practice of
+        integration-point history.
+        A continuous store cannot hold a stress that jumps between cells, least
+        of all where the stress is singular, at a fault tip: each save drops
+        that part, the next step makes it again by slipping, and the fault
+        creeps at a fixed slip per step whatever the step (#1314). So
+        ``"eulerian"`` is refused on a faulted mesh, and so are the tracing
+        flavours (``"semi_lagrangian"``, ``"integration_point"``,
+        ``"forward"``): a trace next to the slit can read the other side of it
+        (#871). ``"lagrangian"`` stays available, for a deformation large
+        enough that the stress must move with the material; a faulted run is
+        told once the material has moved half a cell diameter from the
+        stress it left in the store.
 
         ``"forward"`` carries the stress from a fixed set of launch points inside
         the cells (the integration points), one forward trajectory a step, and
@@ -609,18 +708,19 @@ class _StressHistoryMixin:
         keeps the stress history on the grid and never transports it: the
         choice when the displacement per step is far below a cell (a tidal or
         seismic cycle), where every transport is a numerical cost with no
-        physics in it, and where a traced-back query across a split-node fault
-        can read the other side of the slit. The default
-        is ``"semi_lagrangian"``. Set
+        physics in it. Without a fault its store is continuous, as the
+        Eulerian one's is. The default is ``"semi_lagrangian"``. Set
         it before the constitutive model is assigned: assigning the model
         creates the history, and the choice cannot change after that.
         """
         if hasattr(self, "_stress_transport"):
             return self._stress_transport
         # the effective default: on a mesh with a split-node fault the history
-        # is made on the grid (see _resolve_stress_transport_for_faults; this
+        # is the discontinuous store (see _resolve_stress_transport_for_faults; this
         # read is rank-local, the decision when the history is made is not)
-        return "eulerian" if getattr(self.mesh, "_fault_point_pairs", None) else "semi_lagrangian"
+        if getattr(self.mesh, "_fault_point_pairs", None):
+            return "none"
+        return self._default_stress_transport
 
     @stress_transport.setter
     def stress_transport(self, value):
@@ -676,6 +776,7 @@ class _StressHistoryMixin:
             # D starts from the velocity as it is now, so the DEVSS pair
             # cancels on the first step as it does on every later one.
             self._devss_refresh()
+        _notice_smooth_yield_loses_stress_each_step(self)
 
     def _stress_history_advance(self, timestep, verbose=False, evalf=False):
         """Carry the stress history to where the momentum solve will read it.
@@ -704,6 +805,8 @@ class _StressHistoryMixin:
 
         self.DFDt.update_post_solve(timestep, verbose=verbose, evalf=evalf)
         self._devss_refresh(verbose=verbose)
+        if getattr(self, "_notices_the_unmoved_store", False):
+            self._notice_material_moved_off_the_store()
 
         # Uniform post-solve hook for any extra integrator-state storage.
         # VEP: no-op. ETD-2 / MaxwellExponentialFlowModel: refresh
@@ -714,38 +817,128 @@ class _StressHistoryMixin:
         self.is_setup = True
         self.constitutive_model._solver_is_setup = True
 
+    def _notice_material_moved_off_the_store(self):
+        """Tell the run, once, when the material has moved half a cell from the
+        stress it left in the store.
+
+        On a faulted mesh the stress history is not transported. The net
+        displacement since the history was made, the sum of each step's
+        :math:`\mathbf v\,\Delta t` at every velocity node (a vector sum, so a
+        cyclic load does not add up), is compared with the diameter (longest
+        edge) of the largest cell the node belongs to. Collective: the largest
+        ratio is reduced over the ranks, so every rank takes the same decision;
+        one rank speaks.
+
+        The velocity, the step and the coordinates are all in model units, so
+        the ratio is the same in a units model. A notice never stops a run: with
+        no step recorded it waits for the next solve, and when the velocity's
+        local vector changes size (the mesh was adapted, remeshed or
+        repartitioned) the count starts again from that solve, with the cell
+        sizes read afresh.
+        """
+        # Both decisions are reduced before they are acted on: reading the cell
+        # sizes builds a sub-DM, which is collective, so one rank whose vector
+        # changed size must take every rank with it.
+        dt = self.DFDt._dt
+        if uw.mpi.comm.allreduce(dt is None, op=uw.MPI.LOR):
+            return
+        dim = self.mesh.dim
+        step = self.u.vec.array.reshape(-1, dim) * float(dt)
+        held = getattr(self, "_net_displacement", None)
+        resized = held is None or held.shape != step.shape
+        if uw.mpi.comm.allreduce(resized, op=uw.MPI.LOR):
+            self._net_displacement = np.zeros_like(step)
+            self._cell_at_the_nodes = self._cell_diameter_at_the_velocity_nodes()
+        self._net_displacement += step
+        moved = np.linalg.norm(self._net_displacement, axis=1) / self._cell_at_the_nodes
+        cells = float(moved.max()) if moved.size else 0.0
+        cells = uw.mpi.comm.allreduce(cells, op=uw.MPI.MAX)
+        if cells < self._UNMOVED_STORE_NOTICE_CELLS:
+            return
+        self._notices_the_unmoved_store = False
+        if uw.mpi.rank == 0:
+            _warn_from_caller(
+                f"{type(self).__name__}: on this mesh with a split-node fault the stress "
+                "history is the discontinuous store, which does not move with the material; the "
+                f"material has now moved up to {cells:.2g} cell diameters since the "
+                "history was made. For a deformation that large see "
+                "stress_transport='lagrangian' (first order in time).")
+
+    def _cell_diameter_at_the_velocity_nodes(self):
+        """The diameter (longest edge) of the largest local cell each velocity
+        node belongs to, one value per row of the velocity's local vector. Read
+        from the mesh topology: each cell's closure gives its vertices and the
+        nodes it carries. Collective (the velocity's sub-DM)."""
+        dm = self.mesh.dm
+        cdim = self.mesh.cdim
+        coordinate_section = dm.getCoordinateSection()
+        coordinates = dm.getCoordinatesLocal()
+        indexset, subdm = dm.createSubDM(self.u.field_id)
+        try:
+            section = subdm.getLocalSection()
+            ncomp = self.u.num_components
+            diameter = np.zeros(self.u.vec.array.size // ncomp)
+            for cell in range(*dm.getHeightStratum(0)):
+                corners = dm.vecGetClosure(coordinate_section, coordinates, cell).reshape(-1, cdim)
+                edges = corners[:, None, :] - corners[None, :, :]
+                size = float(np.sqrt((edges ** 2).sum(axis=-1)).max())
+                for point in dm.getTransitiveClosure(cell)[0]:
+                    dof = section.getDof(int(point))
+                    if dof:
+                        offset = section.getOffset(int(point))
+                        rows = slice(offset // ncomp, (offset + dof) // ncomp)
+                        diameter[rows] = np.maximum(diameter[rows], size)
+        finally:
+            indexset.destroy()
+            subdm.destroy()
+        return diameter
+
     #: The flavours that locate points along a trajectory and evaluate the stored
     #: history there; next to a split-node fault that evaluation can read the
     #: other side of the slit (#871).
     _TRACING_STRESS_TRANSPORTS = ("semi_lagrangian", "integration_point", "forward")
 
     def _resolve_stress_transport_for_faults(self):
-        """Keep a stress history from tracing across a split-node fault (#871).
+        """Choose the stress history of a mesh with a split-node fault, and
+        return whether the mesh has one.
 
         A trajectory traced back (or forward) from a point within about h/2 of a
         split-node fault can be located in a cell on the other side of the slit,
         and the history read there belongs to the other block: measured as a
-        period-2-step slip-rate oscillation on a Maxwell thin sheet, removed by
-        the grid history. Until the trace respects the fault, a mesh with a
-        split-node fault gets the grid history (``"eulerian"``) by default, and a
-        tracing flavour chosen explicitly is refused. ``"none"`` (no transport)
-        and ``"lagrangian"`` (material points) do not trace and stay available.
+        period-2-step slip-rate oscillation on a Maxwell thin sheet (#871). A
+        continuous grid store drops, at every save, the part of the stress that
+        jumps between cells, which is largest at the fault tips, and the fault
+        slips by that much again at the next step: a creep of a fixed slip per
+        step (#1314). So a faulted mesh gets the discontinuous store (``"none"``) by
+        default, and refuses the tracing flavours and ``"eulerian"``;
+        ``"lagrangian"`` (material points) does not trace and stays available.
         Collective: every rank takes the same decision.
         """
         split = bool(getattr(self.mesh, "_fault_point_pairs", None))
         split = bool(uw.mpi.comm.allreduce(int(split), op=uw.MPI.MAX))
         if not split:
-            return
+            return False
         chosen = getattr(self, "_stress_transport", None)
         if chosen is None:
-            self._stress_transport = "eulerian"
+            self._stress_transport = "none"
         elif chosen in self._TRACING_STRESS_TRANSPORTS:
             raise ValueError(
                 f"stress_transport={chosen!r} traces the stress history along "
                 "characteristics, and this mesh has a split-node fault: next to the "
                 "slit the trace can read the history on the other side of it (#871). "
-                "Use 'eulerian' (the default on a faulted mesh) or 'none' (for a "
-                "step that moves far less than a cell, as in a seismic or tidal cycle).")
+                "Use 'none' (the default on a faulted mesh, the discontinuous store) or, for a "
+                "deformation large enough that the stress must move with the "
+                "material, 'lagrangian'.")
+        elif chosen == "eulerian":
+            raise ValueError(
+                "stress_transport='eulerian' keeps the stress history in a continuous "
+                "store, and this mesh has a split-node fault: at every step the store "
+                "drops the part of the stress that jumps between cells, largest at the "
+                "fault tips, and the fault slips by that much again, whatever the time "
+                "step (#1314). Use 'none' (the default on a faulted mesh, the "
+                "discontinuous store) or, for a deformation large enough that the stress must move "
+                "with the material, 'lagrangian'.")
+        return True
 
     def _create_stress_history_ddt(self, order=2):
         """Create DFDt for stress history tracking (VE/VEP models).
@@ -762,7 +955,7 @@ class _StressHistoryMixin:
         if self.Unknowns.DFDt is not None:
             return  # already created
 
-        self._resolve_stress_transport_for_faults()
+        split = self._resolve_stress_transport_for_faults()
         self._order = order
         # Constitutive model may request extra SemiLagrangian kwargs (e.g.
         # with_forcing_history for ETD-2 integration).
@@ -851,14 +1044,20 @@ class _StressHistoryMixin:
                     f"{type(cm).__name__} asks its stress history for "
                     f"{sorted(ddt_kwargs)}, which only the semi-Lagrangian flavour "
                     "provides; use stress_transport='semi_lagrangian' for it.")
-            # "none": the same grid store, with the transport switched off
+            # "none": the same grid store, with the transport switched off; on a
+            # faulted mesh the discontinuous store, discontinuous at the stress's own
+            # degree, which a projection onto it leaves unchanged
+            store = dict(common)
+            if split:
+                store.update(continuous=False, smoothing=0.0)
             self.Unknowns.DFDt = uw.systems.ddt.EulerianSUPG(
                 self.mesh,
                 sympy.Matrix.zeros(self.mesh.cdim, self.mesh.cdim),
                 self.u.sym,
                 transport_on_update=(self.stress_transport == "eulerian"),
-                **common,
+                **store,
             )
+            self._notices_the_unmoved_store = split
         else:
             self.Unknowns.DFDt = uw.systems.ddt.SemiLagrangian(
                 self.mesh,
@@ -972,13 +1171,17 @@ def _refuse_a_source_of_another_dimension(value, dimensionality, solver):
             f"or check the parameters' units if the flux's are not what you meant.")
 
 
-def _refuse_a_plain_body_force(value, velocity):
+def _refuse_a_plain_body_force(value, velocity, owner="Stokes.bodyforce", unknown="velocity",
+                               example_units="Pa/m"):
     """Raise if ``value``, a body force component, is a plain nonzero constant
     (a number, a SymPy number, or a named expression holding one without units)
     while the model has reference quantities and ``velocity`` has units: it is
     ambiguous (Pa/m, or model units?), as a plain nonzero boundary value is.
     Zero, an expression of a field or coordinate, and any plain constant without
-    reference quantities (SI) are taken."""
+    reference quantities (SI) are taken. ``owner``, ``unknown`` and
+    ``example_units`` name the setting, its solver's unknown and the units a
+    value should carry, for the message (another load of another solver uses
+    the same rule)."""
     field_units = getattr(velocity, "units", None)
     if field_units is None or not uw.get_default_model().has_units():
         return
@@ -996,10 +1199,30 @@ def _refuse_a_plain_body_force(value, velocity):
         return
     if float(val) != 0.0:
         raise ValueError(
-            f"Stokes.bodyforce: the plain number {float(val):g}, with the velocity "
+            f"{owner}: the plain number {float(val):g}, with the {unknown} "
             f"'{getattr(velocity, 'name', velocity)}' in {field_units}, in a model "
             f"with reference quantities, is ambiguous: {float(val):g} of what? Give "
-            f"it units, e.g. uw.quantity({float(val):g}, \"Pa/m\"). Zero needs none.")
+            f"it units, e.g. uw.quantity({float(val):g}, \"{example_units}\"). Zero needs none.")
+
+
+def _constant_dimensionality(value):
+    """The dimension of ``value`` when it is a constant that carries units: a
+    quantity of a number, a named constant, or a sum of named quantities.
+    ``None`` for anything else (a plain number, an expression of a field or a
+    coordinate, which reads without the field's units)."""
+    if isinstance(value, uw.function.expressions.UWexpression):
+        units = uw.get_units(value) if _a_named_constant(value) else None
+        return None if units is None else uw.units(str(units)).dimensionality
+    if (isinstance(value, uw.function.quantities.UWQuantity)
+            and getattr(value, "_pint_qty", None) is not None
+            and isinstance(value.value, numbers.Number)):
+        return value._pint_qty.dimensionality
+    if isinstance(value, uw.function.expressions._LazySum):
+        # a sum of named quantities of one dimension, kept symbolic: compared
+        # by its terms' units, as the folded sum was by its own
+        units = value._sum_units()
+        return None if units is None else (1 * units).dimensionality
+    return None
 
 
 def _refuse_a_body_force_of_another_dimension(value):
@@ -1011,23 +1234,8 @@ def _refuse_a_body_force_of_another_dimension(value):
     is not; nor is a dimensionless one, a plain number or any other expression.
     With reference quantities a plain constant is taken in model units, unlike
     a plain boundary value: a test relies on it."""
-    if isinstance(value, uw.function.expressions.UWexpression):
-        units = uw.get_units(value) if _a_named_constant(value) else None
-        if units is None:
-            return
-        dimensionality = uw.units(str(units)).dimensionality
-    elif (isinstance(value, uw.function.quantities.UWQuantity)
-            and getattr(value, "_pint_qty", None) is not None
-            and isinstance(value.value, numbers.Number)):
-        dimensionality = value._pint_qty.dimensionality
-    elif isinstance(value, uw.function.expressions._LazySum):
-        # a sum of named quantities of one dimension, kept symbolic: compared
-        # by its terms' units, as the folded sum was by its own
-        units = value._sum_units()
-        if units is None:
-            return
-        dimensionality = (1 * units).dimensionality
-    else:
+    dimensionality = _constant_dimensionality(value)
+    if dimensionality is None:
         return
     expected = uw.units("Pa/m").dimensionality
     if dimensionality == uw.units("").dimensionality or dimensionality == expected:
@@ -2539,7 +2747,7 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         picard: int = 0,
         divergence_retries: int = 0,
         _skip_stress_history: bool = False,
-        homotopy=False,
+        homotopy: bool = False,
         homotopy_options: dict = None,
     ):
         """Solve the Stokes system, with optional viscoelastic stress history.
@@ -2642,6 +2850,11 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             return self._solve_yield_homotopy(
                 homotopy_options, verbose=verbose, solve_kwargs=inner
             )
+
+        # A constitutive model that needs a field solved with the flow (a
+        # Micromorphic yield-law regularisation) asks for it; it must be part of
+        # the DM before setup.
+        self._register_model_coupled_fields()
 
         # The penalty enters the compiled weak form, so it must be decided
         # BEFORE setup -- and it depends on which velocity preconditioner
@@ -2767,6 +2980,9 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """,
     )
 
+    # F1 below adds the coupled fields' momentum flux (add_coupled_field)
+    _F1_carries_coupled_momentum_flux = True
+
     F1 = Template(
         r"\mathbf{F}_1\left( \mathbf{u} \right)",
         lambda self: self._flux_closure(self.stress_deviator),
@@ -2780,6 +2996,8 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         $\mu$ (``constitutive_model.K``) so that, under spatially-variable
         viscosity, the ratio penalty/$\mu$ stays uniform — a bare constant
         would over-stiffen low-viscosity regions and lock the velocity there.
+        Fields solved with the flow (``add_coupled_field``) may add a stress of
+        their own here, e.g. the skew stress of a Cosserat continuum.
         """,
     )
 
@@ -2963,10 +3181,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
 
     def _flux_closure(self, tau):
         """The momentum flux built on a deviatoric stress: the total stress
-        plus the DEVSS term. ``F1`` is this applied to the constitutive model's
-        flux; the Newton tangent applies it to the model's tangent flux
-        (``flux_jacobian``), so those terms stay in the tangent."""
-        return self._stress_from_deviator(tau) + self._devss_flux()
+        plus the DEVSS term, plus the stress of any field solved with the flow
+        (``add_coupled_field``'s ``momentum_flux``). ``F1`` is this applied to
+        the constitutive model's flux; the Newton tangent applies it to the
+        model's tangent flux (``flux_jacobian``), so those terms stay in the
+        tangent."""
+        flux = self._stress_from_deviator(tau) + self._devss_flux()
+        if self._coupled_fields:
+            flux = flux + self._coupled_momentum_flux()
+        return flux
 
     @property
     def stress_1d(self):
@@ -3071,9 +3294,15 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
     @bodyforce.setter
     def bodyforce(self, value):
         """Set the body force vector (e.g., gravity, buoyancy)."""
-        self._needs_function_rewire = True
+        from underworld3.function import functions_unit_system as _fus
+
         if isinstance(value, uw.function.expressions.UWexpression):
             _refuse_a_body_force_of_another_dimension(value)
+            # A function of a dimensional argument (sin(pi*x) with x a length)
+            # is refused here, as for a constitutive parameter; the solve
+            # checks again, for a value reassigned inside it later.
+            _fus._refuse_dimensional_function_argument(value, where="'bodyforce'")
+            self._needs_function_rewire = True
             self._bodyforce.sym = value.sym
         else:
             # Convert UWQuantity components to their NON-DIMENSIONAL value before
@@ -3100,7 +3329,10 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
                         converted_value.append(sympified)
                 else:
                     converted_value.append(item)
-            self._bodyforce.sym = sympy.Matrix(converted_value)
+            converted = sympy.Matrix(converted_value)
+            _fus._refuse_dimensional_function_argument(converted, where="'bodyforce'")
+            self._needs_function_rewire = True
+            self._bodyforce.sym = converted
 
     def set_pressure_gauge(self, boundary, reference=0.0):
         r"""Pin the pressure gauge by removing the surface-mean pressure each iteration.
@@ -3337,6 +3569,38 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         if not hasattr(self, "_pc_fallbacks"):
             self._pc_fallbacks = {}
         return self._pc_fallbacks
+
+    def _register_model_coupled_fields(self):
+        """Register the coupled fields the constitutive model asks for
+        (``Constitutive_Model._coupled_field_requests``) that are not yet on this
+        solver. Idempotent: a field already registered is left alone, so this runs
+        before every solve. Coupled problems are Newton only (with the automatic cold
+        Picard warm-up), so an explicit frozen tangent is refused."""
+        cm = getattr(self, "_constitutive_model", None)
+        requests = (cm._coupled_field_requests()
+                    if cm is not None and hasattr(cm, "_coupled_field_requests") else [])
+        # The fields registered for the model are tracked so a regularisation that
+        # is replaced or removed takes its field off the solver too; fields the user
+        # added with add_coupled_field are not touched.
+        owned = getattr(self, "_model_coupled_fields", [])
+        wanted = [field for field, _, _ in requests]
+        for field in [f for f in owned if not any(f is w for w in wanted)]:
+            self.remove_coupled_field(field)
+        owned = [f for f in owned if any(f is w for w in wanted)]
+        if requests and self.consistent_jacobian is False:
+            raise ValueError(
+                "the constitutive model's yield-law regularisation solves a field with "
+                "the flow, which needs the consistent (Newton) tangent: "
+                "consistent_jacobian = False is not supported with it")
+        for field, F0, F1 in requests:
+            if not any(c.field is field for c in self._coupled_fields):
+                self.add_coupled_field(field, F0=F0, F1=F1)
+                owned.append(field)
+            else:
+                # the model's request is the equation now (a changed mask, length,
+                # strain-rate measure): a registered field follows it
+                self._set_coupled_equation(field, F0, F1)
+        self._model_coupled_fields = owned
 
     def _check_velocity_preconditioner(self):
         """After setup: did the velocity block fall back off the multigrid?
@@ -6586,6 +6850,7 @@ class SNES_NavierStokes(SNES_Stokes_SaddlePt):
         if getattr(_cm, "requires_stress_history", False) and hasattr(_cm.Parameters, "dt_elastic"):
             _cm.Parameters.dt_elastic = timestep
             _cm._update_history_coefficients()
+        _notice_smooth_yield_loses_stress_each_step(self)
 
         # Through _build, which destroys the old SNES before it makes a new one;
         # the setup run here before left it alive, a whole SNES per rebuild (#1026).
