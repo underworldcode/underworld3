@@ -4578,13 +4578,19 @@ class Mesh(Stateful, uw_object):
         every rank, as ``(facet_pts, outward_normals)``: the same arrays, in the same
         order, on every rank (#1176), each facet once. With ``with_corner_normals``,
         also the normals at the boundary's vertices and edges
-        (:func:`_corner_normals`). Cached against the coordinates, so it refreshes
-        after a deform. Collective."""
+        (:func:`_corner_normals`). Cached against the geometry, so it refreshes
+        after any coordinate change. Collective."""
         from mpi4py import MPI
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
         coords = numpy.ascontiguousarray(self.data)
-        stamp = (coords.shape, float(coords.sum()))
+        # Keyed on the geometry counter, which every coordinate change through the
+        # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
+        # the smoothing API, remesh, the old-frame trace-back), which does not clear
+        # this cache. A key on the coordinates alone missed a move that kept their
+        # sum, and points went back to the old walls. The shape and sum stay in the
+        # key for a write that reaches the coordinates without the rebuild.
+        stamp = (getattr(self, "_geometry_version", 0), coords.shape, float(coords.sum()))
         cache = self._bnd_restore_cache
         # A rank whose own coordinates did not change rebuilds with the others:
         # the gather below is collective.
