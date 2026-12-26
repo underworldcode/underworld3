@@ -446,7 +446,11 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         ``proxy_location="nodes"``: the reconstruction's order. ``1`` (the
         default) reproduces linear fields exactly, and its affine tail can
         extrapolate past the neighbouring values where the field steps
-        sharply. ``0``, bounded Shepard weights, keeps every node within its
+        sharply. A node whose fit would amplify its particles' values by more
+        than ``rbf_stencil.PROXY_AMPLIFICATION_LIMIT`` (the sum of the
+        magnitudes of its weights: a node outside its particles, in a corner
+        the flow emptied) takes the bounded weights of order 0 instead; every
+        other node keeps the linear fit. ``0``, bounded Shepard weights, keeps every node within its
         neighbours' range: what a history field (damage, accumulated strain)
         wants, as ``Swarm.repopulate`` uses for new particles. Any other
         ``proxy_location`` refuses ``proxy_order=0``.
@@ -2035,9 +2039,12 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                     full = np.zeros(coords.shape[0], dtype=bool)
                 partial = (dist[:, 0] <= r) & ~full
                 if full.any():
+                    from underworld3.utilities import rbf_stencil
                     Values[full] = np.asarray(kdt.rbf_interpolator_local(
                         coords[full], np.ascontiguousarray(D), full_nnn,
                         order=full_order, monotone=monotone,
+                        amplification_limit=(rbf_stencil.PROXY_AMPLIFICATION_LIMIT
+                                             if full_order == 1 else None),
                     )).reshape(-1, Values.shape[1])
                 if partial.any():
                     d = dist[partial]
@@ -4284,15 +4291,18 @@ class Swarm(Stateful, uw_object):
             self._proxy_interpolation_cache.clear()
             self._proxy_cache_geometry_version = version
 
+        from underworld3.utilities import rbf_stencil
+
         kdtree = self._get_kdtree()
-        key = (meshVar.degree, meshVar.continuous, nnn, p, order)
+        limit = rbf_stencil.PROXY_AMPLIFICATION_LIMIT if order == 1 else None
+        key = (meshVar.degree, meshVar.continuous, nnn, p, order, limit)
 
         cached = self._proxy_interpolation_cache.get(key)
         if cached is not None and cached[0] is kdtree:
             return cached[1]
 
         operator = kdtree.interpolation_matrix(
-            meshVar.coords_nd, nnn=nnn, p=p, order=order
+            meshVar.coords_nd, nnn=nnn, p=p, order=order, amplification_limit=limit
         )
         self._proxy_interpolation_cache[key] = (kdtree, operator)
         return operator
