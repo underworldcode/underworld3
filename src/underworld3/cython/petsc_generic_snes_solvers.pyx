@@ -10746,6 +10746,14 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         self.bcs = self.essential_bcs
         self.boundary_conditions = False
         self._saddle_preconditioner = None
+        # After each solve, the estimated pressure error and what it is relative
+        # to (#1448, utilities/pressure_error.py); check_pressure_error = False
+        # skips the estimate.
+        self.check_pressure_error = True
+        self.pressure_error_estimate = None
+        self.pressure_error_relative_to = None
+        self._pressure_error_mass = None
+        self._pressure_error_held = False
         self._petsc_use_pressure_nullspace = False
         self._petsc_velocity_nullspace_basis = ()
         self._stokes_nullspace = None
@@ -14947,12 +14955,20 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
             # method with homotopy=False. True = the delta soft-min march;
             # "rate_strengthening" = the ladder on the declared plastic rate
             # strengthening (m from the viscous limit down to 1).
-            if homotopy == "rate_strengthening":
-                from underworld3.systems.yield_continuation import rate_strengthening_continuation
-                options = dict(homotopy_options or {})
-                options.setdefault("verbose", verbose)
-                return rate_strengthening_continuation(self, **options)
-            return self._solve_yield_homotopy(homotopy_options, verbose=verbose)
+            # The pressure error is checked once, after the march (#1448).
+            self._pressure_error_held = True
+            try:
+                if homotopy == "rate_strengthening":
+                    from underworld3.systems.yield_continuation import rate_strengthening_continuation
+                    options = dict(homotopy_options or {})
+                    options.setdefault("verbose", verbose)
+                    result = rate_strengthening_continuation(self, **options)
+                else:
+                    result = self._solve_yield_homotopy(homotopy_options, verbose=verbose)
+            finally:
+                self._pressure_error_held = False
+            self._report_pressure_error()
+            return result
 
         if getattr(self, "_rebuild_after_pc_failure", False):
             # The last solve's preconditioner failed and keeps its failed state;
@@ -14993,6 +15009,7 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         cdef DM _time_dm_stokes
 
         if self._solve_rotated_if_registered(zero_init_guess, verbose, picard, time):
+            self._report_pressure_error()
             return
 
         if time is not None:
@@ -15155,8 +15172,18 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # recorded the solve
         self._warn_on_diverged_solve()
         self._warn_on_capped_sub_solves()
+        self._report_pressure_error()
 
         return
+
+    def _report_pressure_error(self):
+        """Estimate the pressure error the solve left and warn when it is large
+        (#1448): after convergence, from the solution, changing nothing. Inside a
+        homotopy march it waits for the march to end."""
+        if self._pressure_error_held or not self.check_pressure_error:
+            return
+        from underworld3.utilities.pressure_error import report_pressure_error
+        report_pressure_error(self)
 
     @timing.routine_timer_decorator
     def estimate_dt(self):

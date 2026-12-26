@@ -1,5 +1,19 @@
 # CHANGES: Underworld3
 
+## 2026-12-27
+
+  - **A Stokes solve estimates the pressure error it leaves and warns when it is
+    large (#1448)**: with a sharp viscosity contrast the outer solve can stop on a
+    residual the momentum rows dominate and report convergence with the dynamic
+    pressure about a third wrong (a jump of 1e4 at the default tolerance). After each solve the
+    solver estimates the error from the residual of the pressure equation
+    through the viscosity-weighted pressure mass matrix, keeps it in
+    ``solver.pressure_error_estimate`` (relative to the dynamic pressure where
+    the mesh has a depth direction), and warns once, on rank 0, when a converged
+    solve is above 1 %. The warning suggests a tolerance. It covers the linear
+    solve only and changes no answer; ``solver.check_pressure_error = False``
+    turns it off.
+
 ## 2026-11-27
 
   - **The rotated free-slip operator is bit-identical from run to run (#1341)**:

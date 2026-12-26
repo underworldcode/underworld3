@@ -377,6 +377,54 @@ For a pressure-dependent constitutive law use the mechanical pressure,
   Schur factorisation gives when the Schur complement is solved well.
 - Measurements: `~/+Simulations/pressure_schur_625/` (#625).
 
+## The pressure error a converged solve can leave (#1448)
+
+**Symptom this is for**: a Stokes solve with a sharp viscosity contrast reports
+convergence and warns that its pressure error is above 1 %.
+
+The outer Krylov solve stops on one residual norm, and with a sharp viscosity
+contrast the momentum rows dominate it. A continuity residual that is negligible
+in that norm changes the pressure by about $\eta\, r_p$, which is large where the
+viscosity is. On a unit box with a jump of $10^4$ at the default tolerance
+($10^{-4}$) the dynamic pressure is about a third wrong, and with a jump of
+$10^6$ it is wrong by more than its own size.
+
+After every Stokes solve the solver estimates this error from the solution: the
+residual of the pressure equation as solved, $r_p$ (a compressible constraint
+and the wall terms of a Nitsche condition included), through the
+viscosity-weighted pressure mass matrix, the matrix the Schur preconditioner is
+built from,
+
+$$
+e_p \approx M_{1/\eta}^{-1} r_p .
+$$
+
+It is reported relative to the dynamic pressure (the pressure with its depth
+profile removed) where the mesh has a depth direction, and to the total pressure
+otherwise. The value is kept in `solver.pressure_error_estimate`, with
+`solver.pressure_error_relative_to`, and a converged solve above 1 % warns once,
+on rank 0. `solver.check_pressure_error = False` skips the estimate. It changes
+no answer.
+
+What to do about it: set the tolerance to about the pressure error wanted divided
+by the viscosity ratio, so `solver.tolerance = 1e-6` for 1 % at a ratio of
+$10^4$. Smooth viscosity variations need less: an exponential dependence over
+$10^6$ left the dynamic pressure good to $3\times10^{-4}$ on a box and
+$3\times10^{-7}$ on an annulus at the default tolerance. The error scales with
+the tolerance, and the warning suggests one.
+
+Limits of the estimate:
+
+- It covers the linear solve. The momentum residual an unfinished nonlinear
+  iteration leaves is not part of it.
+- It reads low. On the box above it is 0.55 of the true error in the same norm
+  at jumps of $10^2$ and $10^4$. At $10^6$, where the error is far above 1, it
+  is 0.05 of it: the warning still fires, but the number is not the error.
+- A pressure sub-solve that stops at its iteration cap leaves an error the
+  tolerance cannot remove (the first section above): on a deformed box at a jump
+  of $10^6$, raising `fieldsplit_pressure_ksp_max_it` from 200 to 4000 took the
+  error from $4.6\times10^{-2}$ to $1.2\times10^{-6}$ at the same tolerance.
+
 ## Gotchas
 
 - **`./uw build` → `amr-dev` env**; verify `uw.__file__` is the worktree site-packages.
