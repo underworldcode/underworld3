@@ -182,7 +182,11 @@ def _notice_smooth_yield_loses_stress_each_step(solver):
                 "every step, so it grows with the number of steps.")
     _warn_from_caller(
         f"an elastic model here yields on the smooth yield law ({law}). {size} "
-        f"yield_mode='min' is exact. See #1432 and the plasticity-solvers guide.")
+        f"yield_mode='min' is exact; where the whole domain can yield at once, "
+        f"solve the first two steps after each change of a held traction with "
+        f"zero_init_guess=True (the second would otherwise start from the first "
+        f"step's velocity). "
+        f"See #1432 and the plasticity-solvers guide.")
 
 
 def _history_psi_fn(constitutive_model):
