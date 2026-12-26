@@ -396,19 +396,24 @@ read 0.4 to 3.2 times the true error (10th to 90th percentile). It reads high
 where a viscosity jump follows element edges (up to 9 times), with a penalty (up
 to 17 times, on a conforming inclusion whose error was $4\times10^{-4}$) and with
 a piecewise-constant pressure (about 3 times); and about half where the viscosity
-is constant, where the error is small anyway. It costs about one residual
-evaluation and builds nothing.
+is constant, where the error is small anyway. It builds nothing. After a converged
+Newton solve it reuses the solve's last residual and costs about 1 % of a warm
+solve; after `ksponly` it evaluates the residual again, small beside a real solve
+but up to a third of one that starts nearly converged.
 
 **When it is silent.** `solver.pressure_error_skipped` gives the reason:
 
 - the viscosity depends on the velocity gradient (power law, yield, viscoplastic
-  and viscoelastic-plastic models): nonlinear rheologies get no estimate;
+  and viscoelastic-plastic models, and a transversely isotropic model whose weak
+  plane has either): nonlinear rheologies get no estimate;
+- a pressure of degree 2 or more, where the lumping reads 1.3 to 55 times high;
 - a discontinuous linear pressure on triangles or tetrahedra, a pair that is not
   inf-sup stable, whose error the estimate cannot see;
 - a solver with inertia;
 - `solver.check_pressure_error = False`.
 
-Linear viscoelasticity is estimated: its effective viscosity holds no gradient. A
+Linear viscoelasticity and linear transverse isotropy are estimated: their
+viscosities hold no gradient. A
 discontinuous bilinear pressure on quadrilaterals is estimated too, but that pair
 is not inf-sup stable either.
 

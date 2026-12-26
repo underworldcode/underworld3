@@ -24,10 +24,17 @@ dynamic pressure (the depth profile removed) where the mesh has a depth directio
 It owns no solver, variable or option and compiles nothing: the viscosity is
 evaluated at the nodes, and the mass row sums are built once per mesh state. It
 is skipped, with the reason kept, where it cannot be trusted or would have to
-build something: a viscosity that depends on the velocity gradient (its
-evaluation projects into a work variable), a discontinuous linear pressure on
-simplices (that element pair is not inf-sup stable and the estimate cannot see
-its error), and a solver with inertia.
+build something: a viscosity that depends on the velocity gradient, seen in the
+viscosity or the velocity tangent (its evaluation
+projects into a work variable), a pressure of degree 2 or more (its mass row sums
+vanish at the vertices), a discontinuous linear pressure on simplices (that
+element pair is not inf-sup stable and the estimate cannot see its error), and a
+solver with inertia. After a converged Newton solve the residual is the one the
+solve left; otherwise it is evaluated once.
+
+In parallel every rank follows the same collectives: a failure in the rank-local
+work is carried through the reductions, so every rank reports a failed estimate.
+A failure on one rank inside a collective call is not covered.
 
 Measured against reference solves on 70 cases (2026-12-27), it read 0.4 to 3.2
 times the true error between the 10th and 90th percentiles, with no warning where
@@ -38,7 +45,6 @@ import contextlib
 
 import numpy as np
 import sympy
-import xxhash
 from mpi4py import MPI
 
 import underworld3 as uw
@@ -79,18 +85,11 @@ def _outside_the_numbering():
         uw_object._obj_count = saved
 
 
-def _global_sum(values):
-    return uw.mpi.comm.allreduce(values, op=MPI.SUM)
-
-
-def _pressure_block(vec, pressure_is):
-    """A copy of the pressure block of ``vec``; the subvector is restored (one left
-    out leaked about 15 kB per call in parallel)."""
-    sub = vec.getSubVector(pressure_is)
-    try:
-        return sub.getArray().copy()
-    finally:
-        vec.restoreSubVector(pressure_is, sub)
+def _pressure_block(values, positions):
+    """The pressure block of a field vector's owned values: a local read (the
+    subvector it replaces is created collectively, so a failure on one rank before
+    it would hang the others)."""
+    return values[positions].copy()
 
 
 def _depth_coordinate(mesh, coords):
@@ -104,19 +103,6 @@ def _depth_coordinate(mesh, coords):
     if kind in (CoordinateSystemType.CYLINDRICAL2D, CoordinateSystemType.SPHERICAL):
         return np.linalg.norm(coords, axis=1)
     return None
-
-
-def _depth_profile_removed(values, depth):
-    """``values`` less the least-squares fit of a polynomial in ``depth`` (owned
-    nodes on every rank, so every rank fits the same polynomial)."""
-    lo = uw.mpi.comm.allreduce(depth.min() if depth.size else np.inf, op=MPI.MIN)
-    hi = uw.mpi.comm.allreduce(depth.max() if depth.size else -np.inf, op=MPI.MAX)
-    scaled = (2.0 * depth - (hi + lo)) / max(hi - lo, np.finfo(float).tiny)
-    basis = np.polynomial.legendre.legvander(scaled, DEPTH_PROFILE_DEGREE)
-    normal = _global_sum(basis.T @ basis)
-    rhs = _global_sum(basis.T @ values)
-    coefficients = np.linalg.lstsq(normal, rhs, rcond=None)[0]
-    return values - basis @ coefficients
 
 
 def _holds_a_gradient(expr):
@@ -171,12 +157,22 @@ def skip_reason(solver):
     if getattr(solver.Unknowns, "DuDt", None) is not None:
         return "the solver has inertia"
     p = solver.p
+    if p.degree >= 2:
+        return ("a pressure of degree 2 or more: the row sums of its mass matrix "
+                "vanish or go negative at the vertices, and a diagonally scaled "
+                "lumping read 1.3 to 55 times the true error")
     if not p.continuous and p.degree >= 1 and solver.mesh.isSimplex:
         return ("a discontinuous pressure of degree 1 or more on simplices is not "
                 "inf-sup stable, and its error is in the slopes within each element")
+    # K alone is not enough: a transversely isotropic model's K is its bulk
+    # viscosity, and a power law or a yield on its weak plane shows only in the
+    # velocity tangent the solver built from the flux at its setup (Newton or
+    # Picard alike). The model's tensor c would show it too, but reading c
+    # rebuilds it when the model is not set up (a new timestep), and the next
+    # solve then sets up again. A tangent that is missing is a doubt and skips.
     try:
-        eta = _effective_viscosity(solver)
-        gradient = _holds_a_gradient(eta)
+        gradient = (_holds_a_gradient(_effective_viscosity(solver))
+                    or _holds_a_gradient(getattr(solver, "_uu_G3", None)))
     except Exception as exc:                  # a doubt skips the estimate
         return f"the viscosity could not be read ({type(exc).__name__})"
     if gradient:
@@ -186,44 +182,90 @@ def skip_reason(solver):
 
 
 def _mesh_state(solver):
-    mesh = solver.mesh
-    digest = xxhash.xxh64()
-    digest.update(np.ascontiguousarray(mesh.X.coords))
-    pressure_dm = solver._subdict["pressure"][1]
-    return digest.intdigest(), mesh._topology_version, id(pressure_dm)
+    """What the pressure space's mass depends on: the mesh's topology version,
+    bumped by every move and adaptation of the mesh, and the pressure sub-DM,
+    rebuilt with the solver."""
+    return solver.mesh._topology_version, id(solver._subdict["pressure"][1])
 
 
-def _lumped_mass(solver):
-    """Row sums of the pressure mass matrix on the owned pressure nodes, built from
-    the solver's pressure space once per mesh state."""
+def _pressure_space(solver):
+    """Row sums of the pressure mass matrix on the owned pressure nodes, the
+    pressure sub-DM's ownership range and its local-to-global indices: built
+    collectively once per mesh state. Whether to rebuild is agreed by every rank
+    (an id is rank-local), and nothing in here raises between collectives."""
     state = _mesh_state(solver)
     cache = solver._pressure_error_mass
-    if cache is None or cache[0] != state:
+    stale = int(cache is None or cache[0] != state)
+    if uw.mpi.comm.allreduce(stale, op=MPI.MAX):
         pressure_dm = solver._subdict["pressure"][1]
         M = pressure_dm.createMassMatrix(pressure_dm)
         ones = M.createVecRight()
         rows = M.createVecLeft()
+        owned = pressure_dm.createGlobalVec()
         try:
             ones.set(1.0)
             M.mult(ones, rows)
-            cache = (state, rows.getArray().copy())
+            cache = (state, rows.getArray().copy(), owned.getOwnershipRange(),
+                     np.asarray(pressure_dm.getLGMap().getIndices()).copy())
         finally:
-            for obj in (M, ones, rows):
+            for obj in (M, ones, rows, owned):
                 obj.destroy()
         solver._pressure_error_mass = cache
-    return cache[1]
+    return cache[1:]
 
 
-def _owned(solver, local_values, like_local, like_global):
-    """Values in the local layout of the pressure space, on the owned nodes."""
-    pressure_dm = solver._subdict["pressure"][1]
-    like_local.setArray(local_values)
-    pressure_dm.localToGlobal(like_local, like_global)
-    return like_global.getArray().copy()
+def _owned_positions(local_to_global, ownership):
+    """For each owned pressure node, in the order of the global vector, its
+    position in the local layout (a local computation)."""
+    start, end = ownership
+    local = np.flatnonzero((local_to_global >= start) & (local_to_global < end))
+    positions = np.full(end - start, -1, dtype=np.int64)
+    positions[local_to_global[local] - start] = local
+    if np.any(positions < 0):
+        raise ValueError("an owned pressure node has no local position")
+    return positions
+
+
+def _residual_of_the_solve(solver, X):
+    """The residual the solve left at ``X``, when it is current: a converged
+    Newton line search evaluates the residual at its last iterate, so after it
+    the SNES's function vector is F(X) (bitwise, measured). Not after ksponly,
+    which keeps F at the initial guess, nor on the rotated route, whose loop
+    owns its own vectors; there, and whenever the solution moved since, None."""
+    snes = solver.snes
+    if (getattr(solver, "_rotated_freeslip_bcs", None)
+            or getattr(solver, "_fault_contact_faults", None)
+            or snes.getType() != "newtonls" or snes.getConvergedReason() <= 0):
+        return None
+    solution = snes.getSolution()
+    F = snes.getFunction()[0]
+    if solution is None or F is None or solution.getSize() != X.getSize():
+        return None
+    return F if solution.equal(X) else None
+
+
+def _agree(failure, values, op=MPI.SUM):
+    """One reduction of ``values`` that also carries whether any rank failed in the
+    local work before it; every rank calls it, failed or not, and every rank
+    raises together."""
+    packed = np.concatenate([[float(failure is not None)], np.ravel(values)])
+    total = uw.mpi.comm.allreduce(packed, op=op)
+    if total[0] > 0.0:
+        if failure is not None:
+            raise failure
+        raise RuntimeError("the estimate failed on another rank")
+    return total[1:]
 
 
 def estimate_pressure_error(solver):
     r"""Estimate the relative pressure error of the solver's current solution.
+
+    The collective work comes first (the fields, the residual, the pressure
+    space), then the rank-local work, which a rank that fails still follows
+    through three reductions; each carries whether any rank failed, so every
+    rank raises together. A failure on one rank inside a collective call (the
+    residual, the mass matrix, or an evaluation of a viscosity that reads mesh
+    variables) is not covered: the other ranks wait in that call.
 
     Returns
     -------
@@ -234,51 +276,99 @@ def estimate_pressure_error(solver):
         ``"total pressure"``.
     """
     from underworld3.utilities.rotated_bc import _gather_fields_to_global
-    pressure_is, pressure_dm = solver._subdict["pressure"]
+    pressure_is = solver._subdict["pressure"][0]
     X = _gather_fields_to_global(solver)
-    F = X.duplicate()
-    work = [X, F]
+    work = [X]
     try:
-        solver.snes.computeFunction(X, F)
-        r = _pressure_block(F, pressure_is)
-        pressure = _pressure_block(X, pressure_is)
-        local = solver.p.vec.duplicate()
-        owned = pressure_dm.createGlobalVec()
-        work += [local, owned]
+        # collective, on every rank
+        F = _residual_of_the_solve(solver, X)
+        if F is None:                         # the solve's residual is not current
+            F = X.duplicate()
+            work.append(F)
+            solver.snes.computeFunction(X, F)
+        rows, ownership, local_to_global = _pressure_space(solver)
+        start = X.getOwnershipRange()[0]
+        x_values = X.getArray(readonly=True)
+        f_values = F.getArray(readonly=True)
+        nullspace = bool(solver.petsc_use_pressure_nullspace)
+        depth_kind = _depth_coordinate(solver.mesh, np.zeros((0, solver.mesh.cdim))) is not None
+        tolerance = float(solver.tolerance)
 
-        flat = uw.function.expressions._unwrap_for_compilation(
-            sympy.sympify(_effective_viscosity(solver)), keep_constants=False,
-            return_self=False)
-        coords = np.asarray(solver.p.coords).reshape(-1, solver.mesh.cdim)
-        eta_local = np.asarray(uw.function.evaluate(flat, coords)).reshape(-1)
-        eta = _owned(solver, np.broadcast_to(eta_local, (coords.shape[0],)).copy(),
-                     local, owned)
-        error = LUMPED_SCALE * r * eta / _lumped_mass(solver)
+        failure, error, pressure, depth = None, np.zeros(0), np.zeros(0), np.zeros(0)
+        try:                                  # rank-local
+            block = np.asarray(pressure_is.getIndices()) - start
+            r = _pressure_block(f_values, block)
+            pressure = _pressure_block(x_values, block)
+            positions = _owned_positions(local_to_global, ownership)
+            flat = uw.function.expressions._unwrap_for_compilation(
+                sympy.sympify(_effective_viscosity(solver)), keep_constants=False,
+                return_self=False)
+            coords = np.asarray(solver.p.coords).reshape(-1, solver.mesh.cdim)
+            eta_local = np.broadcast_to(
+                np.asarray(uw.function.evaluate(flat, coords)).reshape(-1), (coords.shape[0],))
+            if not np.all(rows > 0.0):
+                raise ValueError("a lumped pressure mass is not positive")
+            error = LUMPED_SCALE * r * eta_local[positions] / rows
+            if depth_kind:
+                coords_nd = np.asarray(solver.p.coords_nd).reshape(-1, solver.mesh.cdim)
+                depth = _depth_coordinate(solver.mesh, coords_nd)[positions]
+        except Exception as exc:
+            failure = exc
 
-        count = owned.getSize()
-        if solver.petsc_use_pressure_nullspace:   # the pressure is defined up to a constant
-            error -= _global_sum(error.sum()) / count
-            pressure -= _global_sum(pressure.sum()) / count
+        # one reduction for the depth range, one for the sums, one for the norms
+        lo, hi = 0.0, 0.0
+        if depth_kind:
+            lo, hi = _agree(failure, [-depth.min() if depth.size else -np.inf,
+                                      depth.max() if depth.size else -np.inf], op=MPI.MAX)
+            lo = -lo
+        basis = np.zeros((error.size, DEPTH_PROFILE_DEGREE + 1))
+        try:
+            if failure is None and depth_kind:
+                scaled = (2.0 * depth - (hi + lo)) / max(hi - lo, np.finfo(float).tiny)
+                basis = np.polynomial.legendre.legvander(scaled, DEPTH_PROFILE_DEGREE)
+        except Exception as exc:
+            failure = exc
+        if failure is not None:
+            error, pressure = np.zeros(0), np.zeros(0)
+            basis = np.zeros((0, DEPTH_PROFILE_DEGREE + 1))
+        sums = _agree(failure, np.concatenate([
+            [error.size, error.sum(), pressure.sum()],
+            np.ravel(basis.T @ basis), basis.T @ pressure]))
+        count, error_sum, pressure_sum = sums[:3]
+        k = DEPTH_PROFILE_DEGREE + 1
+        normal, rhs = sums[3:3 + k * k].reshape(k, k), sums[3 + k * k:]
 
-        total = np.sqrt(_global_sum(np.dot(pressure, pressure)))
-        reference, relative_to = total, "total pressure"
-        coords_nd = np.asarray(solver.p.coords_nd).reshape(-1, solver.mesh.cdim)
-        depth_local = _depth_coordinate(solver.mesh, coords_nd)
-        if depth_local is not None:
-            depth = _owned(solver, depth_local, local, owned)
-            dynamic_values = _depth_profile_removed(pressure, depth)
-            dynamic = np.sqrt(_global_sum(np.dot(dynamic_values, dynamic_values)))
-            # a dynamic part below the solve's tolerance of the total is not resolved
-            # by the solve, so it cannot be the reference
-            if dynamic > float(solver.tolerance) * total:
-                reference, relative_to = dynamic, "dynamic pressure"
-        size = np.sqrt(_global_sum(np.dot(error, error)))
+        dynamic = np.zeros(0)
+        try:
+            if failure is None:
+                if nullspace:                 # the pressure is defined up to a constant
+                    error = error - error_sum / count
+                    mean = pressure_sum / count
+                    pressure = pressure - mean
+                    rhs = rhs - mean * normal[:, 0]   # P0 = 1: the basis sums
+                if depth_kind:
+                    coefficients = np.linalg.lstsq(normal, rhs, rcond=None)[0]
+                    dynamic = pressure - basis @ coefficients
+        except Exception as exc:
+            failure = exc
+        if failure is not None:
+            error, pressure, dynamic = np.zeros(0), np.zeros(0), np.zeros(0)
+        size2, total2, dynamic2 = _agree(failure, [
+            np.dot(error, error), np.dot(pressure, pressure), np.dot(dynamic, dynamic)])
     finally:
         for vec in work:
             vec.destroy()
-    if reference > 0.0:
-        return float(size / reference), relative_to
-    return (0.0 if size == 0.0 else float("inf")), relative_to
+
+    size, total = np.sqrt(size2), np.sqrt(total2)
+    reference, relative_to = total, "total pressure"
+    # a dynamic part below the solve's tolerance of the total is not resolved by
+    # the solve, so it cannot be the reference
+    if depth_kind and np.sqrt(dynamic2) > tolerance * total:
+        reference, relative_to = np.sqrt(dynamic2), "dynamic pressure"
+    estimate = float(size / reference) if reference > 0.0 else (0.0 if size == 0.0 else np.inf)
+    if not np.isfinite(estimate):
+        raise FloatingPointError(f"the estimate is not finite ({estimate})")
+    return estimate, relative_to
 
 
 def suggested_tolerance(tolerance, estimate):

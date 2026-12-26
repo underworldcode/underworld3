@@ -16,6 +16,7 @@ import pytest
 import sympy
 
 import underworld3 as uw
+from mpi4py import MPI
 
 pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.level_2, pytest.mark.tier_b,
               pytest.mark.timeout(300)]
@@ -71,10 +72,24 @@ def _owned_pressure(stokes):
     return pressure, depth_values, count
 
 
+def _global_sum(values):
+    return uw.mpi.comm.allreduce(values, op=MPI.SUM)
+
+
+def _depth_profile_removed(values, depth, degree=8):
+    """``values`` less the least-squares fit of a Legendre polynomial in depth,
+    the same fit on every rank (an independent reference for the estimate's own)."""
+    lo = uw.mpi.comm.allreduce(depth.min() if depth.size else np.inf, op=MPI.MIN)
+    hi = uw.mpi.comm.allreduce(depth.max() if depth.size else -np.inf, op=MPI.MAX)
+    basis = np.polynomial.legendre.legvander((2.0 * depth - (hi + lo)) / (hi - lo), degree)
+    coefficients = np.linalg.lstsq(_global_sum(basis.T @ basis),
+                                   _global_sum(basis.T @ values), rcond=None)[0]
+    return values - basis @ coefficients
+
+
 def _true_error(loose, reference):
     """||p - p_ref|| over the reference's dynamic pressure, means removed, summed
     over the ranks."""
-    from underworld3.utilities.pressure_error import _depth_profile_removed, _global_sum
     a, _, count = _owned_pressure(loose)
     b, depth, _ = _owned_pressure(reference)
     a = a - _global_sum(a.sum()) / count
@@ -132,3 +147,32 @@ def test_the_estimate_of_fixed_fields_is_the_serial_value_on_every_rank():
     assert all(e == values[0] for e in values), values
     assert relative_to == "dynamic pressure"
     assert values[0] == pytest.approx(FIXED_FIELDS_ESTIMATE, rel=1.0e-6), values
+
+
+@pytest.mark.parametrize("where", ["_owned_positions", "_pressure_block", "evaluate"])
+def test_a_failure_on_one_rank_is_a_failed_estimate_on_every_rank(monkeypatch, where):
+    """An error raised on the last rank alone, in the estimate's rank-local work,
+    must not hang the others in a reduction: every rank reports a failed estimate,
+    the solve returns, and the next solve is estimated on every rank. Before the
+    failure was carried through the reductions this hung at 2 and 4 ranks."""
+    from underworld3.utilities import pressure_error as pe
+    target = uw.function if where == "evaluate" else pe
+    original = getattr(target, where)
+
+    def fails_on_the_last_rank(*args, **kwargs):
+        if uw.mpi.rank == uw.mpi.size - 1:
+            raise RuntimeError("raised on one rank")
+        return original(*args, **kwargs)
+
+    stokes = _stokes(_box(), f"one_{where}")
+    monkeypatch.setattr(target, where, fails_on_the_last_rank)
+    _solve(stokes)
+    skipped = uw.mpi.comm.allgather(stokes.pressure_error_skipped)
+    estimates = uw.mpi.comm.allgather(stokes.pressure_error_estimate)
+    assert estimates == [None] * uw.mpi.size, estimates
+    assert all(reason and "failed" in reason for reason in skipped), skipped
+
+    monkeypatch.setattr(target, where, original)
+    _solve(stokes)
+    estimates = uw.mpi.comm.allgather(stokes.pressure_error_estimate)
+    assert estimates[0] is not None and all(e == estimates[0] for e in estimates), estimates

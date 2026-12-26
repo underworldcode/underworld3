@@ -8,11 +8,11 @@
     residual of the pressure equation gives a lumped estimate,
     ``solver.pressure_error_estimate`` (also on ``solver.solve_report``); above 1 %
     a converged solve warns once, and again only if it grows 3 times, with a
-    suggested tolerance. It owns no solver, variable or option and costs about one
-    residual evaluation. It is skipped, with the reason in
+    suggested tolerance. It owns no solver, variable or option; after a converged
+    Newton solve it reuses the solve's residual. It is skipped, with the reason in
     ``solver.pressure_error_skipped``, for a viscosity that depends on the velocity
-    gradient, a discontinuous linear pressure on simplices and a solver with
-    inertia; ``solver.check_pressure_error = False`` switches it off. Guide:
+    gradient, a pressure of degree 2 or more, a discontinuous linear pressure on
+    simplices and a solver with inertia; ``solver.check_pressure_error = False`` switches it off. Guide:
     ``docs/developer/guides/nonlinear-solver.md``.
 
 ## 2026-12-26

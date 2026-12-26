@@ -142,6 +142,55 @@ def test_the_estimate_tracks_the_true_pressure_error():
     assert 0.5 < ratio < 2.0, (loose.pressure_error_estimate, error)
 
 
+def _report(stokes):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pe.report_pressure_error(stokes)
+    return [str(w.message) for w in caught if "pressure error" in str(w.message)]
+
+
+@pytest.mark.tier_b
+def test_an_unconverged_solve_has_its_estimate_but_no_warning():
+    """The warning says the solve converged; a solve that did not has said so
+    already. The estimate is still kept. The same fields reported as converged
+    warn, so the fixture shows the effect."""
+    stokes = _stokes(_box(), 1.0e4, "unconv")
+    stokes.check_pressure_error = False
+    _solve(stokes)
+    stokes.check_pressure_error = True
+    stokes._last_solve_converged = False
+    assert _report(stokes) == []
+    assert stokes.pressure_error_estimate > THRESHOLD
+    stokes._last_solve_converged = True
+    assert len(_report(stokes)) == 1
+
+
+@pytest.mark.tier_b
+def test_a_solver_with_inertia_is_skipped():
+    mesh = _box()
+    v = uw.discretisation.MeshVariable("Vns", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable("Pns", mesh, 1, degree=1)
+    ns = uw.systems.NavierStokes(mesh, v, p, rho=1.0)
+    ns.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    ns.constitutive_model.Parameters.shear_viscosity_0 = 1.0
+    for wall in ("Left", "Right", "Bottom"):
+        ns.add_dirichlet_bc((0.0, 0.0), wall)
+    ns.add_dirichlet_bc((1.0, 0.0), "Top")
+    ns.solve(timestep=0.05)
+    assert ns.pressure_error_estimate is None
+    assert "inertia" in ns.pressure_error_skipped
+
+
+@pytest.mark.tier_b
+def test_a_hydrostatic_pressure_is_measured_against_the_total():
+    """With no flow the dynamic pressure is round-off; the estimate is then
+    relative to the total pressure."""
+    stokes = _stokes(_box(), 1.0, "hydro", viscosity=1.0)
+    stokes.bodyforce = sympy.Matrix([[0, -1.0]])
+    _solve(stokes)
+    assert stokes.pressure_error_relative_to == "total pressure"
+
+
 @pytest.mark.tier_b
 def test_a_tight_solve_does_not_warn():
     stokes = _stokes(_box(), 1.0e4, "tight", tolerance=1.0e-8)
@@ -176,6 +225,47 @@ def test_a_discontinuous_linear_pressure_on_simplices_is_skipped_and_p0_is_not()
     assert p0.pressure_error_estimate > THRESHOLD
 
 
+@pytest.mark.tier_b
+def test_a_pressure_of_degree_two_is_skipped_and_its_mass_is_refused():
+    """The row sums of a P2 mass matrix vanish at the vertices of triangles: the
+    estimate was infinite and warned on every solve. A diagonally scaled lumping
+    read 1.3 to 55 times the true error, so degree 2 and above are skipped; the
+    estimate itself refuses a lumped mass that is not positive."""
+    mesh = _box()
+    x, y = mesh.X
+    v = uw.discretisation.MeshVariable("Vp2", mesh, 2, degree=3)
+    p = uw.discretisation.MeshVariable("Pp2", mesh, 1, degree=2)
+    stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    stokes.constitutive_model.Parameters.shear_viscosity_0 = sympy.Piecewise(
+        (1.0e4, x > 0.5), (1.0, True))
+    stokes.petsc_options["snes_type"] = "ksponly"
+    stokes.bodyforce = sympy.Matrix([[0, -sympy.sin(sympy.pi * x) * sympy.cos(sympy.pi * y)]])
+    for wall, cond in (("Left", (0.0, None)), ("Right", (0.0, None)),
+                       ("Bottom", (None, 0.0)), ("Top", (None, 0.0))):
+        stokes.add_dirichlet_bc(cond, wall)
+    stokes.petsc_use_pressure_nullspace = True
+    assert _solve(stokes) == []
+    assert stokes.pressure_error_estimate is None
+    assert "degree 2" in stokes.pressure_error_skipped
+    with pytest.raises(ValueError, match="not positive"):
+        pe.estimate_pressure_error(stokes)
+
+
+@pytest.mark.tier_b
+def test_a_non_finite_estimate_is_a_failed_estimate(monkeypatch):
+    """Said once, the value None, the reason kept."""
+    monkeypatch.setattr(pe, "_effective_viscosity", lambda solver: sympy.oo)
+    stokes = _stokes(_box(), 1.0e4, "inf")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        first = _solve(stokes)
+        second = _solve(stokes)
+    assert len(first) == 1 and "could not be made" in first[0], first
+    assert second == []
+    assert stokes.pressure_error_estimate is None
+    assert "not finite" in stokes.pressure_error_skipped
+
+
 def _power_law(mesh):
     """A strain-rate-dependent viscosity held in a named quantity, two levels down."""
     x, y = mesh.X
@@ -190,12 +280,15 @@ def _power_law(mesh):
 
 
 @pytest.mark.tier_b
-@pytest.mark.parametrize("rheology", ["power_law", "yield", "viscoelastic_plastic"])
+@pytest.mark.parametrize("rheology", ["power_law", "yield", "viscoelastic_plastic",
+                                      "ti_power_law_plane", "ti_yield_plane"])
 def test_a_viscosity_with_a_velocity_gradient_is_skipped_and_nothing_is_built(rheology):
     """Its evaluation at the nodes would project the gradient into a work variable,
     which a snapshot would carry and a fresh build lack. The estimate is skipped with
     the reason, and the mesh's variables, its solver register and the object count
-    are the same before and after the estimate."""
+    are the same before and after the estimate. A transversely isotropic model's K
+    is its bulk viscosity alone: a power law or a yield on its weak plane shows only
+    in the velocity tangent the solver built, which is checked too."""
     from underworld3.utilities._api_tools import uw_object
     mesh = _box()
     if rheology == "power_law":
@@ -210,6 +303,33 @@ def test_a_viscosity_with_a_velocity_gradient_is_skipped_and_nothing_is_built(rh
         stokes.constitutive_model.Parameters.yield_stress = 0.05
         stokes.petsc_options["snes_type"] = "newtonls"
         solve_kwargs = {}
+    elif rheology in ("ti_power_law_plane", "ti_yield_plane"):
+        director = sympy.Matrix([1, 1]) / sympy.sqrt(2)
+        if rheology == "ti_power_law_plane":
+            stokes = _stokes(mesh, 1.0e2, "tipl")
+            stokes.constitutive_model = uw.constitutive_models.TransverseIsotropicFlowModel
+            model = stokes.constitutive_model.Parameters
+            edot = stokes.strainrate
+            second = sympy.sqrt(sum(edot[i, j] ** 2 for i in range(2) for j in range(2)) / 2
+                                + 1.0e-12)
+            model.shear_viscosity_1 = uw.function.expression(
+                r"\eta_{wp}", 0.1 / (0.1 + second), "weak-plane viscosity")
+            solve_kwargs = {}
+        else:
+            stokes = _stokes(mesh, 1.0e2, "tiy")
+            stokes.constitutive_model = uw.constitutive_models.TransverseIsotropicVEPFlowModel(
+                stokes.Unknowns, order=1)
+            model = stokes.constitutive_model.Parameters
+            model.shear_viscosity_1 = 0.1
+            model.shear_modulus = 1.0
+            model.dt_elastic = 0.1
+            model.yield_stress = 0.02
+            model.strainrate_inv_II_min = 1.0e-6
+            solve_kwargs = {"timestep": 0.1}
+        model.shear_viscosity_0 = 1.0
+        model.director = director
+        stokes.petsc_options["snes_type"] = "newtonls"
+        assert not pe._holds_a_gradient(stokes.constitutive_model.K)   # K alone misses it
     else:
         stokes = _stokes(mesh, 1.0e2, "vep")
         stokes.constitutive_model = uw.constitutive_models.ViscoElasticPlasticFlowModel(
@@ -230,6 +350,16 @@ def test_a_viscosity_with_a_velocity_gradient_is_skipped_and_nothing_is_built(rh
     assert stokes.pressure_error_estimate is None
     assert "velocity gradient" in stokes.pressure_error_skipped
     assert after == before
+
+
+@pytest.mark.tier_b
+def test_a_part_that_cannot_be_read_counts_as_a_gradient():
+    """Failing towards a skip: anything in the viscosity that is not a sympy
+    expression or a number is a doubt, and a doubt skips the estimate."""
+    x, y = _box().X
+    assert not pe._holds_a_gradient(sympy.Piecewise((1.0e4, x > 0.5), (1.0, True)))
+    assert pe._holds_a_gradient(object())
+    assert pe._holds_a_gradient(sympy.Matrix([[1.0, x]]).tolist()[0] + [object()])
 
 
 @pytest.mark.tier_b
@@ -339,8 +469,11 @@ def _fixed_fields(stokes):
     stokes.p.array[:, 0, 0] = np.cos(np.pi * xp[:, 0]) * xp[:, 1] + xp[:, 1] ** 2
 
 
-# On a PETSc-built quadrilateral box (no mesh generator), measured 2026-12-27.
+# On a PETSc-built quadrilateral box (no mesh generator), measured 2026-12-27;
+# the second with the constraint div u + p = 0, whose |dh/dp| = 1 caps the weight
+# at 1 / (1/eta + 1) (without that term it reads 244526).
 FIXED_FIELDS_ESTIMATE = 242479.452485
+FIXED_FIELDS_COMPRESSIBLE_ESTIMATE = 25.5465918419
 
 
 def _quad_box():
@@ -365,14 +498,22 @@ def test_the_estimate_of_fixed_fields_and_its_null_space():
     stokes.p.array[:, 0, 0] += 1.0e6
     assert pe.estimate_pressure_error(stokes)[0] == pytest.approx(estimate, rel=1.0e-8)
 
+    compressible = _stokes(mesh, 1.0e4, "fix_comp")
+    compressible.constraints = sympy.Matrix([compressible.div_u + compressible.p.sym[0]])
+    compressible.check_pressure_error = False
+    _solve(compressible)
+    _fixed_fields(compressible)
+    assert pe.estimate_pressure_error(compressible)[0] == pytest.approx(
+        FIXED_FIELDS_COMPRESSIBLE_ESTIMATE, rel=1.0e-8)
+
 
 @pytest.mark.tier_b
 def test_an_error_inside_the_estimate_never_escapes_a_converged_solve(monkeypatch):
     """The solve returns; the failure is said once, the estimate is None and the
     reason is kept; a second solve says nothing more."""
-    def broken(solver):
+    def broken(local_to_global, ownership):
         raise RuntimeError("broken on purpose")
-    monkeypatch.setattr(pe, "_lumped_mass", broken)
+    monkeypatch.setattr(pe, "_owned_positions", broken)
     stokes = _stokes(_box(), 1.0e4, "broken")
     first = _solve(stokes)
     assert stokes.snes.getConvergedReason() > 0
@@ -380,6 +521,30 @@ def test_an_error_inside_the_estimate_never_escapes_a_converged_solve(monkeypatc
     assert stokes.pressure_error_estimate is None
     assert "broken on purpose" in stokes.pressure_error_skipped
     assert _solve(stokes) == []
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("snes_type", ["newtonls", "ksponly"])
+def test_the_residual_of_the_solve_is_reused_only_when_current(monkeypatch, snes_type):
+    """A converged Newton solve leaves F at its last iterate and the estimate takes
+    it; ksponly leaves F at the initial guess, and a field changed after the solve
+    moves the solution away from it: both are evaluated afresh. Each must equal the
+    estimate made with the residual always evaluated."""
+    stokes = _stokes(_box(), 1.0e4, f"reuse_{snes_type}")
+    stokes.petsc_options["snes_type"] = snes_type
+    _solve(stokes)
+    from underworld3.utilities.rotated_bc import _gather_fields_to_global
+    X = _gather_fields_to_global(stokes)
+    reused = pe._residual_of_the_solve(stokes, X) is not None
+    X.destroy()
+    assert reused == (snes_type == "newtonls")
+    taken = pe.estimate_pressure_error(stokes)[0]
+    stokes.u.array[:, 0, 0] += 0.01 * np.asarray(stokes.u.coords)[:, 1]
+    moved = pe.estimate_pressure_error(stokes)[0]
+    monkeypatch.setattr(pe, "_residual_of_the_solve", lambda solver, X: None)
+    assert moved == pytest.approx(pe.estimate_pressure_error(stokes)[0], rel=1.0e-12)
+    stokes.u.array[:, 0, 0] -= 0.01 * np.asarray(stokes.u.coords)[:, 1]
+    assert taken == pytest.approx(pe.estimate_pressure_error(stokes)[0], rel=1.0e-10)
 
 
 @pytest.mark.tier_b
