@@ -143,9 +143,10 @@ def test_affine_displacement_with_tractions_is_exact_in_3d():
 # ----------------------------------------------------------------------------
 
 A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
-# second order expected; against the meshes' own size ratio (cells 154 and 590 for
-# cell sizes asked to halve) measured 2.13 at P1 and 2.06 at P2 on
-# SegmentofAnnulus(angleExtent=90) (2026-12-26)
+# second order expected, against the meshes' own size ratio: cell sizes asked to
+# halve give 154 and 590 cells on a macOS laptop (158 coarse cells on a Linux
+# server). Measured 2.13 at P1 and 2.06 at P2 on SegmentofAnnulus(angleExtent=90)
+# (2026-12-26).
 LAME_ORDER = 1.7
 
 

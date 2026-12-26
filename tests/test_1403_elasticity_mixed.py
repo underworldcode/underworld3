@@ -49,8 +49,9 @@ MU = 1.0
 # mixed form on SegmentofAnnulus(angleExtent=90): 1.118e-3 at nu = 1/4 (the
 # compressible Stokes route, the same continuous problem, gives 1.1146e-3, test_1393)
 # and 2.172e-4 at nu = 0.4999 (the displacement form locks there at 1.399e-3).
-# Within 5%.
-LAME_BOUND = {0.25: 1.05 * 1.118e-3, 0.4999: 1.05 * 2.172e-4}
+# Within 5% at nu = 1/4, and 10% at 0.4999, where the error is small enough that
+# the meshes from different platforms' gmsh builds move it by 5%.
+LAME_BOUND = {0.25: 1.05 * 1.118e-3, 0.4999: 1.10 * 2.172e-4}
 
 
 def _mixed(mesh, K, degree=2, tolerance=1.0e-10):
@@ -125,8 +126,8 @@ def _lame(K, penalty=None):
 @pytest.mark.parametrize("nu", [0.25, 0.4999])
 def test_lame_cylinder_does_not_lock(nu):
     """:math:`K = 2\\mu(1+\\nu)/(3(1-2\\nu))`: :math:`5\\mu/3` at :math:`\\nu = 1/4` and
-    :math:`4999.67\\mu` at 0.4999. One Newton step, and an error within 5% of the
-    measured one at each (no locking: the displacement form's is 1.40e-3 at
+    :math:`4999.67\\mu` at 0.4999. One Newton step, and an error within 5% (10% at
+    0.4999) of the measured one at each (no locking: the displacement form's is 1.40e-3 at
     0.4999)."""
     K = 2 * MU * (1 + nu) / (3 * (1 - 2 * nu))
     solver, mesh, exact = _lame(K)

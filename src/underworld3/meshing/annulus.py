@@ -30,6 +30,13 @@ import sympy
 # UWexpression, and plain numbers (pass-through for plain numbers)
 
 
+def _as_python_argument(value):
+    """``value`` as it would be written in a call: a quantity as ``uw.quantity(...)``."""
+    if isinstance(value, uw.function.quantities.UWQuantity):
+        return f'uw.quantity({value.magnitude!r}, "{value.units}")'
+    return f"{value}"
+
+
 def QuarterAnnulus(
     radiusOuter: float = 1.0,
     radiusInner: float = 0.547,
@@ -70,8 +77,9 @@ def QuarterAnnulus(
         "QuarterAnnulus has been removed (#1442): with an inner radius it built a "
         "skewed region (at angle=45, half the area of a quarter annulus), and its "
         "angle did not set the span it documented. Use "
-        f"uw.meshing.SegmentofAnnulus(radiusOuter={radiusOuter}, "
-        f"radiusInner={radiusInner}, angleExtent=90, cellSize={cellSize}), a "
+        f"uw.meshing.SegmentofAnnulus(radiusOuter={_as_python_argument(radiusOuter)}, "
+        f"radiusInner={_as_python_argument(radiusInner)}, angleExtent=90, "
+        f"cellSize={_as_python_argument(cellSize)}), a "
         "quarter annulus from 45 to 135 degrees (radiusInner=0 gives a quarter "
         "disc; for 0 to 90 degrees, turn it by -45 degrees with mesh.deform). "
         "Left and Right are swapped between the two: SegmentofAnnulus's Right is "
