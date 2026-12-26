@@ -63,3 +63,51 @@ def test_inside_points_stay_and_outside_points_reach_the_wall():
     sagitta = 0.9 - np.sqrt(0.9 ** 2 - 0.09 ** 2)
     r = np.linalg.norm(restored_beyond, axis=1)
     assert np.all(r <= 0.9) and np.all(r >= 0.9 - 2.0 * sagitta)
+
+
+def _moved_walls_with_the_same_coordinate_sum(mesh):
+    """New coordinates that move the top and bottom walls but keep the sum of this
+    rank's coordinates bit for bit: y stretched 1.2x about 0.5 (walls to -0.1 and
+    1.1) and x sheared by the opposite amount, so each node's x + y is unchanged up
+    to round-off, which a nudge of the node nearest the centre then removes."""
+    X = np.asarray(mesh.data, dtype=float).copy()
+    d = 0.2 * (X[:, 1] - 0.5)
+    new = np.column_stack([X[:, 0] - d, X[:, 1] + d])
+    k = np.argmin(np.abs(X[:, 0] - 0.5) + np.abs(X[:, 1] - 0.5))
+    for _ in range(400):               # a round-off nudge, one ulp at a time
+        gap = float(X.sum()) - float(new.sum())
+        if gap == 0.0:
+            break
+        new[k, 1] = np.nextafter(new[k, 1], np.inf if gap > 0 else -np.inf)
+    return new, float(new.sum()) == float(X.sum())
+
+
+def test_a_move_by_the_internal_primitive_that_keeps_the_coordinate_sum_restores_to_the_new_wall():
+    """The facet restore caches the boundary. The movers, the smoothing API, remesh
+    and the old-frame trace-back move the mesh through ``_deform_mesh``, not
+    ``deform``; the cache was keyed on the coordinates' shape and sum, so a move
+    there that kept the sum left the old walls in it, and a point between the old
+    and the new top wall was put back on the old one."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1)
+    mesh.deform(np.asarray(mesh.X.coords, dtype=float).copy())   # to the facet restore
+    probe = np.array([[0.5, 1.15], [0.5, 1.05]])   # beyond the new top wall; between the two
+    mesh.return_coords_to_bounds(probe.copy())     # the cache holds the old walls
+    new, same_sum = _moved_walls_with_the_same_coordinate_sum(mesh)
+    assert same_sum                                # the collision the old key could not see
+
+    mesh._deform_mesh(new)
+    restored = np.asarray(mesh.return_coords_to_bounds(probe.copy()))
+
+    assert np.array_equal(restored[1], probe[1])   # inside the new domain: left alone
+    assert abs(restored[0, 0] - 0.5) < 1e-9
+    assert 1.1 - 1e-3 <= restored[0, 1] <= 1.1, restored[0]   # just inside the new wall
+
+
+def test_the_boundary_is_not_rebuilt_while_the_mesh_stays_where_it_is():
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1)
+    mesh.deform(np.asarray(mesh.X.coords, dtype=float).copy())
+    fpts, _ = mesh._boundary_facet_geometry()
+    again, _ = mesh._boundary_facet_geometry()
+    assert again is fpts
