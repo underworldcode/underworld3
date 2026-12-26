@@ -70,7 +70,7 @@ def _moved_walls_with_the_same_coordinate_sum(mesh):
     rank's coordinates bit for bit: y stretched 1.2x about 0.5 (walls to -0.1 and
     1.1) and x sheared by the opposite amount, so each node's x + y is unchanged up
     to round-off, which a nudge of the node nearest the centre then removes."""
-    X = np.asarray(mesh.data, dtype=float).copy()
+    X = np.asarray(mesh.X.coords, dtype=float).copy()
     d = 0.2 * (X[:, 1] - 0.5)
     new = np.column_stack([X[:, 0] - d, X[:, 1] + d])
     k = np.argmin(np.abs(X[:, 0] - 0.5) + np.abs(X[:, 1] - 0.5))
@@ -100,8 +100,11 @@ def test_a_move_by_the_internal_primitive_that_keeps_the_coordinate_sum_restores
     restored = np.asarray(mesh.return_coords_to_bounds(probe.copy()))
 
     assert np.array_equal(restored[1], probe[1])   # inside the new domain: left alone
-    assert abs(restored[0, 0] - 0.5) < 1e-9
-    assert 1.1 - 1e-3 <= restored[0, 1] <= 1.1, restored[0]   # just inside the new wall
+    # the restore puts a point this far inside the wall it reaches (1e-3 of the
+    # smallest cell radius, read after the move)
+    inset = 1.0e-3 * float(mesh.get_min_radius())
+    assert abs(restored[0, 0] - 0.5) <= inset
+    assert 1.1 - 2.0 * inset <= restored[0, 1] <= 1.1 - 0.5 * inset, restored[0]   # the new wall
 
 
 def test_the_boundary_is_not_rebuilt_while_the_mesh_stays_where_it_is():

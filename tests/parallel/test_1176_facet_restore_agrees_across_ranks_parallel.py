@@ -126,7 +126,7 @@ def test_a_move_by_the_internal_primitive_that_keeps_every_ranks_sum_restores_to
     mesh.deform(np.asarray(mesh.X.coords, dtype=float).copy())
     probe = np.array([[0.5, 1.15], [0.5, 1.05]])
     mesh.return_coords_to_bounds(probe.copy())
-    X = np.asarray(mesh.data, dtype=float).copy()
+    X = np.asarray(mesh.X.coords, dtype=float).copy()
     d = 0.2 * (X[:, 1] - 0.5)          # walls to -0.1 and 1.1; each node's x + y kept
     new = np.column_stack([X[:, 0] - d, X[:, 1] + d])
     # The nudged node must be one no other rank holds: a shared node takes its owner's
@@ -150,5 +150,8 @@ def test_a_move_by_the_internal_primitive_that_keeps_every_ranks_sum_restores_to
 
     assert _same_on_every_rank(restored)
     assert np.array_equal(restored[1], probe[1])
-    assert abs(restored[0, 0] - 0.5) < 1e-9
-    assert 1.1 - 1e-3 <= restored[0, 1] <= 1.1, restored[0]   # just inside the new wall
+    # the restore puts a point this far inside the wall it reaches (1e-3 of the
+    # smallest cell radius, read after the move)
+    inset = 1.0e-3 * float(mesh.get_min_radius())
+    assert abs(restored[0, 0] - 0.5) <= inset
+    assert 1.1 - 2.0 * inset <= restored[0, 1] <= 1.1 - 0.5 * inset, restored[0]   # the new wall
