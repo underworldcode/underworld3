@@ -31,15 +31,22 @@ def _takes_a_coordinate_degree(entry):
     return "degree" in parameters and "qdegree" in parameters
 
 
+# A retired constructor keeps its signature, so an old call reaches its own
+# message, and it raises that message before it reads ``degree``. Each is named
+# here with a phrase of its message and the issue that retired it, and is checked
+# below to refuse that way instead.
+_RETIRED = {"QuarterAnnulus": ("SegmentofAnnulus", "#1442")}
+
 # Every constructor has a default for each argument, so ``degree`` alone calls it.
 _CONSTRUCTORS = sorted(
     name for name in uw.meshing.__all__
-    if _takes_a_coordinate_degree(getattr(uw.meshing, name)))
+    if _takes_a_coordinate_degree(getattr(uw.meshing, name)) and name not in _RETIRED)
 
 
 def test_the_constructors_under_test_are_the_ones_we_know():
-    """The list is found by signature, so it could come back short."""
-    assert len(_CONSTRUCTORS) >= 20, _CONSTRUCTORS
+    """The list is found by signature, so it could come back short. 19 live
+    constructors; the retired ones are held by their own test below."""
+    assert len(_CONSTRUCTORS) >= 19, _CONSTRUCTORS
     assert {"UnstructuredSimplexBox", "StructuredQuadBox", "Annulus", "SphericalShell",
             "CubedSphere", "SphericalManifold", "RegionalGeographicBox",
             "SegmentedSphericalShell", "BoxInternalPatch"} <= set(_CONSTRUCTORS)
@@ -59,6 +66,27 @@ def test_a_constructor_refuses_degree_2_before_it_generates_a_mesh(name, monkeyp
     monkeypatch.setattr(uw.discretisation.Mesh, "__init__", reached_mesh)
     with pytest.raises(ValueError, match=r"mesh coordinates are degree 1.*MeshVariable"):
         getattr(uw.meshing, name)(degree=2)
+
+
+@pytest.mark.parametrize("name", sorted(_RETIRED))
+def test_a_retired_constructor_refuses_with_its_retirement_message(name, monkeypatch):
+    """Left out of the list above, so it must refuse its own way: still exported,
+    still taking ``degree``, and raising its retirement message before it starts
+    gmsh or builds a Mesh."""
+    def started_gmsh(*args, **kwargs):
+        raise AssertionError(f"{name} started gmsh")
+
+    def reached_mesh(*args, **kwargs):
+        raise AssertionError(f"{name} went on to build a Mesh")
+
+    replacement, issue = _RETIRED[name]
+    assert name in uw.meshing.__all__
+    assert _takes_a_coordinate_degree(getattr(uw.meshing, name))
+    monkeypatch.setattr(gmsh, "initialize", started_gmsh)
+    monkeypatch.setattr(uw.discretisation.Mesh, "__init__", reached_mesh)
+    with pytest.raises(RuntimeError) as refusal:
+        getattr(uw.meshing, name)(degree=2)
+    assert replacement in str(refusal.value) and issue in str(refusal.value)
 
 
 @pytest.mark.parametrize("degree", [0, 2, 3, 1.0, True, "1", None])
