@@ -4583,14 +4583,26 @@ class Mesh(Stateful, uw_object):
         from mpi4py import MPI
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
-        coords = numpy.ascontiguousarray(self.data)
+        if self.dim != self.cdim:
+            raise NotImplementedError(
+                f"The facet restore needs a mesh whose dimension equals its "
+                f"coordinate dimension; this is a {self.dim}-D mesh in "
+                f"{self.cdim}-D (a surface mesh). Assign its "
+                f"return_coords_to_bounds a function that puts a point back on "
+                f"the surface."
+            )
+        coords = numpy.ascontiguousarray(self.X.coords)
         # Keyed on the geometry counter, which every coordinate change through the
         # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
         # the smoothing API, remesh, the old-frame trace-back), which does not clear
         # this cache. A key on the coordinates alone missed a move that kept their
         # sum, and points went back to the old walls. The shape and sum stay in the
-        # key for a write that reaches the coordinates without the rebuild.
-        stamp = (getattr(self, "_geometry_version", 0), coords.shape, float(coords.sum()))
+        # key for a write that reaches the coordinates without the rebuild, and the
+        # PETSc coordinate vector (its handle and object state, which reads leave
+        # alone) for a move made through another Mesh on the same DM.
+        cvec = self.dm.getCoordinatesLocal()
+        stamp = (getattr(self, "_geometry_version", 0), coords.shape, float(coords.sum()),
+                 cvec.handle, cvec.stateGet())
         cache = self._bnd_restore_cache
         # A rank whose own coordinates did not change rebuilds with the others:
         # the gather below is collective.

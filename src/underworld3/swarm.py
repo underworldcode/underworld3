@@ -6642,8 +6642,7 @@ class Swarm(Stateful, uw_object):
                 )
 
                 # This will re-position particles in periodic domains (etc)
-                if self.mesh.return_coords_to_bounds is not None:
-                    mid_pt_coords = self.mesh.return_coords_to_bounds(mid_pt_coords)
+                mid_pt_coords = self._return_particles_to_mesh(mid_pt_coords)
 
                 # Now do a **Global** evaluation
                 # (since the mid-points might have moved off-proc)
@@ -6653,8 +6652,7 @@ class Swarm(Stateful, uw_object):
 
                 new_coords = X0.array[:, 0, :] + delta_t_model * v_at_Vpts / substeps
 
-                if self.mesh.return_coords_to_bounds is not None:
-                    new_coords = self.mesh.return_coords_to_bounds(new_coords)
+                new_coords = self._return_particles_to_mesh(new_coords)
 
                 # Set the new particle positions (and automatically migrate)
                 self._particle_coordinates.data[...] = new_coords[...]
@@ -6679,8 +6677,7 @@ class Swarm(Stateful, uw_object):
                 if self.verbose:
                     print(f"3. Advection (1st): {coords.shape} v {self.local_size} - swarm point shape", flush=True)
 
-                if self.mesh.return_coords_to_bounds is not None:
-                    new_coords = self.mesh.return_coords_to_bounds(new_coords)
+                new_coords = self._return_particles_to_mesh(new_coords)
 
                 self._particle_coordinates.data[...] = new_coords[...]
 
@@ -6704,6 +6701,74 @@ class Swarm(Stateful, uw_object):
 
         self._note_advection(delta_t_model, substeps, order, n_before)
         return
+
+    #: Swarm advection restores particles against the mesh's real boundary facets
+    #: as well as its analytic closure (#1446). The nodal-point swarm keeps the
+    #: mesh's restore alone, as the semi-Lagrangian trace-back does.
+    _restore_against_facets = True
+
+    def _return_particles_to_mesh(self, coords):
+        """Put particles that left the mesh back inside it.
+
+        First the mesh's own ``return_coords_to_bounds`` (the analytic closure,
+        or the facet restore once the mesh has deformed). On a curved mesh the
+        closure tests the radius, while the mesh's outer wall is made of
+        straight edges (flat faces) between nodes on the circle (sphere): a
+        particle between an edge and the arc has r < R, is not restored, and
+        the final migrate deletes it without a word (measured: 12 of 13940
+        particles in 100 steps of convection in a closed annulus). So anything
+        still outside the real boundary facets is then restored onto them. A
+        point on a facet, where the box's face clamp puts it, is inside by the
+        facet restore's side test and is left as it is.
+
+        The analytic closure has already returned everything beyond the curved
+        wall, so a particle still outside the mesh lies in the thin gap beside a
+        facet: on the outer side of that facet's plane. One kd-tree query finds
+        each particle's nearest facets (by centroid), and only a particle on the
+        outer side of one of their planes goes through the facet restore, which
+        loops over its points.
+
+        Collective whenever the facet restore runs: every rank calls it.
+        """
+        mesh = self.mesh
+        fn = mesh.return_coords_to_bounds
+        if fn is not None:
+            coords = fn(coords)
+        facet_restore = mesh._facet_return_coords_to_bounds
+        # a surface mesh (dimension below its coordinate dimension) has no
+        # facets in this sense: its own closure, if any, is the whole restore
+        if (not self._restore_against_facets or fn == facet_restore
+                or mesh.dim != mesh.cdim):
+            return coords
+        fpts, normals = mesh._boundary_facet_geometry()
+        if fpts is None:
+            return coords
+        # the facet arrays are replaced whenever the boundary moves, so their
+        # identity keys the centroid tree
+        cached = getattr(self, "_facet_centroid_tree", None)
+        if cached is None or cached[0] is not fpts:
+            centroids = fpts.mean(axis=1)
+            extent = float(np.max(np.linalg.norm(fpts - centroids[:, None, :], axis=2)))
+            tree = uw.kdtree.KDTree(np.ascontiguousarray(centroids))
+            self._facet_centroid_tree = cached = (fpts, centroids, extent, tree)
+        _, centroids, extent, tree = cached
+        pts = np.asarray(coords, dtype=float)
+        near = np.zeros(pts.shape[0], dtype=bool)
+        if pts.shape[0]:
+            # the nearest facet is among the 2 dim nearest centroids; a point in
+            # the gap beside it is on the outer side of its plane (a round-off
+            # margin keeps a point on the plane)
+            k = min(2 * mesh.cdim, centroids.shape[0])
+            d, idx = tree.query(np.ascontiguousarray(pts), k=k, sqr_dists=False)
+            d = np.asarray(d, dtype=float).reshape(pts.shape[0], -1)
+            idx = np.asarray(idx).reshape(pts.shape[0], -1)
+            side = np.einsum("pkd,pkd->pk", pts[:, None, :] - centroids[idx], normals[idx])
+            near = (d[:, 0] <= 2.0 * extent) & (side.max(axis=1) > -1.0e-6 * extent)
+        restored = facet_restore(np.ascontiguousarray(pts[near]))
+        if near.any():
+            coords = np.array(pts, copy=True)
+            coords[near] = restored
+        return coords
 
     def _characteristics_for(self, V_fn):
         """The swarm-owned :class:`CharacteristicTrace` for ``V_fn`` (rebuilt
@@ -6849,6 +6914,9 @@ class NodalPointSwarm(Swarm):
 
     The purpose of this Swarm is to manage sample points for advection schemes based on upstream sampling
     (method of characteristics etc)"""
+
+    # the semi-Lagrangian sweep keeps the mesh's own restore, as the trace-back does
+    _restore_against_facets = False
 
     def __init__(
         self,
