@@ -157,7 +157,7 @@ from underworld3.utilities.dimensionality_mixin import DimensionalityMixin
 #: least-squares fit is a reconstruction by construction, and the Voronoi share
 #: needs the cell-major integration-point layout to restrict itself to a cell.
 _PROXY_SAMPLING_BY_LOCATION = {
-    "nodes": ("reconstruct",),
+    "nodes": ("reconstruct", "project"),
     "integration_points": ("reconstruct", "share"),
     "cells": ("reconstruct",),
 }
@@ -210,9 +210,9 @@ def _validate_proxy_sampling(proxy_location, proxy_sampling):
         )
     if proxy_sampling in allowed:
         return proxy_sampling
-    if proxy_sampling not in ("reconstruct", "nearest", "share"):
+    if proxy_sampling not in ("reconstruct", "nearest", "share", "project"):
         raise ValueError(
-            "proxy_sampling must be 'reconstruct', 'nearest' or 'share', "
+            "proxy_sampling must be 'reconstruct', 'project', 'nearest' or 'share', "
             f"not {proxy_sampling!r}"
         )
     why = _PROXY_SAMPLING_WHY.get((proxy_location, proxy_sampling), "")
@@ -269,6 +269,40 @@ def _read_failure(err, *paths):
     except Exception:
         error = RuntimeError
     return message, error
+
+
+def _proxy_scalar_in_model_units(value, target_units, what, meaning):
+    """A proxy option (``proxy_empty``, ``proxy_empty_radius``) in the model
+    units the proxy is compared in. A plain number is taken as already in
+    model units. A quantity must carry the dimension of ``target_units`` (the
+    variable's units, or a length); it is converted to them and
+    non-dimensionalised. A quantity of another dimension, or one given where
+    the target has no units, is refused."""
+    if value is None:
+        return None
+    q = getattr(value, "_pint_qty", None)
+    if q is None and hasattr(value, "magnitude") and hasattr(value, "dimensionality"):
+        q = value
+    if q is None:
+        return float(value)
+    from underworld3.scaling import units as ureg
+    if not uw.get_default_model().has_units():
+        raise ValueError(
+            f"{what} is given with units ({q.units}), but the model has no reference "
+            f"quantities, so it has no units to read them in: give {what} as a plain "
+            f"number in model units, or set the model's reference quantities")
+    if target_units is None:
+        raise ValueError(
+            f"{what} is given with units ({q.units}), but the variable has none: give "
+            f"{what} as a plain number in model units, or give the variable units")
+    target = ureg.Quantity(1.0, str(target_units))
+    if q.dimensionality != target.dimensionality:
+        raise ValueError(
+            f"{what} must be in {meaning} ({target.units}, dimension {target.dimensionality}), "
+            f"not {q.units} (dimension {q.dimensionality})")
+    nd = uw.non_dimensionalise(q.to(target.units))
+    nd = getattr(nd, "magnitude", getattr(nd, "value", nd))
+    return float(nd)
 
 
 def _coordinates_problem(points, cdim):
@@ -354,6 +388,20 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
 
         - ``"reconstruct"``: a weighted fit over the ``nnn`` nearest
           particles, exact for linear fields. What a smooth field wants.
+        - ``"project"``: ``proxy_location="nodes"`` only. The lumped
+          projection: every particle adds its value times its cell's basis
+          functions, and its basis functions alone, into two nodal fields;
+          the mesh's own assembly sums them across ranks (no particle
+          exchange, no neighbour search); each node is the ratio, a weighted
+          mean of the particles in the cells around it, bounded by their
+          values and independent of the partition up to round-off. On a mesh
+          split along a fault, a particle reaches only its own cell's nodes,
+          so each side keeps its own value at the split. Continuous P1
+          only (``proxy_degree=1``, ``proxy_continuous=True``): the bound
+          rests on a non-negative basis. The
+          proxy's own field carries no constrained (Dirichlet) dofs; one that
+          did would keep its rank's partial sum there, since the assembly
+          sums only the free dofs.
         - ``"share"``: the mean over the particles this point speaks for —
           those whose nearest integration point *within their own cell* is
           this one (the cell-restricted Voronoi share). Every particle reaches
@@ -372,6 +420,53 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         ``"cells"`` fits a polynomial per cell and takes ``"reconstruct"``
         only; ``"share"`` needs the cell-major integration-point layout. An
         unavailable combination raises rather than being quietly ignored.
+    proxy_empty : float, optional
+        ``proxy_location="cells"`` or ``"nodes"``: the default value the
+        proxy takes where there are no particles (any value: zero for a
+        damage that is absent there, a background value otherwise). For
+        cells: the value of a
+        cell that holds no particles (and of every cell on a rank that holds
+        none). For nodes (with ``proxy_empty_radius``): the value of a node
+        with no particle within that distance (and of every node on a rank
+        that holds none); the others reconstruct from their nearest particles
+        as usual. By default an
+        empty cell keeps its previous fit, which is right for a swarm that fills
+        the mesh and is momentarily thin. A SPARSE swarm, seeded only where a
+        field is non-zero (damage made along a fault, say), states the value
+        that absence means: ``proxy_empty=0.0``. A cell with particles but too
+        few for its own fit still takes the patch fit to its nearest particles.
+    proxy_min_weight : float, optional
+        ``proxy_sampling="project"`` only: a node whose summed basis weight
+        (the particles' P1 basis values there, over every cell touching it) is
+        at or below this counts as having no particles and takes
+        ``proxy_empty`` (or keeps its value if none is given). Default 0: any
+        particle in a touching cell counts. A small floor keeps a lone particle
+        in the far corner of a cell from setting a node by itself.
+    proxy_order : {0, 1}, default=1
+        ``proxy_location="nodes"``: the reconstruction's order. ``1`` (the
+        default) reproduces linear fields exactly, and its affine tail can
+        extrapolate past the neighbouring values where the field steps
+        sharply. ``0``, bounded Shepard weights, keeps every node within its
+        neighbours' range: what a history field (damage, accumulated strain)
+        wants, as ``Swarm.repopulate`` uses for new particles. Any other
+        ``proxy_location`` refuses ``proxy_order=0``.
+    proxy_empty_radius : float, optional
+        ``proxy_location="nodes"`` with ``proxy_empty``: the distance (model
+        units) beyond which a node counts as having no particles. About one
+        cell keeps the field's edge where the particles end. The reconstruction
+        then also uses the shadow particles, those of neighbour ranks within
+        twice this distance of the rank's nodes, so a node at a rank seam sees
+        the particles on both sides of it, and the proxy does not depend on
+        how the mesh is split. The exchange is meant for a sparse swarm: each
+        rank receives the particles within twice the radius of its part of
+        the mesh, a share that grows as the parts shrink, so a dense swarm
+        pays for it on every refresh. Each node reads only the particles
+        within the radius: with its whole stencil inside, the fit; with
+        fewer inside, their bounded inverse-distance mean; with none, the
+        stated value. The proxy is therefore the same however the mesh is
+        split. Where a node's stencil crosses the radius (at a band's edge,
+        or as particles move) it changes from the fit to the mean, and its
+        value can step there while staying within its particles' values.
     varsymbol : str, optional
         LaTeX symbol for display. Defaults to ``name``.
     rebuild_on_cycle : bool, default=True
@@ -418,6 +513,10 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         proxy_continuous=True,
         proxy_location="nodes",
         proxy_sampling="reconstruct",
+        proxy_empty=None,
+        proxy_empty_radius=None,
+        proxy_order=1,
+        proxy_min_weight=None,
         _register=True,
         _proxy=True,
         varsymbol=None,
@@ -620,6 +719,52 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         self._cell_projector = None
         self._proxy_location = proxy_location
         self._proxy_sampling = _validate_proxy_sampling(proxy_location, proxy_sampling)
+        if proxy_empty is not None and proxy_location == "integration_points":
+            raise ValueError(
+                "proxy_empty is available for proxy_location='cells' and 'nodes' "
+                f"(not {proxy_location!r})"
+            )
+        if (proxy_empty is not None and proxy_location == "nodes" and proxy_empty_radius is None
+                and proxy_sampling != "project"):
+            raise ValueError(
+                "proxy_empty with proxy_location='nodes' needs proxy_empty_radius: a node "
+                "with no particle within it takes proxy_empty"
+            )
+        if proxy_empty_radius is not None and (proxy_empty is None or proxy_location != "nodes"
+                                               or proxy_sampling == "project"):
+            raise ValueError("proxy_empty_radius goes with proxy_empty and proxy_location='nodes' "
+                             "(reconstruct); a projection's support is the particles' cells")
+        if proxy_min_weight is not None and proxy_sampling != "project":
+            raise ValueError("proxy_min_weight goes with proxy_sampling='project'")
+        if proxy_sampling == "project" and (proxy_degree != 1 or not proxy_continuous):
+            raise ValueError(
+                "proxy_sampling='project' needs a continuous P1 proxy (proxy_degree=1, "
+                f"proxy_continuous=True; not {proxy_degree!r}, {proxy_continuous!r}): the "
+                "projection is a ratio of basis-weighted sums, bounded only where the basis "
+                "is non-negative, as the P1 basis is; a higher-order basis goes negative and "
+                "the ratio can take any value")
+        self._proxy_min_weight = 0.0 if proxy_min_weight is None else float(proxy_min_weight)
+        proxy_empty = _proxy_scalar_in_model_units(
+            proxy_empty, getattr(self, "_units", None), "proxy_empty",
+            "the variable's units")
+        proxy_empty_radius = _proxy_scalar_in_model_units(
+            proxy_empty_radius, "meter", "proxy_empty_radius", "a length")
+        if proxy_empty_radius is not None and not proxy_empty_radius > 0:
+            raise ValueError(f"proxy_empty_radius must be positive, not {proxy_empty_radius!r}")
+        self._proxy_empty = proxy_empty
+        self._proxy_empty_radius = proxy_empty_radius
+        if proxy_order not in (0, 1):
+            raise ValueError(f"proxy_order must be 0 or 1, not {proxy_order!r}")
+        if proxy_order != 1 and proxy_sampling == "project":
+            raise ValueError(
+                f"proxy_order={proxy_order!r} does not apply to proxy_sampling='project': the "
+                "projection is a weighted mean, bounded already, with no order to choose")
+        if proxy_order != 1 and proxy_location != "nodes":
+            raise ValueError(
+                f"proxy_order={proxy_order!r} applies to proxy_location='nodes' only "
+                f"(not {proxy_location!r}): it is the order of the nodal reconstruction"
+            )
+        self._proxy_order = proxy_order
         self._create_proxy_variable()
 
         # Inert: kept for backward compatibility with the removed
@@ -1595,7 +1740,7 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
             if getattr(self, "_proxy_location", "nodes") == "cells":
                 self._cells_to_meshVar(self._meshVar)
             else:
-                self._rbf_to_meshVar(self._meshVar)
+                self._rbf_to_meshVar(self._meshVar, order=getattr(self, "_proxy_order", 1))
             self._proxy_stale = False  # Mark as fresh
         finally:
             self._updating_proxy = False
@@ -1622,8 +1767,14 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 raise RuntimeError("Cannot map a swarm to a different mesh")
 
         current_values = np.array(meshVar.data[...], copy=True)
+        empty = getattr(self, "_proxy_empty", None)
 
-        if self.swarm.local_size <= 1:
+        if empty is not None and self.swarm.local_size <= 0:
+            # A sparse swarm (particles only where the field is defined): a rank
+            # holding none has no information, and every cell it holds takes the
+            # stated value rather than keeping a stale fit.
+            Values = np.full_like(current_values, float(empty))
+        elif self.swarm.local_size <= 1 and empty is None:
             if self.swarm._population_generation > 0:
                 import warnings
 
@@ -1646,7 +1797,8 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                 self._cell_projector = projector
             raw_data = self.unpack_raw_data_from_petsc(squeeze=False)
             Values = projector.fit(
-                self.swarm._particle_coordinates.data, raw_data, old=current_values
+                self.swarm._particle_coordinates.data, raw_data, old=current_values,
+                empty=empty,
             )
 
         meshVar.data[...] = Values[...]
@@ -1707,6 +1859,104 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
 
         return means
 
+    def _project_to_nodes(self, meshVar, current_values):
+        """The lumped projection onto a continuous nodal proxy
+        (``proxy_sampling="project"``): sum(N d) / sum(N) at every node, the
+        sums assembled from each rank's own particles through the mesh's
+        local-to-global ADD. Collective (the assembly)."""
+        from petsc4py import PETSc
+        from underworld3.cython.petsc_quadrature_fe import cell_affine_maps, tabulate
+
+        mesh = meshVar.mesh
+        nc = meshVar.num_components
+        X = np.asarray(self.swarm._particle_coordinates.data, dtype=np.float64).reshape(-1, mesh.cdim)
+        iset, subdm = mesh.dm.createSubDM(meshVar.field_id)
+        section = subdm.getLocalSection()
+        lnum, lw = subdm.createLocalVec(), subdm.createLocalVec()
+        lnum.zeroEntries()
+        lw.zeroEntries()
+        if X.shape[0]:
+            D = np.asarray(self.unpack_raw_data_from_petsc(squeeze=False), dtype=np.float64).reshape(
+                X.shape[0], -1
+            )
+            cells = np.asarray(mesh._robust_owning_cells(X), dtype=np.int64)
+            ok = cells >= 0
+            if ok.any():
+                c = cells[ok]
+                v0, invJ, _ = cell_affine_maps(mesh.dm)
+                xi = np.einsum("cij,cj->ci", invJ[c], X[ok] - v0[c]) - 1.0
+                fe = mesh.dm.getField(meshVar.field_id)[0]
+                B = tabulate(fe, xi)[:, 0::nc, 0]                    # (Np, Nb) scalar basis
+                ucells, inv = np.unique(c, return_inverse=True)
+                Nb = B.shape[1]
+                A = np.zeros((ucells.shape[0], Nb, nc))
+                W = np.zeros((ucells.shape[0], Nb))
+                np.add.at(A, inv, B[:, :, None] * D[ok][:, None, :])
+                np.add.at(W, inv, B)
+                # the closure assembly is a DMPlex call: the field's sub-DM shares the mesh's topology, so
+                # the mesh's plex places the sub-DM's section and vectors
+                for k, cell in enumerate(ucells):
+                    mesh.dm.setVecClosure(section, lnum, int(cell), A[k].ravel(), addv=PETSc.InsertMode.ADD_VALUES)
+                    mesh.dm.setVecClosure(section, lw, int(cell), np.repeat(W[k], nc),
+                                        addv=PETSc.InsertMode.ADD_VALUES)
+        gnum, gw = subdm.createGlobalVec(), subdm.createGlobalVec()
+        gnum.zeroEntries()
+        gw.zeroEntries()
+        subdm.localToGlobal(lnum, gnum, addv=PETSc.InsertMode.ADD_VALUES)
+        subdm.localToGlobal(lw, gw, addv=PETSc.InsertMode.ADD_VALUES)
+        subdm.globalToLocal(gnum, lnum, addv=PETSc.InsertMode.INSERT_VALUES)
+        subdm.globalToLocal(gw, lw, addv=PETSc.InsertMode.INSERT_VALUES)
+        num = np.array(lnum.array).reshape(-1, nc)
+        w = np.array(lw.array).reshape(-1, nc)
+        for v in (lnum, lw, gnum, gw):
+            v.destroy()
+        iset.destroy()
+        subdm.destroy()
+        empty = getattr(self, "_proxy_empty", None)
+        held = w <= self._proxy_min_weight
+        Values = np.where(held, 0.0, num / np.where(held, 1.0, w))
+        if empty is not None:
+            Values[held] = float(empty)
+        else:
+            Values[held] = np.asarray(current_values).reshape(Values.shape)[held]
+        return Values.reshape(np.asarray(current_values).shape)
+
+    def _shadow_particles(self, coords, halo):
+        """This rank's particles and values plus the shadow particles: those of
+        every other rank lying within ``halo`` of the bounding box of
+        ``coords`` (this rank's proxy nodes). Collective: every rank sends each
+        other rank its particles inside that rank's widened box. The swarm is
+        meant to be sparse (``proxy_empty``), so the exchange is small.
+        """
+        from mpi4py import MPI  # noqa: F401  (uw.mpi.comm is an mpi4py communicator)
+
+        comm = uw.mpi.comm
+        X = np.asarray(self.swarm._particle_coordinates.data, dtype=np.float64).reshape(
+            -1, self.swarm.cdim
+        )
+        if X.shape[0]:
+            D = np.asarray(self.unpack_raw_data_from_petsc(squeeze=False), dtype=np.float64).reshape(
+                X.shape[0], -1
+            )
+        else:
+            D = np.zeros((0, self.num_components))
+        if coords.shape[0]:
+            box = (coords.min(axis=0) - halo, coords.max(axis=0) + halo)
+        else:
+            box = None
+        boxes = comm.allgather(box)
+        send = []
+        for r, b in enumerate(boxes):
+            if r == comm.rank or b is None or X.shape[0] == 0:
+                send.append(None)
+                continue
+            inside = np.all((X >= b[0]) & (X <= b[1]), axis=1)
+            send.append((X[inside], D[inside]) if inside.any() else None)
+        recv = comm.alltoall(send)
+        parts_x = [X] + [q[0] for q in recv if q is not None]
+        parts_d = [D] + [q[1] for q in recv if q is not None]
+        return np.vstack(parts_x), np.vstack(parts_d)
+
     def _rbf_to_meshVar(self, meshVar, nnn=None, verbose=False, order=1,
                         monotone=False):
         """
@@ -1746,8 +1996,59 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         # synchronisation, so EVERY rank must execute the same read-then-write
         # sequence; only the values differ on starved ranks.
         current_values = np.array(meshVar.data[...], copy=True)
+        empty = getattr(self, "_proxy_empty", None)
+        radius = getattr(self, "_proxy_empty_radius", None)
 
-        if self.swarm.local_size <= 1:
+        if getattr(self, "_proxy_sampling", "reconstruct") == "project":
+            Values = self._project_to_nodes(meshVar, current_values)
+        elif empty is not None:
+            # A sparse swarm: every node reconstructs from this rank's particles
+            # AND the shadow particles (neighbour ranks' particles within the
+            # halo of this rank's nodes), so a node at a rank seam sees the
+            # particles on both sides of it; a node with no particle within the
+            # radius takes the stated value. Collective (the shadow exchange).
+            # Every node is fitted only from particles within the radius, so the result
+            # cannot depend on which rank's particles happen to be nearest (the shadow
+            # halo, twice the radius, holds every particle within the radius of a node):
+            # a node whose whole stencil lies within the radius takes the fit; one with
+            # fewer particles within the radius than the stencil takes their bounded
+            # (inverse-distance, order-0) mean; one with none takes the stated value.
+            X, D = self._shadow_particles(np.asarray(new_coords), 2.0 * float(radius))
+            Values = np.full_like(current_values, float(empty))
+            if X.shape[0] > 0:
+                coords = np.ascontiguousarray(new_coords)
+                r = float(radius)
+                # The stencil size that makes a node "full" is the same on every rank
+                # (2(dim+1), or nnn if given), not capped by how many particles this
+                # rank happens to see: capped, a rank holding fewer particles than the
+                # stencil would fit nodes another rank (or one rank) averages.
+                k_full = nnn if nnn is not None else 2 * (self.swarm.mesh.dim + 1)
+                full_nnn, full_order = self._resolve_stencil(k_full, order, max(X.shape[0], k_full))
+                k_query = min(k_full, X.shape[0])
+                kdt = uw.kdtree.KDTree(np.ascontiguousarray(X))
+                dist, idx = kdt.query(coords, k=k_query, sqr_dists=False)
+                dist = np.asarray(dist, dtype=np.float64).reshape(coords.shape[0], -1)
+                idx = np.asarray(idx).reshape(coords.shape[0], -1)
+                if X.shape[0] >= k_full:
+                    full = dist[:, k_full - 1] <= r
+                else:
+                    full = np.zeros(coords.shape[0], dtype=bool)
+                partial = (dist[:, 0] <= r) & ~full
+                if full.any():
+                    Values[full] = np.asarray(kdt.rbf_interpolator_local(
+                        coords[full], np.ascontiguousarray(D), full_nnn,
+                        order=full_order, monotone=monotone,
+                    )).reshape(-1, Values.shape[1])
+                if partial.any():
+                    d = dist[partial]
+                    inside = d <= r
+                    exact = inside & (d <= 1.0e-14 * max(r, 1.0e-300))
+                    w = np.where(inside, 1.0 / np.maximum(d, 1.0e-300), 0.0)
+                    hit = exact.any(axis=1)
+                    w[hit] = exact[hit].astype(np.float64)   # a particle on the node gives its own value
+                    vals = D[idx[partial]]                       # (n, k, ncomp)
+                    Values[partial] = np.einsum("nk,nkc->nc", w, vals) / w.sum(axis=1)[:, None]
+        elif self.swarm.local_size <= 1:
             # Warn only once the swarm has ever held particles: proxied
             # variables are created (and their .sym touched) before
             # populate(), and that expected pre-population state should not
