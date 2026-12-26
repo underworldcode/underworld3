@@ -20,6 +20,7 @@ from mpi4py import MPI
 
 import underworld3 as uw
 from underworld3.cython.petsc_discretisation import petsc_dm_find_labeled_points_local
+from underworld3.utilities.dm_labels import label_stratum_indices
 
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_b]
 
@@ -101,10 +102,8 @@ def test_the_sector_marks_its_centre_vertex():
                                        angleExtent=90.0, cellSize=CELL)
     dm = mesh.dm
     assert dm.hasLabel("Centre")
-    label = dm.getLabel("Centre")
-    value = mesh.boundaries.Centre.value
-    # a rank without the vertex gets a null IS, not None, and reading it segfaults
-    points = label.getStratumIS(value).getIndices() if label.getStratumSize(value) > 0 else []
+    # a rank without the vertex has an empty stratum; the helper never reads its null IS
+    points = label_stratum_indices(dm.getLabel("Centre"), mesh.boundaries.Centre.value)
     v0, v1 = dm.getDepthStratum(0)
     vertices = [p - v0 for p in points if v0 <= p < v1]
     assert len(vertices) <= 1
