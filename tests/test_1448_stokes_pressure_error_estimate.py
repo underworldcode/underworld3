@@ -249,8 +249,12 @@ if sys.argv[1] == "save":
     uw.get_default_model().save_state(file=sys.argv[2])
     print("SNAPSHOT saved", repr(float(abs(np.asarray(p.array)).max())))
 else:
+    if sys.argv[1] == "load_off":          # a restart with the check switched off
+        stokes.check_pressure_error = False
     uw.get_default_model().load_state(sys.argv[2])
     print("SNAPSHOT loaded", repr(float(abs(np.asarray(p.array)).max())))
+    stokes.solve()                         # and the restored model solves on
+    print("SNAPSHOT solved", stokes.pressure_error_estimate is None)
 """
 
 
@@ -261,7 +265,8 @@ def test_a_snapshot_after_a_solve_restores_into_a_fresh_build(tmp_path):
     snapshot taken after a solve must not carry them: a fresh build of the same
     model in a new process, not yet solved, has none, and the restore refused
     ("snapshot variable '_pressure_error_eta_7' not registered on mesh ...
-    Nothing was loaded")."""
+    Nothing was loaded"). The restore is checked into a build with the check on
+    and one with it off, and each restored model solves on."""
     import os
     import subprocess
     import sys
@@ -269,11 +274,15 @@ def test_a_snapshot_after_a_solve_restores_into_a_fresh_build(tmp_path):
     env["OMP_NUM_THREADS"] = "1"
     path = str(tmp_path / "after_a_solve.snap.h5")
     outputs = []
-    for mode in ("save", "load"):
+    for mode in ("save", "load", "load_off"):
         out = subprocess.run([sys.executable, "-c", _SNAPSHOT_SCRIPT, mode, path], env=env,
                              cwd=str(tmp_path), capture_output=True, text=True, timeout=240)
         assert out.returncode == 0, (mode, out.stdout[-1000:], out.stderr[-2000:])
         outputs.append([line for line in out.stdout.splitlines() if line.startswith("SNAPSHOT")])
-    saved, loaded = outputs[0][-1].split()[-1], outputs[1][-1].split()[-1]
+    saved = outputs[0][-1].split()[-1]
     assert float(saved) > 0.0
-    assert loaded == saved                      # the pressure came back
+    for lines, off in ((outputs[1], False), (outputs[2], True)):
+        loaded = [line for line in lines if line.startswith("SNAPSHOT loaded")][0]
+        assert loaded.split()[-1] == saved      # the pressure came back
+        # it solved on, with the estimate made or not as the build asked
+        assert lines[-1] == f"SNAPSHOT solved {off}", lines
