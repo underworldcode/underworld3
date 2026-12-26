@@ -562,9 +562,9 @@ matrix has condition number above `cond_max` (1e6) to the patch fit, and a
 patch that is itself flat keeps only its mean. With that guard and
 population control the untapered rotating box, where every wall has an
 inflow and an outflow segment, runs to the same answer whether exiting
-particles are clamped or deleted (`mesh.return_coords_to_bounds = None`,
-the right setting for a true outflow, which also keeps the particle count
-from growing).
+particles are clamped or removed (`swarm.outflow_boundaries`, naming the
+walls, the right setting for a true outflow, which also keeps the particle
+count from growing).
 
 Measured on the rotating Gaussian (h = 0.1, C = 0.25, 10 particles per cell,
 PIC, one revolution): population control takes the L2 error from 1.6e-2 to

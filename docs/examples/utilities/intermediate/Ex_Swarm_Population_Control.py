@@ -64,10 +64,6 @@ mesh = uw.meshing.UnstructuredSimplexBox(
 x, y = mesh.X
 velocity = sympy.Matrix([[x, -y]])          # incompressible pure shear
 
-# A true outflow: particles that leave the box are deleted rather than
-# clamped onto the wall.
-mesh.return_coords_to_bounds = None
-
 # %% [markdown]
 """
 ## A marker layer on a material swarm
@@ -85,6 +81,11 @@ materials = uw.swarm.MaterialSwarm(
 materials.add("matrix", density=1.0)
 materials.add("layer", density=1.0)
 materials["layer"] = sympy.Abs(y) < 0.2
+
+# A true outflow: particles that leave through the side walls are removed
+# (and counted in materials.left_through) rather than put back on the wall.
+# The top and bottom stay closed; the flow comes in through them.
+materials.outflow_boundaries = ["Left", "Right"]
 
 if params.uw_population_control:
     # Refill starved cells at the end of every advection. A new particle takes
@@ -126,9 +127,9 @@ Measured on this rig, `cellSize=0.08`, 40 steps:
 
 | `proxy_location` | population control | layer area | vs exact |
 |---|---|---|---|
-| `"cells"` | on | 0.1125 | 1.03x |
-| `"cells"` | off | 0.5505 | **5.03x** |
-| `"integration_points"` | on | 0.1169 | 1.06x |
+| `"cells"` | on | 0.1092 | 1.00x |
+| `"cells"` | off | 0.5404 | **4.96x** |
+| `"integration_points"` | on | 0.1175 | 1.07x |
 | `"integration_points"` | off | 0.1175 | 1.07x |
 
 Starvation wrecks the per-cell fit, which needs particles *in that cell*. The

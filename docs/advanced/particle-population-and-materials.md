@@ -60,8 +60,12 @@ costs accuracy.
 `docs/examples/utilities/intermediate/Ex_Swarm_Population_Control.py`. Pure-shear extension
 $\mathbf{v} = (x, -y)$ on a fixed mesh, so the side walls are outflow and the
 top and bottom are inflow, with a marker layer through the middle. Particles
-that leave are deleted (`mesh.return_coords_to_bounds = None`), which is what
-an open boundary means.
+that leave through the side walls are removed
+(`swarm.outflow_boundaries = ["Left", "Right"]`, with the count per wall in
+`swarm.left_through`), which is what an open boundary means. Every other wall
+is closed: a particle that crosses it is put back inside. Nothing enters
+through any wall, so the inflow side empties unless population control
+refills it.
 
 ```{figure} figures/repopulation_particles.png
 :alt: Particles in an extending box, with and without population control

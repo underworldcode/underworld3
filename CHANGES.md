@@ -1,5 +1,32 @@
 # CHANGES: Underworld3
 
+## 2026-12-27
+
+  - **Swarm outflow walls (#1446)**: ``swarm.outflow_boundaries = ["Bottom"]``
+    names the walls particles may leave through. A particle that crosses one is
+    removed at the end of the step and counted per wall in ``swarm.left_through``
+    (cumulative) and ``swarm.left_through_last_step``. Every other wall is closed.
+    Nothing enters through any wall, so where flow comes in through an outflow
+    wall the region behind it empties until inflow is built. Setting
+    ``mesh.return_coords_to_bounds = None``, which older docs gave as the way to
+    delete leaving particles, has not done that since the facet restore became
+    the fallback: it restores them against the facets. Use
+    ``outflow_boundaries``.
+  - **A closed curved wall keeps its particles (#1446)**: an annulus or shell's
+    outer wall is straight edges (flat faces) between nodes on the circle
+    (sphere). A particle between an edge and the arc was not restored by the
+    radial closure, and the advection's migrate deleted it silently (12 of 13940
+    in 100 steps of convection). Swarm advection now also restores against the
+    real boundary facets. A box's face clamp is exact, so a box skips that step
+    while its walls have not moved.
+  - **A box whose wall a mover has moved keeps its particles (#1446)**: the face
+    clamp tested the old wall, and 646 of 2420 particles were lost in five steps
+    of flow towards a dented wall. Once the geometry changes, the facet step runs.
+  - **``restore_points_to_domain_func`` is deprecated (#1446)**: the argument to
+    ``Swarm.advection`` has had no effect since 2024 and now warns.
+    ``ddt.Lagrangian`` and ``FreeSurface`` no longer pass it, and
+    ``FreeSurface``'s ``swarm_restore_fn`` is deprecated with it.
+
 ## 2026-12-26
 
   - **QuarterAnnulus is removed in favour of SegmentofAnnulus (#1442)**: with an
