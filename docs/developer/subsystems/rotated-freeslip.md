@@ -273,7 +273,7 @@ multigrid or GAMG. A value of the user's own (one that differs from what UW3
 recorded writing) is told once per solver and value, with a pointer to
 `preconditioner=` and `set_custom_fmg`. A user's `"gamg"` is not told, since UW3
 writes that value there itself, and the automatic levels are still taken, as on
-the standard route.
+the standard route; `preconditioner="gamg"` is the way to insist on GAMG.
 
 Step 2 used to be unreachable from here. The standard path's injection hook runs
 *after* the rotated dispatch has already returned, and the rotated builder
