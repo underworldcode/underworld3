@@ -1,7 +1,7 @@
 ---
 name: elasticity
-description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), power-law creep (PowerLawViscoelastic, on a pointwise implicit solve), and what is not there yet (plasticity, faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
-families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic, PowerLawViscoelastic]
+description: How to set up a static linear-elastic problem in displacement form with uw.systems.Elasticity and the solid-mechanics laws (uw.constitutive_models.solid, written in strain, separate from the flow laws). Covers the plane-strain convention (3-D bulk modulus, 3-D deviator), the traction sign of add_natural_bc (minus the traction), initial stress, units through set_reference_quantities (a length, a modulus and a time), the mixed displacement-pressure form uw.systems.Elasticity_Mixed for nearly incompressible materials, Maxwell viscoelasticity (the first law with state, stepped with solve(timestep=...)), the gravity restoring traction of a displaced surface or interface (add_gravity_restoring_bc), power-law creep (PowerLawViscoelastic, on a pointwise implicit solve), elastoplasticity (ElastoPlastic: J2 or Drucker-Prager with hardening, a closed-form radial return), and what is not there yet (faults). Reach for THIS before writing an elastic or earthquake-cycle model; the design and the stage plan are in docs/developer/design/ELASTIC_DISPLACEMENT_SOLVER_2026-12.md.
+families: [Elasticity, Elasticity_Mixed, LinearElastic, MaxwellViscoelastic, PowerLawViscoelastic, ElastoPlastic]
 kind: guide
 ---
 
@@ -21,7 +21,10 @@ a vector Poisson problem with no Schur complement. A purely elastic problem is
 linear: one Newton step, with no time step, its linear solve iterative (GMRES with
 algebraic multigrid by default). The solver's tolerance defaults to 1e-6 (at the
 solvers' shared 1e-4 the solver error on Lamé's cylinder exceeded the P2
-discretisation error).
+discretisation error). It is relative to the loads: a solve has converged only when
+its residual meets it or is at round-off, not when Newton's step is small or the
+residual is small in the model's units. PETSc's `snes_stol`, `snes_atol` and `ksp_atol` are zero unless
+you set them (`ksp_atol` after the tolerance, which sets it back to zero).
 
 ```python
 solver = uw.systems.Elasticity(mesh, degree=2)
@@ -209,8 +212,9 @@ exact (`evaluate_at_integration_points` in
 the strain onto a continuous field first, which near a fixed corner moved the
 stress by 11% of its largest value. A step is a positive, finite quantity of
 time (a plain number only without reference quantities); a step that does not
-converge raises and leaves the state as it was. Giving a solver the law it holds
-keeps the state; a new law starts from zero; a law held by another solver is
+converge raises, and the displacement, the pressure and the state are as they were
+before it, so a smaller load or step can be tried at once. Giving a solver the law
+it holds keeps the state; a new law starts from zero; a law held by another solver is
 refused. Inside `model.step` the solve records the step length, and the state
 update is an event of its own, whose adjoint the transcript walk does not
 differentiate.
@@ -389,10 +393,175 @@ traction is normal only); the same column in SI and in a scaled model; and a
 plane-strain annulus under a pressure on its outer wall, against Lamé's solution
 with the restoring traction there (second order, as the pressure alone).
 
+## Elastoplasticity
+
+`uw.constitutive_models.solid.ElastoPlastic` is J2 (von Mises) plasticity, or
+Drucker-Prager with a friction angle, with linear isotropic hardening:
+$\tau_{II} \le \tau_y = \max(C\cos\phi + P\sin\phi,\ 0) + H\bar\varepsilon^p$, with
+$\tau_{II}$ the 3-D invariant (in plane strain it includes $\tau_{zz}$), $P$ the
+pressure, positive in compression, and $\bar\varepsilon^p$ the accumulated plastic
+strain. The plastic flow is deviatoric (isochoric; for Drucker-Prager, no
+dilatancy), so the pressure is not changed by yielding. A step is a radial return
+in closed form, $\Delta\bar\varepsilon^p = (T - \tau_y)/(2\mu + H)$ and
+$\boldsymbol\tau = (1 - 2\mu\Delta\bar\varepsilon^p/T)\,\boldsymbol\tau^{\rm tr}$, and
+its derivative, which the JIT takes, is the consistent tangent.
+
+```python
+solver = uw.systems.Elasticity_Mixed(mesh)
+solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
+law = solver.constitutive_model
+law.Parameters.shear_modulus = uw.quantity(30.0, "GPa")
+law.Parameters.bulk_modulus = uw.quantity(50.0, "GPa")
+law.Parameters.cohesion = uw.quantity(20.0, "MPa")
+law.Parameters.friction_angle = uw.quantity(30.0, "degree")   # a plain number is radians
+law.Parameters.hardening_modulus = 0.0
+for load in loads:
+    ...                                             # set the step's load
+    solver.solve(timestep=dt)                       # a step: the law yields
+```
+
+- **Defaults.** $C = 1$, $\phi = 0$ (J2) and $H = 0$ (perfectly plastic). Set the
+  cohesion: 1 is a value in the model's own numbers, and in a model with reference
+  quantities, where a bare 1 is no stress, the first solve refuses it. A cohesion or
+  a hardening modulus with another dimension is refused when it is set. A plain
+  number is accepted for the friction angle in such a model too: it is radians.
+- **Weak zones.** The cohesion, the friction angle and the hardening modulus can each
+  vary in space. A zone that differs is a `sympy.Piecewise` of the coordinates or of a
+  field; with reference quantities, give each value as an expression that holds one:
+
+  ```python
+  weak = uw.expression("C_w", uw.quantity(5.0, "MPa"), "cohesion of the weak zone")
+  strong = uw.expression("C_s", uw.quantity(20.0, "MPa"), "cohesion elsewhere")
+  top = uw.expression("y_w", uw.quantity(500.0, "m"), "top of the weak zone")
+  law.Parameters.cohesion = sympy.Piecewise((weak, mesh.X[1] < top), (strong, True))
+  ```
+
+  The values' ranges are checked for a number, not for an expression in space.
+- **From Mohr-Coulomb parameters.** With the same $C$ and $\phi$ the law is
+  Mohr-Coulomb's where the intermediate principal stress is the mean of the other two:
+  in plane strain once the stress in the flow is steady, with no dilatancy. In 3-D it
+  is not the cone through the triaxial compression corners, where Mohr-Coulomb is
+  stronger, by 1.15 ($\phi = 0$) to 1.39 ($30°$). For that cone, set
+  $\sin\phi^* = 2\sqrt3\sin\phi/(3-\sin\phi)$ and
+  $C^*\cos\phi^* = 2\sqrt3\,C\cos\phi/(3-\sin\phi)$, for $\phi$ below $42°$.
+- **Steps.** The law has no rate: `solve(timestep=...)` takes a step (any
+  positive length; it is not read), and only a step yields and updates the state
+  (`plastic_strain`, `accumulated_plastic_strain`). Between steps, and in a
+  `solve()` with no time step, the law is elastic about its current state, so
+  after a step `solver.stress` is the stress the step returned to.
+- **Pressure.** The displacement form's yield reads $-K\operatorname{tr}\boldsymbol\varepsilon$;
+  the mixed form's reads the mechanical pressure (`solver.pressure`), and its
+  tangent couples the two fields. A penalty moves the solved $p$, not the pressure
+  the yield reads, so one can be set with a friction angle.
+- **The apex.** In tension past $P = -C\cot\phi$ the cohesion-and-pressure part
+  of the yield stress is zero and the hardening alone holds the stress. With no
+  hardening a point there carries no deviatoric stress and has no shear stiffness, so
+  its plastic strain is not unique. The displacement form can still converge, to one
+  answer of many: the step then warns, on every rank, with the number of such points.
+  The mixed form's linear solve fails, and the step raises. Keep the pressure above
+  the apex, or give a hardening modulus.
+- **Newton.** The return's derivative is the consistent tangent, so the convergence is
+  quadratic once the set of points that yield has settled. How long that takes depends
+  on how much of the body changes from elastic to yielding in the step, and on the
+  hardening:
+
+  | iterations a step | displacement form | mixed form |
+  |---|---|---|
+  | uniform strain, $H = 0.25\mu$ | 1 to 2 | 1 to 2 |
+  | sheared box, $h = 1/4$, $\phi = 0.3$, $H = 0$ | 8 to 11 | 6 to 7 |
+  | the same, $h = 1/12$ | 13 to 24 | 17 to 34 |
+  | the same, $h = 1/12$, $H = 0.2\mu$ | 5 to 9 | 13 to 20 |
+  | the same, $h = 1/12$, $\phi = 0$, $H = 0$ | 19 to 49 | 23 to 33 |
+  | the same, $h = 1/12$, $\phi = 0$, $H = 0.2\mu$ | 7 to 9 | 5 to 8 |
+
+  The box is held at its base and moved at its top, in four steps that end with half
+  to two thirds of it yielding. With $\phi = 0$ and $H = 0$ the displacement form's
+  four large steps failed in the line search at $h = 1/8$ and $1/24$. Sixteen smaller
+  ones converged, in 6 to 12 iterations at $h = 1/8$ and 14 to 53 at $1/24$, where
+  PETSc's limit of 50 had to be raised (`petsc_options["snes_max_it"]`). Take smaller
+  steps, or give a little hardening. The strip footing below, with $\phi = 0$ and
+  $H = 0$, takes at most 10 iterations in small steps, and 13 in seven large ones.
+  With the elastic tangent a step past yield does not converge.
+- **Past the limit load** there is no solution, and the step raises: the displacement,
+  the pressure and the law's state are as they were before it, and no step is
+  recorded. The next step starts from that displacement. Near the limit the tangent is
+  nearly singular, so the linear solves are slow, and past it Newton can take all of its
+  `snes_max_it` (50) iterations before the step raises. With the default options that
+  can take more than an hour, even in 2-D. A direct solve of the displacement block
+  brought it down to seconds (2-D, mixed form):
+  `petsc_options["fieldsplit_velocity_ksp_type"] = "preonly"` and
+  `["fieldsplit_velocity_pc_type"] = "lu"`. Lowering `snes_max_it` also ends it sooner.
+- **Use the mixed form.** Prandtl's strip footing (a smooth rigid footing of
+  half-width $b$ pushed into a weightless J2 half-space, limit pressure
+  $(2+\pi)C = 5.142\,C$) levels, in a half model:
+
+  | mesh, across the half-footing | mixed form | displacement form |
+  |---|---|---|
+  | 2 elements ($4b \times 4b$) | $5.331\,C$ (3.7% above) | $5.690\,C$ (10.7%) |
+  | 4 elements ($5b \times 5b$) | $5.255\,C$ (2.2%) | $5.431\,C$ (5.6%) |
+  | 5 elements ($5b \times 5b$) | $5.231\,C$ (1.7%) | $5.385\,C$ (4.7%) |
+  | 6 elements ($4b \times 4b$) | $5.217\,C$ (1.5%) | |
+  | 10 elements ($5b \times 5b$) | | $5.268\,C$ (2.4%) |
+
+  Both converge, at about first order in the element size (the stress is singular
+  at the footing's edge); the displacement form's excess is 2.5 to 3 times the
+  mixed form's on the same mesh, the stiffness of isochoric flow carried by the
+  displacement alone. The solver warns when a yielding law is given to the
+  displacement form.
+- **Not yet**: an initial stress with this law (the yield would not see it;
+  refused), and Maxwell with a yield cap.
+
+`K`, the stiffness the solver scales its preconditioner and penalty by, is the
+elastic shear modulus: over a step the stiffness falls to zero where a perfectly
+plastic material flows. The parameters' ranges are checked when they are set and
+again at every solve (a value set through `.sym`, or a named value changed later,
+does not pass the setter).
+
+Tested (`tests/test_1410_elastoplastic.py`), against closed forms:
+- a uniform strain loaded past yield, unloaded, yielding in the opposite
+  direction, then turned while yielding, against the scalar return at every
+  integration point (J2, Drucker-Prager, hardening; both forms in plane strain,
+  the mixed form in 3-D and with a penalty);
+- a 3-D bar with friction and hardening, squeezed on rollers on three walls that
+  meet at a corner, in the mixed form with a penalty, against its closed form;
+- past the apex with hardening, against the same return, with a second step at
+  the same strain elastic; with none, the displacement form's warning and the mixed
+  form's failure, and the warning on every rank when the points are on one;
+- a weak layer, by a `Piecewise` in each of the three parameters, sheared under a
+  traction to its closed form; all three jumping inside cells, against the scalar
+  return at each point; and one given in MPa and metres;
+- pure shear under constant tractions with hardening, whose displacement is
+  affine and in closed form, so the solution shows the compiled stress, through
+  loading and an elastic unloading;
+- a thick cylinder under an internal pressure: a step to 0.97 of the collapse
+  pressure converges, and one to 1.02 raises with everything restored, on two meshes;
+- the strip footing at two elements across the half-footing: the mixed form
+  within 5% above Prandtl's load, the displacement form's excess at least twice
+  the mixed form's;
+- below yield, the linear elastic law's solution; between steps, elastic about
+  the state; Newton's iteration count, for a uniform strain and on the sheared box;
+  the refusals, at the setter and at the solve, and on every rank when the value is
+  wrong on one;
+- in a units model, a cohesion or a hardening modulus of another dimension, or a
+  cohesion left at its default, refused;
+- after the first step, no step and no solve between steps sets the solver up
+  again: whether the return applies is a runtime constant, not a parameter reset.
+
+The tests fail on each of these mutants of the law: no hardening in the return's
+denominator, the 2-D invariant, no $\cos\phi$, the pressure's sign flipped or
+dropped, the solved $p$ read in place of the mechanical pressure, nothing
+accumulated, the plastic strain not stored, the return applied between steps, the
+return never applied, the step's switch set as a parameter (the solver set up again
+at every step), and, at the apex, no floor, the floor's sign guard dropped, and the
+hardening inside the floor. The units refusals fail with either check removed. The
+tests also fail with the elastic tangent, with the parameters inside a sympy
+condition, with the yield surface's round-off margin on the other side, with PETSc's
+step-norm exit left on, with a failed step not restored, and with the refusal or the
+warning not agreed between ranks.
+
 ## Not here yet
 
-- **More laws with state**: plasticity (stage 4), on the same store and the same
-  pointwise implicit solve where a return map needs one. They keep their state in the same store
+- **More laws with state** keep their state in the same store
   (`underworld3.systems._integration_point_state`): named integration-point
   variables, updated from each cell's own field values and gradients at the
   points (no point location, no projection; exact to round-off on simplices,
