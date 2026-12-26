@@ -759,7 +759,13 @@ def _thick_cylinder(form, cell, bulk):
     no hardening) under an internal pressure: the solver, the pressure to set and
     the collapse pressure 2 C ln(b/a) of the rigid-plastic limit analysis."""
     inner, outer = 0.5, 1.0
-    mesh = uw.meshing.QuarterAnnulus(radiusOuter=outer, radiusInner=inner, angle=0, cellSize=cell)
+    # SegmentofAnnulus spans 45 to 135 degrees; turned rigidly by -45 degrees it
+    # spans 0 to 90, with its Right edge (the smaller angle) on y = 0
+    mesh = uw.meshing.SegmentofAnnulus(radiusOuter=outer, radiusInner=inner, angleExtent=90.0,
+                                       cellSize=cell)
+    c, s = np.cos(np.pi / 4), np.sin(np.pi / 4)
+    xy = np.asarray(mesh.X.coords)
+    mesh.deform(np.column_stack((c * xy[:, 0] + s * xy[:, 1], -s * xy[:, 0] + c * xy[:, 1])))
     solver = (uw.systems.Elasticity if form == "displacement" else uw.systems.Elasticity_Mixed)(mesh)
     solver.constitutive_model = uw.constitutive_models.solid.ElastoPlastic
     P = solver.constitutive_model.Parameters
@@ -772,8 +778,8 @@ def _thick_cylinder(form, cell, bulk):
     r = sympy.sqrt(x**2 + y**2)
     pressure = uw.function.expression(r"p_{\rm in}", 0.0, "the internal pressure")
     solver.add_natural_bc(-pressure * sympy.Matrix([[x / r, y / r]]), "Lower")
-    solver.add_essential_bc([None, 0.0], "Left")        # the edge on y = 0
-    solver.add_essential_bc([0.0, None], "Right")       # the edge on x = 0
+    solver.add_essential_bc([None, 0.0], "Right")       # the edge on y = 0
+    solver.add_essential_bc([0.0, None], "Left")        # the edge on x = 0
     return solver, pressure, 2.0 * COHESION * np.log(outer / inner)
 
 

@@ -1,5 +1,25 @@
 # CHANGES: Underworld3
 
+## 2026-12-26
+
+  - **QuarterAnnulus is removed in favour of SegmentofAnnulus (#1442)**: with an
+    inner radius, ``QuarterAnnulus`` built a skewed region. At its default
+    ``angle=45`` the outer arc spanned 90 to 135 degrees and the inner arc 45 to
+    90, half the area of a quarter annulus, with no warning. It now raises an
+    error that gives the equivalent call,
+    ``SegmentofAnnulus(radiusOuter=..., radiusInner=..., angleExtent=90, cellSize=...)``,
+    a quarter annulus from 45 to 135 degrees. An error rather than a silent
+    redirect, for two reasons: scripts that used an inner radius have been
+    solving on the wrong region and should be told, and the two functions name
+    the radial edges the other way round (``SegmentofAnnulus``'s ``Right`` is the
+    edge at the smaller angle, which ``QuarterAnnulus`` called ``Left``), so
+    conditions written for one put the other's edges wrong. Scripts that used
+    ``radiusInner=0`` had a proper 90-degree sector and need the one-line change.
+  - **SegmentofAnnulus takes radiusInner=0**: a sector of a disc, with its
+    corner at the centre and the centre vertex in the ``Centre`` label. The
+    extent stays strictly between 0 and 180 degrees, and refinement works as for
+    the annular segment.
+
 ## 2026-11-27
 
   - **The rotated free-slip operator is bit-identical from run to run (#1341)**:

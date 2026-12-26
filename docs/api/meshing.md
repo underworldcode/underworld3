@@ -33,16 +33,16 @@
 .. autofunction:: underworld3.meshing.Annulus
 ```
 
-### QuarterAnnulus
-
-```{eval-rst}
-.. autofunction:: underworld3.meshing.QuarterAnnulus
-```
-
 ### SegmentofAnnulus
 
 ```{eval-rst}
 .. autofunction:: underworld3.meshing.SegmentofAnnulus
+```
+
+### QuarterAnnulus (removed)
+
+```{eval-rst}
+.. autofunction:: underworld3.meshing.QuarterAnnulus
 ```
 
 ### AnnulusWithSpokes
