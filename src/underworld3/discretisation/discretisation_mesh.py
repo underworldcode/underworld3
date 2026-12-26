@@ -4573,15 +4573,49 @@ class Mesh(Stateful, uw_object):
     def return_coords_to_bounds(self, fn):
         self._analytic_return_coords_to_bounds = fn
 
+    def _coordinates_record(self):
+        """A record of this rank's current coordinates for
+        :meth:`_coordinates_unchanged_since`: the geometry counter, the local
+        coordinate vector's handle and object state, and a digest of its values."""
+        import hashlib
+
+        cvec = self.dm.getCoordinatesLocal()
+        digest = hashlib.blake2b(cvec.array_r.tobytes(), digest_size=16).digest()
+        return [getattr(self, "_geometry_version", 0), cvec.handle, cvec.stateGet(), digest]
+
+    def _coordinates_unchanged_since(self, record):
+        """Whether this rank's coordinates are those ``record`` was taken of.
+
+        Every write to the coordinate vector moves its object state, so an
+        unchanged state is the cheap answer. The state also moves when a writable
+        view of the vector is released with no value changed (``.array`` rather
+        than ``.array_r``: the domain boxes of a parallel point location did it on
+        every advection step), so a changed state is settled by the digest of the
+        values, and the record takes the new state when they are the same. The
+        geometry counter and the vector's handle catch a rebuild or a replaced
+        vector; the state and digest catch a move made through another Mesh on
+        the same DM, which bumps neither of this mesh's counters. Rank-local."""
+        import hashlib
+
+        cvec = self.dm.getCoordinatesLocal()
+        if record[0] != getattr(self, "_geometry_version", 0) or record[1] != cvec.handle:
+            return False
+        state = cvec.stateGet()
+        if record[2] == state:
+            return True
+        if hashlib.blake2b(cvec.array_r.tobytes(), digest_size=16).digest() != record[3]:
+            return False
+        record[2] = state
+        return True
+
     def _declare_analytic_closure_exact(self):
         """Record that the constructor's analytic closure puts a point exactly on
         the mesh's boundary facets (a box: flat faces, clamped onto their planes),
         so swarm advection need not test its particles against the facets. Holds
         for the closure and geometry it was declared with: see
         :attr:`_analytic_closure_is_exact`."""
-        cvec = self.dm.getCoordinatesLocal()
         self._exact_closure_at = (self._analytic_return_coords_to_bounds,
-                                  self._geometry_version, cvec.handle, cvec.stateGet())
+                                  self._coordinates_record())
 
     @property
     def _analytic_closure_is_exact(self):
@@ -4594,13 +4628,19 @@ class Mesh(Stateful, uw_object):
         declared = getattr(self, "_exact_closure_at", None)
         if declared is None or getattr(self, "_geometry_deformed", False):
             return False
-        # the coordinate vector's handle and state as well, as the facet cache
-        # keys on them: a move made through another Mesh on the same DM bumps
-        # neither this mesh's version nor its deformed flag
-        cvec = self.dm.getCoordinatesLocal()
+        # the coordinates themselves as well (:meth:`_coordinates_unchanged_since`):
+        # a move made through another Mesh on the same DM bumps neither this
+        # mesh's version nor its deformed flag
         return (declared[0] is self._analytic_return_coords_to_bounds
-                and declared[1:] == (getattr(self, "_geometry_version", None),
-                                     cvec.handle, cvec.stateGet()))
+                and self._coordinates_unchanged_since(declared[1]))
+
+    def _analytic_closure_is_exact_on_every_rank(self):
+        """:attr:`_analytic_closure_is_exact`, agreed over the ranks (true only if
+        it holds on every rank). The answer chooses whether the collective facet
+        test runs, so every rank must take it alike. Collective."""
+        from mpi4py import MPI
+
+        return bool(uw.mpi.comm.allreduce(bool(self._analytic_closure_is_exact), op=MPI.LAND))
 
     def _boundary_facet_geometry(self, with_corner_normals=False):
         """Boundary facets of the CURRENT geometry of the whole mesh, gathered from
@@ -4620,34 +4660,35 @@ class Mesh(Stateful, uw_object):
                 f"return_coords_to_bounds a function that puts a point back on "
                 f"the surface."
             )
-        # Model coordinates, the units particles and trace-back feet are in, read
-        # from the DM's current local coordinate vector (the one the key below
-        # holds, so a move made through another Mesh on the same DM is seen).
-        # Not mesh.X.coords, which is in metres when the model has reference
-        # quantities: a facet geometry in metres put every particle outside the
-        # mesh, and one advection step deleted them all (#1462).
-        cvec = self.dm.getCoordinatesLocal()
-        coords = numpy.ascontiguousarray(cvec.array_r.reshape(-1, self.cdim))
-        # Keyed on the geometry counter, which every coordinate change through the
-        # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
-        # the smoothing API, remesh, the old-frame trace-back), which does not clear
-        # this cache. A key on the coordinates alone missed a move that kept their
-        # sum, and points went back to the old walls. The shape and sum stay in the
-        # key for a write that reaches the coordinates without the rebuild, and the
-        # PETSc coordinate vector (its handle and object state, which reads leave
-        # alone) for a move made through another Mesh on the same DM.
-        stamp = (getattr(self, "_geometry_version", 0), coords.shape, float(coords.sum()),
-                 cvec.handle, cvec.stateGet())
         cache = self._bnd_restore_cache
-        # A rank whose own coordinates did not change rebuilds with the others:
-        # the gather below is collective.
-        stale = cache is None or cache[0] != stamp
         # Inside _facet_geometry_held the geometry was checked, collectively, on
         # entry and cannot change, so the per-call reduction is skipped.
         if getattr(self, "_facet_geometry_hold", False) and cache is not None:
             return cache[1:4] if with_corner_normals else cache[1:3]
+        # Keyed on the coordinates (:meth:`_coordinates_unchanged_since`): the
+        # geometry counter, which every coordinate change through the rebuild
+        # bumps (deform, and _deform_mesh called directly by the movers, the
+        # smoothing API, remesh, the old-frame trace-back); the coordinate
+        # vector's handle and state, for a write that reaches it without the
+        # rebuild or a move made through another Mesh on the same DM; and a digest
+        # of the values where the state moved, since releasing a writable view
+        # moves it with nothing changed. A key on the coordinates' sum alone
+        # missed a move that kept it, and points went back to the old walls.
+        # A rank whose own coordinates did not change rebuilds with the others:
+        # the gather below is collective.
+        stale = cache is None or not self._coordinates_unchanged_since(cache[0])
         if not uw.mpi.comm.allreduce(stale, op=MPI.LOR):
             return cache[1:4] if with_corner_normals else cache[1:3]
+        stamp = self._coordinates_record()
+        # Model coordinates, the units particles and trace-back feet are in, read
+        # from the DM's current local coordinate vector (the one the record holds,
+        # so a move made through another Mesh on the same DM is seen). Not
+        # mesh.X.coords, which is in metres when the model has reference
+        # quantities: a facet geometry in metres put every particle outside the
+        # mesh, and one advection step deleted them all (#1462). Read-only: a
+        # writable view moves the vector's state.
+        cvec = self.dm.getCoordinatesLocal()
+        coords = numpy.ascontiguousarray(cvec.array_r.reshape(-1, self.cdim))
 
         cdim = self.cdim
         # The DM's boundary label separates domain faces from partition faces;
@@ -9283,7 +9324,9 @@ class Mesh(Stateful, uw_object):
         an empty box (``lo = +inf``). Collective: one small allgather."""
         import underworld3 as uw
 
-        coords = numpy.asarray(self.dm.getCoordinatesLocal().array).reshape(-1, self.cdim)
+        # read-only: releasing a writable view moves the coordinate vector's state,
+        # which caches and the exact-clamp flag key on, with no value changed
+        coords = numpy.asarray(self.dm.getCoordinatesLocal().array_r).reshape(-1, self.cdim)
         if coords.size:
             lo, hi = coords.min(axis=0), coords.max(axis=0)
         else:

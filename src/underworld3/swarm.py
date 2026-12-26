@@ -6725,9 +6725,15 @@ class Swarm(Stateful, uw_object):
         # The boundary facets are checked once, collectively, for the whole step
         # (the mesh does not move during it), not on every restore.
         facet_hold = contextlib.ExitStack()
+        # Whether the box's clamp is exact, decided once for the step and agreed
+        # over the ranks: it chooses whether the collective facet test runs, so a
+        # rank that answered alone could leave the others waiting.
+        self._exact_clamp_this_step = None
+        if self.mesh.dim == self.mesh.cdim and self._restore_against_facets:
+            self._exact_clamp_this_step = self.mesh._analytic_closure_is_exact_on_every_rank()
         if self.mesh.dim == self.mesh.cdim and (
                 outflow or (self._restore_against_facets
-                            and not self.mesh._analytic_closure_is_exact)):
+                            and not self._exact_clamp_this_step)):
             facet_hold.enter_context(self.mesh._facet_geometry_held())
         try:
             for step in range(0, substeps):
@@ -6817,6 +6823,7 @@ class Swarm(Stateful, uw_object):
             # released however the step ends, so a refusal or a failure inside
             # it does not leave the swarm's deferred migration switched off
             self._deferred_migration_suspended = False
+            self._exact_clamp_this_step = None
             facet_hold.close()
 
         self.migrate(
@@ -7013,14 +7020,16 @@ class Swarm(Stateful, uw_object):
         particles in 100 steps of convection in a closed annulus). So anything
         still outside the real boundary facets is then restored onto them. A
         point on a facet, where the box's face clamp puts it, is inside by the
-        facet restore's side test and is left as it is.
+        facet restore's side test and is left where it is; but it is tested,
+        since the candidate test keeps a point on a plane (round-off margin).
+        An undeformed box skips the test altogether (its clamp is exact: see
+        ``Mesh._analytic_closure_is_exact``).
 
         The analytic closure has already returned everything beyond the curved
         wall, so a particle still outside the mesh lies in the thin gap beside a
         facet: on the outer side of that facet's plane. One kd-tree query finds
-        each particle's nearest facets (by centroid), and only a particle on the
-        outer side of one of their planes goes through the facet restore, which
-        loops over its points.
+        each particle's nearest facets (by centroid), and only a particle on or
+        beyond one of their planes goes through the facet restore.
 
         Collective whenever the facet restore runs: every rank calls it.
         """
@@ -7032,8 +7041,13 @@ class Swarm(Stateful, uw_object):
         # a surface mesh (dimension below its coordinate dimension) has no
         # facets in this sense: its own closure, if any, is the whole restore
         # nor needs one where the closure is exact (an undeformed box)
-        if (not self._restore_against_facets or fn == facet_restore
-                or mesh.dim != mesh.cdim or mesh._analytic_closure_is_exact):
+        if not self._restore_against_facets or fn == facet_restore or mesh.dim != mesh.cdim:
+            return coords
+        # (agreed over the ranks: decided once per advection step, or here)
+        exact = getattr(self, "_exact_clamp_this_step", None)
+        if exact is None:
+            exact = mesh._analytic_closure_is_exact_on_every_rank()
+        if exact:
             return coords
         pts = np.asarray(coords, dtype=float)
         near = self._facet_restore_candidates(pts, within_reach=True)

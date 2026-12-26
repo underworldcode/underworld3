@@ -332,3 +332,26 @@ def test_reading_the_facet_geometry_leaves_the_coordinates_and_the_cache_alone()
     second = mesh._boundary_facet_geometry()[0]
     assert second is first
     assert mesh.dm.getCoordinatesLocal().stateGet() == state
+
+
+def test_releasing_a_writable_view_of_the_coordinates_keeps_the_flag_and_the_cache():
+    """Releasing a writable view (``.array``) moves the coordinate vector's state
+    with no value changed; parallel point location did it on every advection step.
+    The exact clamp holds and the facet geometry is not rebuilt; a value written
+    through the vector still lapses the clamp and rebuilds the geometry."""
+    box = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=1.0 / 8)
+    assert box._analytic_closure_is_exact
+    first = box._boundary_facet_geometry()[0]
+    state = box.dm.getCoordinatesLocal().stateGet()
+    np.asarray(box.dm.getCoordinatesLocal().array).sum()
+    assert box.dm.getCoordinatesLocal().stateGet() != state
+    assert box._analytic_closure_is_exact
+    assert box._boundary_facet_geometry()[0] is first
+
+    cvec = box.dm.getCoordinatesLocal()
+    a = cvec.array
+    a[0] += 1.0e-3
+    del a
+    assert not box._analytic_closure_is_exact
+    assert box._boundary_facet_geometry()[0] is not first
