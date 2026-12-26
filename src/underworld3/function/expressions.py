@@ -744,20 +744,24 @@ def live_expressions():
     return [UWexpression._expr_names[k] for k in sorted(UWexpression._expr_names)]
 
 
-def _a_delta_or_a_point(q):
-    """A temperature difference (a delta_ unit) or a point on an offset scale."""
-    pq = getattr(q, "_pint_qty", None)
-    if pq is None or pq.dimensionality != pq._REGISTRY.kelvin.dimensionality:
+def _a_temperature_sum(a, b):
+    """Whether two held quantities are both temperatures (points or differences).
+    Their sum stays lazy, as a difference does, so a later reassignment of a
+    named one is seen, and is labelled from the sum (_temperature_sum_units: a
+    point and a difference make a temperature)."""
+    qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
+    if qa is None or qb is None:
         return False
-    return getattr(q, "_offset_unit", None) is not None or str(pq.units).startswith("delta_")
+    kelvin = qa._REGISTRY.kelvin.dimensionality
+    return qa.dimensionality == kelvin and qb.dimensionality == kelvin
 
 
 def _a_lazy_sum(a, b):
     """Whether the sum of two held quantities stays symbolic (#1334): both have
-    units of one dimension, and it is not a temperature. A temperature sum is
-    folded, so the offset-temperature rules refuse what they refuse (a point
-    plus a point); quantities of different dimensions are folded, so pint
-    refuses them."""
+    units of one dimension, and it is not a temperature. A temperature sum stays
+    a plain sum after the quantity sum has refused what the offset rules refuse
+    (a point plus a point; _a_temperature_sum); quantities of different
+    dimensions are folded, so pint refuses them."""
     qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
     if qa is None or qb is None or qa.dimensionality != qb.dimensionality:
         return False
@@ -1659,6 +1663,12 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # does, so reassigning either later is seen (folded, it kept
                     # the old value; #1334)
                     return _LazySum(self, other)
+                if _a_temperature_sum(self._sym, other._sym):
+                    # the quantity sum only refuses what the offset rules refuse
+                    # (a point plus a point); the sum stays lazy, labelled from
+                    # its terms, so reassigning either later is seen
+                    self._sym + other._sym
+                    return Symbol.__add__(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1682,6 +1692,10 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # stays a sum, as a difference does, so reassigning the named
                     # one later is seen (#1334)
                     return _LazySum(self, _quantity_as_expression(other))
+                if _a_temperature_sum(self._sym, other):
+                    # as above: refuse by the quantity sum, keep the sum lazy
+                    self._sym + other
+                    return Symbol.__add__(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(
@@ -1725,12 +1739,8 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
         # Handle UWexpression - UWQuantity: Wrap in UWexpression first (LAZY)
         if isinstance(other, UWQuantity):
-            if isinstance(self._sym, UWQuantity) and getattr(self._sym, "_offset_unit", None) \
-                    is not None and _a_delta_or_a_point(other):
-                # a point less a difference or a point: the quantity arithmetic,
-                # as for +, so the result is labelled as what it is
-                return UWexpression(f"({self.name}-qty)", self._sym - other,
-                                    _unique_name_generation=True)
+            # a temperature difference too: lazy, labelled from the sum
+            # (_temperature_sum_units), so a later reassignment of self is seen
             return Symbol.__sub__(self, _quantity_as_expression(other))
 
         return Symbol.__sub__(self, other)

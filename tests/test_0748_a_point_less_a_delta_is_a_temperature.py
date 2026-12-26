@@ -7,6 +7,12 @@ A difference label on an absolute temperature turns into a wrong conversion late
 what it is: a temperature (kelvin) when its absolute terms' coefficients sum to 1,
 a difference when they sum to 0, labelled kelvin too (the size of the value).
 Each result is converted from its value and its label.
+
+A sum or difference of a named temperature and a temperature stays lazy, so a
+later reassignment of the named one is seen. ``T + q`` and ``T + dT`` were folded
+into a new quantity when built, and kept the old value after ``T`` was
+reassigned. A point plus a point is still refused when it is built. Every case
+runs without reference quantities and with them (scaling on).
 """
 import pytest
 import underworld3 as uw
@@ -14,12 +20,17 @@ import underworld3 as uw
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
 
 q = uw.quantity
+_T_REF = 100.0   # the reference temperature, in kelvin, when references are on
 
 
-@pytest.fixture(autouse=True)
-def fresh_model():
+@pytest.fixture(autouse=True, params=["no-references", "references"])
+def model(request):
     uw.reset_default_model()
-    yield
+    if request.param == "references":
+        uw.get_default_model().set_reference_quantities(
+            length=q(1, "km"), time=q(1, "s"), mass=q(1, "kg"),
+            temperature=q(_T_REF, "K"))
+    yield request.param
     uw.reset_default_model()
 
 
@@ -30,6 +41,8 @@ def _expr(name, value):
 def _as_quantity(e):
     """The result as a quantity, from its value and its label alone."""
     value = float(uw.unwrap(e, keep_constants=False))
+    if uw.get_default_model().has_units_active():
+        value *= _T_REF      # unwrap's value is scaled by the reference temperature
     return uw.quantity(value, str(uw.get_units(e)))
 
 
@@ -89,3 +102,39 @@ def test_a_degF_point_and_a_difference_make_a_temperature(make, kelvin):
     assert t.to("K")._pint_qty.magnitude == pytest.approx(kelvin)
     assert t.to("degC").value == pytest.approx(kelvin - 273.15)
     assert t.to("degF").value == pytest.approx((kelvin - 273.15) * 9 / 5 + 32)
+
+
+@pytest.mark.parametrize("make, new_T, new_dT, kelvin", [
+    (lambda T, dT: T - q(5, "delta_degC"), q(40, "degC"), None, 308.15),
+    (lambda T, dT: T - q(9, "delta_degF"), q(40, "degC"), None, 308.15),
+    (lambda T, dT: T - q(10, "degC"), q(40, "degC"), None, 30.0),
+    (lambda T, dT: T + q(5, "delta_degC"), q(40, "degC"), None, 318.15),
+    (lambda T, dT: q(5, "delta_degC") + T, q(40, "degC"), None, 318.15),
+    (lambda T, dT: T + dT, q(40, "degC"), q(7, "delta_degC"), 320.15),
+    (lambda T, dT: dT + T, q(40, "degC"), q(7, "delta_degC"), 320.15),
+    (lambda T, dT: T - dT, q(40, "degC"), q(7, "delta_degC"), 306.15),
+], ids=["point-less-bare-delta", "point-less-bare-delta-degF", "point-less-bare-point",
+        "point-plus-bare-delta", "bare-delta-plus-point", "point-plus-named-delta",
+        "named-delta-plus-point", "point-less-named-delta"])
+def test_a_temperature_sum_follows_a_reassignment(make, new_T, new_dT, kelvin):
+    """Built, then the named temperature (and the named difference) reassigned:
+    the result is the new value, labelled as before (a point, or a difference)."""
+    T, dT = _expr("T_re", q(20, "degC")), _expr("dT_re", q(5, "delta_degC"))
+    result = make(T, dT)
+    T.sym = new_T
+    if new_dT is not None:
+        dT.sym = new_dT
+    assert _as_quantity(result).to("K")._pint_qty.magnitude == pytest.approx(kelvin)
+
+
+@pytest.mark.parametrize("make", [
+    lambda T, T2: T + q(10, "degC"),
+    lambda T, T2: q(10, "degC") + T,
+    lambda T, T2: T + T2,
+], ids=["point-plus-bare-point", "bare-point-plus-point", "point-plus-named-point"])
+def test_a_point_plus_a_point_is_still_refused(make):
+    """Its answer depends on the scale's offset; kept lazy, it is still refused
+    when it is built."""
+    T, T2 = _expr("T_pp", q(20, "degC")), _expr("T2_pp", q(30, "degC"))
+    with pytest.raises(ValueError, match="addition of two temperatures in an offset unit"):
+        make(T, T2)
