@@ -1,7 +1,8 @@
 r"""Elastoplasticity on several ranks: what one rank decides from its own values
 is agreed by all. A value set on one rank only is refused on every rank (the
-others waited in the solve, 2026-12-23), and a step with points past the apex
-in one corner of the mesh warns on every rank."""
+others waited in the solve, 2026-12-23), a step with points past the apex in one
+corner of the mesh warns once, on rank 0, wherever the corner lies, and an update
+that is not finite on one rank raises the same error on every rank."""
 
 import warnings
 
@@ -60,18 +61,39 @@ def test_a_value_refused_on_one_rank_is_refused_on_every_rank(form, what):
     assert _on_every_rank(solver.snes.getConvergedReason() > 0)
 
 
-def test_points_past_the_apex_on_one_rank_are_told_to_every_rank():
+@pytest.mark.parametrize("low", [True, False])
+def test_points_past_the_apex_are_told_once_by_rank_0(low):
     """Pulled past the apex of a weak corner, with no hardening; the rest is a hundred
-    times stronger. The corner lies on one rank or two, and every rank warns."""
+    times stronger. The corner, low or high, lies on some ranks only, so for one of the
+    two at least rank 0 warns of points it does not hold."""
     mesh, solver = _strained_box([[0.008, 0.012], [0.012, 0.008]])
     x, y = mesh.X
     P = solver.constitutive_model.Parameters
-    corner = sympy.Piecewise((sympy.Piecewise((COHESION, y < 0.2), (100 * COHESION, True)),
-                              x < 0.2), (100 * COHESION, True))
+
+    def near(s):
+        return s < 0.2 if low else s > 0.8
+    corner = sympy.Piecewise((sympy.Piecewise((COHESION, near(y)), (100 * COHESION, True)),
+                              near(x)), (100 * COHESION, True))
     P.cohesion, P.friction_angle = corner, 0.4
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         solver.solve(timestep=1.0)
     yielded = np.asarray(solver.law_state["accumulated_plastic_strain"].data).max(initial=0.0) > 0
     assert not _on_every_rank(yielded)              # some rank has none of the corner
-    assert _on_every_rank(any("past the apex" in str(w.message) for w in caught))
+    said = sum("past the apex" in str(w.message) for w in caught)
+    assert uw.mpi.comm.allgather(said) == [1] + [0] * (uw.mpi.size - 1)
+
+
+def test_an_update_not_finite_on_one_rank_raises_the_same_error_on_every_rank():
+    """One value not finite, on the last rank alone: FloatingPointError on every rank
+    (it was RuntimeError on the others, 2026-12-24)."""
+    from underworld3.systems._integration_point_state import evaluate_at_integration_points
+    mesh, solver = _strained_box([[0.0, 0.002], [0.002, 0.0]])
+    solver.solve(timestep=1.0)
+    accumulated = solver.law_state["accumulated_plastic_strain"]
+    values = np.array(accumulated.data, copy=True)
+    if uw.mpi.rank == uw.mpi.size - 1:
+        values[0] = np.nan
+    accumulated.data[...] = values                  # every rank writes: it is collective
+    with pytest.raises(FloatingPointError, match="not finite"):
+        evaluate_at_integration_points(accumulated.sym[0], mesh)
