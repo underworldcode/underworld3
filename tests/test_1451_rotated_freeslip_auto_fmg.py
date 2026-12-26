@@ -27,6 +27,22 @@ pytestmark = [pytest.mark.level_1, pytest.mark.tier_b]
 RI, RO = 0.5, 1.0
 
 
+def _stand_in_build_failure():
+    """The failure a stand-in builder raises. In parallel the library acts only on
+    a failure every rank holds (CollectiveBuildError, #886) and raises any other,
+    so the stand-in raises that one there; in serial any exception is a build
+    failure."""
+    if uw.mpi.size > 1:
+        return custom_mg.CollectiveBuildError("stand-in transfer failure",
+                                              builder_failure=True)
+    return RuntimeError("stand-in transfer failure")
+
+
+def _on_rank_0(count):
+    """Notices print on rank 0 alone: ``count`` there, none on the other ranks."""
+    return count if uw.mpi.rank == 0 else 0
+
+
 def _annulus(refinement, cell=0.25):
     return uw.meshing.Annulus(radiusInner=RI, radiusOuter=RO, cellSize=cell,
                               refinement=refinement, qdegree=3)
@@ -109,7 +125,8 @@ def test_fmg_asked_for_without_levels_says_so(capsys):
     s.solve()
     assert s._rotated_freeslip_info["velocity_pc"] == "GAMG"
     out = capsys.readouterr().out
-    assert "preconditioner='fmg'" in out and "no refinement levels" in out
+    assert out.count("preconditioner='fmg'") == _on_rank_0(1), out
+    assert ("no refinement levels" in out) == (uw.mpi.rank == 0), out
 
 
 def test_an_explicit_registration_still_wins():
@@ -151,7 +168,7 @@ def test_a_failed_build_goes_to_gamg_once_without_rbf(monkeypatch, capsys):
 
     def failing_build(self, solver):
         builders.append(getattr(self.builder, "__name__", str(self.builder)))
-        raise RuntimeError("stand-in transfer failure")
+        raise _stand_in_build_failure()
 
     monkeypatch.setattr(custom_mg.CustomMGHierarchy, "build", failing_build)
     s, v, p = _annulus_stokes(_annulus(1), tag="b")
@@ -163,7 +180,7 @@ def test_a_failed_build_goes_to_gamg_once_without_rbf(monkeypatch, capsys):
     # on an unmoved mesh
     assert len(builders) == 1 and "barycentric" in builders[0], builders
     out = capsys.readouterr().out
-    assert out.count("stand-in transfer failure") == 1
+    assert out.count("stand-in transfer failure") == _on_rank_0(1), out
     rec = s.pc_fallbacks.get("custom_mg.build")
     assert rec is not None and rec["reason"] == "build_failed", s.pc_fallbacks
 
@@ -175,7 +192,7 @@ def test_a_build_that_still_fails_after_a_move_says_so_again(monkeypatch, capsys
 
     def failing_build(self, solver):
         builders.append(getattr(self.builder, "__name__", str(self.builder)))
-        raise RuntimeError("stand-in transfer failure")
+        raise _stand_in_build_failure()
 
     monkeypatch.setattr(custom_mg.CustomMGHierarchy, "build", failing_build)
     mesh = _annulus(1)
@@ -190,7 +207,7 @@ def test_a_build_that_still_fails_after_a_move_says_so_again(monkeypatch, capsys
     # one attempt per mesh position, the second solve after the move not retrying
     assert len(builders) == 2, builders
     out = capsys.readouterr().out
-    assert out.count("stand-in transfer failure") == 2, out
+    assert out.count("stand-in transfer failure") == _on_rank_0(2), out
     # and the generic GAMG advice stays out of it: the notice already said why
     assert "falls back to GAMG" not in out, out
 
