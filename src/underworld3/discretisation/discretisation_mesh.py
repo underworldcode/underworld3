@@ -7014,7 +7014,8 @@ class Mesh(Stateful, uw_object):
           ``_deform_mesh`` would multiply the mesh by the length scale on
           every restore, silently and without changing any array's shape.
         - ``vars``: ``{var.clean_name: gvec_array.copy()}`` for every
-          mesh variable on this mesh.
+          mesh variable on this mesh, except a solver's working variables
+          (``_snapshot_exempt``).
 
         v1.2 will additionally populate a ``topology`` key with
         section / DM-topology data sufficient to rebuild the DM on
@@ -7023,6 +7024,10 @@ class Mesh(Stateful, uw_object):
         coords = numpy.asarray(self._coords).copy()
         var_arrays: dict[str, numpy.ndarray] = {}
         for var in self.vars.values():
+            # A solver's working variable, made when it first solves, is not
+            # state: a fresh build of the model has none to restore it into.
+            if getattr(var, "_snapshot_exempt", False):
+                continue
             var._sync_lvec_to_gvec()
             # Variables created but never touched have _gvec=None (lazy
             # allocation in MeshVariable). They carry no data so they

@@ -4,17 +4,30 @@ The outer Krylov solve of a saddle point stops on one residual norm, and with a
 sharp viscosity contrast the momentum rows dominate it. A continuity residual that
 is negligible in that norm changes the pressure by about :math:`\eta\, r_p`, which
 is large where the viscosity is: at a contrast of :math:`10^4` the default
-tolerance leaves the pressure about 10 % wrong while the solve reports convergence.
+tolerance leaves the dynamic pressure about a third wrong while the solve reports
+convergence.
 
 After the solve, the pressure error :math:`e_p` satisfies
 :math:`S e_p = r_p - B A^{-1} r_u`, with :math:`S` the Schur complement and
-:math:`r_u, r_p` the momentum and pressure residuals. :math:`S` is spectrally
-equivalent to the viscosity-weighted pressure mass matrix :math:`M_{1/\eta}` (the
-matrix the Schur preconditioner is built from), so
+:math:`r_u, r_p` the momentum and pressure residuals. Locally :math:`S^{-1}` acts
+as multiplication by the viscosity, so the estimate is the L2 projection of the
+viscosity times the projected residual,
 
 .. math::
 
-    e_p \approx M_{1/\eta}^{-1} r_p .
+    e_p \approx M_1^{-1} M_\eta M_1^{-1} r_p ,
+
+with :math:`M_1` the pressure mass matrix and :math:`M_\eta` the same weighted by
+the viscosity (by :math:`1/(1/\eta + |\partial h/\partial p|)` for a constraint
+that depends on the pressure). The viscosity is averaged arithmetically over each
+node's support. Measured against a reference solve, this reads within about 1.5
+times the true error where a viscosity jump cuts through elements or the viscosity
+is smooth, and up to 8 times high where a jump follows element edges (1 to 3 times
+on a conforming weak layer, inclusion and fault ribbon). Once it reaches about 1 it
+says only that the pressure is wrong by about its own size or more. The inverse
+of the Schur preconditioning matrix, :math:`M_{1/\eta}^{-1} r_p`, averages the
+viscosity harmonically: it is right where a jump follows element edges but reads
+4 to 8 times low where one cuts through elements, so it is not used.
 
 :math:`r_p` is the residual of the pressure equation as the solver assembles it, so
 a compressible constraint and the wall terms of a Nitsche condition are included.
@@ -76,21 +89,19 @@ def _depth_profile_removed(values, depth):
 
 
 class _WeightedPressureMass:
-    """The pressure mass matrix weighted by the solver's default Schur weight,
-    :math:`1/\\eta` plus :math:`|\\partial h/\\partial p|` for a constraint that
-    depends on the pressure, for a solver whose ``saddle_preconditioner`` is not
-    that default. Assembled through a projection onto a private copy of the
-    pressure space; its numbering is that space's own."""
+    """A pressure mass matrix with weight ``weight``, assembled through a
+    projection onto a private copy of the pressure space; its numbering is that
+    space's own."""
 
-    def __init__(self, solver):
+    def __init__(self, solver, weight, name):
         p = solver.p
         mesh = solver.mesh
         self.work = uw.discretisation.MeshVariable(
-            f"_pressure_error_{solver.instance_number}", mesh, 1, degree=p.degree,
-            continuous=p.continuous)
-        weight = 1 / solver.constitutive_model.K
-        if solver._pp_J_G0 is not None:
-            weight = weight + sympy.Abs(solver._pp_J_G0)
+            f"_pressure_error_{name}_{solver.instance_number}", mesh, 1,
+            degree=p.degree, continuous=p.continuous)
+        # made at the first solve, so a fresh build of the model has none: not
+        # part of a snapshot. The mesh holds the base variable, so mark that.
+        getattr(self.work, "_base_var", self.work)._snapshot_exempt = True
         self.projection = uw.systems.Projection(mesh, u_Field=self.work, degree=p.degree)
         self.projection.uw_function = sympy.Matrix([0])
         self.projection.uw_weighting_function = weight
@@ -106,6 +117,49 @@ class _WeightedPressureMass:
         snes.computeJacobian(x, J, P)
         self.projection.dm.restoreGlobalVec(x)
         return J, self.projection.dm
+
+
+class _PressureErrorMasses:
+    """The two mass matrices of the estimate: unweighted, and weighted by the
+    viscosity (the effective viscosity for a constraint that depends on the
+    pressure)."""
+
+    def __init__(self, solver):
+        eta = solver.constitutive_model.K
+        if solver._pp_J_G0 is not None:
+            eta = 1 / (1 / eta + sympy.Abs(solver._pp_J_G0))
+        self.plain = _WeightedPressureMass(solver, sympy.Integer(1), "mass")
+        self.viscous = _WeightedPressureMass(solver, eta, "eta")
+
+    def apply(self, r_local, local):
+        """:math:`M_1^{-1} M_\\eta M_1^{-1} r`: the values of ``r`` in the local
+        layout of the pressure space in, the same layout out. ``local`` is a work
+        vector of that layout (both private spaces share it)."""
+        M1, dm1 = self.plain.assemble()
+        Me, dme = self.viscous.assemble()
+
+        def to_global(dm, values):
+            local.setArray(values)
+            g = dm.createGlobalVec()
+            dm.localToGlobal(local, g)
+            return g
+
+        def to_local(dm, g):
+            dm.globalToLocal(g, local)
+            g.destroy()
+            return local.getArray().copy()
+
+        rhs = to_global(dm1, r_local)
+        projected = to_local(dm1, _mass_solve(M1, rhs))
+        rhs.destroy()
+        x = to_global(dme, projected)
+        weighted = x.duplicate()
+        Me.mult(x, weighted)
+        x.destroy()
+        rhs = to_global(dm1, to_local(dme, weighted))
+        out = to_local(dm1, _mass_solve(M1, rhs))
+        rhs.destroy()
+        return out
 
 
 def _mass_solve(M, rhs):
@@ -126,13 +180,13 @@ def estimate_pressure_error(solver):
     Returns
     -------
     estimate : float
-        :math:`\|M_{1/\eta}^{-1} r_p\| / \|p_\mathrm{ref}\|`, the same on every rank.
+        :math:`\|M_1^{-1} M_\eta M_1^{-1} r_p\| / \|p_\mathrm{ref}\|`, the same on
+        every rank.
     relative_to : str
         ``"dynamic pressure"`` (the pressure with its depth profile removed) or
         ``"total pressure"``.
     """
-    from underworld3.utilities.rotated_bc import (_gather_fields_to_global,
-                                                  _pressure_mass_schur_pmat)
+    from underworld3.utilities.rotated_bc import _gather_fields_to_global
     pressure_is, pressure_dm = solver._subdict["pressure"]
     X = _gather_fields_to_global(solver)
     F = X.duplicate()
@@ -141,23 +195,12 @@ def estimate_pressure_error(solver):
     p = X.getSubVector(pressure_is).copy()
     local = solver.p.vec.duplicate()
 
-    M = _pressure_mass_schur_pmat(solver) if solver.saddle_preconditioner is None else None
-    if M is not None:
-        z = _mass_solve(M, r_p)
-        M.destroy()
-    else:
-        if solver._pressure_error_mass is None:
-            solver._pressure_error_mass = _WeightedPressureMass(solver)
-        Mw, dm_w = solver._pressure_error_mass.assemble()
-        pressure_dm.globalToLocal(r_p, local)
-        rhs = dm_w.getGlobalVec()
-        dm_w.localToGlobal(local, rhs)
-        z_w = _mass_solve(Mw, rhs)
-        dm_w.globalToLocal(z_w, local)
-        dm_w.restoreGlobalVec(rhs)
-        z_w.destroy()
-        z = r_p.duplicate()
-        pressure_dm.localToGlobal(local, z)
+    if solver._pressure_error_mass is None:
+        solver._pressure_error_mass = _PressureErrorMasses(solver)
+    pressure_dm.globalToLocal(r_p, local)
+    z = r_p.duplicate()
+    local.setArray(solver._pressure_error_mass.apply(local.getArray().copy(), local))
+    pressure_dm.localToGlobal(local, z)
 
     error = z.getArray().copy()
     pressure = p.getArray().copy()
@@ -213,12 +256,13 @@ def report_pressure_error(solver):
     with uw.selective_ranks(0) as selected:
         if selected:
             _warn_from_caller(
-                f"{type(solver).__name__}: the solve converged, but its pressure error "
-                f"is about {estimate:.1e} of the {reference}, above "
+                f"{type(solver).__name__}: the solve converged, but the estimate of its "
+                f"pressure error is {estimate:.1e} of the {reference}, above "
                 f"{PRESSURE_ERROR_WARNING_THRESHOLD:g}. The estimate covers the linear "
-                f"solve only, not an unfinished nonlinear iteration. A "
+                f"solve only, not an unfinished nonlinear iteration, and can read up to "
+                f"8 times high where a viscosity jump follows element edges. A "
                 f"solver.tolerance of about {suggested_tolerance(tolerance, estimate):.0e} "
-                f"(now {tolerance:g}) would bring it below "
+                f"(now {tolerance:g}) would bring the estimate below "
                 f"{PRESSURE_ERROR_WARNING_THRESHOLD:g}: the error scales with the "
                 f"tolerance. As a rule, with a sharp viscosity contrast the tolerance "
                 f"is about the pressure error wanted divided by the viscosity ratio "

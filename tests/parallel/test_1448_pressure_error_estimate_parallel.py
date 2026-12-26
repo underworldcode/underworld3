@@ -1,11 +1,10 @@
 """The pressure-error estimate under mpirun (#1448): one value on every rank, one
-warning on rank 0, and the private weighted mass matrix (a given
-``saddle_preconditioner``) numbered like the Schur block it stands in for.
+warning on rank 0, and, with the fields fixed, the serial value on every rank.
 
 The estimate is built from global reductions, so every rank must hold the same
 number and take the same decision; a rank-local value would warn on some ranks
-and not others, or hang a later collective. The private path moves the pressure
-residual between the solver's numbering and its own through local vectors, which
+and not others, or hang a later collective. The estimator moves the pressure
+residual between the solver's numbering and its own spaces through local vectors, which
 only a run with more than one rank can get wrong.
 
     python scripts/mpi_supervisor.py --silence 300 -- mpirun -n 2 python -m pytest --with-mpi tests/parallel/test_1448_pressure_error_estimate_parallel.py
@@ -22,9 +21,9 @@ pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.level_2, pytest.mark.tier
               pytest.mark.timeout(300)]
 
 
-def _stokes(mesh, tag, saddle_preconditioner=None):
+def _stokes(mesh, tag):
     """The box of the serial test: a viscosity jump of 1e4 at x = 0.5, free-slip
-    walls, the default tolerance, which leaves the pressure about 10 % wrong."""
+    walls, the default tolerance, which leaves the dynamic pressure about a third wrong."""
     x, y = mesh.X
     v = uw.discretisation.MeshVariable(f"V{tag}", mesh, 2, degree=2)
     p = uw.discretisation.MeshVariable(f"P{tag}", mesh, 1, degree=1, continuous=True)
@@ -33,8 +32,6 @@ def _stokes(mesh, tag, saddle_preconditioner=None):
     stokes.constitutive_model.Parameters.shear_viscosity_0 = sympy.Piecewise(
         (1.0e4, x > 0.5), (1.0, True))
     stokes.petsc_options["snes_type"] = "ksponly"
-    if saddle_preconditioner is not None:
-        stokes.saddle_preconditioner = saddle_preconditioner
     stokes.bodyforce = sympy.Matrix([[0, -sympy.sin(sympy.pi * x) * sympy.cos(sympy.pi * y)]])
     for wall, cond in (("Left", (0.0, None)), ("Right", (0.0, None)),
                        ("Bottom", (None, 0.0)), ("Top", (None, 0.0))):
@@ -62,23 +59,36 @@ def test_every_rank_holds_the_estimate_and_rank_0_alone_warns():
     counts = uw.mpi.comm.allgather(warned)
 
     assert all(e == estimates[0] for e in estimates), estimates
-    # 0.197 in serial; the partition changes the preconditioner, not the size
-    assert 0.1 < estimates[0] < 0.4, estimates
+    # 0.306 in serial; the partition changes the preconditioner, not the size
+    assert 0.2 < estimates[0] < 0.45, estimates
     assert counts == [1] + [0] * (uw.mpi.size - 1), counts
 
 
-def test_a_given_saddle_preconditioner_gives_the_same_estimate_on_every_rank():
-    """The same 1/eta, written as another expression, takes the private matrix;
-    its estimate equals the Schur block's."""
-    mesh = _box()
-    x, _ = mesh.X
-    default = _stokes(mesh, "pd")
-    given = _stokes(mesh, "pg", saddle_preconditioner=sympy.Piecewise(
-        (1.0e-4, x > 0.5), (1.0, True)))
-    _solve(default)
-    _solve(given)
-    pairs = uw.mpi.comm.allgather((default.pressure_error_estimate,
-                                   given.pressure_error_estimate))
+def _fixed_fields(stokes):
+    """Velocity and pressure set from formulas at their nodes, so the estimate is a
+    function of the fields alone and must not depend on the partition."""
+    xv = np.asarray(stokes.u.coords)
+    stokes.u.array[:, 0, 0] = xv[:, 0] * xv[:, 1]
+    stokes.u.array[:, 0, 1] = xv[:, 0] ** 2 - xv[:, 1] ** 2 + 0.3 * xv[:, 1]
+    xp = np.asarray(stokes.p.coords)
+    stokes.p.array[:, 0, 0] = np.cos(np.pi * xp[:, 0]) * xp[:, 1] + xp[:, 1] ** 2
 
-    assert all(pair == pairs[0] for pair in pairs), pairs
-    assert pairs[0][1] == pytest.approx(pairs[0][0], rel=1.0e-6), pairs
+
+SERIAL_ESTIMATE_OF_THE_FIXED_FIELDS = 2.448574e5   # np 1; large, since the fields are no solution
+
+
+def test_the_estimate_of_fixed_fields_is_the_serial_value_on_every_rank():
+    """The estimator moves the residual between the solver's numbering and its own
+    private spaces through local vectors; with the fields fixed, every rank must
+    hold the serial value (measured at np 1, 2026-12-27)."""
+    from underworld3.utilities.pressure_error import estimate_pressure_error
+    stokes = _stokes(_box(), "fix")
+    stokes.check_pressure_error = False
+    _solve(stokes)                      # builds the solver; the fields are then replaced
+    _fixed_fields(stokes)
+    estimate, relative_to = estimate_pressure_error(stokes)
+    values = uw.mpi.comm.allgather(estimate)
+
+    assert all(e == values[0] for e in values), values
+    assert relative_to == "dynamic pressure"
+    assert values[0] == pytest.approx(SERIAL_ESTIMATE_OF_THE_FIXED_FIELDS, rel=1.0e-4), values

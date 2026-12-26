@@ -7,10 +7,12 @@
     residual the momentum rows dominate and report convergence with the dynamic
     pressure about a third wrong (a jump of 1e4 at the default tolerance). After each solve the
     solver estimates the error from the residual of the pressure equation
-    through the viscosity-weighted pressure mass matrix, keeps it in
+    (projected, multiplied by the viscosity, projected again), keeps it in
     ``solver.pressure_error_estimate`` (relative to the dynamic pressure where
     the mesh has a depth direction), and warns once, on rank 0, when a converged
-    solve is above 1 %. The warning suggests a tolerance. It covers the linear
+    solve is above 1 %. The warning suggests a tolerance. The estimate reads
+    within about 1.5 times the true error where a viscosity jump cuts
+    elements, and up to 8 times high where one follows element edges. It covers the linear
     solve only and changes no answer; ``solver.check_pressure_error = False``
     turns it off.
 

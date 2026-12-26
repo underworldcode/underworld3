@@ -380,7 +380,7 @@ For a pressure-dependent constitutive law use the mechanical pressure,
 ## The pressure error a converged solve can leave (#1448)
 
 **Symptom this is for**: a Stokes solve with a sharp viscosity contrast reports
-convergence and warns that its pressure error is above 1 %.
+convergence and warns that the estimate of its pressure error is above 1 %.
 
 The outer Krylov solve stops on one residual norm, and with a sharp viscosity
 contrast the momentum rows dominate it. A continuity residual that is negligible
@@ -391,17 +391,23 @@ $10^6$ it is wrong by more than its own size.
 
 After every Stokes solve the solver estimates this error from the solution: the
 residual of the pressure equation as solved, $r_p$ (a compressible constraint
-and the wall terms of a Nitsche condition included), through the
-viscosity-weighted pressure mass matrix, the matrix the Schur preconditioner is
-built from,
+and the wall terms of a Nitsche condition included), projected onto the
+pressure space, multiplied by the viscosity, and projected again,
 
 $$
-e_p \approx M_{1/\eta}^{-1} r_p .
+e_p \approx M_1^{-1} M_\eta M_1^{-1} r_p ,
 $$
+
+with $M_1$ the pressure mass matrix and $M_\eta$ the same weighted by the
+viscosity. It costs two mass-matrix solves per Stokes solve (0.05 s on a box
+with 525 pressure nodes, where the Stokes solve took 0.3-0.9 s) and a one-off compile of two projections.
 
 It is reported relative to the dynamic pressure (the pressure with its depth
 profile removed) where the mesh has a depth direction, and to the total pressure
-otherwise. The value is kept in `solver.pressure_error_estimate`, with
+otherwise. The removed part is a least-squares fit in depth (degree 8), not
+strictly the hydrostatic pressure: on a box with a viscosity jump it took 70 %
+of the pressure, so the reference is smaller than the pressure less its
+hydrostatic part and the estimate errs towards warning. The value is kept in `solver.pressure_error_estimate`, with
 `solver.pressure_error_relative_to`, and a converged solve above 1 % warns once,
 on rank 0. `solver.check_pressure_error = False` skips the estimate. It changes
 no answer.
@@ -413,13 +419,23 @@ $10^6$ left the dynamic pressure good to $3\times10^{-4}$ on a box and
 $3\times10^{-7}$ on an annulus at the default tolerance. The error scales with
 the tolerance, and the warning suggests one.
 
-Limits of the estimate:
+Limits of the estimate. It is an estimate, not the error:
 
 - It covers the linear solve. The momentum residual an unfinished nonlinear
   iteration leaves is not part of it.
-- It reads low. On the box above it is 0.55 of the true error in the same norm
-  at jumps of $10^2$ and $10^4$. At $10^6$, where the error is far above 1, it
-  is 0.05 of it: the warning still fires, but the number is not the error.
+- Where a viscosity jump cuts through elements, or the viscosity is smooth, it
+  reads within about 1.5 times the true error (0.75 to 1.46 on 15 cases, box and
+  annulus, jumps of $10^2$ to $10^6$).
+- Where a jump follows element edges (a conforming layer, inclusion or fault
+  ribbon) it reads high, up to 8 times: the viscosity is averaged over each
+  node's support, so a node on the interface takes about the stiff viscosity
+  while its error follows the weak side. On a conforming weak layer, inclusion
+  and fault ribbon it read 1 to 3 times high. The inverse of the Schur
+  preconditioning matrix, $M_{1/\eta}^{-1} r_p$, is right there but reads 4 to 8
+  times low where a jump cuts elements, so it is not used.
+- Once it reaches about 1, it says only that the pressure is wrong by about its
+  own size or more. The reference is the solution's own pressure, which is then
+  itself wrong.
 - A pressure sub-solve that stops at its iteration cap leaves an error the
   tolerance cannot remove (the first section above): on a deformed box at a jump
   of $10^6$, raising `fieldsplit_pressure_ksp_max_it` from 200 to 4000 took the

@@ -1,19 +1,18 @@
 """A Stokes solve estimates its pressure error and warns when it is large (#1448).
 
-With a sharp viscosity jump the outer solve can stop with the pressure wrong by
-10 % (a jump of 1e4 at the default tolerance) and say nothing: it stops on one
-residual norm, which the momentum rows dominate. After the solve, the residual of
-the pressure equation as solved, r_p, gives the error: the Schur complement S is
-spectrally equivalent to the viscosity-weighted pressure mass M_{1/eta}, so
-e_p ~ M_{1/eta}^{-1} r_p. The estimate is its size relative to the pressure, with the
-depth profile removed where the mesh has a depth direction. It covers the linear
-solve, not an unfinished nonlinear iteration.
+With a sharp viscosity jump the outer solve can stop with the dynamic pressure a
+third wrong (a jump of 1e4 at the default tolerance) and say nothing: it stops on
+one residual norm, which the momentum rows dominate. After the solve, the residual
+of the pressure equation as solved, r_p, gives an estimate of the error: projected
+onto the pressure space, multiplied by the viscosity and projected again,
+e_p ~ M_1^{-1} M_eta M_1^{-1} r_p. The estimate is its size relative to the
+pressure, with the depth profile removed where the mesh has a depth direction. It
+covers the linear solve, not an unfinished nonlinear iteration.
 
 Fixture: the box of #1448, cell size 0.1, one refinement, a viscosity jump at
-x = 0.5, a sinusoidal body force, free-slip walls. Measured on development
-(2026-12-26, a macOS laptop), the pressure error against a solve at 1e-10 is 0.11
-at the default tolerance and 1.1e-6 at 1e-8 for a jump of 1e4. The estimate,
-through M_{1/eta}, reads 0.55 of the error in the same norm on this box.
+x = 0.5, a sinusoidal body force, free-slip walls. Measured (2026-12-27, a macOS
+laptop) against a solve at 1e-10, in the reference's dynamic pressure, the error is
+0.36 at the default tolerance for a jump of 1e4, and the estimate 0.31.
 """
 import warnings
 
@@ -28,9 +27,10 @@ pytestmark = pytest.mark.level_2
 THRESHOLD = 1.0e-2   # the library's warning threshold, PRESSURE_ERROR_WARNING_THRESHOLD
 
 
-def _box():
+def _box(regular=False):
     return uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
-                                             cellSize=0.1, refinement=1, qdegree=3)
+                                             cellSize=0.1, refinement=1, qdegree=3,
+                                             regular=regular)
 
 
 def _stokes(mesh, jump, tag, walls="dirichlet", saddle_preconditioner=None,
@@ -79,7 +79,7 @@ def _demeaned(values):
 
 @pytest.mark.tier_b
 def test_a_converged_solve_with_a_wrong_pressure_warns_once():
-    """Jump 1e4, default tolerance: converged, the pressure about 11 % off, and one
+    """Jump 1e4, default tolerance: converged, the total pressure about 11 % off, and one
     warning that gives the estimate, says it covers the linear solve only, and
     suggests a tolerance. The estimate stays on the solver."""
     mesh = _box()
@@ -108,24 +108,49 @@ def _dynamic(p):
 
 
 @pytest.mark.tier_b
+def _true_error(loose, reference):
+    """||p - p_ref|| over the reference's dynamic pressure, means removed."""
+    difference = _demeaned(np.asarray(loose.p.array).reshape(-1)) - _demeaned(
+        np.asarray(reference.p.array).reshape(-1))
+    return float(np.linalg.norm(difference) / np.linalg.norm(_dynamic(reference.p)))
+
+
 def test_the_estimate_tracks_the_true_pressure_error():
     """Against the same solve at 1e-10, in the same norm (the reference's dynamic
-    pressure): the true error is 0.36 of it and the estimate 0.20, a ratio of 0.55
-    (0.57 at a jump of 1e2; measured 2026-12-26). The bound is the spectral
-    equivalence of the Schur complement and M_{1/eta}, whose constant is about 2
-    here."""
+    pressure). The jump at x = 0.5 cuts through the elements of this unstructured
+    mesh. The band 0.67 to 1.5 is the range measured where a jump cuts elements or
+    the viscosity is smooth (15 cases, box and annulus, jumps 1e2 to 1e6, default
+    and 1e-6 tolerances: 0.75 to 1.46; 2026-12-27); here it is 0.86. The inverse of
+    the Schur preconditioning matrix read 0.55 here."""
     mesh = _box()
     loose = _stokes(mesh, 1.0e4, "loose")
     reference = _stokes(mesh, 1.0e4, "ref", tolerance=1.0e-10)
     _solve(loose)
     _solve(reference)
     assert loose.pressure_error_relative_to == "dynamic pressure"
-    difference = _demeaned(np.asarray(loose.p.array).reshape(-1)) - _demeaned(
-        np.asarray(reference.p.array).reshape(-1))
-    error = float(np.linalg.norm(difference) / np.linalg.norm(_dynamic(reference.p)))
+    error = _true_error(loose, reference)
     assert 0.2 < error < 0.5, error                 # the fixture shows the effect
     ratio = loose.pressure_error_estimate / error
-    assert 0.45 < ratio < 0.7, (loose.pressure_error_estimate, error)
+    assert 0.67 < ratio < 1.5, (loose.pressure_error_estimate, error)
+
+
+@pytest.mark.tier_b
+def test_a_jump_along_element_edges_reads_high_within_its_looser_bound():
+    """The same jump on a regular mesh, where x = 0.5 is a line of element edges.
+    The viscosity is averaged arithmetically over each node's support, so a node on
+    the interface takes about the stiff viscosity while its error follows the weak
+    side: the estimate reads high, 6.6 times here (1 to 3 times on a conforming
+    weak layer, inclusion and fault ribbon; 2026-12-27). The bound states that it
+    reads high, by less than 10 times."""
+    mesh = _box(regular=True)
+    loose = _stokes(mesh, 1.0e4, "edge")
+    reference = _stokes(mesh, 1.0e4, "edge_ref", tolerance=1.0e-10)
+    _solve(loose)
+    _solve(reference)
+    error = _true_error(loose, reference)
+    assert error > 1.0e-3, error                    # the solve left an error to estimate
+    ratio = loose.pressure_error_estimate / error
+    assert 3.0 < ratio < 10.0, (loose.pressure_error_estimate, error)
 
 
 @pytest.mark.tier_b
@@ -165,9 +190,9 @@ def test_the_rotated_free_slip_route_is_checked_too():
 
 @pytest.mark.tier_b
 def test_a_given_saddle_preconditioner_gives_the_same_estimate():
-    """The same 1/eta written as a different expression is not the solver's
-    default, so the estimate takes its own weighted mass matrix; it must equal the
-    one read from the Schur preconditioner. The solves are the same."""
+    """A saddle preconditioner given as an expression (the same 1/eta) changes
+    neither the solve nor the estimate, which is built from the viscosity, not
+    from the preconditioner."""
     mesh = _box()
     x, _ = mesh.X
     default = _stokes(mesh, 1.0e4, "dflt")
@@ -199,3 +224,56 @@ def test_a_nitsche_wall_adds_its_continuity_term_to_the_residual():
     stokes.petsc_use_pressure_nullspace = True
     assert _solve(stokes) == []
     assert stokes.pressure_error_estimate < 1.0e-4
+
+
+
+_SNAPSHOT_SCRIPT = """
+import sys
+import numpy as np
+import sympy
+import underworld3 as uw
+
+mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                         cellSize=0.2, qdegree=3)
+x, y = mesh.X
+v = uw.discretisation.MeshVariable("V", mesh, 2, degree=2)
+p = uw.discretisation.MeshVariable("P", mesh, 1, degree=1, continuous=True)
+stokes = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+stokes.constitutive_model = uw.constitutive_models.ViscousFlowModel
+stokes.bodyforce = sympy.Matrix([[0, -sympy.sin(sympy.pi * x)]])
+for wall in ("Left", "Right", "Bottom", "Top"):
+    stokes.add_dirichlet_bc((0.0, 0.0), wall)
+if sys.argv[1] == "save":
+    stokes.solve()
+    assert stokes.pressure_error_estimate is not None
+    uw.get_default_model().save_state(file=sys.argv[2])
+    print("SNAPSHOT saved", repr(float(abs(np.asarray(p.array)).max())))
+else:
+    uw.get_default_model().load_state(sys.argv[2])
+    print("SNAPSHOT loaded", repr(float(abs(np.asarray(p.array)).max())))
+"""
+
+
+@pytest.mark.tier_b
+@pytest.mark.skipif(uw.mpi.size > 1, reason="runs its own serial processes")
+def test_a_snapshot_after_a_solve_restores_into_a_fresh_build(tmp_path):
+    """The estimate works in variables of its own, made at the first solve. A
+    snapshot taken after a solve must not carry them: a fresh build of the same
+    model in a new process, not yet solved, has none, and the restore refused
+    ("snapshot variable '_pressure_error_eta_7' not registered on mesh ...
+    Nothing was loaded")."""
+    import os
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OMPI_", "PMI", "PMIX"))}
+    env["OMP_NUM_THREADS"] = "1"
+    path = str(tmp_path / "after_a_solve.snap.h5")
+    outputs = []
+    for mode in ("save", "load"):
+        out = subprocess.run([sys.executable, "-c", _SNAPSHOT_SCRIPT, mode, path], env=env,
+                             cwd=str(tmp_path), capture_output=True, text=True, timeout=240)
+        assert out.returncode == 0, (mode, out.stdout[-1000:], out.stderr[-2000:])
+        outputs.append([line for line in out.stdout.splitlines() if line.startswith("SNAPSHOT")])
+    saved, loaded = outputs[0][-1].split()[-1], outputs[1][-1].split()[-1]
+    assert float(saved) > 0.0
+    assert loaded == saved                      # the pressure came back
