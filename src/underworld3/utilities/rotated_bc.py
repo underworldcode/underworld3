@@ -10,8 +10,9 @@ no separate linear path and no up-front nonlinearity probe.
 
 Each increment is solved by a self-contained fieldsplit-Schur KSP by default: the
 velocity block is geometric FMG on the custom prolongation whenever this solver has a
-hierarchy — registered by ``set_custom_fmg`` or owned by an ``adapt()`` child mesh —
-which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
+hierarchy — registered by ``set_custom_fmg``, owned by an ``adapt()`` child mesh, or,
+for a Stokes solve, the mesh's own refinement levels (``_rotated_mesh_levels_wanted``)
+— which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
 in ``underworld3.utilities.multigrid_options``, so the rotated velocity block is
 configured identically to the native and standard custom-P routes.
 The Schur complement is preconditioned by the native 1/mu pressure mass (plus the

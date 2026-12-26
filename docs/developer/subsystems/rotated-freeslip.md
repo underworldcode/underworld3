@@ -240,7 +240,30 @@ path uses**:
    ranks as soon as the builder returns, or a check on allreduced sizes
    (`custom_mg.CollectiveBuildError`). Any other exception is one rank's while
    the others are inside the build's collectives, so it is raised rather than
-   retried alone (#886).
+   retried alone (#886);
+3. for a Stokes velocity block, the **mesh's own refinement levels**
+   (`dm_hierarchy`, wrapped in `custom_mg._DMLevelView`), taken automatically
+   when the mesh was built with `refinement=N`. `rotated_bc._rotated_mesh_levels_wanted`
+   decides it, on settings every rank holds: a `SNES_Stokes` (the mixed
+   elasticity solver, a subclass, is left out), a mesh with at least two levels
+   and no split-node fault, and a preconditioner that is `"auto"` or `"fmg"` and
+   not the user's own options. The build is barycentric only. A failure goes
+   straight to GAMG with one notice on rank 0, is recorded in `pc_fallbacks`,
+   and is not tried again until the mesh moves; no RBF retry, whose wider
+   stencils are a poorer transfer. The pickup is kept on the solver as a
+   resolution product (`auto_cached`): an explicit preconditioner choice drops
+   it, and after a move of the mesh it is resolved again, so the levels follow
+   the finest mesh and the transfers are rebuilt on them.
+
+Before step 3, a refined mesh's levels reached a rotated solve only through a
+hand registration: native FMG is what the options give a P2 Stokes velocity on a
+refined mesh, and the rotated route does not read it. On a spherical shell at
+np 4 with one refinement, GAMG hit its 200-iteration cap (105 s) where the
+registered levels took 9 iterations (40 s).
+
+`preconditioner="fmg"` on a mesh without refinement levels says so in the
+fallback notice. An explicit `"gamg"`, or a preconditioner of the user's own, is
+a choice, not a symptom, and is not told to register levels.
 
 Step 2 used to be unreachable from here. The standard path's injection hook runs
 *after* the rotated dispatch has already returned, and the rotated builder
