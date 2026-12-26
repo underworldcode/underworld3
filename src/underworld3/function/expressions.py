@@ -316,6 +316,8 @@ def unwrap_expression(expr, mode='nondimensional', depth=None):
     Returns:
         Pure SymPy expression with all UW atoms expanded
     """
+    if isinstance(expr, (UWexpression, sympy.Basic, sympy.MatrixBase)):
+        _refuse_degC_temperatures_in_arithmetic(expr)
     # Extract sym if needed
     if hasattr(expr, 'sym') and isinstance(expr, UWexpression):
         working = expr
@@ -590,6 +592,9 @@ def unwrap_for_evaluate(expr, scaling_active=None):
     from underworld3.units import get_units, get_dimensionality
     from underworld3.coordinates import UWCoordinate
 
+    if isinstance(expr, (UWexpression, sympy.Basic, sympy.MatrixBase)):
+        _refuse_degC_temperatures_in_arithmetic(expr)
+
     # Step 1: Get expression dimensionality
     # IMPORTANT: For UWexpression, try the wrapper FIRST because it stores units
     # via ._value_with_units. The raw .sym expression has no unit metadata.
@@ -744,11 +749,57 @@ def live_expressions():
     return [UWexpression._expr_names[k] for k in sorted(UWexpression._expr_names)]
 
 
+def _refuse_named_temperature_arithmetic(self, other=None):
+    """Arithmetic with a named expression holding a temperature in degC or degF
+    (or with such a quantity) is refused when it is built: a fold would leave a
+    kelvin quantity with no trace of the unit it was given in."""
+    from .quantities import _a_temperature_needs_kelvin
+    for operand in (self, other):
+        refusal = _a_temperature_needs_kelvin(operand)
+        if refusal is not None:
+            raise ValueError(refusal)
+
+
+def _a_held_degC_temperature(x):
+    """``x`` stands for a temperature given in degC or degF: such a quantity, or
+    a named expression whose value is one, through named wrappers."""
+    while isinstance(x, UWexpression):
+        x = x._sym
+    return isinstance(x, UWQuantity) and getattr(x, "_offset_unit", None) is not None
+
+
+def _refuse_degC_temperatures_in_arithmetic(expr):
+    """When an expression is read (unwrapped for a solve, an evaluate or an
+    Integral), a temperature given in degC or degF anywhere inside it, except
+    standing alone, is refused. The check when it was built cannot see a named
+    expression reassigned afterwards (``T.sym = uw.quantity(20, "degC")``)."""
+    from .quantities import _a_temperature_needs_kelvin
+    if _a_held_degC_temperature(expr):
+        return                                  # alone: its value, no arithmetic
+    seen, stack = set(), [expr]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if _a_held_degC_temperature(node):
+            held = node
+            while isinstance(held, UWexpression):
+                held = held._sym
+            raise ValueError(_a_temperature_needs_kelvin(held))
+        if isinstance(node, UWexpression):
+            stack.append(node._sym)
+        elif isinstance(node, sympy.MatrixBase):
+            stack.extend(node)
+        elif isinstance(node, sympy.Basic):
+            stack.extend(node.args)
+
+
 def _a_temperature_sum(a, b):
-    """Whether two held quantities are both temperatures (points or differences).
-    Their sum stays lazy, as a difference does, so a later reassignment of a
-    named one is seen, and is labelled from the sum (_temperature_sum_units: a
-    point and a difference make a temperature)."""
+    """Whether two held quantities are both temperatures, in kelvin or as a
+    difference (a degC or degF one is refused before this). Their sum stays
+    lazy, as a difference does, so a later reassignment of a named one is seen,
+    and is labelled from the sum (_temperature_sum_units)."""
     qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
     if qa is None or qb is None:
         return False
@@ -759,9 +810,8 @@ def _a_temperature_sum(a, b):
 def _a_lazy_sum(a, b):
     """Whether the sum of two held quantities stays symbolic (#1334): both have
     units of one dimension, and it is not a temperature. A temperature sum stays
-    a plain sum after the quantity sum has refused what the offset rules refuse
-    (a point plus a point; _a_temperature_sum); quantities of different
-    dimensions are folded, so pint refuses them."""
+    a plain sum, labelled from its terms (_a_temperature_sum); quantities of
+    different dimensions are folded, so pint refuses them."""
     qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
     if qa is None or qb is None or qa.dimensionality != qb.dimensionality:
         return False
@@ -1506,6 +1556,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __mul__(self, other):
         """Multiplication - return UWexpression to preserve units."""
+        _refuse_named_temperature_arithmetic(self, other)
         # Handle matrix cases
         if hasattr(self, '_sym') and isinstance(self._sym, sympy.MatrixBase):
             return self._sym.__mul__(other)
@@ -1553,6 +1604,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         In particular, `MutableDenseMatrix * UWexpression` triggers this because
         SymPy matrices don't understand UWexpression.
         """
+        _refuse_named_temperature_arithmetic(self, other)
         # Handle UWQuantity - preserve units
         if isinstance(other, UWQuantity):
             return other.__mul__(self)
@@ -1578,6 +1630,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __truediv__(self, other):
         """Division - return UWexpression to preserve units."""
+        _refuse_named_temperature_arithmetic(self, other)
         # Handle UWQuantity - use full Pint arithmetic
         if isinstance(other, UWQuantity):
             self_units = self.units
@@ -1631,6 +1684,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __rtruediv__(self, other):
         """Right division - handle UWQuantity to preserve units."""
+        _refuse_named_temperature_arithmetic(self, other)
         if isinstance(other, UWQuantity):
             return other.__truediv__(self)
 
@@ -1652,6 +1706,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __add__(self, other):
         """Addition - handle UWQuantity and UWexpression with unit conversion."""
+        _refuse_named_temperature_arithmetic(self, other)
         from .quantities import UWQuantity
 
         # Handle UWexpression + UWexpression
@@ -1664,10 +1719,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # the old value; #1334)
                     return _LazySum(self, other)
                 if _a_temperature_sum(self._sym, other._sym):
-                    # the quantity sum only refuses what the offset rules refuse
-                    # (a point plus a point); the sum stays lazy, labelled from
-                    # its terms, so reassigning either later is seen
-                    self._sym + other._sym
+                    # lazy, labelled from its terms, so reassigning either is seen
                     return Symbol.__add__(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
@@ -1693,8 +1745,6 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # one later is seen (#1334)
                     return _LazySum(self, _quantity_as_expression(other))
                 if _a_temperature_sum(self._sym, other):
-                    # as above: refuse by the quantity sum, keep the sum lazy
-                    self._sym + other
                     return Symbol.__add__(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
@@ -1709,6 +1759,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __radd__(self, other):
         """Right addition - handle UWQuantity specially."""
+        _refuse_named_temperature_arithmetic(self, other)
         from .quantities import UWQuantity
         if isinstance(other, UWQuantity):
             return self.__add__(other)  # Addition is commutative
@@ -1729,6 +1780,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         By keeping both symbols, unwrap_for_evaluate can process each one
         correctly according to its type.
         """
+        _refuse_named_temperature_arithmetic(self, other)
         from .quantities import UWQuantity
 
         # Handle UWexpression - UWexpression: LAZY EVALUATION
@@ -1747,6 +1799,7 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __rsub__(self, other):
         """Right subtraction - handle UWQuantity specially."""
+        _refuse_named_temperature_arithmetic(self, other)
         from .quantities import UWQuantity
         if isinstance(other, UWQuantity):
             # Both are quantities: Pint handles the unit conversion
@@ -1763,14 +1816,17 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
     def __pow__(self, other):
         """Power - delegate to Symbol."""
+        _refuse_named_temperature_arithmetic(self, other)
         return Symbol.__pow__(self, other)
 
     def __rpow__(self, other):
         """Right power - delegate to Symbol."""
+        _refuse_named_temperature_arithmetic(self, other)
         return Symbol.__rpow__(self, other)
 
     def __neg__(self):
         """Negation - delegate to Symbol."""
+        _refuse_named_temperature_arithmetic(self)
         return Symbol.__neg__(self)
 
     # =========================================================================

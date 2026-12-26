@@ -82,12 +82,10 @@ def _values(var):
 
 @pytest.mark.parametrize("model, units, start, write, kept", [
     ("scaled_model", "K", q(500, "K"), q(800, "K"), 500.0),
-    ("scaled_model", "degC", q(20, "degC"), q(30, "degC"), 20.0),
+    ("scaled_model", "K", q(20, "degC"), q(30, "degC"), 293.15),     # given in degC
     ("scaled_model", "m/s", q(2, "m/s"), q(5, "m/s"), 2.0),
-    ("si_model", "degC", q(20, "degC"), q(30, "degC"), 20.0),
     ("si_model", "km", q(2, "km"), q(5, "km"), 2.0),
-], ids=["references-K", "references-degC", "references-m/s",
-        "SI-degC", "SI-km"])
+], ids=["references-K", "references-given-degC", "references-m/s", "SI-km"])
 def test_a_write_into_a_held_converted_slice_is_refused(request, model, units, start,
                                                         write, kept):
     T = _field(request.getfixturevalue(model), f"T_ro1_{units.replace('/', '_')}",
@@ -180,10 +178,10 @@ def test_a_wrong_dimension_into_a_held_si_slice_is_refused(si_model):
     ("K", q(500, "K"), lambda a: a.__iadd__(q(10, "K")), 510.0),
     ("K", q(500, "K"), lambda a: a.__isub__(q(10, "K")), 490.0),
     ("K", q(500, "K"), lambda a: a.__iadd__(q(10000, "mK")), 510.0),
-    ("degC", q(20, "degC"), lambda a: a.__iadd__(a - a), 20.0),
+    ("K", q(20, "degC"), lambda a: a.__iadd__(q(10, "delta_degC")), 303.15),
     ("m/s", q(2, "m/s"), lambda a: a.__imul__(3), 6.0),
     ("m/s", q(2, "m/s"), lambda a: a.__iadd__(q(100, "cm/s")), 3.0),
-], ids=["K-mul", "K-div", "K-add", "K-sub", "K-add-mK", "degC-add-own-units",
+], ids=["K-mul", "K-div", "K-add", "K-sub", "K-add-mK", "K-given-degC-add-a-delta",
         "m/s-mul", "m/s-add-cm/s"])
 def test_augmented_assignment_through_the_variable_works(units_model, units, start, op, expected):
     """T.array[k] op= x: the in-place operator returns a new array, which Python
@@ -194,11 +192,12 @@ def test_augmented_assignment_through_the_variable_works(units_model, units, sta
     assert _values(T) == pytest.approx(expected)
 
 
-def test_adding_a_temperature_difference_to_a_degc_slice(units_model):
-    # a units array now adds a delta to an offset temperature (#1333)
-    C = _field(units_model, "C_delta", "degC", q(20, "degC"))
+def test_adding_a_temperature_difference_to_a_field_given_degc(units_model):
+    # a field in K, given 20 degC, takes a difference and reads 30 degC
+    C = _field(units_model, "C_delta", "K", q(20, "degC"))
     C.array[:, 0, 0] += q(10, "delta_degC")
-    assert _values(C) == pytest.approx(30.0)
+    assert _values(C) == pytest.approx(303.15)
+    assert np.asarray(C.array.to("degC"), dtype=float).ravel() == pytest.approx(30.0)
 
 
 def test_a_power_through_the_variable_is_not_lost(units_model):
@@ -233,9 +232,9 @@ def test_a_slice_assigned_through_the_variable_converts(units_model):
     T = _field(units_model, "T_conv", "K", q(500, "K"))
     T.array[:2] = q(800000, "mK")
     assert _values(T)[:2] == pytest.approx(800.0)
-    C = _field(units_model, "C_conv", "degC", q(20, "degC"))
+    C = _field(units_model, "C_conv", "K", q(20, "degC"))
     C.array[:2] = q(30, "degC")
-    assert _values(C)[:2] == pytest.approx(30.0)
+    assert _values(C)[:2] == pytest.approx(303.15)
 
 
 # --- copies and results are ordinary arrays --------------------------------------

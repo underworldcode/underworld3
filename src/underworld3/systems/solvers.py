@@ -1117,8 +1117,6 @@ def _source_term_dimension(solver):
       unknown;
     - a constitutive coefficient without units (the flux then has the dimension
       of the field's gradient alone);
-    - a field in an offset unit (degC, degF): the units read from its gradient
-      carry no length, so a correct heating rate would be refused;
     - Darcy's equation: the units read from its flux do not agree with the
       declared ones (a permeability in m**2 gives a flux that is not a velocity),
       so a correct 1/s source would be refused.
@@ -1131,8 +1129,6 @@ def _source_term_dimension(solver):
     field_units = getattr(field, "units", None)
     if model is None or field_units is None or isinstance(solver, SNES_Darcy):
         return None
-    if not uw.units.Quantity(1, str(field_units))._is_multiplicative:
-        return None             # an offset unit (degC, degF)
     flux_units = uw.get_units(model.flux)
     gradient_units = uw.get_units(field.sym[0].diff(solver.mesh.X[0]))
     if flux_units is None or gradient_units is None:

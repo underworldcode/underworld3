@@ -6174,15 +6174,8 @@ class SolverBaseClass(uw_object):
                 f"{kind} condition on '{label}': {len(conds)} values for the field "
                 f"'{getattr(field, 'name', field)}', which has {n_field} "
                 f"component{'s' if n_field > 1 else ''}. Give one entry per component.")
-        # A plain zero means the same in any units, except as a value of a field
-        # in an offset unit (degC, degF), where 0 is not 0 K; a zero flux is zero
-        # in any units.
-        offset_unit = False
-        if c_type == 'dirichlet' and field_units is not None:
-            try:
-                1 * uw.units(str(field_units))
-            except Exception:
-                offset_unit = True      # degC, degF
+        # A plain zero means the same in any units (a field is not declared in
+        # degC or degF, where 0 would not be 0 K).
         if (units_model and field_units is not None
                 and not _fus._internal_resampling_depth):
             # The symbolic check below holds on any field with units, a
@@ -6227,7 +6220,7 @@ class SolverBaseClass(uw_object):
                 # any constant: a number, or pi, sqrt(2), 2*E (is_number, not is_Number)
                 plain = isinstance(val, (int, float, np.integer, np.floating)) or (
                     isinstance(val, sympy.Basic) and val.is_number)
-                if plain and field_dimensional and (float(val) != 0.0 or offset_unit):
+                if plain and field_dimensional and float(val) != 0.0:
                     shown = (f"uw.quantity({float(val):g}, \"{field_units}\")"
                              if c_type == 'dirichlet'
                              else f"uw.quantity({float(val):g}, <the flux's units>)")
@@ -6236,8 +6229,7 @@ class SolverBaseClass(uw_object):
                         f"{float(val):g} on the field '{getattr(field, 'name', field)}', "
                         f"which is in {field_units}, in a model with reference quantities, "
                         f"is ambiguous: {float(val):g} of what? Give it units, e.g. "
-                        f"{shown}. Zero needs none, except as a value of a field in an "
-                        "offset unit such as degC, where 0 is not 0 K.")
+                        f"{shown}. Zero needs none.")
 
         sympy_fn = sympy.Matrix(conds).as_immutable()
 

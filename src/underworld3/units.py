@@ -466,13 +466,12 @@ def _extract_units_from_sympy_expression(expr):
 
 
 def _temperature_sum_units(expr):
-    """The units of a sum of named temperatures: kelvin, the size of
-    the value unwrap gives, whether the sum is a temperature (its absolute terms,
-    points on an offset scale and kelvin temperatures, have coefficients summing
-    to 1: T - dT) or a difference (they sum to 0: T2 - T1). None if a term is not
-    a temperature held in a named expression, or for any other sum. The first
-    term's units, used otherwise, labelled T - dT as a difference, and a
-    difference of degF points in degF, which unwrap's kelvin value is not."""
+    """The units of a sum of named temperatures: kelvin, the size of the value
+    unwrap gives, whether the sum is a temperature (its kelvin terms have
+    coefficients summing to 1: T - dT) or a difference (they sum to 0: T2 - T1).
+    None if a term is not a temperature held in a named expression, or for any
+    other sum. The first term's units, used otherwise, labelled T - dT as a
+    difference. (A temperature in degC or degF is refused in a sum before this.)"""
     import sympy
     from underworld3.function.expressions import UWexpression
     if not isinstance(expr, sympy.Add):
@@ -487,7 +486,7 @@ def _temperature_sum_units(expr):
         if pq is None or pq.dimensionality != pq._REGISTRY.kelvin.dimensionality:
             return None
         registry = pq._REGISTRY
-        if getattr(held, "_offset_unit", None) is not None or not str(pq.units).startswith("delta_"):
+        if not str(pq.units).startswith("delta_"):
             net += coeff
     if net in (0, 1):
         return registry.kelvin

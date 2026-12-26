@@ -573,6 +573,8 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
         # Store unit metadata for variable
         # Convert string units to Pint Unit objects for consistency with MeshVariable
         if units is not None:
+            from underworld3.function.quantities import _refuse_a_field_in_an_offset_unit
+            _refuse_a_field_in_an_offset_unit(units, f"swarm variable {name!r}")
             if isinstance(units, str):
                 # Parse string units to Pint Unit object
                 # uw.units('K') returns a Quantity (1 kelvin), so we extract .units to get the Unit
@@ -806,6 +808,8 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
     @units.setter
     def units(self, value):
         """Set the units for this variable."""
+        from underworld3.function.quantities import _refuse_a_field_in_an_offset_unit
+        _refuse_a_field_in_an_offset_unit(value, f"swarm variable {self.name!r}")
         # Convert string units to Pint Unit objects for consistency
         if value is not None and isinstance(value, str):
             self._units = uw.units(value).units

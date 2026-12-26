@@ -136,14 +136,14 @@ def test_a_pure_number_on_a_field_without_units_is_accepted(units_model):
 
 @pytest.mark.parametrize("value", [uw.quantity(1300, "K"), uw.quantity(1026.85, "degC"),
                                    uw.quantity(0, "degC")], ids=["K", "degC", "0 degC"])
-def test_a_temperature_on_a_celsius_field_is_accepted(units_model, value):
-    """An offset unit: the field's dimension is read from the unit itself. The
-    recorded value is the temperature in kelvin over the model's temperature
-    scale (one kelvin here: no temperature reference), and a field held at it on
-    both walls reads it back."""
+def test_a_temperature_in_K_or_degC_on_a_kelvin_field_is_accepted(units_model, value):
+    """A field is declared in K; a value given in degC converts. The recorded
+    value is the temperature in kelvin over the model's temperature scale (one
+    kelvin here: no temperature reference), and a field held at it on both
+    walls reads it back."""
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.25)
-    T = uw.discretisation.MeshVariable("T_c", mesh, 1, degree=1, units="degC")
+    T = uw.discretisation.MeshVariable("T_c", mesh, 1, degree=1, units="K")
     poisson = uw.systems.Poisson(mesh, u_Field=T)
     poisson.constitutive_model = uw.constitutive_models.DiffusionModel
     poisson.constitutive_model.Parameters.diffusivity = uw.quantity(1e-6, "m**2/s")
@@ -156,10 +156,10 @@ def test_a_temperature_on_a_celsius_field_is_accepted(units_model, value):
     assert float(np.asarray(read.to("K").magnitude).ravel()[0]) == pytest.approx(kelvin, rel=1e-5)
 
 
-def test_a_length_on_a_celsius_field_is_refused(units_model):
+def test_a_length_on_a_kelvin_field_is_refused(units_model):
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.25)
-    T = uw.discretisation.MeshVariable("T_c2", mesh, 1, degree=1, units="degC")
+    T = uw.discretisation.MeshVariable("T_c2", mesh, 1, degree=1, units="K")
     poisson = uw.systems.Poisson(mesh, u_Field=T)
     with pytest.raises(ValueError, match=r"essential \(Dirichlet\) condition on 'Left'"):
         poisson.add_dirichlet_bc(uw.quantity(5, "km"), "Left")
@@ -206,17 +206,6 @@ def test_a_constant_expression_is_a_plain_number(units_model, value):
         poisson.add_dirichlet_bc((value,), "Left")
 
 
-def test_zero_on_an_offset_unit_is_refused(units_model):
-    """0 on a degC field records 0 K, -273.15 degC: not the same in every unit."""
-    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
-                                             cellSize=0.25)
-    T = uw.discretisation.MeshVariable("T_z", mesh, 1, degree=1, units="degC")
-    poisson = uw.systems.Poisson(mesh, u_Field=T)
-    with pytest.raises(ValueError, match="offset unit"):
-        poisson.add_dirichlet_bc(0.0, "Left")
-    poisson.add_dirichlet_bc(uw.quantity(0, "degC"), "Left")
-
-
 def test_a_lone_value_on_a_vector_field_is_refused(units_model):
     st = _stokes()
     with pytest.raises(ValueError, match=r"1 value\(s\) for the field"):
@@ -246,23 +235,22 @@ def test_a_basal_traction_given_with_units_is_taken(units_model):
 # --- The parallel review of #1312 at bd3a4091 -----------------------------
 
 
-def _celsius(units_model, units="degC"):
+def _temperature(units_model):
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.25)
-    T = uw.discretisation.MeshVariable(f"T_{units}", mesh, 1, degree=1, units=units)
+    T = uw.discretisation.MeshVariable("T_K", mesh, 1, degree=1, units="K")
     return mesh, T, uw.systems.Poisson(mesh, u_Field=T)
 
 
-@pytest.mark.parametrize("units", ["degC", "degF"])
-def test_a_zero_flux_on_an_offset_unit_is_accepted(units_model, units):
+def test_a_zero_flux_on_a_temperature_field_is_accepted(units_model):
     """The insulating wall: a zero flux is zero in any units."""
-    _mesh, _T, poisson = _celsius(units_model, units)
+    _mesh, _T, poisson = _temperature(units_model)
     poisson.add_natural_bc(0.0, "Top")
 
 
-def test_a_lone_celsius_expression_on_a_celsius_field_is_accepted(units_model):
-    mesh, T, poisson = _celsius(units_model)
-    other = uw.discretisation.MeshVariable("T_other", mesh, 1, degree=1, units="degC")
+def test_a_lone_temperature_expression_on_a_temperature_field_is_accepted(units_model):
+    mesh, T, poisson = _temperature(units_model)
+    other = uw.discretisation.MeshVariable("T_other", mesh, 1, degree=1, units="K")
     poisson.add_dirichlet_bc(other.sym[0, 0], "Left")
     poisson.add_dirichlet_bc(0.5 * other.sym[0, 0], "Right")
 

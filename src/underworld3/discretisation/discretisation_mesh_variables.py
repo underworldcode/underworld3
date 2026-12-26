@@ -63,6 +63,32 @@ from sympy.vector import CoordSys3D
 ## https://stackoverflow.com/questions/46073413/python-enum-combination
 
 
+_OFFSET_UNIT_FILES_REPORTED = set()
+
+
+def _saved_in_an_offset_unit_read_in_kelvin(dataset, values, units):
+    """A field saved in degC or degF, before fields were declared in kelvin,
+    with its values in that unit (a model with reference quantities), is read
+    in as kelvin, with one message per file and field (on rank 0): the file
+    stays readable, into a field declared in K."""
+    from underworld3.scaling import units as ureg
+    try:
+        offset = not ureg.Quantity(1.0, units)._is_multiplicative
+    except Exception:
+        return values, units
+    if not offset:
+        return values, units
+    key = (dataset.file.filename, dataset.name)
+    if key not in _OFFSET_UNIT_FILES_REPORTED:
+        _OFFSET_UNIT_FILES_REPORTED.add(key)
+        if uw.mpi.rank == 0:
+            import warnings
+            warnings.warn(
+                f"{dataset.name} in {dataset.file.filename} was saved in {units}; it is "
+                f"read in as K (fields are declared in K)", stacklevel=3)
+    return ureg.Quantity(numpy.asarray(values, dtype=float), units).to("kelvin").magnitude, "kelvin"
+
+
 def _physical_dataset_model_values(dataset):
     """Read physical output in the destination model's solver frame.
 
@@ -77,6 +103,10 @@ def _physical_dataset_model_values(dataset):
     if not units or units == "dimensionless":
         return values
     if uw.get_default_model().has_units_active():
+        # values written in the declared units (degC values for a field once
+        # declared in degC); without reference quantities they were written as
+        # the model's magnitudes, in kelvin, and the scale below restores them
+        values, units = _saved_in_an_offset_unit_read_in_kelvin(dataset, values, units)
         return numpy.asarray(uw.non_dimensionalise(uw.quantity(values, units)))
     scale = dataset.attrs.get("model_to_physical_scale")
     if scale is None:
@@ -844,6 +874,8 @@ class _BaseMeshVariable(Stateful, uw_object):
         # Convert string units to pint.Unit using the global uw.units registry
         # This ensures all units use the same registry and can be combined
         if units is not None:
+            from underworld3.function.quantities import _refuse_a_field_in_an_offset_unit
+            _refuse_a_field_in_an_offset_unit(units, f"mesh variable {name!r}")
             if isinstance(units, str):
                 # Convert string to pint.Unit using uw.units registry
                 # uw.units('K') returns a Quantity (1 kelvin), so we extract .units to get the Unit
@@ -1050,6 +1082,8 @@ class _BaseMeshVariable(Stateful, uw_object):
     @units.setter
     def units(self, value):
         """Set the units for this variable."""
+        from underworld3.function.quantities import _refuse_a_field_in_an_offset_unit
+        _refuse_a_field_in_an_offset_unit(value, f"mesh variable {self.name!r}")
         self._units = value
 
     @property

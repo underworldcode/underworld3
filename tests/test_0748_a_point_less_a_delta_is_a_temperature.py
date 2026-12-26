@@ -1,6 +1,6 @@
-r"""A point less a temperature difference is a temperature, and is labelled so.
+r"""A temperature less a temperature difference is a temperature, and is labelled so.
 
-``T - uw.quantity(5, "delta_degC")``, with T a named 20 degC, is 288.15 K but was
+``T - uw.quantity(5, "delta_degC")``, with T a named 293.15 K, is 288.15 K but was
 labelled ``delta_degree_Celsius``; ``T - dT`` with dT a named difference was too.
 A difference label on an absolute temperature turns into a wrong conversion later
 (``.to("degC")`` of 288.15 delta_degC is not 15 degC). The sum is now labelled by
@@ -11,8 +11,10 @@ Each result is converted from its value and its label.
 A sum or difference of a named temperature and a temperature stays lazy, so a
 later reassignment of the named one is seen. ``T + q`` and ``T + dT`` were folded
 into a new quantity when built, and kept the old value after ``T`` was
-reassigned. A point plus a point is still refused when it is built. Every case
-runs without reference quantities and with them (scaling on).
+reassigned. Temperatures are in kelvin: one given in degC or degF is converted
+first (``uw.quantity(20, "degC").to("K")``); unconverted, it is refused in any
+arithmetic. Every case runs without reference quantities and with them
+(scaling on).
 """
 import pytest
 import underworld3 as uw
@@ -38,6 +40,11 @@ def _expr(name, value):
     return uw.expression(name, value, name)
 
 
+def _K(value, unit="degC"):
+    """A temperature given in degC (or degF), converted to kelvin."""
+    return q(value, unit).to("K")
+
+
 def _as_quantity(e):
     """The result as a quantity, from its value and its label alone."""
     value = float(uw.unwrap(e, keep_constants=False))
@@ -56,8 +63,8 @@ def _as_quantity(e):
 ], ids=["point-less-bare-delta-degC", "point-less-bare-delta-degF", "point-plus-bare-delta",
         "point-less-named-delta", "point-plus-named-delta", "named-delta-plus-point"])
 def test_a_point_and_a_difference_make_a_temperature(make, kelvin):
-    T, dT, T2 = _expr("T_lbl", q(20, "degC")), _expr("dT_lbl", q(5, "delta_degC")), \
-        _expr("T2_lbl", q(30, "degC"))
+    T, dT, T2 = _expr("T_lbl", _K(20)), _expr("dT_lbl", q(5, "delta_degC")), \
+        _expr("T2_lbl", _K(30))
     result = _as_quantity(make(T, dT, T2))
     assert result.to("K")._pint_qty.magnitude == pytest.approx(kelvin)
     assert result.to("degC").value == pytest.approx(kelvin - 273.15)
@@ -65,18 +72,18 @@ def test_a_point_and_a_difference_make_a_temperature(make, kelvin):
 
 @pytest.mark.parametrize("make, kelvin", [
     (lambda T, dT, T2: T2 - T, 10.0),
-    (lambda T, dT, T2: q(30, "degC") - T, 10.0),
-    (lambda T, dT, T2: T - q(10, "degC"), 10.0),
+    (lambda T, dT, T2: _K(30) - T, 10.0),
+    (lambda T, dT, T2: T - _K(10), 10.0),
 ], ids=["point-less-named-point", "bare-point-less-point", "point-less-bare-point"])
 def test_a_point_less_a_point_is_a_kelvin_sized_difference(make, kelvin):
-    T, dT, T2 = _expr("T_d", q(20, "degC")), _expr("dT_d", q(5, "delta_degC")), \
-        _expr("T2_d", q(30, "degC"))
+    T, dT, T2 = _expr("T_d", _K(20)), _expr("dT_d", q(5, "delta_degC")), \
+        _expr("T2_d", _K(30))
     assert abs(_as_quantity(make(T, dT, T2)).to("K")._pint_qty.magnitude) == pytest.approx(kelvin)
 
 
 def _degF():
-    return (_expr("F_f", q(68, "degF")), _expr("F2_f", q(86, "degF")),
-            _expr("T2_f", q(30, "degC")), _expr("K1_f", q(300, "K")))
+    return (_expr("F_f", _K(68, "degF")), _expr("F2_f", _K(86, "degF")),
+            _expr("T2_f", _K(30)), _expr("K1_f", q(300, "K")))
 
 
 @pytest.mark.parametrize("make, kelvin", [
@@ -105,21 +112,21 @@ def test_a_degF_point_and_a_difference_make_a_temperature(make, kelvin):
 
 
 @pytest.mark.parametrize("make, new_T, new_dT, kelvin", [
-    (lambda T, dT: T - q(5, "delta_degC"), q(40, "degC"), None, 308.15),
-    (lambda T, dT: T - q(9, "delta_degF"), q(40, "degC"), None, 308.15),
-    (lambda T, dT: T - q(10, "degC"), q(40, "degC"), None, 30.0),
-    (lambda T, dT: T + q(5, "delta_degC"), q(40, "degC"), None, 318.15),
-    (lambda T, dT: q(5, "delta_degC") + T, q(40, "degC"), None, 318.15),
-    (lambda T, dT: T + dT, q(40, "degC"), q(7, "delta_degC"), 320.15),
-    (lambda T, dT: dT + T, q(40, "degC"), q(7, "delta_degC"), 320.15),
-    (lambda T, dT: T - dT, q(40, "degC"), q(7, "delta_degC"), 306.15),
+    (lambda T, dT: T - q(5, "delta_degC"), _K(40), None, 308.15),
+    (lambda T, dT: T - q(9, "delta_degF"), _K(40), None, 308.15),
+    (lambda T, dT: T - _K(10), _K(40), None, 30.0),
+    (lambda T, dT: T + q(5, "delta_degC"), _K(40), None, 318.15),
+    (lambda T, dT: q(5, "delta_degC") + T, _K(40), None, 318.15),
+    (lambda T, dT: T + dT, _K(40), q(7, "delta_degC"), 320.15),
+    (lambda T, dT: dT + T, _K(40), q(7, "delta_degC"), 320.15),
+    (lambda T, dT: T - dT, _K(40), q(7, "delta_degC"), 306.15),
 ], ids=["point-less-bare-delta", "point-less-bare-delta-degF", "point-less-bare-point",
         "point-plus-bare-delta", "bare-delta-plus-point", "point-plus-named-delta",
         "named-delta-plus-point", "point-less-named-delta"])
 def test_a_temperature_sum_follows_a_reassignment(make, new_T, new_dT, kelvin):
     """Built, then the named temperature (and the named difference) reassigned:
     the result is the new value, labelled as before (a point, or a difference)."""
-    T, dT = _expr("T_re", q(20, "degC")), _expr("dT_re", q(5, "delta_degC"))
+    T, dT = _expr("T_re", _K(20)), _expr("dT_re", q(5, "delta_degC"))
     result = make(T, dT)
     T.sym = new_T
     if new_dT is not None:
@@ -131,10 +138,11 @@ def test_a_temperature_sum_follows_a_reassignment(make, new_T, new_dT, kelvin):
     lambda T, T2: T + q(10, "degC"),
     lambda T, T2: q(10, "degC") + T,
     lambda T, T2: T + T2,
-], ids=["point-plus-bare-point", "bare-point-plus-point", "point-plus-named-point"])
-def test_a_point_plus_a_point_is_still_refused(make):
-    """Its answer depends on the scale's offset; kept lazy, it is still refused
-    when it is built."""
-    T, T2 = _expr("T_pp", q(20, "degC")), _expr("T2_pp", q(30, "degC"))
-    with pytest.raises(ValueError, match="addition of two temperatures in an offset unit"):
+    lambda T, T2: T2 - T,
+], ids=["plus-a-bare-degC", "a-bare-degC-plus", "plus-a-named-degC", "a-named-degC-less"])
+def test_a_temperature_in_degC_is_refused_in_a_sum(make):
+    """A temperature given in degC and not converted is refused in a sum, bare
+    or named, when it is built."""
+    T, T2 = _expr("T_pp", _K(20)), _expr("T2_pp", q(30, "degC"))
+    with pytest.raises(ValueError, match=r'needs kelvin.*\.to\("K"\)'):
         make(T, T2)

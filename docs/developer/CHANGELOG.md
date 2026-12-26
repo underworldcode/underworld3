@@ -6,7 +6,49 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Temperatures in arithmetic must be in kelvin; fields are declared in K (December 2026)
+
+A temperature given in degC or degF is stored in kelvin, but arithmetic with it was
+read in ways that differed by form: a named `1000 degC` times a named `3e-5 /K`
+gave 0.0382 (from 1273.15 K) with no message while the same product of plain
+quantities was refused, and sums and differences followed a set of offset rules
+(below). Now there is one rule: **arithmetic with a temperature needs kelvin.**
+
+What you must change:
+
+- Convert a temperature given in degC or degF before using it in any arithmetic:
+  `uw.quantity(20, "degC").to("K")`. Unconverted, it is refused, with one message
+  that says this, in every form: a product, a quotient, a power, a negation, a
+  sum or difference (with a difference, another temperature, kelvin, or a plain
+  zero), plain quantities, named expressions, arrays (`uw.quantity(array, "degC")`
+  and a unit-aware array in degC), and `np.diff`, `np.ptp`, `np.linalg.norm` and
+  sums of such an array. A named expression is checked when it is built and again
+  when it is read (unwrapped, evaluated or compiled), so one reassigned to a degC
+  temperature after it was used is refused too.
+- Give a temperature difference in K (or `delta_degC`, which is the same size).
+  `T2 - T1` of two degC temperatures is refused; convert both first.
+- Declare fields in K: a mesh, swarm or surface variable declared in degC or degF
+  is refused ("declare the field in K; give values with
+  `uw.quantity(20, "degC").to("K")` and read them with `.to("degC")`"), as is
+  setting a variable's units to one. A value given in degC is still written to a
+  K field (`T.array[...] = uw.quantity(20, "degC")` stores 293.15 K), a boundary
+  value in degC on a K field still converts, and `T.array.to("degC")` reads it
+  back. A file written when a field could be declared in degC is still read,
+  into a field in K, with one message.
+- Give a reference temperature (`set_reference_quantities`) in K: one in degC or
+  degF is refused (`1000 degC`, meant as a temperature scale, became 1273.15 K).
+
+Still accepted: a temperature in degC or degF given alone (a quantity, or a named
+expression holding one, is read as its kelvin value), comparisons, `.to("degC")`
+of a result, and a sort, median, mean or maximum of a degC array. The offset
+rules of #1376 and #1401 below are withdrawn, and with them the separate
+handling of degC fields in the boundary-condition and source-term checks.
+
 ### Offset temperatures: arithmetic refused where the answer would depend on the scale (December 2026, #1376)
+
+*Superseded by "Temperatures in arithmetic must be in kelvin" above: every form
+below, accepted or refused, is now refused until the temperature is converted to
+kelvin.*
 
 A temperature given in degC or degF is a point on that scale (stored in kelvin).
 Arithmetic on it follows pint where pint's answer does not depend on the scale the
@@ -110,8 +152,10 @@ expression's declared magnitude and unit, and `(uw.unwrap(e), uw.get_units(e))`
 other is wrong (1000 with km). A bare quantity and a unit-aware array keep their
 declared units.
 
-A temperature in degC or degF is a point on its scale, so inside a product it is
-its absolute temperature: `alpha * uw.quantity(20, "degC")` uses 293.15 K. A
+*(Superseded: arithmetic with a temperature in degC or degF is now refused; see
+"Temperatures in arithmetic must be in kelvin".)* A temperature in degC or degF
+is a point on its scale, so inside a product it is its absolute temperature:
+`alpha * uw.quantity(20, "degC")` uses 293.15 K. A
 temperature meant as a difference must be given as one,
 `uw.quantity(20, "delta_degC")`. (This was already so with reference quantities,
 and for a `uw.quantity` without them; it now holds for a raw pint quantity, a

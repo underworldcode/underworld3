@@ -456,6 +456,8 @@ class SurfaceVariable:
         self.surface = surface
         self.size = size
         self._proxy_degree = proxy_degree
+        from underworld3.function.quantities import _refuse_a_field_in_an_offset_unit
+        _refuse_a_field_in_an_offset_unit(units, f"surface variable {name!r}")
         self._units = units
         self._mask_width = mask_width
         self._mask_profile = mask_profile

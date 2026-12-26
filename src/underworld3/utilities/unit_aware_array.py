@@ -1209,8 +1209,7 @@ class UnitAwareArray(NDArray_With_Callback):
                 and self._unit_checking and not _is_offset_unit(self._units)):
             # the same units, no conversion: the common case, kept cheap
             return self._wrap_result(np.add(self.view(np.ndarray), other.view(np.ndarray)), self._units)
-        if _involves_offset(self, other):
-            return _offset_arithmetic("add", self, other)
+        _refuse_temperature_arithmetic(self, other)
 
         compatible, converted_other, result_units = self._check_unit_compatibility(other, "add")
 
@@ -1228,8 +1227,7 @@ class UnitAwareArray(NDArray_With_Callback):
                 and self._unit_checking and not _is_offset_unit(self._units)):
             # the same units, no conversion: the common case, kept cheap
             return self._wrap_result(np.add(other.view(np.ndarray), self.view(np.ndarray)), self._units)
-        if _involves_offset(self, other):
-            return _offset_arithmetic("add", other, self)
+        _refuse_temperature_arithmetic(self, other)
 
         if _is_quantity(other):
             return _from_pint(other).__add__(self)
@@ -1250,8 +1248,7 @@ class UnitAwareArray(NDArray_With_Callback):
                 and self._unit_checking and not _is_offset_unit(self._units)):
             # the same units, no conversion: the common case, kept cheap
             return self._wrap_result(np.subtract(self.view(np.ndarray), other.view(np.ndarray)), self._units)
-        if _involves_offset(self, other):
-            return _offset_arithmetic("sub", self, other)
+        _refuse_temperature_arithmetic(self, other)
 
         compatible, converted_other, result_units = self._check_unit_compatibility(
             other, "subtract"
@@ -1271,8 +1268,7 @@ class UnitAwareArray(NDArray_With_Callback):
                 and self._unit_checking and not _is_offset_unit(self._units)):
             # the same units, no conversion: the common case, kept cheap
             return self._wrap_result(np.subtract(other.view(np.ndarray), self.view(np.ndarray)), self._units)
-        if _involves_offset(self, other):
-            return _offset_arithmetic("sub", other, self)
+        _refuse_temperature_arithmetic(self, other)
 
         if _is_quantity(other):
             return _from_pint(other).__sub__(self)
@@ -1291,15 +1287,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __mul__(self, other):
         """Multiplication with unit handling."""
-        # a uw.quantity in an offset unit is stored in kelvin, so its units do
-        # not show the offset: it refuses being scaled itself (#1376)
-        refuse = getattr(other, "_refuse_scaling_an_offset_temperature", None)
-        if refuse is not None:
-            refuse("multiplication")
-        if _involves_offset(self, other):
-            # pint refuses 20 degC * 2: the answer depends on the scale's zero
-            raise _offset_refusal("a product or quotient", next(
-                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+        _refuse_temperature_arithmetic(self, other)
 
         # CRITICAL FIX (2025-11-27): Handle Pint Quantity multiplication properly.
         # UnitAwareArray * Pint Quantity: Must combine units correctly.
@@ -1330,10 +1318,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __rmul__(self, other):
         """Right multiplication with unit handling."""
-        if _involves_offset(self, other):
-            # pint refuses 20 degC * 2: the answer depends on the scale's zero
-            raise _offset_refusal("a product or quotient", next(
-                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+        _refuse_temperature_arithmetic(self, other)
 
         if _is_quantity(other):
             return _from_pint(other).__mul__(self)
@@ -1368,15 +1353,7 @@ class UnitAwareArray(NDArray_With_Callback):
 
     def __truediv__(self, other):
         """Division with unit handling."""
-        # a uw.quantity in an offset unit is stored in kelvin, so its units do
-        # not show the offset: it refuses being scaled itself (#1376)
-        refuse = getattr(other, "_refuse_scaling_an_offset_temperature", None)
-        if refuse is not None:
-            refuse("division")
-        if _involves_offset(self, other):
-            # pint refuses 20 degC * 2: the answer depends on the scale's zero
-            raise _offset_refusal("a product or quotient", next(
-                u for u in map(_operand_units, (self, other)) if u is not None and _is_offset_unit(u)))
+        _refuse_temperature_arithmetic(self, other)
 
         if self._unit_checking and not np.isscalar(other):
             compatible, converted_other, result_units = self._check_unit_compatibility(
@@ -1820,14 +1797,9 @@ class UnitAwareArray(NDArray_With_Callback):
                 raise ValueError(
                     f"np.{name}.at of a plain number into an array in {units}: give the "
                     f"number its units")
-            if _is_offset_unit(units) and name in ("add", "subtract"):
-                from underworld3.scaling import units as ureg
-                delta = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
-                if _is_offset_unit(o_units) or str(o_units) in _ABSOLUTE_TEMPERATURES:
-                    raise _offset_refusal(f"np.{name}.at (a sum of temperatures)", units)
-                value = _values_in(operand, delta, f"np.{name}.at")
-            else:
-                value = _values_in(operand, units, f"np.{name}.at")
+            if name in ("add", "subtract"):
+                _refuse_temperature_arithmetic(array, operand)
+            value = _values_in(operand, units, f"np.{name}.at")
         elif name in ("multiply", "divide", "true_divide"):
             if _is_offset_unit(units):
                 raise _offset_refusal(f"np.{name}.at", units)
@@ -2242,10 +2214,25 @@ def _is_offset_unit(units, _cache={}):
 
 
 def _offset_refusal(what, units):
-    return ValueError(
-        f"{what} of an array in {units}, an offset unit, is refused: it has no "
-        f"meaning for a temperature measured from an offset zero. Convert to an "
-        f"absolute unit first (kelvin), or work with differences (delta_degC).")
+    """The refusal for ``what`` (an operation) on an array in an offset unit."""
+    from underworld3.function.quantities import _temperature_needs_kelvin_message
+    return ValueError(f"{what}: " + _temperature_needs_kelvin_message(f"an array in {units}"))
+
+
+def _refuse_temperature_arithmetic(*operands):
+    """Arithmetic with an array in degC or degF, or with a uw.quantity given in
+    one (stored in kelvin, so its units do not show it), is refused, with the
+    message every form gives."""
+    from underworld3.function.quantities import (
+        _a_temperature_needs_kelvin, _temperature_needs_kelvin_message)
+    for x in operands:
+        refusal = _a_temperature_needs_kelvin(x)
+        if refusal is None:
+            units = _operand_units(x)
+            if units is not None and _is_offset_unit(units):
+                refusal = _temperature_needs_kelvin_message(f"an array in {units}")
+        if refusal is not None:
+            raise ValueError(refusal)
 
 
 def _operand_units(x):
@@ -2336,11 +2323,9 @@ def _af_method(func, args, kwargs):
 def _af_same_units(func, args, kwargs):
     units = _operand_units(args[0])
     if units is not None and _is_offset_unit(units):
-        if func in (np.diff, np.ptp):
-            # a difference of temperatures is a delta, as pint gives
-            from underworld3.scaling import units as ureg
-            units = (ureg.Quantity(1.0, units) - ureg.Quantity(1.0, units)).units
-        elif func in (np.nansum, np.nancumsum, np.nanstd):
+        # a difference, a sum or a norm of temperatures is arithmetic, which
+        # needs kelvin; a sort, a median or a maximum is the same in any scale
+        if func in (np.diff, np.ptp, np.nansum, np.nancumsum, np.nanstd, np.linalg.norm):
             raise _offset_refusal(f"np.{func.__name__}", units)
     for key in ("prepend", "append"):              # np.diff's edges, in the array's units
         if key in kwargs and units is not None:
@@ -2542,9 +2527,6 @@ def _involves_offset(*operands):
     return False
 
 
-_ABSOLUTE_TEMPERATURES = frozenset({"kelvin", "degree_Rankine"})
-
-
 def _compare_converted(name, a, b, units):
     """A comparison of converted values, equal within a few ulps of the
     conversion: for an offset unit the conversion goes through kelvin, so the
@@ -2566,35 +2548,6 @@ def _compare_converted(name, a, b, units):
     if name in ("less", "greater"):
         return getattr(np, name)(a, b) & ~close
     return getattr(np, name[:-6])(a, b) | close      # less_equal, greater_equal
-
-
-def _offset_arithmetic(op, left, right):
-    """+ and - with an offset unit, by pint's rules on the whole arrays: a
-    temperature plus a delta is a temperature, a difference of temperatures is
-    a delta, a sum of temperatures is refused."""
-    import operator
-    from underworld3.scaling import units as ureg
-
-    def quantity(x):
-        return ureg.Quantity(np.asarray(_operand_values(x), dtype=float),
-                             _operand_units(x) or ureg.dimensionless)
-    lq, rq = quantity(left), quantity(right)
-    if op == "sub":
-        # a difference of an absolute temperature (kelvin: a uw quantity holds
-        # 5 degC as 278.15 K) and an offset one is a delta; pint labels K - degC
-        # kelvin, so the absolute one is taken to the offset scale first
-        for this, other in ((lq, rq), (rq, lq)):
-            if str(this.units) in _ABSOLUTE_TEMPERATURES and _is_offset_unit(other.units):
-                converted = this.to(other.units)
-                lq, rq = (converted, rq) if this is lq else (lq, converted)
-                break
-    try:
-        result = getattr(operator, op)(lq, rq)
-    except Exception as err:
-        offset = next(u for u in map(_operand_units, (left, right))
-                      if u is not None and _is_offset_unit(u))
-        raise _offset_refusal("a sum" if op == "add" else "a difference", offset) from err
-    return _with_units(result.magnitude, result.units)
 
 
 def _plain_binop(ufunc, left, right):

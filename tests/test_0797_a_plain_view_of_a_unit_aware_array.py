@@ -33,7 +33,7 @@ def test_kelvin_converts_to_celsius():
     assert np.allclose(np.asarray(a.to("degC")), [26.85, 36.85])
 
 
-def test_a_celsius_field_reads_its_array_with_scaling_on():
+def test_a_field_given_celsius_reads_its_array_in_celsius_with_scaling_on():
     uw.reset_default_model()
     uw.get_default_model().set_reference_quantities(
         length=uw.quantity(1000, "m"), time=uw.quantity(1, "day"),
@@ -41,10 +41,11 @@ def test_a_celsius_field_reads_its_array_with_scaling_on():
     try:
         mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
                                             maxCoords=(1.0, 1.0))
-        T = uw.discretisation.MeshVariable("T_c97", mesh, 1, degree=1, units="degC")
+        T = uw.discretisation.MeshVariable("T_c97", mesh, 1, degree=1, units="K")
         T.array[...] = uw.quantity(20, "degC")
-        values = np.asarray(T.array, dtype=float).reshape(-1)
+        values = np.asarray(T.array.to("degC"), dtype=float).reshape(-1)
         assert np.allclose(values, 20.0)
+        assert np.allclose(np.asarray(T.array, dtype=float).reshape(-1), 293.15)
     finally:
         uw.reset_default_model()
 
@@ -68,9 +69,10 @@ def test_view_copy_and_to_keep_the_values_of_any_dtype(dtype):
 @pytest.mark.parametrize("units, value", [("degC", 20.0), ("degF", 68.0)])
 @pytest.mark.parametrize("references", [True, False],
                          ids=["with references", "without references"])
-def test_an_offset_field_reads_its_array(units, value, references):
-    """With reference quantities (scaling on) and without them (SI; reference
-    quantities with scaling off is refused)."""
+def test_a_field_given_an_offset_temperature_reads_its_array(units, value, references):
+    """A field in K given a temperature in degC or degF reads it back in that
+    unit. With reference quantities (scaling on) and without them (SI;
+    reference quantities with scaling off is refused)."""
     uw.reset_default_model()
     strict = uw.is_strict_units_active()
     if references:
@@ -82,9 +84,10 @@ def test_an_offset_field_reads_its_array(units, value, references):
     try:
         mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
                                             maxCoords=(1.0, 1.0))
-        T = uw.discretisation.MeshVariable(f"T_{units}97", mesh, 1, degree=1, units=units)
+        T = uw.discretisation.MeshVariable(f"T_{units}97", mesh, 1, degree=1, units="K")
         T.array[...] = uw.quantity(value, units)
-        assert np.allclose(np.asarray(T.array, dtype=float).reshape(-1), value)
+        assert np.allclose(np.asarray(T.array.to(units), dtype=float).reshape(-1), value)
+        assert np.allclose(np.asarray(T.array, dtype=float).reshape(-1), 293.15)
     finally:
         uw.reset_default_model()
         uw.use_strict_units(strict)

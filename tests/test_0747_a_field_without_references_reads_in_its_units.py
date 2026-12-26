@@ -11,7 +11,8 @@ and an assigned quantity is stored as its SI value; ``evaluate`` and
 ``uw.get_units`` agree with it (#1325).
 
 ``w.array[...] = v.array`` stored the numbers ``v`` displays as SI numbers (2 km
-copied as 2 m, 20 degC as 20 K); the view is now converted by its units. A plain
+copied as 2 m); the view is now converted by its units, a read-out in degC of a
+field in K included (fields are declared in K, not degC). A plain
 number written to ``.array`` is in the declared unit, what you see is what you
 write: 3 written to a km variable reads back 3 km.
 """
@@ -70,20 +71,24 @@ def test_a_vector_variable_with_units():
     assert V.data.ravel()[0] == pytest.approx(2000.0)
 
 
-def test_a_degC_variable_reads_its_kelvin_numbers_in_degC():
-    T = uw.discretisation.MeshVariable("T_C104", _mesh(), 1, degree=1, units="degC")
-    T.data[:] = 300.0                                 # SI: 300 K
-    assert np.asarray(T.array.to("K")).ravel()[0] == pytest.approx(300.0)
+def test_a_degC_read_out_copied_into_a_kelvin_variable_keeps_its_value():
+    mesh = _mesh()
+    v = uw.discretisation.MeshVariable("T_C104", mesh, 1, degree=1, units="K")
+    w = uw.discretisation.MeshVariable("T_C104w", mesh, 1, degree=1, units="K")
+    v.data[:] = 293.15                                 # SI: 293.15 K
+    shown = v.array.to("degC")
+    assert np.asarray(shown).ravel()[0] == pytest.approx(20.0)
+    w.array[...] = shown
+    assert w.data.ravel()[0] == pytest.approx(293.15)
 
 
 # w.array[...] = v.array: the view is its numbers as displayed, in its units
 @pytest.mark.parametrize("src_units, src_si, dst_units, dst_si", [
     ("km", 2000.0, "km", 2000.0),
     ("km", 2000.0, "m", 2000.0),
-    ("degC", 293.15, "degC", 293.15),
-    ("degF", 293.15, "degC", 293.15),
-    ("degC", 293.15, "K", 293.15),
-], ids=["km-km", "km-m", "degC-degC", "degF-degC", "degC-K"])
+    ("K", 293.15, "K", 293.15),
+    ("K", 293.15, "mK", 293.15),
+], ids=["km-km", "km-m", "K-K", "K-mK"])
 def test_an_array_copied_between_variables_keeps_its_value(src_units, src_si,
                                                            dst_units, dst_si):
     mesh = _mesh()
@@ -105,7 +110,7 @@ def test_a_vector_array_copied_between_variables_keeps_its_value():
 
 # what you see is what you write: a plain number is in the declared unit
 @pytest.mark.parametrize("units, written, si", [
-    ("km", 3.0, 3000.0), ("degC", 20.0, 293.15), ("K", 300.0, 300.0)])
+    ("km", 3.0, 3000.0), ("mK", 300.0, 0.3), ("K", 300.0, 300.0)])
 def test_a_plain_number_is_in_the_declared_unit(units, written, si):
     T = uw.discretisation.MeshVariable("T_pl104", _mesh(), 1, degree=1, units=units)
     T.array[...] = written
@@ -121,8 +126,8 @@ def test_a_plain_number_on_a_vector_is_in_the_declared_unit():
 
 # a copy of another dimension is refused, as it is with reference quantities
 @pytest.mark.parametrize("src_units, src_si, dst_units", [
-    ("km", 2000.0, "K"), ("degC", 293.15, "m"), ("km", 2000.0, "m/s")],
-    ids=["km-into-K", "degC-into-m", "km-into-m/s"])
+    ("km", 2000.0, "K"), ("K", 293.15, "m"), ("km", 2000.0, "m/s")],
+    ids=["km-into-K", "K-into-m", "km-into-m/s"])
 def test_an_array_of_another_dimension_is_refused(src_units, src_si, dst_units):
     mesh = _mesh()
     v = uw.discretisation.MeshVariable("v_dm104", mesh, 1, degree=1, units=src_units)

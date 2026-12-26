@@ -5,8 +5,8 @@ was built, so reassigning ``L1`` afterwards changed nothing: ``W = L1 + L2`` kep
 the old value, in ``unwrap`` and in every later solve. A difference, ``L1 - L2``,
 already stayed a sum of the two named expressions. Now a sum does too, while its
 operands have units of one dimension. A temperature sum stays lazy as well
-(#1401), after the offset-temperature rules have refused a point plus a point,
-and quantities of different dimensions are still refused by pint. Without reference
+(#1401) (a temperature in degC or degF is refused in any arithmetic; one in
+kelvin sums), and quantities of different dimensions are still refused by pint. Without reference
 quantities each term counts at its SI value (#1325), so a sum in mixed
 units of one dimension is right: 1 km + 500 m is 1500 m.
 """
@@ -109,8 +109,8 @@ def test_a_reassignment_reaches_the_next_solve(route):
 
 
 def test_a_temperature_sum_follows_a_reassignment():
-    """A temperature sum stays lazy too (#1401); the offset-temperature rules
-    still refuse a point plus a point when it is built (test_0748)."""
+    """A temperature sum stays lazy too (#1401); a temperature in degC is refused
+    in a sum when it is built (test_0748, test_0705)."""
     dT1, dT2 = _expr("dT1_lazy", q(5, "delta_degC")), _expr("dT2_lazy", q(3, "delta_degC"))
     S = dT1 + dT2
     assert _reduce(S) == pytest.approx(8.0)

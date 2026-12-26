@@ -2,9 +2,9 @@ r"""Offset temperatures and comparisons with pint quantities (#1376).
 
 - ``uw.quantity(20, "degC") * 2`` gave 586.3 K: the quantity is stored in
   kelvin, so scaling a point on the Celsius scale doubled the absolute
-  temperature, where pint refuses ``(20 degC) * 2``. It is now refused, with
-  the two fixes named. A difference of such temperatures is a plain kelvin
-  quantity and scales.
+  temperature, where pint refuses ``(20 degC) * 2``. It is now refused, as is
+  any arithmetic with a temperature in degC or degF, with one message: convert
+  it first, ``.to("K")``. Converted, it scales, and so does a difference.
 - ``uw.quantity(20, "K") == 20 * uw.units.K`` read False, and ``<`` raised,
   with the pint quantity on either side. Comparisons now go through pint,
   offset units included.
@@ -15,19 +15,21 @@ import underworld3 as uw
 
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
 
+_REFUSED = r'needs kelvin.*\.to\("K"\)'
+
 
 @pytest.mark.parametrize("operation", ["q * 2", "2 * q", "q / 2", "2 / q", "q ** 2",
                                        "q * uw.quantity(3, 'm')"])
 def test_scaling_an_offset_temperature_is_refused(operation):
     q = uw.quantity(20, "degC")
-    with pytest.raises(ValueError, match=r'q.to\("K"\)'):
+    with pytest.raises(ValueError, match=_REFUSED):
         eval(operation)
 
 
 def test_an_absolute_or_difference_temperature_scales():
     q = uw.quantity(20, "degC")
     assert float((q.to("K") * 2).to("K").magnitude) == pytest.approx(586.3)
-    dT = uw.quantity(30, "degC") - q                    # a difference: 10 K
+    dT = uw.quantity(30, "degC").to("K") - q.to("K")    # a difference: 10 K
     assert float((dT * 2).to("K").magnitude) == pytest.approx(20.0)
     assert float((uw.quantity(3e-5, "1/K") * dT).magnitude) == pytest.approx(3e-4)
 
@@ -49,11 +51,11 @@ def test_comparisons_across_offset_units():
     assert uw.quantity(20, "degC") < uw.units.Quantity(30, "degC")
 
 
-@pytest.mark.parametrize("operation, verb", [("q * 2", "multiplied"), ("q / 2", "divided"),
-                                             ("q ** 2", "raised to a power")])
-def test_the_refusal_reads_as_english(operation, verb):
+@pytest.mark.parametrize("operation", ["q * 2", "q / 2", "q ** 2"])
+def test_the_refusal_names_the_temperature_and_the_fix(operation):
     q = uw.quantity(20, "degC")
-    with pytest.raises(ValueError, match=f"cannot be {verb}"):
+    with pytest.raises(ValueError, match=r'^20 degree_Celsius: arithmetic with a '
+                                         r'temperature needs kelvin\. Convert it first'):
         eval(operation)
 
 
@@ -71,7 +73,7 @@ def test_scaling_an_offset_temperature_by_an_array_is_refused_on_either_side(ope
     side, as with a number."""
     from underworld3.utilities.unit_aware_array import UnitAwareArray
     a = UnitAwareArray(np.array([1.0, 2.0]), units="m")
-    with pytest.raises(ValueError, match=r'q.to\("K"\)'):
+    with pytest.raises(ValueError, match=_REFUSED):
         operation(a, uw.quantity(20, "degC"))
     absolute = a * uw.quantity(20, "degC").to("K")
     assert np.allclose(np.asarray(absolute), [293.15, 586.3])

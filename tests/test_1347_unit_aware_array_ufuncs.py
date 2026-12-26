@@ -6,7 +6,8 @@ were dropped, so a length's square root or square read as a bare number. The
 array now dispatches by ufunc class:
 
 * powers (sqrt, cbrt, square, reciprocal, power or ** with a scalar exponent):
-  the units are raised to that power. Offset units (degC) refuse, as pint does;
+  the units are raised to that power. A temperature in degC or degF refuses:
+  arithmetic with a temperature needs kelvin;
 * sign and magnitude (absolute, fabs, negative, positive): the same units;
 * transcendental (exp, log, sin, ...): a dimensionless input only, converted to
   plain numbers first (a ratio of lengths, degrees to radians); anything else
@@ -22,6 +23,8 @@ import underworld3 as uw
 from underworld3.utilities.unit_aware_array import UnitAwareArray
 
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
+
+_REFUSED = r'needs kelvin.*\.to\("K"\)'
 
 
 def _ua(values, units):
@@ -81,7 +84,7 @@ def test_a_transcendental_of_a_dimensioned_input_is_refused(op):
 @pytest.mark.parametrize("op", [np.sqrt, np.square, lambda a: a ** 2, np.reciprocal],
                          ids=["sqrt", "square", "pow-operator", "reciprocal"])
 def test_an_offset_unit_refuses_a_power(op):
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(_ua([10.0, 20.0], "degC"))
 
 
@@ -309,21 +312,20 @@ def test_an_in_place_scaling_keeps_the_units():
     np.testing.assert_allclose(np.asarray(a), [2.0, 4.0])
 
 
-# Offset units (degC): a sign or a magnitude of an offset temperature has no
-# meaning (pint refuses it on a scalar); the pint error from a product is
-# given in our words.
+# A temperature in degC or degF: a sign, a magnitude or a product is arithmetic,
+# which needs kelvin.
 
 @pytest.mark.parametrize("op", [np.abs, np.fabs, np.negative, lambda a: -a, abs],
                          ids=["abs", "fabs", "negative", "neg-operator", "builtin-abs"])
 def test_an_offset_unit_refuses_a_sign_or_magnitude(op):
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(_ua([-10.0, 20.0], "degC"))
 
 
 @pytest.mark.parametrize("op", [lambda a, b: a @ b, np.dot, np.inner, np.outer],
                          ids=["matmul", "dot", "inner", "outer"])
 def test_an_offset_unit_refuses_a_product_in_our_words(op):
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(_ua([10.0, 20.0], "degC"), _ua([10.0, 20.0], "degC"))
 
 
@@ -470,8 +472,8 @@ def test_a_comparison_with_a_plain_number_reads_it_in_the_array_units():
     np.testing.assert_array_equal(a == 2.0, [False, True, False])
 
 
-# Offset units follow pint's scalars: a sum of temperatures is refused, a
-# difference is a delta, a mean and a maximum are temperatures.
+# A temperature in degC: a sum or a difference is arithmetic, refused (convert
+# to kelvin first); a mean and a maximum read the same in any scale.
 
 def _degc(values=(10.0, 20.0, 30.0)):
     return _ua(list(values), "degC")
@@ -479,21 +481,21 @@ def _degc(values=(10.0, 20.0, 30.0)):
 
 @pytest.mark.parametrize("op", [lambda a, b: a + b, np.add], ids=["operator", "function"])
 def test_a_sum_of_two_temperatures_is_refused(op):
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(_degc(), _degc())
 
 
 @pytest.mark.parametrize("op", [lambda a, b: a - b, np.subtract], ids=["operator", "function"])
-def test_a_difference_of_two_temperatures_is_a_delta(op):
-    result = op(_degc((30.0, 40.0)), _degc((10.0, 10.0)))
-    assert _same(_units(result), "delta_degC"), _units(result)
-    np.testing.assert_allclose(np.asarray(result), [20.0, 30.0])
+def test_a_difference_of_two_temperatures_is_refused(op):
+    with pytest.raises(ValueError, match=_REFUSED):
+        op(_degc((30.0, 40.0)), _degc((10.0, 10.0)))
 
 
-def test_a_temperature_plus_a_delta_is_a_temperature():
-    result = _degc((10.0, 20.0)) + _ua([5.0, 5.0], "delta_degC")
-    assert _units(result) == uw.scaling.units.degC, _units(result)
-    np.testing.assert_allclose(np.asarray(result), [15.0, 25.0])
+def test_a_temperature_plus_a_delta_is_refused_and_in_kelvin_works():
+    with pytest.raises(ValueError, match=_REFUSED):
+        _degc((10.0, 20.0)) + _ua([5.0, 5.0], "delta_degC")
+    result = _degc((10.0, 20.0)).to("K") + _ua([5.0, 5.0], "delta_degC")
+    np.testing.assert_allclose(np.asarray(result.to("K")), [288.15, 298.15])
 
 
 @pytest.mark.parametrize("op", [np.sum, np.cumsum, np.var, np.std, np.add.reduce,
@@ -501,11 +503,11 @@ def test_a_temperature_plus_a_delta_is_a_temperature():
                          ids=["sum", "cumsum", "var", "std", "add.reduce", "add.accumulate",
                               "sum-method", "std-method"])
 def test_a_sum_of_temperatures_is_refused(op):
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(_degc())
 
 
-def test_a_mean_maximum_and_difference_of_temperatures():
+def test_a_mean_and_maximum_of_temperatures_read_and_a_difference_is_refused():
     a = _degc()
 
     def in_degc(q):                     # a scalar quantity may be held in kelvin
@@ -513,9 +515,9 @@ def test_a_mean_maximum_and_difference_of_temperatures():
 
     assert in_degc(np.mean(a)) == pytest.approx(20.0)
     assert in_degc(np.max(a)) == pytest.approx(30.0)
-    d = np.diff(a)
-    assert _same(_units(d), "delta_degC"), _units(d)
-    np.testing.assert_allclose(np.asarray(d), [10.0, 10.0])
+    for difference in (np.diff, np.ptp, np.linalg.norm):
+        with pytest.raises(ValueError, match=_REFUSED):
+            difference(a)
 
 
 # Pre-existing, in the same territory.
@@ -644,24 +646,14 @@ _OTHERS = {
     ("degC", "delta_degC"), ("degC", "K"), ("degF", "delta_degF"), ("degF", "K"),
     ("degF", "delta_degC")])
 @pytest.mark.parametrize("op", ["a+b", "a-b", "b+a", "b-a"])
-def test_offset_arithmetic_gives_pints_answer(kind, base, other_units, op):
-    import operator
+def test_arithmetic_with_an_offset_temperature_array_is_refused(kind, base, other_units, op):
+    """Every sum and difference with an array in degC or degF is refused, whatever
+    the other operand (it followed pint's offset rules)."""
     apply = {"a+b": lambda a, b: a + b, "a-b": lambda a, b: a - b,
              "b+a": lambda a, b: b + a, "b-a": lambda a, b: b - a}[op]
-    try:
-        expected = apply(_q(20.0, base), _q(10.0, other_units))
-    except Exception:
-        expected = None
     a, b = _ua([20.0, 20.0], base), _OTHERS[kind](10.0, other_units)
-    if expected is None:
-        with pytest.raises(ValueError, match="offset"):
-            apply(a, b)
-        return
-    result = apply(a, b)
-    assert isinstance(result, UnitAwareArray), type(result)
-    got = _q(np.asarray(result), _units(result)).to(expected.units).magnitude
-    np.testing.assert_allclose(got, [expected.magnitude] * 2)
-    assert _q(1.0, _units(result)).dimensionality == expected.dimensionality
+    with pytest.raises(ValueError, match=_REFUSED):
+        apply(a, b)
 
 
 # --- full pass ---------------------------------------------------------------
@@ -674,7 +666,7 @@ def test_offset_arithmetic_gives_pints_answer(kind, base, other_units, op):
 ], ids=["mul", "rmul", "div", "floordiv", "np.multiply", "np.divide"])
 def test_a_scale_of_an_offset_temperature_is_refused(op):
     # pint refuses 20 degC * 2: the answer depends on the scale's zero
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(_degc())
 
 
@@ -693,7 +685,7 @@ def _multiply_into(a):
 @pytest.mark.parametrize("op", [_imul, _idiv, _multiply_into], ids=["imul", "idiv", "multiply-out"])
 def test_an_in_place_scale_of_an_offset_temperature_is_refused_and_leaves_it(op):
     a = _degc()
-    with pytest.raises(ValueError, match="offset"):
+    with pytest.raises(ValueError, match=_REFUSED):
         op(a)
     np.testing.assert_allclose(np.asarray(a), [10.0, 20.0, 30.0])
     assert _units(a) == uw.scaling.units.degC
@@ -718,15 +710,18 @@ def _units_model():
     uw.reset_default_model()
 
 
-def test_a_scale_of_a_celsius_field_in_place_is_refused(_units_model):
+def test_a_field_read_in_degC_refuses_a_scale(_units_model):
+    """A field is declared in K; given 20 degC, it reads 20 in degC, and that
+    read-out refuses arithmetic as any degC array does."""
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
                                              cellSize=0.5)
-    C = uw.discretisation.MeshVariable("C_1347", mesh, 1, degree=1, units="degC")
+    C = uw.discretisation.MeshVariable("C_1347", mesh, 1, degree=1, units="K")
     C.array[...] = uw.quantity(20.0, "degC")
-    with pytest.raises(ValueError, match="offset"):
-        C.array[...] *= 2
-    values = np.asarray(C.array[...].to("degC") if hasattr(C.array[...], "to") else C.array[...])
-    np.testing.assert_allclose(values, 20.0)
+    shown = C.array[...].to("degC")
+    np.testing.assert_allclose(np.asarray(shown), 20.0)
+    with pytest.raises(ValueError, match=_REFUSED):
+        shown * 2
+    np.testing.assert_allclose(np.asarray(C.array[...]), 293.15)
 
 
 def test_temperature_scales_compare_after_conversion():
@@ -786,10 +781,10 @@ def test_ufunc_at_converts_or_refuses_in_our_words():
             op()
     np.testing.assert_allclose(np.asarray(a), [1001.0, 1.0, 10.0])
     t = _degc()
-    np.add.at(t, [0], _q(5.0, "delta_degC"))
-    np.testing.assert_allclose(np.asarray(t), [15.0, 20.0, 30.0])
-    with pytest.raises(ValueError, match="offset"):
-        np.add.at(t, [0], _q(5.0, "degC"))
+    for operand in (_q(5.0, "delta_degC"), _q(5.0, "degC"), _q(5.0, "K")):
+        with pytest.raises(ValueError, match=_REFUSED):
+            np.add.at(t, [0], operand)
+    np.testing.assert_allclose(np.asarray(t), [10.0, 20.0, 30.0])
 
 
 def test_reduceat_carries_the_units():
@@ -802,14 +797,13 @@ def test_reduceat_carries_the_units():
         np.multiply.reduceat(a, [0, 2])
 
 
-def test_a_uw_quantity_in_degc_on_the_left_of_a_difference_gives_a_delta():
-    # it was labelled kelvin: the uw quantity holds 5 degC as 278.15 K
-    result = uw.function.quantity(5.0, "degC") - _degc()
-    assert _units(result) == uw.scaling.units.delta_degC, _units(result)
-    np.testing.assert_allclose(np.asarray(result), [-5.0, -15.0, -25.0])
-    back = _degc() - uw.function.quantity(5.0, "degC")
-    assert _units(back) == uw.scaling.units.delta_degC, _units(back)
-    np.testing.assert_allclose(np.asarray(back), [5.0, 15.0, 25.0])
+def test_a_uw_quantity_in_degc_and_a_degc_array_are_refused_in_a_difference():
+    with pytest.raises(ValueError, match=_REFUSED):
+        uw.function.quantity(5.0, "degC") - _degc()
+    with pytest.raises(ValueError, match=_REFUSED):
+        _degc() - uw.function.quantity(5.0, "degC")
+    with pytest.raises(ValueError, match=_REFUSED):    # a kelvin array less a degC quantity
+        _ua([300.0], "K") - uw.function.quantity(5.0, "degC")
 
 
 def test_non_finite_values_compare_exactly_across_units():

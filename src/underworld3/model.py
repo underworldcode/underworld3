@@ -2229,6 +2229,16 @@ class Model(PintNativeModelMixin, BaseModel):
 
         processed_quantities = {}
         for name, qty in quantities.items():
+            # a scale in degC or degF is refused: 1000 degC, meant as a
+            # temperature range, silently became a 1273.15 K scale
+            from .function.quantities import (
+                _a_temperature_needs_kelvin, _temperature_needs_kelvin_message)
+            refusal = _a_temperature_needs_kelvin(qty)
+            if refusal is None and hasattr(qty, "_REGISTRY") and hasattr(qty, "units") \
+                    and not getattr(qty, "_is_multiplicative", True):
+                refusal = _temperature_needs_kelvin_message(f"{qty:~}")
+            if refusal is not None:
+                raise ValueError(f"reference quantity {name!r}, a scale: " + refusal)
             # Check if this is a UWQuantity
             if hasattr(qty, "_sym") and hasattr(qty, "units") and hasattr(qty, "_has_pint_qty"):
                 # UWQuantity - extract pure numeric value from sympy representation

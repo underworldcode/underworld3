@@ -166,8 +166,9 @@ uw.scaling.units.cm / uw.scaling.units.year
 # Pressure
 uw.scaling.units.Pa, uw.scaling.units.GPa, uw.scaling.units.bar
 
-# Temperature
-uw.scaling.units.K, uw.scaling.units.degC
+# Temperature: a variable is declared in K (degC/degF are refused); give a
+# value in degC as uw.quantity(20, "degC") and read it back with .to("degC")
+uw.scaling.units.K
 
 # Density
 uw.scaling.units.kg / uw.scaling.units.m**3

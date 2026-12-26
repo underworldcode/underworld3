@@ -172,12 +172,11 @@ def test_a_heating_rate_gives_the_same_field_in_any_time_unit(units_model):
     assert np.allclose(per_myr, per_second, rtol=1e-10, atol=0)
 
 
-def test_a_heating_rate_on_a_celsius_field_is_taken(units_model):
-    """The units read from a degC field's gradient carry no length, so the expected
-    dimension is not known there and is not compared: a correct K/s or
-    delta_degC/s source was refused (and m/s taken)."""
+def test_a_heating_rate_in_delta_degC_is_taken_on_a_kelvin_field(units_model):
+    """A field is declared in K (not degC); a heating rate in K/s or in
+    delta_degC/s is the same rate."""
     mesh = _box()
-    T = uw.discretisation.MeshVariable("T_c", mesh, 1, degree=1, units="degC")
+    T = uw.discretisation.MeshVariable("T_c", mesh, 1, degree=1, units="K")
     s = _diffusive(uw.systems.Poisson(mesh, u_Field=T))
     for rate in (uw.quantity(2.0, "K/s"), uw.quantity(2.0, "delta_degC/s")):
         s.f = rate
