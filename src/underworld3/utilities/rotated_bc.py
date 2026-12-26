@@ -1884,7 +1884,6 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     # this solve's verdict on the declared modes: from the null space it builds, or from
     # the cached one it reuses; None until either is known
     solver._rotated_declared_modes_exempt = None
-    _say_velocity_pc_option_is_unread(solver)
     if getattr(solver, "snes", None) is None:
         solver._setup_pointwise_functions()
         solver._setup_discretisation()
@@ -2792,6 +2791,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     if xhat is not None:
         xhat.destroy()                       # unused lift vector (loop exited before it)
 
+    _say_velocity_pc_option_is_unread(
+        solver, "direct-LU" if use_lu else (ctx or {}).get("velocity_pc"))
     return {"Q": Q, "Qt": Qt, "reaction": reaction, "U": u,
             # the message the solver raises, after recording this result (#907)
             "linear_failure": linear_failure,
@@ -3098,11 +3099,16 @@ def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained)
     solver._rotated_adjoint_gauge_report = gauge
 
 
-def _say_velocity_pc_option_is_unread(solver):
+def _say_velocity_pc_option_is_unread(solver, velocity_pc):
     """Say once per solver and value that a ``fieldsplit_velocity_pc_type`` of the
-    user's own is not read by the rotated route. Its velocity block is built here,
-    from index sets, as geometric multigrid on a hierarchy or GAMG; the choice is
-    made with ``solver.preconditioner`` or ``custom_mg.set_custom_fmg``.
+    user's own is not read by the rotated route, and which method the solve used
+    (``velocity_pc``, as ``_rotated_freeslip_info`` records it). Its velocity
+    block is built here, from index sets, as geometric multigrid on a hierarchy
+    or GAMG; the choice is made with ``solver.preconditioner`` or
+    ``custom_mg.set_custom_fmg``. A value set before the first solve also turns
+    the automatic mesh levels off (the option counts as the user's own
+    preconditioner), so a refined mesh then gets GAMG; set after an automatic
+    solve, the levels already taken are kept.
 
     A value is the user's when it differs from the one UW3 recorded writing
     (``_user_overridden_pc_options``), the same test the option bundles use, so a
@@ -3115,12 +3121,14 @@ def _say_velocity_pc_option_is_unread(solver):
     if value is None or getattr(solver, "_velocity_pc_option_told", None) == value:
         return
     from underworld3 import mpi
+    used = {"custom-FMG": "geometric multigrid on the levels it was given",
+            "GAMG": "GAMG (the option turns the mesh's automatic levels off)",
+            "direct-LU": "a direct LU solve"}.get(velocity_pc, str(velocity_pc))
     mpi.pprint(
         f"[rotated_bc] NOTICE: fieldsplit_velocity_pc_type = {value!r} is not read by "
-        f"a solve with rotated free slip, which builds its velocity block itself: "
-        f"geometric multigrid on the mesh's levels or a registered hierarchy, else "
-        f"GAMG. Choose with solver.preconditioner = 'gamg' or 'fmg', or register "
-        f"levels with custom_mg.set_custom_fmg.")
+        f"a solve with rotated free slip, which builds its velocity block itself; "
+        f"this solve used {used}. Choose with solver.preconditioner = 'gamg' or "
+        f"'fmg', or register levels with custom_mg.set_custom_fmg.")
     solver._velocity_pc_option_told = value
 
 

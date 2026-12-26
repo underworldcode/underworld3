@@ -145,6 +145,9 @@ def test_a_velocity_pc_type_of_the_users_own_is_told_once(capsys):
     assert out.count(UNREAD) == _on_rank_0(1), out
     assert ("fieldsplit_velocity_pc_type = 'lu'" in out) == (uw.mpi.rank == 0), out
     assert ("solver.preconditioner" in out) == (uw.mpi.rank == 0), out
+    # set before the first solve, the option turned the automatic levels off,
+    # and the notice says which method the solve used
+    assert ("this solve used GAMG" in out) == (uw.mpi.rank == 0), out
 
 
 def test_a_users_gamg_option_is_the_value_uw3_writes_and_takes_the_levels(capsys):
@@ -168,7 +171,9 @@ def test_a_velocity_pc_type_set_after_an_automatic_solve_is_told_and_changes_not
     s.solve()
     s.solve()
     assert s._rotated_freeslip_info["velocity_pc"] == "custom-FMG"
-    assert capsys.readouterr().out.count(UNREAD) == _on_rank_0(1)
+    out = capsys.readouterr().out
+    assert out.count(UNREAD) == _on_rank_0(1), out
+    assert ("this solve used geometric multigrid" in out) == (uw.mpi.rank == 0), out
 
 
 def test_an_explicit_registration_still_wins():

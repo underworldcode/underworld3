@@ -270,8 +270,11 @@ and is not told to register levels.
 The rotated route does not read `fieldsplit_velocity_pc_type` from
 `petsc_options`: it builds its velocity block from index sets, as geometric
 multigrid or GAMG. A value of the user's own (one that differs from what UW3
-recorded writing) is told once per solver and value, with a pointer to
-`preconditioner=` and `set_custom_fmg`. A user's `"gamg"` is not told, since UW3
+recorded writing) is told once per solver and value, with the method the solve
+used and a pointer to `preconditioner=` and `set_custom_fmg`. Set before the
+first solve, such a value also turns the automatic levels off, so a refined
+mesh gets GAMG (33 velocity iterations against 5 on one annulus); set after an
+automatic solve, the levels already taken are kept. A user's `"gamg"` is not told, since UW3
 writes that value there itself, and the automatic levels are still taken, as on
 the standard route; `preconditioner="gamg"` is the way to insist on GAMG.
 
