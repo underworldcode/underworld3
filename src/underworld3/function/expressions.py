@@ -2037,6 +2037,166 @@ class UWDerivativeExpression(UWexpression):
 
 
 # ============================================================================
+# A named product that follows its operands (#1447)
+# ============================================================================
+
+class _NamedProduct(UWexpression):
+    """A named quantity times or over a number or a bare quantity, or a bare
+    temperature less a named one, kept symbolic so that a later reassignment of
+    the named operand is seen (#1447). Folded, the result was a new quantity
+    with the operand's value at build time.
+
+    ``.sym`` is the symbolic product of the operands (a named operand as
+    itself, a bare quantity as its own atom), which unwrap, evaluate and the
+    solvers read. ``.value``, ``.units``, ``.data`` and the conversions come
+    from the folded product, formed from the operands' current values each
+    time they are read: the same value and units the folded product had, but
+    never stale. Assigning ``.sym`` makes it an ordinary named expression."""
+
+    _recipe = None          # (the folding method, its two operands)
+    # the folds made while one outer read is folding: a nested product's fold
+    # reads its operand's .units and .value, each a fold, so without this a
+    # chain of n products cost 2**n folds; with it, n
+    _folds_in_progress = None
+
+    def _folded(self):
+        outer = _NamedProduct._folds_in_progress is None
+        if outer:
+            _NamedProduct._folds_in_progress = {}
+        try:
+            folds = _NamedProduct._folds_in_progress
+            if id(self) not in folds:
+                method, a, b = self._recipe
+                folds[id(self)] = method(a, b)._sym
+            return folds[id(self)]
+        finally:
+            if outer:
+                _NamedProduct._folds_in_progress = None
+
+    def _snapshot(self):
+        return UWexpression(self.name, self._folded(), _unique_name_generation=True)
+
+    @property
+    def sym(self):
+        return self._sym
+
+    @sym.setter
+    def sym(self, new_value):
+        self._recipe = None
+        UWexpression.sym.fset(self, new_value)
+
+    @property
+    def value(self):
+        return UWexpression.value.fget(self) if self._recipe is None else self._folded().value
+
+    @property
+    def data(self):
+        return UWexpression.data.fget(self) if self._recipe is None else self._folded().data
+
+    @property
+    def units(self):
+        return UWexpression.units.fget(self) if self._recipe is None else self._folded().units
+
+    @property
+    def dimensionality(self):
+        if self._recipe is None:
+            return UWexpression.dimensionality.fget(self)
+        return getattr(self._folded(), "dimensionality", {})
+
+    @property
+    def quantity(self):
+        return UWexpression.quantity.fget(self) if self._recipe is None else self._folded()
+
+    def to(self, target_units):
+        return super().to(target_units) if self._recipe is None \
+            else self._snapshot().to(target_units)
+
+    def to_base_units(self):
+        return super().to_base_units() if self._recipe is None \
+            else self._snapshot().to_base_units()
+
+    def to_reduced_units(self):
+        return super().to_reduced_units() if self._recipe is None \
+            else self._snapshot().to_reduced_units()
+
+    def to_compact(self):
+        return super().to_compact() if self._recipe is None \
+            else self._snapshot().to_compact()
+
+
+def _a_held_named_quantity(x):
+    """A named expression holding a quantity, or a named product: an operand
+    whose folding froze its value."""
+    return isinstance(x, _NamedProduct) or (
+        isinstance(x, UWexpression) and isinstance(x._sym, UWQuantity))
+
+
+def _as_atom(x):
+    if isinstance(x, UWexpression):
+        return x
+    if isinstance(x, UWQuantity):
+        return _quantity_as_expression(x)
+    return sympy.sympify(x)
+
+
+def _following_its_operands(tree):
+    """Wrap a folding operator: where it folded a held named quantity into a new
+    quantity, return a _NamedProduct instead, whose symbolic product is
+    ``tree(self, other)`` and whose folded value replays the operator. The fold
+    still runs once here, so whatever it refuses (an offset temperature,
+    another dimension) is refused as before."""
+    import functools
+
+    def wrap(method):
+        @functools.wraps(method)
+        def operator(self, other):
+            result = method(self, other)
+            if (isinstance(result, UWexpression) and not isinstance(result, _NamedProduct)
+                    and isinstance(result._sym, UWQuantity)
+                    and result is not self and result is not other
+                    and (_a_held_named_quantity(self) or _a_held_named_quantity(other))):
+                product = _NamedProduct(result.name, tree(_as_atom(self), _as_atom(other)),
+                                        _unique_name_generation=True)
+                product._recipe = (method, self, other)
+                return product
+            return result
+        return operator
+    return wrap
+
+
+def _product(a, b):
+    return sympy.Mul(a, b)
+
+
+def _reflected_product(a, b):
+    return sympy.Mul(b, a)
+
+
+def _quotient(a, b):
+    return sympy.Mul(a, sympy.Pow(b, -1))
+
+
+def _reflected_quotient(a, b):
+    return sympy.Mul(b, sympy.Pow(a, -1))
+
+
+def _reflected_difference(a, b):
+    return sympy.Add(b, sympy.Mul(-1, a))
+
+
+UWexpression.__mul__ = _following_its_operands(_product)(UWexpression.__mul__)
+UWexpression.__rmul__ = _following_its_operands(_reflected_product)(UWexpression.__rmul__)
+UWexpression.__truediv__ = _following_its_operands(_quotient)(UWexpression.__truediv__)
+UWexpression.__rtruediv__ = _following_its_operands(_reflected_quotient)(
+    UWexpression.__rtruediv__)
+UWexpression.__rsub__ = _following_its_operands(_reflected_difference)(UWexpression.__rsub__)
+# a bare quantity times or over a named one folds in UWQuantity's own operators
+# (UWexpression.__rmul__ hands q*L to them); this module defines the wrapper
+UWQuantity.__mul__ = _following_its_operands(_product)(UWQuantity.__mul__)
+UWQuantity.__truediv__ = _following_its_operands(_quotient)(UWQuantity.__truediv__)
+
+
+# ============================================================================
 # Helper function for finding mesh variables in expressions
 # ============================================================================
 
