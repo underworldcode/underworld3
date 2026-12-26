@@ -30,7 +30,13 @@ import sympy
 # UWexpression, and plain numbers (pass-through for plain numbers)
 
 
-@timing.routine_timer_decorator
+def _as_python_argument(value):
+    """``value`` as it would be written in a call: a quantity as ``uw.quantity(...)``."""
+    if isinstance(value, uw.function.quantities.UWQuantity):
+        return f'uw.quantity({value.magnitude!r}, "{value.units}")'
+    return f"{value}"
+
+
 def QuarterAnnulus(
     radiusOuter: float = 1.0,
     radiusInner: float = 0.547,
@@ -44,238 +50,42 @@ def QuarterAnnulus(
     verbose=False,
 ):
     r"""
-    Create a quarter-annulus (wedge) mesh in 2D.
+    Removed: use :func:`SegmentofAnnulus` (#1442).
 
-    Generates a pie-slice shaped mesh bounded by inner and outer circular
-    arcs and two radial edges. Provides :math:`(r, \theta)` coordinates
-    for convenient representation of radial problems.
+    With an inner radius, QuarterAnnulus built a skewed region: at its default
+    ``angle=45`` the outer arc spanned 90 to 135 degrees and the inner arc 45 to
+    90, half the area of a quarter annulus, and ``angle`` never set the span
+    its documentation gave. It now refuses, and its message gives the
+    equivalent call:
 
-    Parameters
-    ----------
-    radiusOuter : float, default=1.0
-        Outer radius of the annulus. Supports UWQuantity objects for
-        automatic unit conversion.
-    radiusInner : float, default=0.547
-        Inner radius of the annulus. Set to 0 for a disc sector
-        extending to the centre.
-    angle : float, default=45
-        Angular extent of the wedge in degrees. The wedge spans from
-        ``-angle`` to ``+angle`` (total sweep = 2 * angle).
-    cellSize : float, default=0.1
-        Target mesh element size.
-    centre : bool, default=False
-        Not used: QuarterAnnulus always marks the centre point as the
-        ``Centre`` boundary when ``radiusInner=0``.
-    degree : int, default=1
-        Degree of the mesh coordinates. Only 1, straight-sided cells, is
-        supported, and any other value raises (#978). A variable's own
-        ``degree`` sets the order of its field.
-    qdegree : int, default=2
-        Quadrature degree for numerical integration.
-    filename : str, optional
-        Path to save the mesh file.
-    gmsh_verbosity : int, default=0
-        Gmsh output verbosity level.
-    verbose : bool, default=False
-        Print diagnostic information.
-
-    Returns
-    -------
-    Mesh
-        A 2D mesh with boundaries:
-
-        - ``Lower``: Inner arc at :math:`r = r_{inner}`
-        - ``Upper``: Outer arc at :math:`r = r_{outer}`
-        - ``Left``: Left radial edge
-        - ``Right``: Right radial edge
-        - ``Centre``: Centre point (if :math:`r_{inner} = 0`)
-
-    See Also
-    --------
-    Annulus : Full 360-degree annulus.
-    SegmentofAnnulus : Partial annulus with arbitrary angle.
-
-    Examples
-    --------
-    Create a quarter-disc (no inner hole):
-
-    >>> import underworld3 as uw
-    >>> mesh = uw.meshing.QuarterAnnulus(
-    ...     radiusOuter=1.0,
-    ...     radiusInner=0.0,
-    ...     angle=45,
-    ...     cellSize=0.05
+    >>> mesh = uw.meshing.SegmentofAnnulus(
+    ...     radiusOuter=1.0, radiusInner=0.547, angleExtent=90, cellSize=0.1
     ... )
 
-    Notes
-    -----
-    The mesh coordinate system provides unit vectors via
-    ``mesh.CoordinateSystem``:
+    a quarter annulus from 45 to 135 degrees (``radiusInner=0`` gives a quarter
+    disc). The two functions name the radial edges the other way round:
+    SegmentofAnnulus's ``Right`` is the edge at the smaller angle, which
+    QuarterAnnulus called ``Left``.
 
-    - ``unit_e_0``: radial direction :math:`(r)`
-    - ``unit_e_1``: tangential direction :math:`(\theta)`
-
+    Raises
+    ------
+    RuntimeError
+        Always.
     """
-
-    uw.discretisation.Mesh._require_straight_sided_cells(degree)
-
-    # Convert unit-aware quantities to non-dimensional units
-    # This enables: QuarterAnnulus(radiusOuter=uw.quantity(6370, "km"), ...)
-    radiusOuter = uw.scaling.non_dimensionalise(radiusOuter)
-    radiusInner = uw.scaling.non_dimensionalise(radiusInner)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
-    # angle is in degrees, not a length - don't convert
-
-    class boundaries(Enum):
-        Lower = 1
-        Upper = 2
-        Left = 3
-        Right = 4
-        Centre = 10
-
-    if filename is None:
-        if uw.mpi.rank == 0:
-            os.makedirs(mesh_file_dir(), exist_ok=True)
-
-        uw_filename = f"{mesh_file_dir()}/uw_QuarterAnnulus_ro{radiusOuter}_ri{radiusInner}_csize{cellSize}.msh"
-    else:
-        uw_filename = filename
-
-    if uw.mpi.rank == 0:
-        import gmsh
-
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
-        gmsh.model.add("QuarterAnnulus")
-
-        p0 = gmsh.model.geo.add_point(0.0, 0.0, 0.0, meshSize=cellSize)
-
-        loops = []
-
-        if radiusInner > 0.0:
-            p1 = gmsh.model.geo.add_point(radiusInner, 0.0, 0.0, meshSize=cellSize)
-            p4 = gmsh.model.geo.add_point(0.0, radiusInner, 0.0, meshSize=cellSize)
-
-        print("add points")
-
-        p2 = gmsh.model.geo.add_point(radiusOuter, 0.0, 0.0, meshSize=cellSize)
-        p3 = gmsh.model.geo.add_point(0.0, radiusOuter, 0.0, meshSize=cellSize)
-
-        # gmsh.model.geo.rotate([(p2, p3)], 0, 0, 0, 0, 0.3, 0, math.pi / 2)
-
-        if radiusInner > 0.0:
-            gmsh.model.geo.rotate([(0, p2)], 0.0, 0.0, 0.0, 0, 0, 1, np.deg2rad(angle))
-            gmsh.model.geo.rotate([(0, p3)], 0.0, 0.0, 0.0, 0, 0, 1, np.deg2rad(angle))
-
-            gmsh.model.geo.rotate([(0, p1)], 0.0, 0.0, 0.0, 0, 0, 1, np.deg2rad(angle))
-            gmsh.model.geo.rotate([(0, p2)], 0.0, 0.0, 0.0, 0, 0, 1, np.deg2rad(angle))
-
-            l1 = gmsh.model.geo.add_line(p1, p2)
-            l3 = gmsh.model.geo.add_line(p3, p4)
-
-            print("add lines")
-
-            c_upper = gmsh.model.geo.add_circle_arc(p2, p0, p3)
-            c_lower = gmsh.model.geo.add_circle_arc(p4, p0, p1)
-
-            print("add circles")
-
-            loops = [l1, c_upper, l3, c_lower]
-
-        else:
-            gmsh.model.geo.rotate([(0, p2)], 0.0, 0.0, 0.0, 0, 0, 1, np.deg2rad(angle))
-            gmsh.model.geo.rotate([(0, p3)], 0.0, 0.0, 0.0, 0, 0, 1, np.deg2rad(angle))
-
-            l1 = gmsh.model.geo.add_line(p0, p2)
-            l3 = gmsh.model.geo.add_line(p3, p0)
-
-            c_upper = gmsh.model.geo.add_circle_arc(p2, p0, p3)
-
-            loops = [l1, c_upper, l3]
-
-        loop = gmsh.model.geo.add_curve_loop(loops)
-
-        print("add loop")
-
-        s = gmsh.model.geo.add_plane_surface([loop])
-
-        print("add plane surface")
-
-        gmsh.model.geo.synchronize()
-
-        print("synchronize")
-
-        gmsh.model.mesh.embed(0, [p0], 2, s)
-
-        print("embed")
-
-        if radiusInner > 0.0:
-            gmsh.model.addPhysicalGroup(
-                1,
-                [c_lower],
-                boundaries.Lower.value,
-                name=boundaries.Lower.name,
-            )
-        else:
-            gmsh.model.addPhysicalGroup(
-                0, [p0], tag=boundaries.Centre.value, name=boundaries.Centre.name
-            )
-
-        gmsh.model.addPhysicalGroup(
-            1, [c_upper], boundaries.Upper.value, name=boundaries.Upper.name
-        )
-
-        gmsh.model.addPhysicalGroup(1, [l1], boundaries.Left.value, name=boundaries.Left.name)
-
-        gmsh.model.addPhysicalGroup(1, [l3], boundaries.Right.value, name=boundaries.Right.name)
-
-        print("add physical groups")
-
-        gmsh.model.addPhysicalGroup(2, [s], 666666, "Elements")
-
-        print("add elements")
-
-        gmsh.model.geo.synchronize()
-
-        print("synchronize")
-
-        gmsh.model.mesh.generate(2)
-
-        print("generate")
-
-        write_gmsh(uw_filename)
-        gmsh.finalize()
-
-    new_mesh = Mesh(
-        uw_filename,
-        degree=degree,
-        qdegree=qdegree,
-        useMultipleTags=True,
-        useRegions=True,
-        markVertices=True,
-        boundaries=boundaries,
-        boundary_normals=None,
-        coordinate_system_type=CoordinateSystemType.CYLINDRICAL2D,
-        verbose=verbose,
+    # the old signature stays, so an old call reaches this message, not a TypeError
+    raise RuntimeError(
+        "QuarterAnnulus has been removed (#1442): with an inner radius it built a "
+        "skewed region (at angle=45, half the area of a quarter annulus), and its "
+        "angle did not set the span it documented. Use "
+        f"uw.meshing.SegmentofAnnulus(radiusOuter={_as_python_argument(radiusOuter)}, "
+        f"radiusInner={_as_python_argument(radiusInner)}, angleExtent=90, "
+        f"cellSize={_as_python_argument(cellSize)}), a "
+        "quarter annulus from 45 to 135 degrees (radiusInner=0 gives a quarter "
+        "disc; for 0 to 90 degrees, turn it by -45 degrees with mesh.deform). "
+        "Left and Right are swapped between the two: SegmentofAnnulus's Right is "
+        "the edge at the smaller angle, which QuarterAnnulus called Left, so "
+        "check the boundary conditions on those edges."
     )
-
-    # add boundary normal information to the new mesh
-    # this is done now because it requires the coordinate system to be
-    # instantiated already (could/should this be done before the mesh is constructed ?)
-
-    class boundary_normals(Enum):
-        Lower = new_mesh.CoordinateSystem.unit_e_0
-        Upper = new_mesh.CoordinateSystem.unit_e_0
-        Left = new_mesh.CoordinateSystem.unit_e_1
-        Right = new_mesh.CoordinateSystem.unit_e_1
-        Centre = None
-
-    # boundary_normals deprecated — use mesh.Gamma inside integrands and BCs,
-    # or mesh.boundary_normal(boundary) for a per-boundary P1 normal field.
-    # NOT mesh.Gamma_P1: it is deprecated too, and off-kernel it falls back to
-    # a coordinate direction rather than a normal (#538).
-
-    return new_mesh
 
 
 @timing.routine_timer_decorator
@@ -346,7 +156,7 @@ def Annulus(
 
     See Also
     --------
-    QuarterAnnulus : Partial annulus with radial edges.
+    SegmentofAnnulus : Segment of an annulus, or sector of a disc, with radial edges.
     AnnulusInternalBoundary : Annulus with an internal interface.
     SphericalShell : 3D equivalent for spherical geometries.
 
@@ -583,22 +393,29 @@ def SegmentofAnnulus(
     gmsh_verbosity=0,
     verbose=False,
 ):
-    """
-    Generates a segment of an annulus using Gmsh. This function creates a 2D mesh of an annular segment defined by outer and inner radii,
-    and the extent of the angle. The mesh can be customized with various parameters like cell size and verbosity.
+    r"""
+    Create a segment of an annulus, or a sector of a disc, in 2D.
+
+    The segment is centred on the :math:`y` axis: it spans
+    :math:`90^\circ - \tfrac{1}{2}\,\mathrm{angleExtent}` to
+    :math:`90^\circ + \tfrac{1}{2}\,\mathrm{angleExtent}`, between the inner and
+    outer radii. With ``radiusInner=0`` it is a sector whose corner is the centre.
 
     Parameters
     ----------
     radiusOuter : float, optional
         The outer radius of the annular segment. Default is 1.0.
     radiusInner : float, optional
-        The inner radius of the annular segment. Default is 0.547.
+        The inner radius of the annular segment, or 0 for a sector of a disc.
+        Default is 0.547.
     angleExtent : float, optional
-        The angular extent of the segment in degrees. Default is 45.
+        The angular extent of the segment in degrees, strictly between 0 and
+        180. Default is 45.
     cellSize : float, optional
         The target size for the mesh elements. Default is 0.1.
     centre : bool, optional
-        If True, the segment will be centered at the origin. Default is False.
+        Not used: the centre point is marked as ``Centre`` whenever
+        ``radiusInner=0``.
     degree : int, default=1
         Degree of the mesh coordinates. Only 1, straight-sided cells, is
         supported, and any other value raises (#978). A variable's own
@@ -617,16 +434,31 @@ def SegmentofAnnulus(
     Returns
     -------
     Mesh
-        The generated annular segment mesh.
+        A 2D mesh with boundaries:
+
+        - ``Lower``: inner arc at :math:`r = r_{inner}` (when :math:`r_{inner} > 0`)
+        - ``Upper``: outer arc at :math:`r = r_{outer}`
+        - ``Right``: the radial edge at the smaller angle,
+          :math:`90^\circ - \tfrac{1}{2}\,\mathrm{angleExtent}`
+        - ``Left``: the radial edge at the larger angle,
+          :math:`90^\circ + \tfrac{1}{2}\,\mathrm{angleExtent}`
+        - ``Centre``: the centre point (when :math:`r_{inner} = 0`)
 
     Examples
     --------
+    A quarter annulus spanning 45 to 135 degrees:
+
     >>> mesh = uw.meshing.SegmentofAnnulus(
     ...     radiusOuter=2.0,
     ...     radiusInner=1.0,
     ...     angleExtent=90.0,
     ...     cellSize=0.05,
-    ...     centre=True,
+    ... )
+
+    A quarter disc, with its corner at the centre:
+
+    >>> mesh = uw.meshing.SegmentofAnnulus(
+    ...     radiusOuter=1.0, radiusInner=0.0, angleExtent=90.0, cellSize=0.05
     ... )
     """
 
@@ -637,6 +469,16 @@ def SegmentofAnnulus(
     radiusInner = uw.scaling.non_dimensionalise(radiusInner)
     cellSize = uw.scaling.non_dimensionalise(cellSize)
     # angleExtent is in degrees, not a length - don't convert
+
+    if radiusInner < 0:
+        raise ValueError(
+            f"radiusInner must be 0 (a sector of a disc) or positive, got {radiusInner}."
+        )
+    # at 180 degrees the two radial edges of a sector would be one straight line
+    if not (0 < angleExtent < 180):
+        raise ValueError(
+            f"angleExtent must be strictly between 0 and 180 degrees, got {angleExtent}."
+        )
 
     class boundaries(Enum):
         Lower = 1
@@ -652,14 +494,6 @@ def SegmentofAnnulus(
         uw_filename = f"{mesh_file_dir()}/uw_SegmentOfAnnulus_ro{radiusOuter}_ri{radiusInner}_extent{angleExtent}_csize{cellSize}.msh"
     else:
         uw_filename = filename
-
-    # error checks
-    if radiusInner <= 0 or not (0 < angleExtent < 180):
-        raise ValueError(
-            "Invalid input parameters: "
-            "radiusInner must be greater than 0, "
-            "and angleExtent must be within the range (0, 180)."
-        )
 
     if uw.mpi.rank == 0:
         import gmsh
