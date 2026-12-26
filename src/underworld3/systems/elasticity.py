@@ -220,57 +220,121 @@ class _SolidMechanics:
     #: discretisation error. Maintainer's ruling, 2026-12-11.
     DEFAULT_TOLERANCE = 1.0e-6
 
+    def _stop_on_the_residual_alone(self):
+        r"""Switch off the solve's absolute and step-norm exits (called by the
+        constructors; a user's own ``snes_atol`` or ``snes_stol`` stands).
+
+        A displacement has no absolute scale to call small, in metres or in model
+        units, and every target here is relative to the problem's own loads
+        (:meth:`_reference_residual`), floored at the residual's round-off. PETSc's
+        step-norm test (``snes_stol``, 1e-8) accepts a step the line search could not
+        take: past a limit load, where the tangent is singular, a yielding step was
+        reported converged with its residual 1e7 times the target (2026-12-23). The
+        rotated route's ``snes_atol``, 1e-11, did the same for a small load. With
+        both at zero a stalled solve is reported as one, and a step raises."""
+        self.petsc_options["snes_stol"] = 0.0
+        self.petsc_options["snes_atol"] = 0.0
+
+    @property
+    def tolerance(self):
+        r"""The solve's relative tolerance: the residual's target, as a fraction of the
+        loads'. The linear solves follow it. The shared solvers also stop a linear
+        solve at an absolute ``1e-6 * tolerance``; here that is zero, since it returned
+        a zero step for a load that is small in model units (at 1e-7 the displacement
+        was 2e-5 off, at 1e-12 16%, 2026-12-23), and the linear solve already stops at
+        a fraction of the residual's target. A ``ksp_atol`` of your own, set after the
+        tolerance, stands."""
+        return super().tolerance
+
+    @tolerance.setter
+    def tolerance(self, value):
+        super(_SolidMechanics, type(self)).tolerance.fset(self, value)
+        self.petsc_options["ksp_atol"] = 0.0
+
+    def _carries_a_stress_at_rest(self):
+        """Whether the stress at zero displacement can be nonzero: an initial stress, or
+        a law's state (a viscous or plastic strain) that is not zero. COLLECTIVE."""
+        if sympy.Matrix(self.initial_stress.sym).is_zero_matrix is not True:
+            return True
+        state = self.law_state
+        if state is None:
+            return False
+        largest = max((float(np.abs(np.asarray(state[name].data)).max(initial=0.0))
+                       for name in state.names), default=0.0)
+        return uw.mpi.comm.allreduce(largest, op=uw.MPI.MAX) > 0.0
+
+    def _hold_the_unknowns(self):
+        """Copies of the displacement, and of the mixed form's pressure, as
+        ``(variable, values)``. ``.data``, not ``.array``: this is the solver's own
+        non-dimensional state, saved and put back bit for bit; ``.array`` is
+        unit-aware, and in a model with reference quantities it refuses a plain zero
+        (and would round the restore through the units)."""
+        fields = (self.Unknowns.u, getattr(self.Unknowns, "p", None))
+        return [(var, np.array(var.data, copy=True)) for var in fields if var is not None]
+
+    def _restore_the_unknowns(self, held):
+        """The unknowns back to the values :meth:`_hold_the_unknowns` kept."""
+        for var, values in held:
+            var.data[...] = values
+
     def _residual_round_off(self, size):
         r"""The norm below which this problem's residual cannot be told from zero,
-        for a residual of ``size`` rows; zero without an initial stress.
+        for a residual of ``size`` rows; zero where nothing can cancel.
 
-        An initial stress in equilibrium with its loads (a lithostatic state, a
-        prestress balanced on its faces or by its constraints) makes
-        :math:`F(0)` vanish to round-off although each load is finite. Where the
-        balance is with the constraints (a confining stress on rollers), the
-        prestress acts only on the constrained rows, which the solve does not
-        see, so no residual the solve assembles shows its size. The size is read
+        Two things cancel. **A stress at rest:** an initial stress in equilibrium with
+        its loads (a lithostatic state, a prestress balanced on its faces or by its
+        constraints), or a law's uniform viscous or plastic strain with the walls
+        brought back, makes :math:`F(0)` vanish to round-off although each load is
+        finite. Where the balance is with the constraints (a confining stress on
+        rollers), the stress acts only on the constrained rows, which the solve does
+        not see, so no residual the solve assembles shows its size. The size is read
         from the local residual at rest instead, constrained rows included
         (``_assemble_volume_reaction`` with the unknowns zero, restored after):
         its largest row times :attr:`_ROUNDOFF_OF_THE_LOADS` is the round-off of a
         row, and :math:`\sqrt{\rm size}` of those the round-off of the norm.
-        Only an initial stress can balance the loads at rest, so without one
-        nothing is assembled. COLLECTIVE."""
-        if sympy.Matrix(self.initial_stress.sym).is_zero_matrix:
-            return 0.0
-        # every unknown at rest: the displacement, and the pressure of the mixed form.
-        # .data, not .array: this is the solver's own non-dimensional state, saved and
-        # put back bit for bit; .array is unit-aware, and in a model with reference
-        # quantities it refuses a plain zero (and would round the restore through
-        # the units)
-        fields = list(getattr(self, "fields", None) and self.fields.values()) or [self.Unknowns.u]
-        held = [np.array(var.data, copy=True) for var in fields]
-        for var in fields:
-            var.data[...] = 0.0
-        try:
-            rows = self._assemble_volume_reaction()
-        finally:
-            # the state the solve starts from, exactly as it was
-            for var, values in zip(fields, held):
-                var.data[...] = values
-        largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)), op=uw.MPI.MAX)
-        return self._ROUNDOFF_OF_THE_LOADS * largest * np.sqrt(float(size))
+        **A datum imposed through a stiff spring** (a natural condition on the
+        displacement): the solve measures its increment, so a solve repeated at its own
+        answer has only round-off to reduce, and the size is that of the residual at
+        rest, the spring's term in it. Without either nothing is assembled.
+        COLLECTIVE."""
+        round_off = 0.0
+        if self._carries_a_stress_at_rest():
+            held = self._hold_the_unknowns()
+            for var, _values in held:            # every unknown at rest
+                var.data[...] = 0.0
+            try:
+                rows = self._assemble_volume_reaction()
+            finally:
+                self._restore_the_unknowns(held)
+            largest = uw.mpi.comm.allreduce(float(np.abs(rows).max(initial=0.0)),
+                                            op=uw.MPI.MAX)
+            round_off = self._ROUNDOFF_OF_THE_LOADS * largest * np.sqrt(float(size))
+        if self._resolved_reference_rule() == "increment":
+            dm = self.snes.getDM()
+            rest, residual = dm.getGlobalVec(), dm.getGlobalVec()
+            rest.set(0.0)
+            self.snes.computeFunction(rest, residual)
+            round_off = max(round_off, self._ROUNDOFF_OF_THE_LOADS * residual.norm())
+            dm.restoreGlobalVec(rest)
+            dm.restoreGlobalVec(residual)
+        return round_off
 
     def _reference_residual(self, gvec):
         r"""The norm a stationary solve measures its convergence against:
         :math:`\lVert F(0)\rVert`, floored where the loads cancel.
 
-        Where an initial stress balances the loads, :math:`F(0)` is round-off and
-        a solve measured against it cannot converge. The target the reference
-        sets, ``rtol`` times it, is floored at the residual's round-off
-        (:meth:`_residual_round_off`). Anything above round-off, such as a small
-        perturbation of a balanced prestress (a rupture problem's load), keeps
+        Where an initial stress or a law's state balances the loads, :math:`F(0)` is
+        round-off and a solve measured against it cannot converge; nor can a repeated
+        solve that measures its increment, whose first residual is round-off. The
+        target the reference sets, ``rtol`` times it, is floored at the residual's
+        round-off (:meth:`_residual_round_off`). Anything above round-off, such as a
+        small perturbation of a balanced prestress (a rupture problem's load), keeps
         :math:`\lVert F(0)\rVert` as its reference and is solved to the solver's
         tolerance. The rotated free-slip route applies the same floor. COLLECTIVE,
         like the base method."""
         reference = super()._reference_residual(gvec)
         rtol = self.snes.getTolerances()[0]
-        if self._resolved_reference_rule() == "increment" or rtol <= 0:
+        if rtol <= 0:
             return reference
         return max(reference, self._residual_round_off(gvec.getSize()) / rtol)
 
@@ -303,9 +367,16 @@ class _SolidMechanics:
         set to its
         :meth:`state_update`, evaluated with each cell's own fields at the
         integration points, and the law goes back to between steps (a zero
-        step). A step that does not converge leaves the state as it was and
-        raises. A law with no
-        state takes a step as an elastic solve.
+        step). A step that does not converge raises, and nothing of it is kept: the
+        displacement (and pressure) and the law's state are as they were, no step is
+        recorded, and a smaller load or step can be tried at once, from the last
+        converged displacement. Past a limit load Newton can take all of
+        ``petsc_options["snes_max_it"]`` (50) iterations before the step raises, each
+        slow, since the tangent is nearly singular. The state update
+        reads only a step whose residual met its
+        target; set your own ``petsc_options["snes_stol"]`` and a step that PETSc's
+        step-norm test stops is accepted too. A law with no state takes a step as an
+        elastic solve.
 
         A problem whose rigid-body motions nothing fixes is refused: with no
         displacement condition at all (no ``add_essential_bc``, no
@@ -315,6 +386,8 @@ class _SolidMechanics:
         (``petsc_velocity_nullspace_basis``) also answers it. A condition that
         fixes some rigid motions and not others (rollers on one wall only) is not
         detected."""
+        law = self.constitutive_model
+        self._refuse_values_on_every_rank(law)
         if (not self.essential_bcs and not getattr(self, "_rotated_freeslip_bcs", None)
                 and not getattr(self, "_petsc_velocity_nullspace_basis", None)):
             raise ValueError(
@@ -322,31 +395,63 @@ class _SolidMechanics:
                 "its rigid-body motions "
                 "are undetermined: add an essential condition (fix a point or a side) "
                 "or rotated free slip on enough walls to fix them.")
-        law = self.constitutive_model
         stepping = timestep is not None
         if stepping:
             timestep = uw.function.quantities.from_raw_pint(timestep)
             length = _refuse_a_step_that_is_not_one(timestep)
         steps_state = stepping and law is not None and bool(type(law).state_declaration)
         if steps_state:
+            held = self._hold_the_unknowns()
+            held_a_solution = self._has_solution
             order = law._begin_step(length, timestep, self.previous_time_step)
         try:
             result = super().solve(*args, **kwargs)
-            if stepping:
-                self._annotate_the_solve_event(timestep=length)
             if steps_state:
                 if self.snes.getConvergedReason() <= 0:
                     raise RuntimeError(
                         f"the step did not converge (reason "
-                        f"{self.snes.getConvergedReason()}); the law's state is as it was "
-                        "at the start of the step.")
+                        f"{self.snes.getConvergedReason()}); the displacement and the law's "
+                        "state are as they were at the start of the step.")
                 self.law_state.update(law.state_update())
                 self._previous_time_step = float(length)
                 self._record_state_update(length, order)
+            if stepping:                         # a step that was taken, not one that failed
+                self._annotate_the_solve_event(timestep=length)
+        except Exception:
+            if steps_state:                      # a step is taken whole, or not at all
+                self._restore_the_unknowns(held)
+                self._has_solution = held_a_solution     # the next solve starts from it
+            raise
         finally:
             if steps_state:
                 law._end_step()
+        if steps_state and getattr(type(law), "yields", False):
+            law._warn_of_points_past_the_apex(self.mesh)
         return result
+
+    def _refuse_values_out_of_range(self, law):
+        """Raise ``ValueError`` for a value this solve cannot take: a parameter of the
+        law out of its range, or an initial stress with a law that yields."""
+        if law is None:
+            return
+        law._refuse_parameters_out_of_range()
+        if (getattr(type(law), "yields", False)
+                and sympy.Matrix(self.initial_stress.sym).is_zero_matrix is not True):
+            raise ValueError(
+                f"{type(law).__name__} does not read the initial stress in its yield yet: "
+                "the yield would be tested on the stress the law carries, without it. Set "
+                "the initial stress to zero, or load the body to its initial state.")
+
+    def _refuse_values_on_every_rank(self, law):
+        """:meth:`_refuse_values_out_of_range`, agreed: a value may be set from one
+        rank's own data, and a solve refused on one rank alone would leave the others
+        waiting in it. COLLECTIVE."""
+        problem = None
+        try:
+            self._refuse_values_out_of_range(law)
+        except ValueError as error:              # raised below, on every rank together
+            problem = str(error)
+        uw.mpi.collective_raise(problem, error=ValueError)
 
     def _annotate_the_solve_event(self, **detail):
         """Add ``detail`` to the solve event this solve recorded in the open
@@ -617,6 +722,7 @@ class SNES_Elasticity(_SolidMechanics, _ConstitutiveModelStateMixin, SNES_Vector
         self._constitutive_model = None
         self._needs_function_rewire = True
         self.tolerance = self.DEFAULT_TOLERANCE
+        self._stop_on_the_residual_alone()
 
     @property
     def constitutive_model(self):
@@ -731,6 +837,12 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
 
         kinematics = "displacement"
 
+        @property
+        def mechanical_pressure(inner_self):
+            r"""The solver's :attr:`pressure`, for a law whose yield reads it: the
+            solved ``p`` is not it where the penalty is not zero."""
+            return inner_self._owning_solver.pressure
+
     _solver_terms = _SolidMechanics._solver_terms + (
         ("penalty", "augmented-Lagrangian grad-div penalty (0 = off); the constraint "
                     "reads the mechanical pressure"),
@@ -754,6 +866,7 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
         self._bodyforce.description = "Elasticity body force per unit volume: f_0"
         self._create_initial_stress()
         self.tolerance = self.DEFAULT_TOLERANCE
+        self._stop_on_the_residual_alone()
 
     @property
     def constitutive_model(self):
@@ -854,12 +967,11 @@ class SNES_Elasticity_Mixed(_SolidMechanics, SNES_Stokes):
                 "constraint's coefficient of trace(eps) would change sign. At K/mu the "
                 "multiplier vanishes and the solution is the displacement form's.")
 
-    def solve(self, *args, **kwargs):
-        r"""Solve, as ``Stokes.solve``, after checking the penalty against the
-        moduli now in force (they, or a named penalty, can change after the
-        penalty was set)."""
+    def _refuse_values_out_of_range(self, law):
+        """The law's values, and the penalty against the moduli now in force (they, or
+        a named penalty, can change after the penalty was set)."""
+        super()._refuse_values_out_of_range(law)
         self._refuse_a_penalty_out_of_range(self.penalty)
-        return super().solve(*args, **kwargs)
 
     def set_pressure_gauge(self, boundary, reference=0.0):
         r"""Not available: the constraint's :math:`P` term fixes the pressure, which has no
