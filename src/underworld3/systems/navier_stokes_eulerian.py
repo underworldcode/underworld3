@@ -511,7 +511,7 @@ class SNES_NavierStokes_Composed(SNES_Stokes):
         tangent to the model's tangent flux (``flux_jacobian``)."""
         dim = self.mesh.cdim
         mechanical_pressure = (
-            self.p.sym[0] - self.penalty * self.constitutive_model.K * self.div_u)
+            self.p.sym[0] - self._grad_div_coefficient() * self.div_u)
         return (self._viscous_flux(tau) + self._devss_flux()
                 - sympy.eye(dim) * mechanical_pressure + self._stabilisation_flux())
 

@@ -377,6 +377,46 @@ For a pressure-dependent constitutive law use the mechanical pressure,
   Schur factorisation gives when the Schur complement is solved well.
 - Measurements: `~/+Simulations/pressure_schur_625/` (#625).
 
+## The pressure error a converged Stokes solve can leave (#1448)
+
+The outer Krylov solve stops on one residual norm, and with a sharp viscosity
+contrast the momentum rows dominate it. The pressure can then be wrong by a third
+or more (a jump of $10^4$ at the default tolerance) while the solve reports
+convergence.
+
+**What it means.** After each solve a Stokes solver estimates that error from the
+residual of the pressure equation, $r$, lumped at the pressure nodes:
+$e_i = 2\, r_i\, \eta_i / d_i$, with $d_i$ the row sum of the pressure mass matrix
+and $\eta_i$ the viscosity at the node (times $1+\lambda$ for a grad-div penalty
+$\lambda$). The size of $e$ relative to the dynamic pressure (the depth profile
+removed) is in `solver.pressure_error_estimate` and on `solver.solve_report`. A
+converged solve above 1 % warns once, and again only if the estimate grows 3 times.
+It covers the linear solve, not an unfinished nonlinear iteration. On 70 cases it
+read 0.4 to 3.2 times the true error (10th to 90th percentile). It reads high
+where a viscosity jump follows element edges (up to 9 times), with a penalty (up
+to 17 times, on a conforming inclusion whose error was $4\times10^{-4}$) and with
+a piecewise-constant pressure (about 3 times); and about half where the viscosity
+is constant, where the error is small anyway. It costs about one residual
+evaluation and builds nothing.
+
+**When it is silent.** `solver.pressure_error_skipped` gives the reason:
+
+- the viscosity depends on the velocity gradient (power law, yield, viscoplastic
+  and viscoelastic-plastic models): nonlinear rheologies get no estimate;
+- a discontinuous linear pressure on triangles or tetrahedra, a pair that is not
+  inf-sup stable, whose error the estimate cannot see;
+- a solver with inertia;
+- `solver.check_pressure_error = False`.
+
+Linear viscoelasticity is estimated: its effective viscosity holds no gradient. A
+discontinuous bilinear pressure on quadrilaterals is estimated too, but that pair
+is not inf-sup stable either.
+
+**What to do.** Set the tolerance to about the pressure error wanted divided by the
+viscosity ratio: `solver.tolerance = 1e-6` for 1 % at a ratio of $10^4$. The
+warning suggests a value. For a nonlinear rheology, apply the same rule to the
+viscosity ratio the solution reaches.
+
 ## Gotchas
 
 - **`./uw build` → `amr-dev` env**; verify `uw.__file__` is the worktree site-packages.

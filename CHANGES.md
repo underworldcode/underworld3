@@ -1,5 +1,20 @@
 # CHANGES: Underworld3
 
+## 2026-12-27
+
+  - **A Stokes solve estimates the pressure error it leaves, and warns when it is
+    large (#1448)**: with a sharp viscosity contrast the outer solve can stop with
+    the pressure a third wrong while reporting convergence. After each solve the
+    residual of the pressure equation gives a lumped estimate,
+    ``solver.pressure_error_estimate`` (also on ``solver.solve_report``); above 1 %
+    a converged solve warns once, and again only if it grows 3 times, with a
+    suggested tolerance. It owns no solver, variable or option and costs about one
+    residual evaluation. It is skipped, with the reason in
+    ``solver.pressure_error_skipped``, for a viscosity that depends on the velocity
+    gradient, a discontinuous linear pressure on simplices and a solver with
+    inertia; ``solver.check_pressure_error = False`` switches it off. Guide:
+    ``docs/developer/guides/nonlinear-solver.md``.
+
 ## 2026-12-26
 
   - **QuarterAnnulus is removed in favour of SegmentofAnnulus (#1442)**: with an

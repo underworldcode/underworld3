@@ -135,6 +135,10 @@ class SolveReport:
         ``True`` when a wall-clock guard armed with ``solver.guard(...)`` cut this solve
         short. Distinguishes "the budget ran out" from a genuine divergence: both report
         ``DIVERGED_LINEAR_SOLVE``.
+    pressure_error
+        For a Stokes solve, the estimate of the pressure error the linear solve left
+        (``estimate``, relative to the ``relative_to`` pressure) or the reason it was
+        ``skipped``; see ``solver.pressure_error_estimate``.
     config
         The numerical configuration the solve RAN with, snapshotted from the live PETSc
         objects immediately before ``snes.solve`` (#806): ``snes`` (type, rtol, atol, stol,
@@ -164,6 +168,10 @@ class SolveReport:
     # Captured AT the solve because some paths switch settings for its duration and
     # restore them before the report is taken. Empty when no snapshot was taken.
     config: Mapping[str, object] = field(default_factory=dict)
+    # The pressure-error estimate made after the solve (#1448): ``estimate``,
+    # ``relative_to`` and ``skipped`` (the reason it was not made, or None). None
+    # for a solver that does not estimate it.
+    pressure_error: Optional[Mapping[str, object]] = None
 
     def __str__(self) -> str:
         rho = f"{self.rho:.3f}" if self.rho is not None else "n/a"

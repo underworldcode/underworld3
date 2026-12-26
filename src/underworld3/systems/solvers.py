@@ -2955,6 +2955,21 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
             # Confirm the preconditioner the automatic penalty was chosen for.
             self._check_velocity_preconditioner()
 
+        # The pressure error the linear solve left: estimated, kept on the solver
+        # and its solve report, and warned about when large (#1448).
+        from underworld3.utilities.pressure_error import report_pressure_error
+        report_pressure_error(self)
+
+    # Whether to estimate the pressure error after each solve (#1448), and what the
+    # last estimate found. The estimate owns no solver, variable or option.
+    check_pressure_error = True
+    pressure_error_estimate = None
+    pressure_error_relative_to = None
+    pressure_error_skipped = None
+    _pressure_error_mass = None
+    _pressure_error_warned_at = None
+    _pressure_error_failure_said = False
+
     # What this Stokes solver was given, by the name it was given under. The
     # residual shows the assembled product; this shows the name to change, so
     # a buoyancy written as ``-rho0 * alpha * g * T * rhat`` appears under
@@ -3170,12 +3185,18 @@ class SNES_Stokes(_StressHistoryMixin, _ConstitutiveModelStateMixin, SNES_Stokes
         """
         return self._stress_from_deviator(self.stress_deviator)
 
+    def _grad_div_coefficient(self):
+        """The coefficient of the grad-div penalty term in the momentum flux,
+        :math:`\lambda\mu` (the penalty is scaled by the viscosity). The flux and
+        the pressure-error estimate both read it."""
+        return self.penalty * self.constitutive_model.K
+
     def _stress_from_deviator(self, tau):
         """The total stress built on a deviatoric stress ``tau``: less the
         mechanical pressure, which carries the grad-div penalty."""
         mechanical_pressure = (
             self.p.sym[0]
-            - self.penalty * self.constitutive_model.K * self.div_u
+            - self._grad_div_coefficient() * self.div_u
         )
         return sympy.Matrix(tau) - sympy.eye(self.mesh.dim) * mechanical_pressure
 
