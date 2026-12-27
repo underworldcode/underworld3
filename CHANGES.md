@@ -2,6 +2,29 @@
 
 ## 2026-12-27
 
+  - **A warm start worse than zero starts from zero (#1450)**: with the default
+    ``zero_init_guess=None``, a solve warm-started from the last solution now
+    starts from zero when the residual there, ``||F(x0)||``, is larger than the
+    residual at zero, ``||F(0)||``. This is what happens after a large drop in
+    the load: the old field is further from the new answer than zero is.
+    Before this change, the warm start kept the old field. With the default
+    tolerances, the solve then stopped once the residual fell below the
+    relative tolerance of a residual that had been inflated by the stale field,
+    and the answer kept part of the old load. In a Stokes box with the load
+    dropped tenfold, the velocity error after one step was 6e-4 against 7e-5
+    now. On the rotated free-slip route it was 2.6e-4 against 3e-5.
+    - The comparison uses the residual the solve already measures for its
+      convergence reference: the stationary ``||F(0)||``, the elastic solver's
+      floored reference, and on the rotated route the load scale of #1458.
+    - The decision is the same on every rank.
+    - It is skipped for solves that carry memory (viscoelastic histories), for
+      a weakly imposed datum, and for projections.
+    - An explicit ``zero_init_guess=True`` or ``False`` is always honoured.
+    - Ordinary time stepping never switches. Its iterations and answers are
+      unchanged.
+    - The classic route needs no extra residual evaluation; the rotated route
+      needs one.
+
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
     ``mesh.data``, which is in metres when the model has reference quantities,

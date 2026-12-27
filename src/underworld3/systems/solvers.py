@@ -4611,6 +4611,8 @@ class SNES_Projection(_SmoothingLengthMixin, SNES_Scalar):
     # its own first residual, a warm projection reduces the step's change by rtol,
     # a cold one is unchanged, and an unchanged field converges in one iteration.
     _convergence_reference_rule = "increment"
+    # and keeps its field: never started from zero in place of it (#1450)
+    _may_start_from_zero = False
 
     @timing.routine_timer_decorator
     def __init__(
@@ -4902,6 +4904,8 @@ class SNES_Vector_Projection(_SmoothingLengthMixin, SNES_Vector):
 
     # Measured against its own first residual, as SNES_Projection explains.
     _convergence_reference_rule = "increment"
+    # and keeps its field: never started from zero in place of it (#1450)
+    _may_start_from_zero = False
 
     @timing.routine_timer_decorator
     def __init__(
@@ -5261,6 +5265,8 @@ class SNES_MultiComponent_Projection(_SmoothingLengthMixin, SNES_MultiComponent)
 
     # Measured against its own first residual, as SNES_Projection explains.
     _convergence_reference_rule = "increment"
+    # and keeps its field: never started from zero in place of it (#1450)
+    _may_start_from_zero = False
 
     @timing.routine_timer_decorator
     def __init__(

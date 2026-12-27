@@ -2343,6 +2343,28 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     if atol_user is None and not zero_init_guess and (fnorm_rest is None or datum_active):
         s_rest = rest_scale()
 
+    # A default warm start whose old field is a worse guess than zero starts from
+    # rest, the wall datum imposed (#1450; the rule and its exclusions are the
+    # solver's, _may_start_from_zero_in_place_of). The comparison is with the load
+    # scale S, floored as the reference is for an equation that declares its
+    # round-off. One residual more, only for a stationary warm start the solve chose
+    # itself. Collective: every rank takes the same branch.
+    started_from_zero = False
+    if (not zero_init_guess and fnorm_rest is not None
+            and getattr(solver, "_start_from_zero_if_worse", False)):
+        S = s_rest if s_rest is not None else (rest_scale() if datum_active else fnorm_rest)
+        round_off = getattr(solver, "_residual_round_off", None)
+        if round_off is not None and rtol > 0:
+            S = max(S, round_off(u.getSize()) / rtol)
+        Fu = rotated_residual(u)
+        r_old = Fu.norm()
+        Fu.destroy()
+        if solver._may_start_from_zero_in_place_of(r_old, S):
+            u.set(0.0)
+            _impose_normal_constraint(u, Q, Qt, normal_rows, datum_map)
+            cold_start = True
+            started_from_zero = True
+
     def floor_for(ref_now):
         """``(atol, S)`` for the current reference: the user's floor as given, or
         ``min(1e-9, rtol)·S``."""
@@ -2875,6 +2897,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             # the rest-state residual ‖F̂(0)‖ (warm starts only; None cold) and the
             # reference the convergence and switch tests compare against
             "fnorm_rest": fnorm_rest, "ref": ref,
+            # a default warm start that left its old field for rest (#1450)
+            "started_from_zero": started_from_zero,
             # the absolute floor of this solve and its scale S, the rest-state
             # residual (None when the user set snes_atol, which is used as given)
             "atol_floor": atol, "floor_scale": floor_scale,

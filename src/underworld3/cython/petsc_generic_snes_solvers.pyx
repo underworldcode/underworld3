@@ -2163,6 +2163,7 @@ class SolverBaseClass(uw_object):
         stage with.
         """
         picard = int(picard or 0)
+        self._picard_requested = picard     # read again if the solve starts from zero (#1450)
         # A solve is starting: until it records its own verdict, there is no
         # converged state to take an adjoint about. Without this a solve that
         # raises left the previous solve's True standing (measured: a gradient
@@ -2340,10 +2341,49 @@ class SolverBaseClass(uw_object):
 
         ``True`` forces a fresh start (discard any solution); ``False`` insists on
         warming from the current field values.
+
+        A warm start chosen here (``None`` with a solution held) may still start from
+        zero, where the old field turns out a worse guess than zero
+        (:meth:`_may_start_from_zero_in_place_of`, #1450); an explicit ``False`` is
+        always honoured.
         """
+        self._start_from_zero_if_worse = False
         if zero_init_guess is None:
-            return not self.has_solution
+            warm = bool(self.has_solution)
+            self._start_from_zero_if_worse = warm
+            return not warm
         return bool(zero_init_guess)
+
+    # A default warm start may leave an old field that is a worse guess than zero
+    # (#1450). A projection keeps its field (its own class says so).
+    _may_start_from_zero = True
+    # Set by _resolve_zero_init_guess for each solve: zero_init_guess was None and
+    # resolved to a warm start.
+    _start_from_zero_if_worse = False
+
+    def _may_start_from_zero_in_place_of(self, F_x0, F_0):
+        """Whether this solve starts from zero in place of its old field (#1450).
+
+        After the load drops by a factor d the old field ``x0`` is a worse guess than
+        zero, and ``||F(x0)||``, the old load's size, made the target d times too
+        loose: a drop of 100 left an annulus 6% wrong and reported converged. So a
+        warm start that ``zero_init_guess=None`` chose starts from zero when
+        ``||F(x0)|| > F_0``, with ``F_0`` the equation's own reference at rest: the
+        stationary ``||F(0)||``, elasticity's floored one, the rotated route's load
+        scale S (#1458). An ordinary warm start, a better guess than zero, keeps its
+        field. Excluded, each keeping its field: an explicit ``zero_init_guess``, a
+        solve with memory (its old field is the last step's answer and its reference
+        the step's increment), a weakly imposed datum (``||F(0)||`` measures the
+        penalty) and a projection. The norms are global and the verdict is reduced
+        over the ranks, so it is the same on every rank. COLLECTIVE."""
+        from mpi4py import MPI
+        eligible = (self._start_from_zero_if_worse and self._may_start_from_zero
+                    and self._resolved_reference_rule() == "stationary"
+                    and not self._carries_memory() and not self._weak_datum())
+        if not eligible:
+            return False
+        worse = int(bool(np.isfinite(F_0) and F_x0 > F_0))
+        return bool(uw.mpi.comm.allreduce(worse, op=MPI.MAX))
 
     def _solve_yield_homotopy(self, homotopy_options=None, verbose=False,
                               solve_kwargs=None):
@@ -5172,6 +5212,14 @@ class SolverBaseClass(uw_object):
         F_x0 = F.norm()
         F.destroy()
         F_0 = self._reference_residual(gvec)
+        F_x0_warm = None
+        if self._may_start_from_zero_in_place_of(F_x0, F_0):
+            # The old field is a worse guess than zero (#1450): start from zero, as
+            # zero_init_guess=True would. F(0) is the residual F_0 measured, or lies
+            # under it where the reference is floored, so the reference is F_0 and no
+            # residual is evaluated again.
+            gvec.set(0.0)
+            F_x0_warm, F_x0 = F_x0, F_0
         F_ref = max(F_x0, F_0)
         target = max(rtol * F_ref, atol)
         if F_ref == 0.0 and target == 0.0:
@@ -5193,7 +5241,9 @@ class SolverBaseClass(uw_object):
                 floor = _LINEAR_TARGET_FRACTION * target
         self._linear_floor = floor
         self._convergence_reference = {"F_x0": F_x0, "F_0": F_0, "F_ref": F_ref,
-                                       "target": target, "linear_floor": floor}
+                                       "target": target, "linear_floor": floor,
+                                       "started_from_zero": F_x0_warm is not None,
+                                       "F_x0_warm": F_x0_warm}
         return saved
 
     def _refuse_a_separate_preconditioner_matrix(self):
@@ -5283,6 +5333,14 @@ class SolverBaseClass(uw_object):
         # atol and the linear floor); everything below starts from them, and the
         # tolerances in force before are restored in the finally.
         _saved_tol, _saved_ksp_tol = self._apply_convergence_reference(gvec)
+        if (self._convergence_reference["started_from_zero"] and not _warm
+                and getattr(self, "_picard_requested", 0) == 0
+                and self.consistent_jacobian is True and self._picard_blend
+                and not self._snes_is_linear() and not self._flux_is_linear_in_unknowns()):
+            # A solve that started from zero in place of its old field (#1450) takes
+            # the cold start's automatic Picard step (_plan_picard_warmup), where the
+            # blended Jacobian it needs is compiled; otherwise Newton starts from zero.
+            _warm = 1
         if _probe:
             if self._difficulty_max_it is not None:
                 self.snes.setTolerances(max_it=int(self._difficulty_max_it))
