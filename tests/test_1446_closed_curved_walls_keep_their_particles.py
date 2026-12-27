@@ -355,3 +355,42 @@ def test_releasing_a_writable_view_of_the_coordinates_keeps_the_flag_and_the_cac
     del a
     assert not box._analytic_closure_is_exact
     assert box._boundary_facet_geometry()[0] is not first
+
+
+@pytest.mark.parametrize("where", ["decision", "hold"])
+def test_a_failure_deciding_the_clamp_or_entering_the_hold_leaves_migration_on(where):
+    # Both happen after advection suspends the swarm's deferred migration; a
+    # failure in either must not leave it suspended, or the swarm stops
+    # migrating for good.
+    mesh = uw.meshing.UnstructuredSimplexBox(
+        minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=1.0 / 12)
+    if where == "hold":
+        # the hold is entered only when the clamp is not exact: deform the box
+        X = np.asarray(mesh.X.coords, dtype=float).copy()
+        X[:, 0] *= 1.0 - 0.1 * np.sin(np.pi * X[:, 1])
+        mesh.deform(X)
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=2)
+    v = sympy.Matrix([[2.0 * (c - 0.5) for c in mesh.X]])
+    dt = 0.5 * float(mesh.get_min_radius())
+    swarm.advection(v, dt)
+    n0 = swarm.dm.getSize()
+
+    class Injected(RuntimeError):
+        pass
+
+    def fail(*args, **kwargs):
+        raise Injected(where)
+
+    name = ("_analytic_closure_is_exact_on_every_rank" if where == "decision"
+            else "_facet_geometry_held")
+    original = getattr(mesh, name)
+    setattr(mesh, name, fail)
+    with pytest.raises(Injected):
+        swarm.advection(v, dt)
+    setattr(mesh, name, original)
+
+    assert swarm._deferred_migration_suspended is False
+    assert swarm._exact_clamp_this_step is None
+    swarm.advection(v, dt)
+    assert swarm.dm.getSize() == n0

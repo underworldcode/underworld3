@@ -80,3 +80,58 @@ def test_a_deformed_box_builds_its_facet_geometry_once_over_ten_steps():
         rebuilt += mesh._bnd_restore_cache[1] is not facets
         facets = mesh._bnd_restore_cache[1]
     assert rebuilt == 0
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_a_coordinate_change_on_one_rank_lapses_the_exact_clamp_on_every_rank(dim):
+    # The flag decides whether the collective facet test runs, so every rank
+    # must take the same answer. One rank's coordinates are written through the
+    # vector alone (no mesh rebuild, no other rank told): that rank's own flag
+    # lapses, and the answer agreed for the step must be False everywhere. A
+    # rank-local answer would send one rank into the facet test and leave the
+    # others waiting.
+    if dim == 2:
+        mesh = uw.meshing.UnstructuredSimplexBox(
+            minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=1.0 / 12)
+    else:
+        mesh = uw.meshing.UnstructuredSimplexBox(
+            minCoords=(0.0, 0.0, 0.0), maxCoords=(1.0, 1.0, 1.0), cellSize=1.0 / 5)
+    comm = uw.mpi.comm
+    swarm = uw.swarm.Swarm(mesh)
+    swarm.populate(fill_param=2)
+    v = _into_the_walls(mesh)
+    dt = 0.5 * float(mesh.get_min_radius())
+    for _ in range(2):
+        swarm.advection(v, dt)
+    assert all(comm.allgather(bool(mesh._analytic_closure_is_exact)))
+
+    if comm.rank == comm.size - 1:
+        a = mesh.dm.getCoordinatesLocal().array
+        a[0] += 1.0e-3
+        del a
+    local = comm.allgather(bool(mesh._analytic_closure_is_exact))
+    assert local == [True] * (comm.size - 1) + [False]
+
+    # asked directly first, so a rank-local answer fails here instead of hanging
+    # in the step below
+    assert comm.allgather(mesh._analytic_closure_is_exact_on_every_rank()) == [False] * comm.size
+
+    agreed = []
+    ask = mesh._analytic_closure_is_exact_on_every_rank
+
+    def recorded():
+        answer = ask()
+        agreed.append(answer)
+        return answer
+
+    mesh._analytic_closure_is_exact_on_every_rank = recorded
+    counts = {}
+    _counting(mesh, "_facet_return_coords_to_bounds", counts)
+    n0 = swarm.dm.getSize()
+    for _ in range(3):
+        swarm.advection(v, dt)
+    answers = comm.allgather(agreed)
+    assert answers == [[False] * 3] * comm.size, answers
+    # every rank went through the facet test together
+    assert all(comm.allgather(counts.get("_facet_return_coords_to_bounds", 0) > 0))
+    assert swarm.dm.getSize() == n0

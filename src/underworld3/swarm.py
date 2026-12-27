@@ -6719,23 +6719,26 @@ class Swarm(Stateful, uw_object):
         if trace is not None and substeps == 1:
             v_mid_matrix = trace.midtime_expr(delta_t_model)
 
-        self._deferred_migration_suspended = True
-
-        # Wrap this whole thing in sub-stepping loop
         # The boundary facets are checked once, collectively, for the whole step
         # (the mesh does not move during it), not on every restore.
         facet_hold = contextlib.ExitStack()
-        # Whether the box's clamp is exact, decided once for the step and agreed
-        # over the ranks: it chooses whether the collective facet test runs, so a
-        # rank that answered alone could leave the others waiting.
         self._exact_clamp_this_step = None
-        if self.mesh.dim == self.mesh.cdim and self._restore_against_facets:
-            self._exact_clamp_this_step = self.mesh._analytic_closure_is_exact_on_every_rank()
-        if self.mesh.dim == self.mesh.cdim and (
-                outflow or (self._restore_against_facets
-                            and not self._exact_clamp_this_step)):
-            facet_hold.enter_context(self.mesh._facet_geometry_held())
         try:
+            self._deferred_migration_suspended = True
+
+            # Whether the box's clamp is exact, decided once for the step and
+            # agreed over the ranks: it chooses whether the collective facet test
+            # runs, so a rank that answered alone could leave the others waiting.
+            # Decided, and the hold entered, inside the try, so a failure in
+            # either still releases the suspended migration below.
+            if self.mesh.dim == self.mesh.cdim and self._restore_against_facets:
+                self._exact_clamp_this_step = self.mesh._analytic_closure_is_exact_on_every_rank()
+            if self.mesh.dim == self.mesh.cdim and (
+                    outflow or (self._restore_against_facets
+                                and not self._exact_clamp_this_step)):
+                facet_hold.enter_context(self.mesh._facet_geometry_held())
+
+            # Wrap this whole thing in sub-stepping loop
             for step in range(0, substeps):
 
                 X0.array[:, 0, :] = self._particle_coordinates.data[...]
