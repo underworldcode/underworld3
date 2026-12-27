@@ -615,6 +615,11 @@ mesh = uw.discretisation.Mesh(
 )
 ```
 
+A wall the callback leaves alone is still closed in swarm advection: what the
+callback leaves outside is restored against the mesh's boundary facets. To
+let particles leave through an outlet, name it in the swarm's
+`outflow_boundaries` (for example `swarm.outflow_boundaries = ["right"]`).
+
 ### Embedding Curves in Surfaces (pygmsh)
 
 For internal boundaries that don't split the domain:

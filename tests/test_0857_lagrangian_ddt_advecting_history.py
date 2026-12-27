@@ -186,9 +186,7 @@ def test_lagrangian_swarm_advecting_history_with_step_averaging():
     assert np.allclose(got1, T1(x, y), atol=1e-10)  # chain copy of old slot 0
 
     # --- user advects the swarm, then another blended update ---
-    swarm.advection(
-        V.sym, delta_t=DT, restore_points_to_domain_func=mesh.return_coords_to_bounds
-    )
+    swarm.advection(V.sym, delta_t=DT)
     _set_linear(T, -1.0, 4.0)  # T3 = -x + 4y
     T3 = lambda x, y: -x + 4.0 * y
     lag_ddt.update_post_solve(dt=DT)

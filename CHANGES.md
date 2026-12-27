@@ -35,13 +35,48 @@
       ``SemiLagrangian`` histories, the default ``semi_lagrangian`` stress
       history of viscoelastic solvers): one ``AdvDiffusionSLCN`` step on a
       ``SphericalShell`` differed from the same problem without units by up to
-      0.61 in a temperature of order 1 (mean 0.16), and on a deformed box by up
-      to 8e-4.
+      0.61 in a temperature of order 1 (mean temperature 0.16 against 0.32;
+      mean error over the nodes 0.16), and on a deformed box by up to 8e-4. A
+      viscoelastic stress history on the shell was off by up to 0.99 (53%).
 
     Models without reference quantities, and meshes whose analytic restore was in
     use (an undeformed box, annulus or ``CubedSphere``), were not affected. The
     facets are now built from the mesh's model coordinates; the same problem now
     gives the same answer with and without units to round-off.
+  - **Swarm outflow walls (#1446)**: ``swarm.outflow_boundaries = ["Bottom"]``
+    names the walls particles may leave through. A particle that crosses one is
+    removed at the end of the step and counted per wall in ``swarm.left_through``
+    (cumulative) and ``swarm.left_through_last_step``. Every other wall is closed.
+    Nothing enters through any wall, so where flow comes in through an outflow
+    wall the region behind it empties until inflow is built. Setting
+    ``mesh.return_coords_to_bounds = None``, which older docs gave as the way to
+    delete leaving particles, has not done that since the facet restore became
+    the fallback: it restores them against the facets. Nor does a closure of
+    your own that leaves points outside the mesh, such as an identity
+    (``lambda coords: coords``) or one that returns only some walls (an inflow
+    wall, leaving the outlet open): swarm advection now restores what the
+    closure leaves outside against the facets, so those particles stay on the
+    wall instead of leaving. Until now such a closure was the one way left to
+    let particles go. Name the open walls in ``outflow_boundaries`` instead.
+    The closure is still applied first, and the semi-Lagrangian trace-back,
+    which calls ``mesh.return_coords_to_bounds`` alone, is unchanged.
+    ``outflow_boundaries`` needs a simplicial mesh (triangles or tetrahedra)
+    and is refused on others when the walls are set; ``All_Boundaries`` opens
+    every wall.
+  - **A closed curved wall keeps its particles (#1446)**: an annulus or shell's
+    outer wall is straight edges (flat faces) between nodes on the circle
+    (sphere). A particle between an edge and the arc was not restored by the
+    radial closure, and the advection's migrate deleted it silently (12 of 13940
+    in 100 steps of convection). Swarm advection now also restores against the
+    real boundary facets. A box's face clamp is exact, so a box skips that step
+    while its walls have not moved.
+  - **A box whose wall a mover has moved keeps its particles (#1446)**: the face
+    clamp tested the old wall, and 646 of 2420 particles were lost in five steps
+    of flow towards a dented wall. Once the geometry changes, the facet step runs.
+  - **``restore_points_to_domain_func`` is deprecated (#1446)**: the argument to
+    ``Swarm.advection`` has had no effect since 2024 and now warns.
+    ``ddt.Lagrangian`` and ``FreeSurface`` no longer pass it, and
+    ``FreeSurface``'s ``swarm_restore_fn`` is deprecated with it.
 
 ## 2026-12-26
 
