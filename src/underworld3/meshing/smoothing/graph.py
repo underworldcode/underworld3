@@ -793,45 +793,80 @@ def _resolve_slip(mesh, slip_spec):
     return labels
 
 
-def _nearest_on_facets_2d(pts, seg, with_facet=False):
-    """Closest point on a set of 2D line segments. ``pts`` (m,2),
-    ``seg`` (nf,2,2). Returns (m,2) closest points (over all segments). With
-    ``with_facet``, also the index of the segment each lies on (the first on a
-    tie) and an (m,2) mask of that segment's ends whose span holds it: both
-    inside the segment, one at an end.
+def _point_blocks(npts, pairs_per_point, budget=2_000_000):
+    """(start, stop) blocks of points for a pass over (point, facet) pairs, each
+    block holding at most ``budget`` pairs (and at least one point)."""
+    m = max(1, budget // max(1, pairs_per_point))
+    return [(s0, min(s0 + m, npts)) for s0 in range(0, npts, m)]
+
+
+def _facet_blocks(pts, fac, index=None):
+    """Blocks of points with the facets each is tested against. ``fac`` is
+    (nf, nv, d), the same facets for every point, or (m, k, nv, d), each point's
+    own k facets; or, with ``index`` (m, k), each point's own k facets are
+    ``fac[index[i]]``, gathered a block at a time. Yields (s0, s1, p, F): the
+    block's points shaped (b, 1, d) and its facets shaped (nf, nv, d) or
+    (b, k, nv, d), which broadcast together."""
+    if index is not None:
+        for s0, s1 in _point_blocks(len(pts), index.shape[1]):
+            yield s0, s1, pts[s0:s1, None, :], fac[index[s0:s1]]
+        return
+    shared = fac.ndim == 3
+    for s0, s1 in _point_blocks(len(pts), fac.shape[-3]):
+        yield s0, s1, pts[s0:s1, None, :], (fac if shared else fac[s0:s1])
+
+
+def _dot(x, y):
+    return np.einsum('...i,...i->...', x, y)
+
+
+def _nearest_on_facets_2d(pts, seg, with_facet=False, index=None):
+    """Closest point on a set of 2D line segments. ``pts`` (m,2), ``seg``
+    (nf,2,2), or (m,k,2,2) for each point's own k segments (or ``seg`` (nf,2,2)
+    with ``index`` (m,k): the point's segments are ``seg[index[i]]``). Returns (m,2)
+    closest points (over all segments). With ``with_facet``, also the index of
+    the segment each lies on (the first on a tie; for per-point segments, its
+    index among that point's k) and an (m,2) mask of that segment's ends whose
+    span holds it: both inside the segment, one at an end.
 
     Which part of a segment holds the closest point is decided by the sign of
     the point's offset from each end along the segment, measured from that end,
     so a point beyond an end, or on the line through it, is at that end exactly
-    and the end itself is returned."""
-    a = seg[:, 0]; b = seg[:, 1]            # (nf,2)
-    ab = b - a
-    ab2 = np.einsum('fi,fi->f', ab, ab)
-    ab2 = np.where(ab2 > 1.0e-30, ab2, 1.0)
+    and the end itself is returned. Vectorised over points and segments, in
+    blocks of points."""
     out = np.empty_like(pts)
     facet = np.empty(len(pts), dtype=int)
     span = np.empty((len(pts), 2), dtype=bool)
-    for i, p in enumerate(pts):
-        da = ((p - a) * ab).sum(axis=1)
-        db = ((p - b) * ab).sum(axis=1)
+    for s0, s1, p, F in _facet_blocks(pts, seg, index):
+        a = F[..., 0, :]; b = F[..., 1, :]
+        ab = b - a
+        ab2 = _dot(ab, ab)
+        ab2 = np.where(ab2 > 1.0e-30, ab2, 1.0)
+        da = _dot(p - a, ab)                         # (b, k)
+        db = _dot(p - b, ab)
         at_a = da <= 0.0
         at_b = ~at_a & (db >= 0.0)
         t = np.where(at_a | at_b, 0.0, da / ab2)
-        proj = a + t[:, None] * ab           # (nf,2)
-        proj[at_b] = b[at_b]
-        d2 = ((proj - p) ** 2).sum(axis=1)
-        f = facet[i] = d2.argmin()
-        out[i] = proj[f]
-        span[i] = (not at_b[f], not at_a[f])
+        proj = a + t[..., None] * ab                 # (b, k, 2)
+        proj = np.where(at_b[..., None], b, proj)
+        d2 = ((proj - p) ** 2).sum(axis=-1)
+        f = d2.argmin(axis=1)
+        r = np.arange(s1 - s0)
+        facet[s0:s1] = f
+        out[s0:s1] = proj[r, f]
+        span[s0:s1, 0] = ~at_b[r, f]
+        span[s0:s1, 1] = ~at_a[r, f]
     return (out, facet, span) if with_facet else out
 
 
-def _nearest_on_facets_3d(pts, tri, with_facet=False):
-    """Closest point on a set of 3D triangles. ``pts`` (m,3),
-    ``tri`` (nf,3,3). Returns (m,3). With ``with_facet``, also the index of the
-    triangle each lies on (the first on a tie) and an (m,3) mask of that
-    triangle's vertices whose span holds it: all three inside it, two on an
-    edge, one at a vertex.
+def _nearest_on_facets_3d(pts, tri, with_facet=False, index=None):
+    """Closest point on a set of 3D triangles. ``pts`` (m,3), ``tri``
+    (nf,3,3), or (m,k,3,3) for each point's own k triangles (or ``tri``
+    (nf,3,3) with ``index`` (m,k): the point's are ``tri[index[i]]``). Returns (m,3).
+    With ``with_facet``, also the index of the triangle each lies on (the first
+    on a tie; for per-point triangles, its index among that point's k) and an
+    (m,3) mask of that triangle's vertices whose span holds it: all three inside
+    it, two on an edge, one at a vertex.
 
     The region of the triangle that holds the closest point (a vertex, an edge,
     or the inside) is decided first, from the signs of the point's offsets from
@@ -840,10 +875,8 @@ def _nearest_on_facets_3d(pts, tri, with_facet=False):
     onto that edge, or the projection onto the plane. A point beyond a vertex,
     including one on the line of an edge through it, is in that vertex's region
     and gets the vertex itself; which region holds a point is the topological
-    answer the side test needs, not one read back from the coordinates. Per-point
-    loop, vectorised over triangles."""
-    A = tri[:, 0]; B = tri[:, 1]; C = tri[:, 2]
-    AB = B - A; AC = C - A; BC = C - B
+    answer the side test needs, not one read back from the coordinates.
+    Vectorised over points and triangles, in blocks of points."""
     out = np.empty_like(pts)
     facet = np.empty(len(pts), dtype=int)
     span = np.empty((len(pts), 3), dtype=bool)
@@ -851,14 +884,16 @@ def _nearest_on_facets_3d(pts, tri, with_facet=False):
     def ratio(num, den):
         return num / np.where(den != 0.0, den, 1.0)
 
-    for i, p in enumerate(pts):
+    for s0, s1, p, F in _facet_blocks(pts, tri, index):
+        A = F[..., 0, :]; B = F[..., 1, :]; C = F[..., 2, :]
+        AB = B - A; AC = C - A; BC = C - B
         AP = p - A; BP = p - B; CP = p - C
-        d1 = np.einsum('fi,fi->f', AB, AP)
-        d2 = np.einsum('fi,fi->f', AC, AP)
-        d3 = np.einsum('fi,fi->f', AB, BP)
-        d4 = np.einsum('fi,fi->f', AC, BP)
-        d5 = np.einsum('fi,fi->f', AB, CP)
-        d6 = np.einsum('fi,fi->f', AC, CP)
+        d1 = _dot(AB, AP)
+        d2 = _dot(AC, AP)
+        d3 = _dot(AB, BP)
+        d4 = _dot(AC, BP)
+        d5 = _dot(AB, CP)
+        d6 = _dot(AC, CP)
         vc = d1 * d4 - d3 * d2
         vb = d5 * d2 - d1 * d6
         va = d3 * d6 - d5 * d4
@@ -876,25 +911,26 @@ def _nearest_on_facets_3d(pts, tri, with_facet=False):
         on_BC = rest & (va <= 0.0) & (d4 - d3 >= 0.0) & (d5 - d6 >= 0.0)
         inside = rest & ~on_BC
 
-        proj = np.empty_like(A)
-        proj[at_A] = A[at_A]
-        proj[at_B] = B[at_B]
-        proj[at_C] = C[at_C]
-        t = ratio(d1, d1 - d3)
-        proj[on_AB] = A[on_AB] + t[on_AB, None] * AB[on_AB]
-        t = ratio(d2, d2 - d6)
-        proj[on_AC] = A[on_AC] + t[on_AC, None] * AC[on_AC]
-        t = ratio(d4 - d3, (d4 - d3) + (d5 - d6))
-        proj[on_BC] = B[on_BC] + t[on_BC, None] * BC[on_BC]
+        # the regions are disjoint: each pair takes its own region's point
         denom = va + vb + vc
         v = ratio(vb, denom); w = ratio(vc, denom)
-        proj[inside] = (A[inside] + v[inside, None] * AB[inside]
-                        + w[inside, None] * AC[inside])
+        proj = A + v[..., None] * AB + w[..., None] * AC
+        t = ratio(d4 - d3, (d4 - d3) + (d5 - d6))
+        proj = np.where(on_BC[..., None], B + t[..., None] * BC, proj)
+        t = ratio(d2, d2 - d6)
+        proj = np.where(on_AC[..., None], A + t[..., None] * AC, proj)
+        t = ratio(d1, d1 - d3)
+        proj = np.where(on_AB[..., None], A + t[..., None] * AB, proj)
+        proj = np.where(at_C[..., None], C, proj)
+        proj = np.where(at_B[..., None], B, proj)
+        proj = np.where(at_A[..., None], A, proj)
 
-        dd = ((proj - p) ** 2).sum(axis=1)
-        f = facet[i] = dd.argmin()
-        out[i] = proj[f]
-        span[i] = (at_A[f] | on_AB[f] | on_AC[f] | inside[f],
-                   at_B[f] | on_AB[f] | on_BC[f] | inside[f],
-                   at_C[f] | on_AC[f] | on_BC[f] | inside[f])
+        dd = ((proj - p) ** 2).sum(axis=-1)
+        f = dd.argmin(axis=1)
+        r = np.arange(s1 - s0)
+        facet[s0:s1] = f
+        out[s0:s1] = proj[r, f]
+        span[s0:s1, 0] = (at_A | on_AB | on_AC | inside)[r, f]
+        span[s0:s1, 1] = (at_B | on_AB | on_BC | inside)[r, f]
+        span[s0:s1, 2] = (at_C | on_AC | on_BC | inside)[r, f]
     return (out, facet, span) if with_facet else out
