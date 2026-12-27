@@ -502,15 +502,20 @@ class UnitAwareArray(NDArray_With_Callback):
         UnitAwareArray, ndarray, or scalar
             Wrapped result with units (or plain array if dimensionless)
         """
-        if np.isscalar(result):
-            # Scalar results don't need unit tracking
-            return result
-
         # Determine final units
         if units == "__unspecified__":
             final_units = self._units
         else:
             final_units = units
+
+        if np.isscalar(result):
+            # A 0-d array's arithmetic (one element of a degC array converted
+            # to K, say) gave a bare number, its units dropped: it is a quantity,
+            # as a reduction's result is. Truth values stay plain.
+            if final_units is None or isinstance(result, (bool, np.bool_)):
+                return result
+            import underworld3 as uw
+            return uw.function.quantity(result, final_units)
 
         # If dimensionless (units explicitly set to None), return plain array
         if final_units is None:
@@ -1388,6 +1393,47 @@ class UnitAwareArray(NDArray_With_Callback):
             raise _offset_refusal("a quotient", self._units) from err
         return self._wrap_result(result, units)
 
+    # One element of an array in degC or degF is a 0-d array in that unit, not a
+    # bare number holding the degC magnitude: arithmetic with it is refused like
+    # the array's, .to("K") converts it, and float(), formatting, printing,
+    # plotting and writing still give the degC number. A bare 1000 (degC) times
+    # 3e-5 /K gave 0.0300 with no message; right is 0.0382, from 1273.15 K.
+    # Arrays in other units give bare numbers, as numpy does.
+    def _offset_element(self, value):
+        return UnitAwareArray(np.asarray(value), units=self._units,
+                              unit_checking=self._unit_checking,
+                              auto_convert=self._auto_convert)
+
+    def _in_an_offset_unit(self):
+        return self._units is not None and _is_offset_unit(self._units)
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if not isinstance(result, np.ndarray) and self._in_an_offset_unit():
+            return self._offset_element(result)
+        return result
+
+    def item(self, *args):
+        value = super().item(*args)
+        if self._in_an_offset_unit():
+            return self._offset_element(value)
+        return value
+
+    def __round__(self, ndigits=None):
+        """round() of one element (a 0-d array): with ``ndigits``, still in its
+        units; without, the nearest int, as for a number."""
+        if ndigits is None:
+            return round(float(self))
+        return self._offset_element(np.round(np.asarray(self), ndigits)) \
+            if self.ndim == 0 else np.round(self, ndigits)
+
+    def __iter__(self):
+        if not self._in_an_offset_unit():
+            return super().__iter__()
+        if self.ndim == 0:
+            raise TypeError("iteration over a 0-d array")
+        return (self[i] for i in range(len(self)))
+
     def __repr__(self):
         """String representation including units."""
         base_repr = super().__repr__()
@@ -2215,8 +2261,10 @@ def _is_offset_unit(units, _cache={}):
 
 def _offset_refusal(what, units):
     """The refusal for ``what`` (an operation) on an array in an offset unit."""
-    from underworld3.function.quantities import _temperature_needs_kelvin_message
-    return ValueError(f"{what}: " + _temperature_needs_kelvin_message(f"an array in {units}"))
+    from underworld3.function.quantities import (
+        _CONVERT_AN_ARRAY, _temperature_needs_kelvin_message)
+    return ValueError(f"{what}: " + _temperature_needs_kelvin_message(
+        f"an array in {units}", _CONVERT_AN_ARRAY))
 
 
 def _refuse_temperature_arithmetic(*operands):
@@ -2224,13 +2272,14 @@ def _refuse_temperature_arithmetic(*operands):
     one (stored in kelvin, so its units do not show it), is refused, with the
     message every form gives."""
     from underworld3.function.quantities import (
-        _a_temperature_needs_kelvin, _temperature_needs_kelvin_message)
+        _CONVERT_AN_ARRAY, _a_temperature_needs_kelvin, _temperature_needs_kelvin_message)
     for x in operands:
         refusal = _a_temperature_needs_kelvin(x)
         if refusal is None:
             units = _operand_units(x)
             if units is not None and _is_offset_unit(units):
-                refusal = _temperature_needs_kelvin_message(f"an array in {units}")
+                refusal = _temperature_needs_kelvin_message(
+                    f"an array in {units}", _CONVERT_AN_ARRAY)
         if refusal is not None:
             raise ValueError(refusal)
 

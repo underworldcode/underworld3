@@ -56,10 +56,13 @@ def _refuse_a_field_in_an_offset_unit(units, what):
             f"uw.quantity(20, \"degC\").to(\"K\") and read them with .to(\"degC\").")
 
 
-def _temperature_needs_kelvin_message(shown):
+_CONVERT_A_QUANTITY = 'uw.quantity(20, "degC").to("K")'
+_CONVERT_AN_ARRAY = 'A.to("K") for an array A'
+
+
+def _temperature_needs_kelvin_message(shown, convert=_CONVERT_A_QUANTITY):
     return (f"{shown}: arithmetic with a temperature needs kelvin. Convert it "
-            f"first, as in uw.quantity(20, \"degC\").to(\"K\"), and give a "
-            f"temperature difference in K.")
+            f"first, as in {convert}, and give a temperature difference in K.")
 
 
 class UWQuantity:

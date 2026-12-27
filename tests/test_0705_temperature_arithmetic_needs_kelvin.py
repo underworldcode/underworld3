@@ -256,8 +256,11 @@ def test_a_degC_boundary_value_on_a_kelvin_field_converts(model, named):
     p.add_dirichlet_bc(top, "Top")
     p.solve()
     values = np.asarray(T.array).ravel()
-    assert np.isclose(values.min(), 293.15, atol=1e-6)
-    assert np.isclose(values.max(), 303.15, atol=1e-6)
+    from mpi4py import MPI                      # no one rank need hold both walls
+    lowest = uw.mpi.comm.allreduce(float(np.min(values, initial=np.inf)), op=MPI.MIN)
+    highest = uw.mpi.comm.allreduce(float(np.max(values, initial=-np.inf)), op=MPI.MAX)
+    assert np.isclose(lowest, 293.15, atol=1e-6)
+    assert np.isclose(highest, 303.15, atol=1e-6)
 
 
 def test_a_field_saved_in_degC_is_read_in_as_kelvin(model, tmp_path):
@@ -267,7 +270,7 @@ def test_a_field_saved_in_degC_is_read_in_as_kelvin(model, tmp_path):
     were written as the model's numbers, kelvin, under a degC label, and are
     read as they were."""
     import h5py, warnings
-    out = str(tmp_path)
+    out = uw.mpi.comm.bcast(str(tmp_path), root=0)     # one folder for every rank
     strict = uw.is_strict_units_active()
     uw.use_strict_units(model == "references")
     try:
@@ -300,3 +303,167 @@ def test_a_field_saved_in_degC_is_read_in_as_kelvin(model, tmp_path):
         assert np.allclose(values, 300.0, atol=1e-9), (values.min(), values.max())
     finally:
         uw.use_strict_units(strict)
+
+
+# --- one element of a degC array -------------------------------------------------
+# One element of an array in degC was a bare number holding the degC magnitude,
+# so T.array.to("degC")[0,0,0] * alpha gave 0.0300 for 1000 degC (right: 0.0382,
+# from 1273.15 K) with no message; so did .item(), iterating, and evaluate's
+# result read in degC. An element is now a 0-d array in degC: arithmetic with it
+# is refused like the array's, .to("K") converts it, and it still prints,
+# formats, plots and writes as the degC number it is.
+
+_ALPHA = q(3e-5, "1/K")
+_ARRAY_REFUSED = r'needs kelvin.*A\.to\("K"\) for an array'
+
+
+def _degC(values=(20.0, 30.0, 40.0), unit="degC"):
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    return UnitAwareArray(np.array(values), units=unit)
+
+
+_ELEMENT = {
+    "index": lambda A: A[0],
+    "item": lambda A: A.item(0),
+    "iterate": lambda A: next(iter(A)),
+    "negative-index": lambda A: A[-1],
+}
+
+
+@pytest.mark.parametrize("unit", ["degC", "degF"])
+@pytest.mark.parametrize("take", list(_ELEMENT))
+@pytest.mark.parametrize("form", ["times-a-quantity", "a-quantity-times", "times-a-number",
+                                  "plus-a-number", "negated"])
+def test_arithmetic_with_one_element_of_a_degC_array_is_refused(take, form, unit):
+    element = _ELEMENT[take](_degC(unit=unit))
+    make = {"times-a-quantity": lambda t: t * _ALPHA, "a-quantity-times": lambda t: _ALPHA * t,
+            "times-a-number": lambda t: t * 2, "plus-a-number": lambda t: t + 1,
+            "negated": lambda t: -t}[form]
+    with pytest.raises(ValueError, match=_REFUSED):
+        make(element)
+
+
+@pytest.mark.parametrize("take", list(_ELEMENT))
+def test_one_element_of_a_degC_array_converts_to_kelvin(take):
+    element = _ELEMENT[take](_degC((1000.0, 20.0, 30.0)))
+    if take == "negative-index":
+        element = _degC((20.0, 30.0, 1000.0))[-1]
+    got = element.to("K") * _ALPHA
+    assert float(np.asarray(getattr(got, "magnitude", got))) == pytest.approx(1273.15 * 3e-5)
+
+
+def test_one_element_of_a_degC_array_reads_as_its_degC_number():
+    """What degC is read for: printing, formatting, float, plotting, writing."""
+    import io
+    A = _degC()
+    t = A[0]
+    assert str(t).startswith("20.0") and "degree_Celsius" in str(t)
+    assert f"{t:.1f}" == "20.0"
+    assert float(t) == 20.0
+    assert t > 15 and not t > 25
+    assert np.allclose(np.asarray([A[0], A[2]], dtype=float), [20.0, 40.0])
+    assert np.allclose([float(x) for x in A], [20.0, 30.0, 40.0])
+    buf = io.StringIO()
+    np.savetxt(buf, np.asarray(A))          # np.savetxt(A) itself refuses any units
+    assert np.allclose(np.loadtxt(io.StringIO(buf.getvalue())), [20.0, 30.0, 40.0])
+    assert ",".join(f"{x:.2f}" for x in A) == "20.00,30.00,40.00"
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    line, = plt.plot([0, 1], [A[0], A[1]])
+    assert np.allclose(np.asarray(line.get_ydata(), dtype=float), [20.0, 30.0])
+    plt.close("all")
+
+
+def test_one_element_of_a_kelvin_array_is_still_its_number():
+    A = _degC((293.15, 300.0), unit="K")
+    assert type(A[0]) is np.float64 and A[0] == pytest.approx(293.15)
+    assert A.item(0) == pytest.approx(293.15) and type(A.item(0)) is float
+    assert [type(x) for x in A] == [np.float64, np.float64]
+
+
+def test_one_element_of_a_field_read_in_degC_is_refused_in_arithmetic(model):
+    if model == "no-references":
+        pytest.skip("a field with units needs reference quantities (strict units)")
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
+                                        maxCoords=(q(1, "km"), q(1, "km")))
+    T = uw.discretisation.MeshVariable("Tel", mesh, 1, degree=1, units="K")
+    T.array[...] = q(1000, "degC").to("K")
+    at = uw.function.evaluate(T.sym, _POINT).to("degC")      # collective
+    reads = {}
+    if T.array.shape[0]:
+        reads["array"] = T.array.to("degC")[0, 0, 0]
+    if at.size:
+        reads["evaluate"] = at[0, 0, 0]
+    for how, t in reads.items():
+        with pytest.raises(ValueError, match=_REFUSED):
+            t * _ALPHA
+        got = t.to("K") * _ALPHA
+        assert float(np.asarray(getattr(got, "magnitude", got))) == pytest.approx(
+            1273.15 * 3e-5, rel=1e-9), how
+
+
+def test_the_message_for_an_array_says_convert_the_array():
+    with pytest.raises(ValueError, match=_ARRAY_REFUSED):
+        _degC() * 2
+    with pytest.raises(ValueError, match=_ARRAY_REFUSED):
+        _degC()[0] * 2
+
+
+def test_a_swarm_variable_saved_in_degC_is_read_in_as_kelvin_with_the_notice(model, tmp_path):
+    """As for a mesh variable: a swarm variable written when it could be declared
+    in degC is read into a variable in K with one notice, in both modes."""
+    import h5py, json, warnings
+    out = uw.mpi.comm.bcast(str(tmp_path), root=0)     # one folder for every rank
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(model == "references")
+    try:
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(3, 3), minCoords=(0.0, 0.0),
+                                            maxCoords=(1.0, 1.0))
+        swarm = uw.swarm.Swarm(mesh)
+        S = swarm.add_variable("Tsw", 1, units="K")
+        swarm.populate(fill_param=2)
+        S.array[...] = q(300, "K") if model == "references" else 300.0
+        swarm.write_timestep("old", "sw", swarmVars=[S], outputPath=out, index=0)
+        uw.mpi.barrier()
+        if uw.mpi.rank == 0:          # as the earlier writer labelled a degC variable
+            with h5py.File(f"{out}/old.sw.Tsw.00000.h5", "r+") as h:
+                meta = json.loads(h["data"].attrs["units_metadata"])
+                meta["variable_units"] = "degree_Celsius"
+                h["data"].attrs["units_metadata"] = json.dumps(meta)
+        uw.mpi.barrier()
+
+        swarm2 = uw.swarm.Swarm(mesh)
+        S2 = swarm2.add_variable("Tsw2", 1, units="K")
+        swarm2.populate(fill_param=2)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            S2.read_timestep("old", "sw", "Tsw", 0, outputPath=out)
+        said = [w for w in caught if "read in as K" in str(w.message)]
+        if uw.mpi.rank == 0:
+            assert len(said) == 1, [str(w.message) for w in caught]
+        values = np.asarray(S2.array, dtype=float).ravel()
+        assert np.allclose(values, 300.0, atol=1e-9), (values.min(), values.max())
+    finally:
+        uw.use_strict_units(strict)
+
+
+def test_one_element_converted_to_kelvin_keeps_its_units_in_arithmetic():
+    """A 0-d array's arithmetic gave a bare number (units dropped); it now gives
+    a quantity, as a reduction (A.max()) does."""
+    heat = _degC((1000.0, 20.0))[0].to("K") * q(4.0, "J/kg/K")
+    assert heat.to("J/kg").magnitude == pytest.approx(1273.15 * 4.0), repr(heat)
+    expansion = _degC((1000.0, 20.0))[0].to("K") * _ALPHA        # dimensionless
+    assert float(np.asarray(getattr(expansion, "magnitude", expansion))) == pytest.approx(
+        1273.15 * 3e-5)
+    doubled = _degC((20.0,))[0].to("K") * 2
+    assert float(doubled.to("K").magnitude) == pytest.approx(586.3)
+    assert (_degC((20.0,))[0].to("K") > 290) is not None      # comparisons still plain
+
+
+def test_one_element_of_a_degC_array_rounds():
+    t = round(_degC((20.26,))[0], 1)
+    assert float(t) == pytest.approx(20.3) and f"{t:.1f}" == "20.3"
+    with pytest.raises(ValueError, match=_REFUSED):
+        t * 2
+    assert round(_degC((20.6,))[0]) == 21

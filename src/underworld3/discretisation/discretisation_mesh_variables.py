@@ -72,21 +72,32 @@ def _saved_in_an_offset_unit_read_in_kelvin(dataset, values, units):
     in as kelvin, with one message per file and field (on rank 0): the file
     stays readable, into a field declared in K."""
     from underworld3.scaling import units as ureg
+    if not _saved_in_an_offset_unit(dataset.file.filename, dataset.name, units, stacklevel=4):
+        return values, units
+    return ureg.Quantity(numpy.asarray(values, dtype=float), units).to("kelvin").magnitude, "kelvin"
+
+
+def _saved_in_an_offset_unit(filename, name, units, stacklevel=3):
+    """Whether ``units`` (a saved field's) is degC or degF; if so, the one
+    message per file and field (on rank 0) that it is read in as kelvin. Mesh
+    and swarm variables give the same message."""
+    from underworld3.scaling import units as ureg
+    if not units:
+        return False
     try:
         offset = not ureg.Quantity(1.0, units)._is_multiplicative
     except Exception:
-        return values, units
-    if not offset:
-        return values, units
-    key = (dataset.file.filename, dataset.name)
-    if key not in _OFFSET_UNIT_FILES_REPORTED:
-        _OFFSET_UNIT_FILES_REPORTED.add(key)
-        if uw.mpi.rank == 0:
-            import warnings
-            warnings.warn(
-                f"{dataset.name} in {dataset.file.filename} was saved in {units}; it is "
-                f"read in as K (fields are declared in K)", stacklevel=3)
-    return ureg.Quantity(numpy.asarray(values, dtype=float), units).to("kelvin").magnitude, "kelvin"
+        return False
+    if offset:
+        key = (filename, name)
+        if key not in _OFFSET_UNIT_FILES_REPORTED:
+            _OFFSET_UNIT_FILES_REPORTED.add(key)
+            if uw.mpi.rank == 0:
+                import warnings
+                warnings.warn(
+                    f"{name} in {filename} was saved in {units}; it is "
+                    f"read in as K (fields are declared in K)", stacklevel=stacklevel)
+    return offset
 
 
 def _physical_dataset_model_values(dataset):

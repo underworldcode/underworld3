@@ -34,7 +34,18 @@ What you must change:
   K field (`T.array[...] = uw.quantity(20, "degC")` stores 293.15 K), a boundary
   value in degC on a K field still converts, and `T.array.to("degC")` reads it
   back. A file written when a field could be declared in degC is still read,
-  into a field in K, with one message.
+  into a field in K, with one message; a swarm variable gives the same message.
+- One element of an array in degC or degF (`A[0]`, `T.array.to("degC")[0, 0, 0]`,
+  `A.item(0)`, iterating) is a 0-d array in that unit. It used to be a bare
+  number holding the degC magnitude, so `T.array.to("degC")[0, 0, 0] * alpha`
+  gave 0.0300 for 1000 degC, where 0.0382 is right, with no message. Arithmetic
+  with an element is now refused like the array's, and `.to("K")` converts it.
+  `print`, f-string formatting, `float()`, `round()`, plotting and
+  `np.savetxt(np.asarray(A))` still give the degC numbers, and `A.tolist()` still
+  gives plain degC numbers. An element of an array in other units is a plain
+  number, as before. Arithmetic on a 0-d array with units gives a quantity: it
+  used to give a bare number with the units dropped. For an array, the message
+  suggests `A.to("K")`.
 - Give a reference temperature (`set_reference_quantities`) in K: one in degC or
   degF is refused (`1000 degC`, meant as a temperature scale, became 1273.15 K).
 
