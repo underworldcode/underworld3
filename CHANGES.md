@@ -51,10 +51,18 @@
     wall the region behind it empties until inflow is built. Setting
     ``mesh.return_coords_to_bounds = None``, which older docs gave as the way to
     delete leaving particles, has not done that since the facet restore became
-    the fallback: it restores them against the facets. Use
-    ``outflow_boundaries``. It needs a simplicial mesh (triangles or
-    tetrahedra) and is refused on others when the walls are set;
-    ``All_Boundaries`` opens every wall.
+    the fallback: it restores them against the facets. Nor does a closure of
+    your own that leaves points outside the mesh, such as an identity
+    (``lambda coords: coords``) or one that returns only some walls (an inflow
+    wall, leaving the outlet open): swarm advection now restores what the
+    closure leaves outside against the facets, so those particles stay on the
+    wall instead of leaving. Until now such a closure was the one way left to
+    let particles go. Name the open walls in ``outflow_boundaries`` instead.
+    The closure is still applied first, and the semi-Lagrangian trace-back,
+    which calls ``mesh.return_coords_to_bounds`` alone, is unchanged.
+    ``outflow_boundaries`` needs a simplicial mesh (triangles or tetrahedra)
+    and is refused on others when the walls are set; ``All_Boundaries`` opens
+    every wall.
   - **A closed curved wall keeps its particles (#1446)**: an annulus or shell's
     outer wall is straight edges (flat faces) between nodes on the circle
     (sphere). A particle between an edge and the arc was not restored by the
