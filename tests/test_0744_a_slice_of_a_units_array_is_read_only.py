@@ -82,23 +82,25 @@ def _values(var):
 
 
 def _assert_slice_written(var, n, written, start):
-    """``var.array[:n] = x`` was stored as ``written`` (in the variable's units).
+    """``var.array[:n] = x`` was stored as ``written`` (in the variable's units),
+    and the other rows kept ``start``.
 
-    In serial: the first n values are ``written``. On more than one rank a write
-    through the variable is rank-local by local row and is then synchronised, so a
-    row that is a ghost copy of a node owned elsewhere takes its owner's value:
-    there, every value is ``written`` or ``start`` and ``written`` is stored
-    somewhere. A wrong conversion (800000 mK stored as 800000 or 0.8) fails both
-    ways. Reduced over the ranks so they pass or fail together."""
+    A write through the variable is rank-local by local row and is then
+    synchronised, so a row that is a ghost copy of a node owned elsewhere takes
+    its owner's value. Only the rows this rank owns are checked: owned rows in the
+    slice hold ``written``, owned rows outside it hold ``start``. In serial every
+    row is owned. Reduced over the ranks (LAND) so they pass or fail together,
+    and a rank that dropped its part of the write fails all of them."""
     values = _values(var)
-    if uw.mpi.size == 1:
-        assert values[:n] == pytest.approx(written)
-        return
+    # which local rows this rank owns (collective); on the wrapped base variable
+    owned = np.asarray(getattr(var, "_base_var", var)._owned_row_mask(), dtype=bool)
+    inside = np.arange(values.size) < n
+    ok = bool(np.all(np.isclose(values[owned & inside], written))
+              and np.all(np.isclose(values[owned & ~inside], start)))
     comm = uw.mpi.comm
-    either = bool(np.all(np.isclose(values, written) | np.isclose(values, start)))
-    stored = bool(np.any(np.isclose(values, written)))
-    assert comm.allreduce(either, op=uw.mpi._MPI.LAND), "a value is neither written nor kept"
-    assert comm.allreduce(stored, op=uw.mpi._MPI.LOR), "the written value is stored nowhere"
+    checked = comm.allreduce(int(np.count_nonzero(owned & inside)), op=uw.mpi._MPI.SUM)
+    assert checked > 0, "no rank owns a row of the slice: nothing was checked"
+    assert comm.allreduce(ok, op=uw.mpi._MPI.LAND), "an owned row is not the written or kept value"
 
 
 # --- a held slice refuses writes, with the hint ---------------------------------
