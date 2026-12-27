@@ -10,8 +10,9 @@ no separate linear path and no up-front nonlinearity probe.
 
 Each increment is solved by a self-contained fieldsplit-Schur KSP by default: the
 velocity block is geometric FMG on the custom prolongation whenever this solver has a
-hierarchy — registered by ``set_custom_fmg`` or owned by an ``adapt()`` child mesh —
-which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
+hierarchy — registered by ``set_custom_fmg``, owned by an ``adapt()`` child mesh, or,
+for a Stokes solve, the mesh's own refinement levels (``_rotated_mesh_levels_wanted``)
+— which is the PREFERRED route, else GAMG; the option bundle for both is the shared one
 in ``underworld3.utilities.multigrid_options``, so the rotated velocity block is
 configured identically to the native and standard custom-P routes.
 The Schur complement is preconditioned by the native 1/mu pressure mass (plus the
@@ -143,6 +144,21 @@ def _point_coord(dm, dim, cvec, csec, v0, v1, q):
 # is warned about, since real and discretisation fluxes can mix at coarse h.
 _NET_FLUX_REFUSE = 2.0e-2
 _NET_FLUX_WARN = 1.0e-3
+
+# The loop's absolute floor when the user sets no snes_atol (#1423): c·S, with S
+# the residual of the problem at rest (zero velocity and pressure, the wall datum
+# in place, the stress history in the fields) and c = min(this, rtol), so a
+# tolerance tighter than the constant is honoured. A fixed floor of 1e-11 made a
+# linear problem's answer depend on its load: below a load of about 1e-7 the floor
+# alone decided, and from 1e-10 the zero guess was accepted as converged.
+# Measured, the smallest ||F̂||/S a converged solve reaches: 1e-15 to 1e-13 at
+# viscosity contrasts up to 1e4, 2e-12 to 2e-11 at 1e6, 8e-11 at 1e8 (annuli, a
+# shell, a large hydrostatic pressure, a datum, a viscoelastic fault near steady
+# state); 1e-9 is ten times the worst. At load 1, S was 1e-2 to 1e-1 on those
+# meshes, so the floor is looser than the old one there, never tighter. Round-off
+# grows with the contrast and the refinement: contrasts of 1e8 to 1e10 may need a
+# user snes_atol.
+_ROTATED_FLOOR_RELATIVE = 1.0e-9
 
 
 def _datum_net_flux(solver, datum_specs):
@@ -1745,7 +1761,7 @@ def _backtracking_line_search(u, d, rnorm, rotated_residual, Q, Qt, normal_rows,
 
 def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                            verbose=False, zero_init_guess=True, picard=0,
-                           rtol=None, atol=1.0e-11, stol=1.0e-8, max_it=50,
+                           rtol=None, atol=None, stol=1.0e-8, max_it=50,
                            force_operator_refresh=False):
     """THE rotated strong-free-slip solve (linear and nonlinear models alike): a
     manual outer Newton/Picard loop that rotates the residual F(u), the Jacobian
@@ -1843,6 +1859,12 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
           measured, and, on a cold start that lifts a datum, the norm of the
           lifted right-hand side on the free rows (the forcing the datum exerts
           on the interior, #883);
+        * ``"atol_floor"``, ``"floor_scale"`` — the absolute floor of the test
+          ``‖F̂‖ <= rtol·ref + atol`` and its scale S (#1423): with no user
+          ``snes_atol`` the floor is ``min(1e-9, rtol)·S``, S the residual at rest
+          (zero velocity and pressure, the wall datum imposed, the stress history
+          in the fields); a user's ``snes_atol``, zero included, is the floor as
+          given and S is None;
         * ``"fnorm_rest"`` — the rest-state residual ‖F̂(0)‖, measured only for a
           warm start of a stationary equation; ``None`` otherwise;
         * ``"rnorm_history"`` — the residual norm at each pass of the loop, the
@@ -1905,6 +1927,10 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     solver._update_constants(record=False)
     if rtol is None:
         rtol = float(solver.tolerance)
+    # atol=None: the absolute floor follows the problem's size (#1423); a number
+    # (a user's snes_atol, zero included) is absolute and used as given
+    atol_user = atol
+    floor_c = min(_ROTATED_FLOOR_RELATIVE, rtol)
     # A negative cap carries PETSc's meaning. PETSC_UNLIMITED lifts the cap;
     # PETSc still stops at its function-count limit (snes_max_funcs, 10000),
     # and this loop evaluates one residual per increment, so it stops there
@@ -2295,6 +2321,37 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         Fz.destroy()
         dm.restoreGlobalVec(z)
 
+    # The scale S of the absolute floor (#1423): the residual at rest, with the
+    # wall datum imposed and the history in the fields. A cold start's r0 is that
+    # residual (a lifted datum joins below), and so is a stationary warm start's
+    # rest-state residual; a warm start of an equation with memory (whose
+    # reference is the step's own r0) or one with a datum (which F̂(0) ignores)
+    # measures it here, one residual more. Collective: every rank takes the same
+    # branch (zero_init_guess, the reference rule and the datum flag agree).
+    def rest_scale():
+        z = dm.getGlobalVec()
+        z.set(0.0)
+        if datum_active:
+            _impose_normal_constraint(z, Q, Qt, normal_rows, datum_map)
+        Fz = rotated_residual(z)
+        n = Fz.norm()
+        Fz.destroy()
+        dm.restoreGlobalVec(z)
+        return n
+
+    s_rest = None
+    if atol_user is None and not zero_init_guess and (fnorm_rest is None or datum_active):
+        s_rest = rest_scale()
+
+    def floor_for(ref_now):
+        """``(atol, S)`` for the current reference: the user's floor as given, or
+        ``min(1e-9, rtol)·S``."""
+        if atol_user is not None:
+            return atol_user, None
+        scale = ref_now if s_rest is None else max(ref_now, s_rest)
+        return floor_c * scale, scale
+
+    atol, floor_scale = atol_user, None
     r0 = None
     ref = None
     last_reason = 0
@@ -2333,11 +2390,13 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             round_off = getattr(solver, "_residual_round_off", None)
             if round_off is not None and rtol > 0:
                 ref = max(ref, round_off(u.getSize()) / rtol)
+            atol, floor_scale = floor_for(ref)
         if verbose:
             mpi.pprint(f"[rotated_bc] nonlinear iter {iters:2d}  |F̂|={rnorm:.6e}  "
                        f"rel={rnorm/(ref+1e-300):.3e}  [{phase}]")
         # residual convergence (relative to the reference scale, plus an absolute
-        # floor so an already-converged warm start does not chase machine noise).
+        # floor, relative to the problem's size, so an already-converged warm start
+        # does not chase machine noise).
         if rnorm <= rtol * ref + atol and not (lift_datum and iters == 0):
             # (the lift of a cold-start datum rides the first increment, so a
             # zero residual at u = 0 is not convergence until it has been applied)
@@ -2463,7 +2522,10 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
                     fnorm_rest = Fz.norm()
                     Fz.destroy()
                     dm.restoreGlobalVec(z)
+                if s_rest is not None:
+                    s_rest = rest_scale()
                 ref = max(r0, fnorm_rest) if fnorm_rest is not None else r0
+                atol, floor_scale = floor_for(ref)
         if diag_scale is None:
             diag_scale = _velocity_diag_scale(Aop, solver)
         bhat = Fhat.copy()
@@ -2487,6 +2549,7 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             _zero_rows_local(lifted, normal_rows)
             ref = max(ref, lifted.norm())
             lifted.destroy()
+            atol, floor_scale = floor_for(ref)
             # A declared pressure null space says the domain is enclosed, so the
             # datum's net normal flux must vanish: one with a real net flux has no
             # solution, and was only warned about after the solve (#1296).
@@ -2659,6 +2722,11 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
         mpi.pprint(f"[rotated_bc] WARNING: nonlinear rotated free-slip did NOT converge "
                    f"in {newton_its} iterations (rel |F̂| = {rel:.2e} of the reference "
                    f"residual); the fields hold the last (unconverged) iterate.")
+        if ref is not None and 0.0 < atol and rnorm <= 100.0 * atol:
+            mpi.pprint(f"[rotated_bc] note: the residual ({rnorm:.2e}) is within 100 "
+                       f"times the absolute floor ({atol:.2e}); the solve may have "
+                       f"reached rounding level (high viscosity contrasts can). "
+                       f"snes_atol sets the floor.")
 
     # The quotient projection makes the outer test blind to the pressure-gauge
     # component. A COMPATIBLE datum leaves that component at discretisation
@@ -2790,6 +2858,8 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
     if xhat is not None:
         xhat.destroy()                       # unused lift vector (loop exited before it)
 
+    _say_velocity_pc_option_is_unread(
+        solver, "direct-LU" if use_lu else (ctx or {}).get("velocity_pc"))
     return {"Q": Q, "Qt": Qt, "reaction": reaction, "U": u,
             # the message the solver raises, after recording this result (#907)
             "linear_failure": linear_failure,
@@ -2805,6 +2875,9 @@ def solve_rotated_freeslip(solver, boundaries, remove_rotation_gauge=True,
             # the rest-state residual ‖F̂(0)‖ (warm starts only; None cold) and the
             # reference the convergence and switch tests compare against
             "fnorm_rest": fnorm_rest, "ref": ref,
+            # the absolute floor of this solve and its scale S, the rest-state
+            # residual (None when the user set snes_atol, which is used as given)
+            "atol_floor": atol, "floor_scale": floor_scale,
             "rnorm_history": rnorm_history, "line_search_alpha": line_search_alpha,
             "vel_its_last": vel_its_last, "pres_its_last": pres_its_last,
             # applications of each sub-solve that stopped at its cap, over the
@@ -3096,6 +3169,75 @@ def _correct_adjoint_gauge(solver, Q, Qt, normal_rows, muhat, solve_constrained)
     solver._rotated_adjoint_gauge_report = gauge
 
 
+def _say_velocity_pc_option_is_unread(solver, velocity_pc):
+    """Say once per solver and value that a ``fieldsplit_velocity_pc_type`` of the
+    user's own is not read by the rotated route, and which method the solve used
+    (``velocity_pc``, as ``_rotated_freeslip_info`` records it). Its velocity
+    block is built here, from index sets, as geometric multigrid on a hierarchy
+    or GAMG; the choice is made with ``solver.preconditioner`` or
+    ``custom_mg.set_custom_fmg``. A value set before the first solve also turns
+    the automatic mesh levels off (the option counts as the user's own
+    preconditioner), so a refined mesh then gets GAMG; set after an automatic
+    solve, the levels already taken are kept.
+
+    A value is the user's when it differs from the one UW3 recorded writing
+    (``_user_overridden_pc_options``), the same test the option bundles use, so a
+    user's "gamg" is not told: it is the value UW3 writes there itself. The value
+    is the same on every rank, so rank 0 alone prints and the record is kept on
+    every rank."""
+    if getattr(solver, "_pc_option_prefix", None) != "fieldsplit_velocity_":
+        return
+    value = dict(solver._user_overridden_pc_options).get("pc_type")
+    if value is None or getattr(solver, "_velocity_pc_option_told", None) == value:
+        return
+    from underworld3 import mpi
+    used = {"custom-FMG": "geometric multigrid on the levels it was given",
+            "GAMG": "GAMG (the option turns the mesh's automatic levels off)",
+            "direct-LU": "a direct LU solve"}.get(velocity_pc, str(velocity_pc))
+    mpi.pprint(
+        f"[rotated_bc] NOTICE: fieldsplit_velocity_pc_type = {value!r} is not read by "
+        f"a solve with rotated free slip, which builds its velocity block itself; "
+        f"this solve used {used}. Choose with solver.preconditioner = 'gamg' or "
+        f"'fmg', or register levels with custom_mg.set_custom_fmg.")
+    solver._velocity_pc_option_told = value
+
+
+def _rotated_mesh_levels_wanted(solver):
+    """Whether a rotated solve takes its mesh's own refinement levels as its
+    velocity block's geometric multigrid without being asked.
+
+    Native FMG cannot serve a rotated solve (its fieldsplit is built from index
+    sets, not the DM), so before this a Stokes solve on a refined mesh ran its
+    velocity block on GAMG unless the levels were registered by hand. On a
+    spherical shell at np 4, GAMG reached its 200-iteration cap where the
+    registered levels took 9 iterations. The automatic choice is limited to
+    what was measured and approved: a Stokes velocity block (the mixed
+    elasticity solver, a Stokes subclass, is left out on purpose), a mesh with
+    refinement levels and no split-node fault, and a solver whose preconditioner
+    is "auto" or "fmg" and not set by the user's own options. A registration
+    (set_custom_fmg) and an adapt child's own tail are resolved before this is
+    read. A failed build of these levels is not tried again until the mesh
+    moves. Every input is a setting every rank holds, so the answer is agreed.
+    """
+    from underworld3.systems.solvers import SNES_Stokes
+    from underworld3.systems.elasticity import SNES_Elasticity_Mixed
+    if not isinstance(solver, SNES_Stokes) or isinstance(solver, SNES_Elasticity_Mixed):
+        return False
+    mesh = solver.mesh
+    if len(getattr(mesh, "dm_hierarchy", None) or ()) < 2:
+        return False
+    if getattr(mesh, "_fault_specs", None):
+        return False
+    if (getattr(solver, "_preconditioner", "auto") not in ("auto", "fmg")
+            or getattr(solver, "_pc_user_override", False)
+            or getattr(solver, "_pc_option_prefix", "") is None):
+        return False
+    failed_at = getattr(solver, "_auto_mesh_levels_failed_at", "never")
+    if failed_at != "never" and failed_at == getattr(mesh, "_move_version", None):
+        return False
+    return True
+
+
 def _build_rotated_custom_Pl(solver, Q, normal_rows):
     """The rotated custom-FMG prolongation list [*coarse, Q_v·P_fine] for the
     velocity block, or None if this solver has no hierarchy. Depends only on Q and
@@ -3113,7 +3255,16 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
     from underworld3.utilities import custom_mg
     # Same None discipline as auto_inject_custom_mg: the contract is a 2-tuple,
     # but "no hierarchy" must degrade to the default preconditioner, never raise.
-    resolved = custom_mg.build_transfers(solver, field_id=0)
+    # An automatic pickup kept from an earlier solve stands for the levels as
+    # they were: after a move it is dropped and resolved again, so the levels
+    # follow the finest mesh and the transfers are rebuilt on them.
+    cached = getattr(solver, "_custom_mg", None)
+    if (isinstance(cached, dict) and cached.get("auto_cached")
+            and cached.get("move_version") is not None
+            and cached["move_version"] != getattr(solver.mesh, "_move_version", None)):
+        solver._custom_mg = None
+    resolved = custom_mg.build_transfers(
+        solver, field_id=0, prefer_mesh_levels=_rotated_mesh_levels_wanted(solver))
     h, Ps = resolved if resolved is not None else (None, None)
     if h is None or Ps is None:
         # Loud, not silent: a GAMG velocity block on a fault or free-slip mesh is
@@ -3121,7 +3272,15 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         # conforming patch, a split that dropped the tail), not a configuration
         # anyone chooses — it crawls against the sub-solve cap on 3-D fault
         # meshes. Ruling 2026-10-17: flag the fallback every time it happens.
-        if not getattr(solver, "_rotated_gamg_fallback_warned", False):
+        explicit_gamg = getattr(solver, "_preconditioner", "auto") == "gamg"
+        if explicit_gamg or getattr(solver, "_pc_user_override", False):
+            # GAMG was chosen, or the user's own velocity pc_type, which
+            # _say_velocity_pc_option_is_unread has told is not read: not a symptom
+            pass
+        elif getattr(solver, "_auto_mesh_levels_failure_told", "never") == \
+                getattr(solver.mesh, "_move_version", None):
+            pass                    # the failed build already said what happened
+        elif not getattr(solver, "_rotated_gamg_fallback_warned", False):
             # the advice fits the mesh (#887): a mesh built with refinement=N
             # carries its coarse levels without this solver having registered
             # them, and adapt() on a manifold does not keep its vertices on the
@@ -3131,8 +3290,15 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
             # field_id=0 the registration builds for the full DOF set and fails
             field = (", field_id=0" if "pressure" in (getattr(solver, "_subdict", None) or {})
                      else "")
-            if len(getattr(mesh, "dm_hierarchy", None) or ()) > 1:
-                advice = ("This mesh was refined and carries its coarse levels: "
+            if getattr(solver, "_preconditioner", "auto") == "fmg" and len(
+                    getattr(mesh, "dm_hierarchy", None) or ()) < 2:
+                advice = ("preconditioner='fmg' was asked for, but this mesh has no "
+                          "refinement levels: build it with refinement=N, or "
+                          "register levels with custom_mg.set_custom_fmg.")
+            elif len(getattr(mesh, "dm_hierarchy", None) or ()) > 1:
+                advice = ("This mesh was refined and carries its coarse levels, "
+                          "which a rotated solve does not take automatically here "
+                          "(a faulted mesh, or a solver other than Stokes): "
                           "register them with custom_mg.set_custom_fmg(solver, "
                           f"mesh.multigrid_levels[:-1]{field}).")
             elif mesh.dim < mesh.cdim:
@@ -3176,8 +3342,7 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
         Pl = rotated_split_transfers(solver, h, Ps, Q, normal_rows)
         solver._custom_mg_rotated_levels = True
         if getattr(solver, "_custom_mg", None) is None:
-            solver._custom_mg = {"mode": "hierarchy", "hierarchy": h,
-                                 "verbose": False}
+            solver._custom_mg = _kept_pickup(solver, h)
         return Pl
     # split 0: velocity plus any coupled fields, in the numbering the multi-field
     # transfer was built in; Q is the identity on the coupled rows
@@ -3220,8 +3385,20 @@ def _build_rotated_custom_Pl(solver, Q, normal_rows):
     # Remember an opportunistic mesh-owned pickup, so a later solve on this solver
     # (rotated or not) reuses the hierarchy instead of re-resolving it.
     if getattr(solver, "_custom_mg", None) is None:
-        solver._custom_mg = {"mode": "hierarchy", "hierarchy": h, "verbose": False}
+        solver._custom_mg = _kept_pickup(solver, h)
     return Pl
+
+
+def _kept_pickup(solver, h):
+    """The record a resolved hierarchy is kept under on the solver. An automatic
+    pickup of the mesh's own levels is marked as a resolution product
+    (``auto_cached``, which a later explicit preconditioner choice drops) and
+    carries the mesh's move count, so a move resolves it again."""
+    keep = {"mode": "hierarchy", "hierarchy": h, "verbose": False}
+    if getattr(h, "_automatic_source", False):
+        keep["auto_cached"] = True
+        keep["move_version"] = getattr(solver.mesh, "_move_version", None)
+    return keep
 
 
 def _pressure_mass_schur_pmat(solver):
