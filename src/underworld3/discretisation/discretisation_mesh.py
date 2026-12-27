@@ -4583,7 +4583,14 @@ class Mesh(Stateful, uw_object):
         from mpi4py import MPI
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
-        coords = numpy.ascontiguousarray(self.data)
+        # Model coordinates, the units of the points the restore is given
+        # (particles, semi-Lagrangian trace-back feet). Not mesh.data (nor
+        # mesh.X.coords), which is in metres when the model has reference
+        # quantities: facets in metres sent every foot to a wall a million times
+        # too far away, and one swarm advection step deleted every particle
+        # (#1462).
+        coords = numpy.ascontiguousarray(
+            self.dm.getCoordinatesLocal().array_r.reshape(-1, self.cdim))
         # Keyed on the geometry counter, which every coordinate change through the
         # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
         # the smoothing API, remesh, the old-frame trace-back), which does not clear
@@ -11900,8 +11907,8 @@ class Mesh(Stateful, uw_object):
             n_nodes_new = new_dm.getChart()[1] - new_dm.getChart()[0]
             print(f"[{uw.mpi.rank}] Mesh adapted (nodes: ~{n_nodes_new})", flush=True)
 
-        # Create temporary mesh for interpolation
-        # (We need a full Mesh to use mesh2mesh_meshVariable)
+        # A temporary Mesh on the new DM: it supplies the new variables' DOF
+        # coordinates for the global_evaluate transfer below.
         temp_mesh = Mesh(
             new_dm,
             simplex=self.dm.isSimplex(),

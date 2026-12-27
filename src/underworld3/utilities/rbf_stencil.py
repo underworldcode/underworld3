@@ -48,6 +48,29 @@ _REPRODUCTION_TOL = 1.0e-6  # residual of the two reproduction identities
 # gigabytes.
 _CHUNK_BYTES = 64 * 1024 * 1024
 
+# The amplification limit of a swarm variable's order-1 nodal proxy (#1443).
+# A row's weights sum to 1, so with A = sum_j |w_j| its node lies within
+# (A - 1) / 2 times its neighbours' spread outside their range. A row with A
+# above this limit (a node outside its stencil, in a corner the flow emptied,
+# where the affine fit extrapolates without bound) is re-solved on a wider
+# stencil and, if that is still past the limit, takes the bounded
+# inverse-distance weights; every other row is unchanged, bit for bit.
+#
+# What it does not do: a row within the limit can still put its node up to
+# 4.5 times its stencil's spread outside the stencil's range, and the ordinary
+# overshoot of a linear-exact fit at a sharp interface (about 10-25% of the
+# step in thermochemical convection) is untouched. A field that must stay in
+# range (a thickness, damage) needs proxy_order=0 or proxy_sampling="project".
+#
+# Why 10: in thermochemical convection the rows past 3 reach about 7% of the
+# proxy by 60 steps, and gating them moves vrms by about 5e-4, more than the
+# change from one rank to two; at 10 the change is within that spread. The
+# calibration is 2-D, where a freshly filled swarm's rows stay near 2. In 3-D a
+# freshly filled swarm already has a few boundary rows past 10 (0.4-2.6%
+# measured); the wider stencil brings them back under it, linear-exact, at the
+# cost of the retry.
+PROXY_AMPLIFICATION_LIMIT = 10.0
+
 
 def affine_trend(target_coords, neighbour_coords, values):
     """Least-squares affine fit of ``values`` over each stencil.
@@ -117,7 +140,7 @@ def _solve_stencils(matrices, rhs):
         return (np.linalg.pinv(matrices) @ rhs[..., None])[..., 0]
 
 
-def linear_exact_weights(target_coords, neighbour_coords):
+def linear_exact_weights(target_coords, neighbour_coords, amplification_limit=None):
     """Stencil weights that reproduce constant and linear fields exactly.
 
     Parameters
@@ -128,6 +151,12 @@ def linear_exact_weights(target_coords, neighbour_coords):
         Source points of each target's stencil, shape
         ``(n_targets, nnn, dim)``. Normally the ``nnn`` nearest neighbours
         from a kd-tree query.
+    amplification_limit : float, optional
+        A row whose weights have ``sum_j |w_j|`` above this is flagged
+        ``degenerate`` too (and zeroed): the weights reproduce linears, but the
+        result can leave the neighbouring values by up to that many times their
+        spread, which happens when the target lies well outside a thin stencil.
+        ``None`` (default): no such test.
 
     Returns
     -------
@@ -137,7 +166,8 @@ def linear_exact_weights(target_coords, neighbour_coords):
     degenerate : numpy.ndarray
         Boolean, shape ``(n_targets,)``. True where the stencil could not
         support an affine fit — collinear neighbours in 2D, coplanar in 3D,
-        or a stencil that collapsed onto its target.
+        or a stencil that collapsed onto its target — and, with
+        ``amplification_limit``, where the fit amplifies past the limit.
 
     Warnings
     --------
@@ -197,6 +227,11 @@ def linear_exact_weights(target_coords, neighbour_coords):
             weights[start:stop],
             degenerate[start:stop],
         )
+
+    if amplification_limit is not None:
+        amplifies = ~degenerate & (np.abs(weights).sum(axis=1) > amplification_limit)
+        weights[amplifies] = 0.0
+        degenerate |= amplifies
 
     return weights, degenerate
 

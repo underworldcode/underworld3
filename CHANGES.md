@@ -1,5 +1,30 @@
 # CHANGES: Underworld3
 
+## 2026-12-27
+
+  - **The boundary restore works in model units with reference quantities
+    (#1462)**: the general facet restore built its boundary facets from
+    ``mesh.data``, which is in metres when the model has reference quantities,
+    while the points it restores are in model units. It sent every point outside
+    the mesh to a wall about a million times too far away. Affected, in a model
+    with reference quantities set:
+    - every mesh with no analytic restore, ``SphericalShell`` and meshes read from
+      a file among them, and every mesh once deformed (free surface, movers,
+      ``mesh.deform``);
+    - swarm advection on those meshes: one step lost all 48200 particles of an
+      undeformed ``SphericalShell``, and 5533 of 6140 of a deformed box;
+    - semi-Lagrangian transport on those meshes (``AdvDiffusionSLCN``,
+      ``SemiLagrangian`` histories, the default ``semi_lagrangian`` stress
+      history of viscoelastic solvers): one ``AdvDiffusionSLCN`` step on a
+      ``SphericalShell`` differed from the same problem without units by up to
+      0.61 in a temperature of order 1 (mean 0.16), and on a deformed box by up
+      to 8e-4.
+
+    Models without reference quantities, and meshes whose analytic restore was in
+    use (an undeformed box, annulus or ``CubedSphere``), were not affected. The
+    facets are now built from the mesh's model coordinates; the same problem now
+    gives the same answer with and without units to round-off.
+
 ## 2026-12-26
 
   - **QuarterAnnulus is removed in favour of SegmentofAnnulus (#1442)**: with an
