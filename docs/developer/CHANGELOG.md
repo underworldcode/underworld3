@@ -6,6 +6,27 @@ This log tracks significant development work at a conceptual level, suitable for
 
 ## 2026 Q4 (October – December)
 
+### Integrals are in the units they are labelled with (December 2026, #1466)
+
+With reference quantities, `uw.maths.Integral`, `BdIntegral` and
+`CellWiseIntegral` returned the model-frame number labelled with the coordinate
+unit. Over a 500 km box with a 500 km reference length, `Integral(1)` was
+1 km^2 (2.5e5 km^2 is right) and the length of the top edge was 1 km (500 km).
+The factor left out was (reference length / coordinate unit) to the power of the
+measure's dimension, which is 1 only when the reference length is one
+coordinate unit. `CellWiseIntegral` returned bare model numbers. Without
+reference quantities the mesh is in metres, and an integral of a temperature was
+labelled K where K m^2 is right.
+
+Now each integral is the integrand in its own scale times the measure in the
+length this mesh's coordinates are stored in, given in the integrand's units
+times the coordinate unit to that power. `CellWiseIntegral` returns an array in
+those units. An integral with no units in its integrand or coordinates is a
+plain number, as before. A scaling that fails raises: the model-frame number
+used to be handed back as if it were physical. Ratios of two integrals over
+one boundary, as the free-surface and rotated-boundary code take them, do not
+change.
+
 ### Offset temperatures: arithmetic refused where the answer would depend on the scale (December 2026, #1376)
 
 A temperature given in degC or degF is a point on that scale (stored in kelvin).

@@ -64,6 +64,68 @@ def dm_force_coordinate_field(dm):
     CHKERRQ(UW_DMForceCoordinateField(c_dm.dm))
 
 
+def _integral_in_its_units(raw, fn, mesh, power, what):
+    """The integral ``raw`` (PETSc's number, or one per cell, in the model's frame)
+    in the units it is labelled with: the integrand's units times the coordinate
+    unit to ``power`` (the measure's dimension).
+
+    The model-frame number is the integrand in its model scale times the measure
+    in model lengths. The integrand's scale is the one its values were written
+    in (``get_scale_for_dimensionality``); the length is the one this mesh's
+    coordinates are stored in (``CoordinateSystem._length_scale``, metres per
+    model unit, fixed when the mesh was made). The factor (length / coordinate
+    unit)**power was left out, which is 1 only when the reference length is
+    one coordinate unit (#1466). Without reference quantities the integrand's
+    values are SI numbers (#1325) and the mesh is in metres.
+
+    No units in the integrand or the coordinates: the number, as before. A
+    scaling that fails raises; the model-frame number was handed back as if it
+    were physical.
+    """
+    from underworld3.scaling import units as ureg
+
+    def meaningful(u):
+        if u is None:
+            return False
+        try:
+            return u != ureg.dimensionless
+        except Exception:
+            return True
+
+    integrand_units = underworld3.get_units(fn)
+    coord_units = underworld3.get_units(mesh.X[0])
+    integrand_has = meaningful(integrand_units)
+    coord_has = meaningful(coord_units)
+    if not (integrand_has or coord_has):
+        return raw
+
+    try:
+        model = underworld3.get_default_model()
+        cs = mesh.CoordinateSystem
+        metres = float(cs._length_scale) if getattr(cs, "_scaled", False) else 1.0
+        if not integrand_has:
+            integrand = 1.0 * ureg.dimensionless
+        elif underworld3.is_nondimensional_scaling_active() and model.has_units():
+            integrand = model.get_scale_for_dimensionality(
+                (1.0 * integrand_units).dimensionality)
+            integrand = getattr(integrand, "_pint_qty", integrand)
+        else:
+            integrand = 1.0 * (1.0 * integrand_units).to_base_units().units
+        target = ((integrand_units if integrand_has else ureg.dimensionless)
+                  * (coord_units if coord_has else ureg.meter) ** power)
+        factor = (integrand * (metres * ureg.meter) ** power).to(target).magnitude
+    except Exception as err:
+        raise RuntimeError(
+            f"{what}: the integral could not be put in its units "
+            f"({integrand_units} times the coordinate unit to the power {power}): "
+            f"{err}") from err
+
+    if np.ndim(raw) == 0:
+        return underworld3.quantity(float(raw) * factor, target)
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    return UnitAwareArray(np.asarray(raw) * factor, units=target)
+
+
 class Integral:
     """
     The `Integral` class constructs the volume integral
@@ -178,98 +240,8 @@ class Integral:
             have units, returns a UWQuantity with proper dimensional analysis
             (integrand_units * volume_units). Otherwise returns a plain float.
         """
-        vald = self._integrate(verbose)
-
-        # Unit propagation: compute result units from integrand and mesh volume
-        # Result units = integrand_units * (coordinate_units)^dim
-        #
-        # IMPORTANT: The integral is computed in ND space by PETSc, so the raw value
-        # is nondimensional. We need to re-dimensionalize it using the reference scales.
-        try:
-            integrand_units = underworld3.get_units(self.fn)
-            coord_units = underworld3.get_units(self.mesh.X[0])
-
-            # Import ureg early for dimensionless check
-            from underworld3.scaling import units as ureg
-
-            # Helper: check if units are "meaningful" (not None, not dimensionless)
-            def has_meaningful_units(u):
-                if u is None:
-                    return False
-                # Check if dimensionless - treat as "no units" for backward compatibility
-                try:
-                    if u == ureg.dimensionless:
-                        return False
-                except:
-                    pass
-                return True
-
-            integrand_has_units = has_meaningful_units(integrand_units)
-            coord_has_units = has_meaningful_units(coord_units)
-
-            # Only attach units if BOTH integrand and coordinates have meaningful units,
-            # OR if just one has meaningful units (then we use dimensionless for the other).
-            # But if NEITHER has meaningful units, return plain float for backward compatibility.
-            if integrand_has_units or coord_has_units:
-
-                if coord_has_units:
-                    volume_units = coord_units ** self.mesh.dim
-                else:
-                    # No coordinate units - don't add dimensionless volume units
-                    # Just use integrand units if present
-                    volume_units = None
-
-                if integrand_has_units and volume_units is not None:
-                    result_units = integrand_units * volume_units
-                elif integrand_has_units:
-                    # Integrand has units but coordinates don't - just use integrand units
-                    result_units = integrand_units
-                elif volume_units is not None:
-                    # Coordinates have units but integrand doesn't - use volume units
-                    result_units = volume_units
-                else:
-                    # Neither has meaningful units - return float
-                    return vald
-
-                # The raw value (vald) is computed in ND coordinates by PETSc.
-                # Both the integrand and the domain are nondimensionalized:
-                #   - Integrand 500 K → 0.5 (T_scale = 1000 K)
-                #   - Domain 1 km² → 1 (L_scale = 1 km)
-                #   - ND result = 0.5 × 1 = 0.5
-                #
-                # To get physical result in result_units (K·km²):
-                #   - Need to multiply ND result by integrand scale
-                #   - Volume scale is already encoded in coord_units
-                #   - physical_value = vald × integrand_scale (in the units of integrand_units)
-                #
-                # Example: vald=0.5, integrand_scale=1000 K (in K), result_units=K·km²
-                #   - physical_value = 0.5 × 1000 = 500
-                #   - Result = 500 K·km² ✓
-
-                physical_value = vald
-
-                # Scale by integrand reference if ND scaling is active and integrand has meaningful units
-                if underworld3.is_nondimensional_scaling_active() and integrand_has_units:
-                    try:
-                        model = underworld3.get_default_model()
-                        if model.has_units():
-                            # Get scale for integrand dimensionality only
-                            integrand_dimensionality = (1 * integrand_units).dimensionality
-                            integrand_scale = model.get_scale_for_dimensionality(integrand_dimensionality)
-                            # Convert scale to the target integrand units
-                            integrand_scale_converted = integrand_scale.to(integrand_units)
-                            physical_value = vald * float(integrand_scale_converted.magnitude)
-                    except Exception:
-                        # If scaling fails, use raw value (will be ND)
-                        pass
-
-                # Return UWQuantity with computed units
-                return underworld3.quantity(physical_value, result_units)
-        except Exception:
-            # If unit computation fails for any reason, fall back to plain float
-            pass
-
-        return vald
+        return _integral_in_its_units(
+            self._integrate(verbose), self.fn, self.mesh, self.mesh.dim, "Integral")
 
 
 class CellWiseIntegral:
@@ -388,7 +360,8 @@ class CellWiseIntegral:
         results = rvec_py.array.reshape(-1, num_fields)[:, 0].copy()
         rvec_py.destroy()
 
-        return results
+        return _integral_in_its_units(results, self.fn, self.mesh, self.mesh.dim,
+                                      "CellWiseIntegral")
 
 
 class BdIntegral:
@@ -550,60 +523,5 @@ class BdIntegral:
             dimensional analysis (integrand_units * coord_units^(dim-1)).
             Otherwise returns a plain float.
         """
-        vald = self._integrate(verbose)
-
-        # Unit propagation: result_units = integrand_units * coord_units^(dim-1)
-        # Boundary integral is over a codimension-1 manifold.
-        try:
-            integrand_units = underworld3.get_units(self.fn)
-            coord_units = underworld3.get_units(self.mesh.X[0])
-
-            from underworld3.scaling import units as ureg
-
-            def has_meaningful_units(u):
-                if u is None:
-                    return False
-                try:
-                    if u == ureg.dimensionless:
-                        return False
-                except:
-                    pass
-                return True
-
-            integrand_has_units = has_meaningful_units(integrand_units)
-            coord_has_units = has_meaningful_units(coord_units)
-
-            if integrand_has_units or coord_has_units:
-
-                if coord_has_units:
-                    surface_units = coord_units ** (self.mesh.dim - 1)
-                else:
-                    surface_units = None
-
-                if integrand_has_units and surface_units is not None:
-                    result_units = integrand_units * surface_units
-                elif integrand_has_units:
-                    result_units = integrand_units
-                elif surface_units is not None:
-                    result_units = surface_units
-                else:
-                    return vald
-
-                physical_value = vald
-
-                if underworld3.is_nondimensional_scaling_active() and integrand_has_units:
-                    try:
-                        orchestration_model = underworld3.get_default_model()
-                        if orchestration_model.has_units():
-                            integrand_dimensionality = (1 * integrand_units).dimensionality
-                            integrand_scale = orchestration_model.get_scale_for_dimensionality(integrand_dimensionality)
-                            integrand_scale_converted = integrand_scale.to(integrand_units)
-                            physical_value = vald * float(integrand_scale_converted.magnitude)
-                    except Exception:
-                        pass
-
-                return underworld3.quantity(physical_value, result_units)
-        except Exception:
-            pass
-
-        return vald
+        return _integral_in_its_units(
+            self._integrate(verbose), self.fn, self.mesh, self.mesh.dim - 1, "BdIntegral")
