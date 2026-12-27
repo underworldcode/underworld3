@@ -27,6 +27,13 @@ used to be handed back as if it were physical. Ratios of two integrals over
 one boundary, as the free-surface and rotated-boundary code take them, do not
 change.
 
+### A slice's fill() converts a value with units (December 2026)
+
+Without reference quantities, `T.array[0:2].fill(value)` wrote the value's
+magnitude as it was: on a 1/s variable, `fill(2 1/ms)` stored 2 (assignment
+stores 2000), and `fill(2 m)` was accepted. It now converts and refuses as
+assignment does. With reference quantities a slice fill is refused, as before.
+
 ### Offset temperatures: arithmetic refused where the answer would depend on the scale (December 2026, #1376)
 
 A temperature given in degC or degF is a point on that scale (stored in kelvin).

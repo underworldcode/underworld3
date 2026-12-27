@@ -2982,9 +2982,14 @@ class _StoredView(UnitAwareArray):
     rank-local, as numpy's views do (#1332). Through ``__setitem__``,
     ``+=`` and ``-=`` a value with units is converted to the array's units, and
     a different dimension is refused; ``*=`` and ``/=`` refuse a value that
-    would change its units. Other write paths (``fill``, ``.flat``, a reshaped
-    view's setitem, ``**=``, a ufunc's ``out=``) write plain numbers as numpy
-    does and do not check units: a known limit, shared with development."""
+    would change its units; ``fill`` converts and refuses as ``__setitem__``
+    does (it wrote the value's magnitude as it was: 2 1/ms into a 1/s array
+    stored 2). Other write paths (``.flat``, a reshaped view's setitem,
+    ``**=``, a ufunc's ``out=``) write plain numbers as numpy does and do not
+    check units: a known limit, shared with development."""
+
+    def fill(self, value):
+        super().fill(self._in_my_units(value))
 
     def _in_my_units(self, value, difference=False, with_units=False):
         from ..scaling import units as ureg
