@@ -162,7 +162,20 @@ def test_a_quantity_in_any_units_gives_the_si_answer(name, run, si, other):
     ("darcy-permeability", lambda v: _darcy(k=v), 2e-5, lambda: q(2e-5, "m/s")),
 ], ids=["poisson", "stokes", "darcy"])
 def test_a_plain_number_and_an_si_quantity_are_bit_identical(name, run, plain, si):
-    assert np.array_equal(run(plain), run(si())), name
+    """Bitwise in serial. On more than one rank a parallel solve is not bitwise
+    repeatable even for the same input (two plain Stokes solves at 4 ranks differ
+    by about 4e-16 of the field's size), so there the bound is round-off: 1e-12 of
+    the field's largest value, far below any units slip (a factor of 1000 or more)."""
+    a, b = run(plain), run(si())
+    if uw.mpi.size == 1:
+        assert np.array_equal(a, b), name
+    else:
+        # global maxima, so every rank passes or fails together
+        MAX = uw.mpi._MPI.MAX
+        scale = uw.mpi.comm.allreduce(float(np.abs(a).max()) if a.size else 0.0, op=MAX)
+        diff = uw.mpi.comm.allreduce(float(np.abs(b - a).max()) if a.size else 0.0, op=MAX)
+        assert scale > 0, name
+        assert diff <= 1e-12 * scale, (name, diff, scale)
 
 
 def test_a_temperature_parameter_is_its_absolute_or_difference_value():
@@ -243,24 +256,31 @@ def test_evaluate_pairs_its_value_and_units_without_reference_quantities(held, d
 
 
 @pytest.mark.parametrize("make, km", [
-    (lambda L1, x, T: L1 * x, 0.5),
-    (lambda L1, x, T: T * L1, 2.0),
-    (lambda L1, x, T: L1 * x + q(500, "m") * x, 0.75),
+    (lambda L1, x, T: L1 * x, lambda x: x),
+    (lambda L1, x, T: T * L1, lambda x: 2.0),
+    (lambda L1, x, T: L1 * x + q(500, "m") * x, lambda x: 1.5 * x),
 ], ids=["L1-times-x", "field-times-L1", "mixed-sum-times-x"])
 def test_a_quantity_with_a_coordinate_or_a_field_pairs(make, km):
-    """evaluate at x = 0.5, a field T = 2, L1 = 1 km: the value and its label are
-    the hand value (L1*x labelled km read 500 km)."""
+    """evaluate at a point x, a field T = 2, L1 = 1 km: the value and its label are
+    the hand value (L1*x labelled km read 500 km at x = 0.5).
+
+    evaluate is rank-local (a rank that does not hold the point extrapolates, one
+    with no cells returns NaN), so the point is inside this rank's own cells, on
+    a mesh with cells on every rank at up to 4 ranks. In serial it is the first
+    cell's centre."""
     uw.reset_default_model()
-    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
                                         maxCoords=(1.0, 1.0))
     T = uw.discretisation.MeshVariable("T_pair", mesh, 1, degree=1)
     T.data[:] = 2.0
     e = make(_expr("L1_pair", q(1, "km")), mesh.X[0], T.sym[0])
-    result = uw.function.evaluate(e, np.array([[0.5, 0.5]]))
+    point = np.asarray(mesh._centroids)[:1]
+    expected = km(float(point[0, 0]))
+    result = uw.function.evaluate(e, point)
     joined = uw.quantity(float(np.asarray(result).ravel()[0]), str(result.units))
-    assert joined.to("km")._pint_qty.magnitude == pytest.approx(km)
-    assert uw.quantity(float(uw.function.evaluate(e, np.array([[0.5, 0.5]])).ravel()[0]),
-                       str(uw.get_units(e))).to("km")._pint_qty.magnitude == pytest.approx(km)
+    assert joined.to("km")._pint_qty.magnitude == pytest.approx(expected)
+    assert uw.quantity(float(uw.function.evaluate(e, point).ravel()[0]),
+                       str(uw.get_units(e))).to("km")._pint_qty.magnitude == pytest.approx(expected)
 
 
 def test_a_source_built_from_a_quantity_times_a_coordinate_is_its_si_value():
