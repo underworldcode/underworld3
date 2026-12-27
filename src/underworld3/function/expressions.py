@@ -2067,17 +2067,24 @@ class _NamedProduct(UWexpression):
     _cached = None          # (the operands' held values when folded, the fold)
 
     def _held_values(self):
-        """The objects the fold reads: each named operand's held value, through
-        nested products. A writer of any of them (the .sym setter, or a direct
-        ._sym assignment, as constitutive models and snapshots make) replaces
-        the object, so a fold cached against these identities is current."""
+        """The objects the fold reads: each named operand's held value, at the
+        end of its chain of names and through nested products. A writer of any
+        of them (the .sym setter, or a direct ._sym assignment, as constitutive
+        models and snapshots make) replaces the object, so a fold cached
+        against these identities is current. The end of the chain, not the
+        operand's own ``_sym``: a constitutive parameter holds the user's
+        named expression, whose reassignment leaves the parameter's ``_sym``
+        the same object (#1463)."""
         method, a, b = self._recipe
         held = []
         for operand in (a, b):
-            if isinstance(operand, _NamedProduct) and operand._recipe is not None:
-                held.extend(operand._held_values())
-            elif isinstance(operand, UWexpression):
-                held.append(operand._sym)
+            if not isinstance(operand, UWexpression):
+                continue
+            end, value = _end_of_names(operand)
+            if isinstance(end, _NamedProduct) and end._recipe is not None:
+                held.extend(end._held_values())
+            else:
+                held.append(value)
         return held
 
     def _folded(self):
@@ -2143,11 +2150,43 @@ class _NamedProduct(UWexpression):
             else self._snapshot().to_compact()
 
 
+_A_CYCLE = object()     # the held value of a chain of names that returns to itself
+
+
+def _end_of_names(x):
+    """Follow a chain of named expressions, each holding the next, to its end:
+    ``(the last name, the object it holds)``. A named product that keeps its
+    recipe is an end in itself (its own operands are followed by its
+    ``_held_values``). A chain that returns to a name it has passed ends there,
+    holding ``_A_CYCLE``; such a chain cannot be evaluated anyway (its
+    ``.value`` recurses), and the walk must not. Each name is visited once, so
+    a chain of n names costs n attribute reads."""
+    seen = set()
+    while isinstance(x, UWexpression) and not (
+            isinstance(x, _NamedProduct) and x._recipe is not None):
+        if id(x) in seen:
+            return x, _A_CYCLE
+        seen.add(id(x))
+        inner = x._sym
+        if not isinstance(inner, UWexpression):
+            return x, inner
+        x = inner
+    return x, None
+
+
 def _a_held_named_quantity(x):
-    """A named expression holding a quantity, or a named product: an operand
-    whose folding froze its value."""
-    return isinstance(x, _NamedProduct) or (
-        isinstance(x, UWexpression) and isinstance(x._sym, UWQuantity))
+    """A named expression whose chain of names ends in a quantity, or a named
+    product: an operand whose folding froze its value. The whole chain: a
+    constitutive parameter is a named expression holding the user's named
+    expression, and a product of the parameter must follow the user's
+    reassignment as a product of the user's expression does (#1463)."""
+    if isinstance(x, _NamedProduct):
+        return True
+    if not isinstance(x, UWexpression):
+        return False
+    end, value = _end_of_names(x)
+    return (isinstance(end, _NamedProduct) and end._recipe is not None) \
+        or isinstance(value, UWQuantity)
 
 
 def _as_atom(x):

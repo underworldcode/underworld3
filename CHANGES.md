@@ -2,6 +2,26 @@
 
 ## 2026-12-27
 
+  - **A changed constitutive parameter reaches every product of it, with units
+    (#1463)**: with reference quantities, a number or a quantity times (or over)
+    a named quantity follows a reassignment since #1465, but only one name deep.
+    A constitutive parameter is itself a named expression holding the user's, so
+    after ``eta.sym = ...`` or ``G.sym = ...`` between two solves of one solver,
+    the products the solvers build from the parameter kept their old value:
+    - ``LinearElastic`` and ``ElastoPlastic``, displacement and mixed forms:
+      a changed shear modulus gave the **old modulus's answer** (15% off after
+      a threefold change for ``LinearElastic``, 2% for ``ElastoPlastic``); a
+      changed bulk modulus gave the right answer in 20 to 28 Newton steps
+      instead of 1 or 2;
+    - Stokes: a changed viscosity reached the residual but not the Jacobian or
+      the pressure preconditioner, so a linear problem took 50 to 60 Newton
+      steps or stopped at the iteration limit, on every solver route tested.
+
+    Models without reference quantities were not affected, nor were changes of a
+    body force or a viscoelastic time step. The whole chain of names is now
+    followed, to the quantity at its end; the workaround (assigning the
+    parameter again after changing its value) is no longer needed.
+
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
     ``mesh.data``, which is in metres when the model has reference quantities,
