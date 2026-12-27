@@ -3091,15 +3091,18 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                     # reported as a read failure
                     # a variable saved when it could be declared in degC: read
                     # into this one, in K, with the mesh variable's message
+                    # (decided here, given after the collective verdict below)
                     if saved_meta is not None:
                         import json
                         from underworld3.discretisation.discretisation_mesh_variables import (
                             _saved_in_an_offset_unit)
                         try:
-                            saved_units = json.loads(saved_meta).get("variable_units")
+                            meta = json.loads(saved_meta)
                         except (TypeError, ValueError):
-                            saved_units = None
-                        _saved_in_an_offset_unit(filename, data_name, saved_units)
+                            meta = None
+                        saved_units = meta.get("variable_units") if isinstance(meta, dict) else None
+                        if isinstance(saved_units, str):
+                            _saved_in_an_offset_unit(filename, data_name, saved_units)
                     if self.dtype != file_dtype:
                         warnings.warn(
                             f"{os.path.basename(filename)} dtype ({file_dtype}) "
@@ -3108,6 +3111,9 @@ class SwarmVariable(DimensionalityMixin, MathematicalMixin, Stateful, uw_object)
                             stacklevel=2,
                         )
         uw.mpi.collective_raise(problem, error=error)
+        from underworld3.discretisation.discretisation_mesh_variables import (
+            _give_offset_unit_notices)
+        _give_offset_unit_notices(stacklevel=3)
 
         tmp_swarm = uw.swarm.Swarm(self.swarm.mesh)
         saved = SwarmVariable(

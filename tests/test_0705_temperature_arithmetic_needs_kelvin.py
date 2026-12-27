@@ -467,3 +467,97 @@ def test_one_element_of_a_degC_array_rounds():
     with pytest.raises(ValueError, match=_REFUSED):
         t * 2
     assert round(_degC((20.6,))[0]) == 21
+
+
+# --- the notice of an old degC file is collective ---------------------------------
+# The notice was given on rank 0 inside the read: with warnings turned into
+# errors it raised there alone, and the other ranks waited in the read's next
+# collective. It is given after the read's collective verdict, and an error is
+# raised on every rank. A swarm file's units_metadata that is JSON but not a
+# dict made rank 0 raise AttributeError alone; it is read as before.
+
+def _old_swarm_file(model, out, meta_edit):
+    import h5py, json
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(3, 3), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    swarm = uw.swarm.Swarm(mesh)
+    S = swarm.add_variable("Tsw", 1, units="K")
+    swarm.populate(fill_param=2)
+    S.array[...] = q(300, "K") if model == "references" else 300.0
+    swarm.write_timestep("old", "sw", swarmVars=[S], outputPath=out, index=0)
+    uw.mpi.barrier()
+    if uw.mpi.rank == 0:
+        with h5py.File(f"{out}/old.sw.Tsw.00000.h5", "r+") as h:
+            h["data"].attrs["units_metadata"] = meta_edit(
+                json.loads(h["data"].attrs["units_metadata"]))
+    uw.mpi.barrier()
+    swarm2 = uw.swarm.Swarm(mesh)
+    S2 = swarm2.add_variable("Tsw2", 1, units="K")
+    swarm2.populate(fill_param=2)
+    return swarm2, S2          # the variable needs its swarm kept alive
+
+
+def _degC_meta(meta):
+    import json
+    meta["variable_units"] = "degree_Celsius"
+    return json.dumps(meta)
+
+
+@pytest.mark.parametrize("odd", ["[1, 2]", '"text"', "3", '{"variable_units": 5}'])
+def test_a_swarm_file_with_odd_units_metadata_is_read(model, tmp_path, odd):
+    import warnings
+    out = uw.mpi.comm.bcast(str(tmp_path), root=0)
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(model == "references")
+    try:
+        swarm2, S2 = _old_swarm_file(model, out, lambda meta: odd)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            S2.read_timestep("old", "sw", "Tsw", 0, outputPath=out)
+        assert not [w for w in caught if "read in as K" in str(w.message)]
+        values = np.asarray(S2.array, dtype=float).ravel()
+        assert np.allclose(values, 300.0, atol=1e-9)
+    finally:
+        uw.use_strict_units(strict)
+
+
+def test_the_swarm_notice_as_an_error_raises_on_every_rank(model, tmp_path):
+    import warnings
+    out = uw.mpi.comm.bcast(str(tmp_path), root=0)
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(model == "references")
+    try:
+        swarm2, S2 = _old_swarm_file(model, out, _degC_meta)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(UserWarning, match="read in as K"):
+                S2.read_timestep("old", "sw", "Tsw", 0, outputPath=out)
+        uw.mpi.barrier()                       # every rank got here: no hang
+    finally:
+        uw.use_strict_units(strict)
+
+
+def test_the_mesh_notice_as_an_error_raises_on_every_rank(model, tmp_path):
+    if model == "no-references":
+        pytest.skip("the notice is given for a file read with reference quantities")
+    import h5py, warnings
+    out = uw.mpi.comm.bcast(str(tmp_path), root=0)
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
+                                        maxCoords=(1.0, 1.0))
+    T = uw.discretisation.MeshVariable("Tme", mesh, 1, degree=1, units="K")
+    T.array[...] = q(300, "K")
+    mesh.write_timestep("olde", index=0, outputPath=out, meshVars=[T])
+    uw.mpi.barrier()
+    if uw.mpi.rank == 0:
+        with h5py.File(f"{out}/olde.mesh.Tme.00000.h5", "r+") as h:
+            field = h["fields/Tme"]
+            field[...] = field[()] - 273.15
+            field.attrs["units"] = "degree_Celsius"
+    uw.mpi.barrier()
+    mesh2 = uw.discretisation.Mesh(f"{out}/olde.mesh.00000.h5")
+    T2 = uw.discretisation.MeshVariable("Tme", mesh2, 1, degree=1, units="K")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="read in as K"):
+            T2.read_timestep("olde", "Tme", 0, outputPath=out)
+    uw.mpi.barrier()

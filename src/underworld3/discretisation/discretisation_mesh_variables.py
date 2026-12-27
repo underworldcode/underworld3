@@ -93,11 +93,31 @@ def _saved_in_an_offset_unit(filename, name, units, stacklevel=3):
         if key not in _OFFSET_UNIT_FILES_REPORTED:
             _OFFSET_UNIT_FILES_REPORTED.add(key)
             if uw.mpi.rank == 0:
-                import warnings
-                warnings.warn(
+                _OFFSET_UNIT_NOTICES.append(
                     f"{name} in {filename} was saved in {units}; it is "
-                    f"read in as K (fields are declared in K)", stacklevel=stacklevel)
+                    f"read in as K (fields are declared in K)")
     return offset
+
+
+_OFFSET_UNIT_NOTICES = []
+
+
+def _give_offset_unit_notices(stacklevel=3):
+    """Give the notices a read decided on (rank 0 holds them), after its
+    rank-0 part. COLLECTIVE: a notice turned into an error (a warnings
+    filter) is raised on every rank together, not on rank 0 alone while the
+    others wait in the read's next collective."""
+    messages = list(_OFFSET_UNIT_NOTICES)
+    _OFFSET_UNIT_NOTICES.clear()
+    problem, error = None, RuntimeError
+    if uw.mpi.rank == 0 and messages:
+        import warnings
+        try:
+            for message in messages:
+                warnings.warn(message, stacklevel=stacklevel)
+        except Exception as err:
+            problem, error = str(err), type(err)
+    uw.mpi.collective_raise(problem, error=error)
 
 
 def _physical_dataset_model_values(dataset):
@@ -2075,6 +2095,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         else:
             X_src = np.empty((0, cdim), dtype=np.float64)
             D_src = np.empty((0, n_components), dtype=np.float64)
+        _give_offset_unit_notices(stacklevel=3)   # collective, after rank 0's read
 
         src_size_before = max(source_swarm.dm.getLocalSize(), 0)
         source_swarm.add_particles_with_global_coordinates(X_src, migrate=False)
@@ -2293,6 +2314,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 (0, corner_count, n_components), dtype=np.float64
             )
             source_centroids = np.empty((0, dim), dtype=np.float64)
+        _give_offset_unit_notices(stacklevel=3)   # collective, after rank 0's read
 
         source_swarm = uw.swarm.Swarm(mesh)
         saved_corners = uw.swarm.SwarmVariable(
