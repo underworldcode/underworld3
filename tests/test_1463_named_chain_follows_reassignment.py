@@ -303,3 +303,165 @@ def test_no_frozen_product_of_a_named_modulus_reaches_a_yielding_law(form):
         name = str(e.name)
         if name in fresh_packed:
             assert float(packed[i]) == pytest.approx(fresh_packed[name], rel=1e-12), name
+
+
+# ------------------------------------- an operand that becomes a plain number (#1465)
+
+_PLAIN_FORMS = {
+    # build from L, and the hand value from what L holds
+    "named-times-a-number": (lambda L: L * 2, lambda x: x * 2),
+    "a-number-times-named": (lambda L: 2 * L, lambda x: 2 * x),
+    "named-over-a-number": (lambda L: L / 4, lambda x: x / 4),
+    "a-number-over-named": (lambda L: 2 / L, lambda x: 2 / x),
+    "named-times-a-quantity": (lambda L: L * q(3.0, "s"), lambda x: x * q(3.0, "s")),
+    "a-quantity-over-named": (lambda L: q(3.0, "s") / L, lambda x: q(3.0, "s") / x),
+}
+_POINT = np.array([[0.5, 0.5]])
+
+
+def _with_references(references):
+    if references:
+        uw.get_default_model().set_reference_quantities(
+            length=q(1, "km"), time=q(1, "s"), mass=q(1, "kg"), temperature=q(100, "K"))
+
+
+def _magnitude(x):
+    return float(getattr(x, "value", x))
+
+
+def _unwrapped(e):
+    return float(uw.unwrap(e, keep_constants=False))
+
+
+def _held_alone(x):
+    """What unwrap gives for this value held alone in a name."""
+    _COUNT[0] += 1
+    return _unwrapped(uw.expression(rf"H_{{{_COUNT[0]}}}", x, "held"))
+
+
+def _evaluated_si(e):
+    uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.5)
+    r = uw.function.evaluate(e, _POINT)
+    magnitude = float(np.asarray(getattr(r, "magnitude", r)).ravel()[0])
+    units = getattr(r, "units", None)
+    if units is None:
+        return magnitude
+    return float(q(magnitude, str(units)).to_base_units()._pint_qty.magnitude)
+
+
+def _si(x):
+    return float(x.to_base_units()._pint_qty.magnitude) if hasattr(x, "to_base_units") \
+        else float(x)
+
+
+def _outcome(f):
+    """A call's result, or the type of what it raised: two objects that should
+    behave alike are compared on this."""
+    try:
+        r = f()
+    except Exception as e:      # noqa: BLE001 - the outcome is what is compared
+        return type(e).__name__
+    return (round(_magnitude(r), 12), str(getattr(r, "units", None)))
+
+
+def _reads_like(P, x):
+    """P reads as the value x does when x is held alone in a name: value, units,
+    quantity, to(), unwrap and evaluate."""
+    _COUNT[0] += 1
+    alone = uw.expression(rf"A_{{{_COUNT[0]}}}", x, "alone")
+    assert _magnitude(P.value) == pytest.approx(_magnitude(x), rel=1e-12)
+    assert str(P.units) == str(getattr(x, "units", None))
+    assert _magnitude(P.quantity) == pytest.approx(_magnitude(alone.quantity), rel=1e-12)
+    target = "ms" if getattr(x, "units", None) is not None and "second" in str(x.units) \
+        else "m"
+    assert _outcome(lambda: P.to(target)) == _outcome(lambda: alone.to(target))
+    assert _unwrapped(P) == pytest.approx(_held_alone(x), rel=1e-12)
+    assert _evaluated_si(P) == pytest.approx(_si(x), rel=1e-12)
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("form", list(_PLAIN_FORMS))
+@pytest.mark.parametrize("references", [False, True], ids=["no_references", "references"])
+def test_a_named_product_whose_operand_becomes_a_number_is_the_plain_product(references, form):
+    """``L.sym = 5.0`` after ``2*L`` was built: the product reads as ``2*5.0``.
+    Before #1465 a frozen product kept the old value; with #1465 ``.value``
+    raised AttributeError."""
+    _with_references(references)
+    build, hand = _PLAIN_FORMS[form]
+    _COUNT[0] += 1
+    L = uw.expression(rf"L_{{plain,{_COUNT[0]}}}", q(2.0, "m"), "length")
+    P = build(L)
+    assert isinstance(P, E._NamedProduct)
+    L.sym = 5.0
+    _reads_like(P, hand(5.0))
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("form", list(_PLAIN_FORMS))
+@pytest.mark.parametrize("references", [False, True], ids=["no_references", "references"])
+def test_a_number_that_becomes_a_quantity_again_is_followed(references, form):
+    """The reverse: the operand goes quantity, number, quantity; the product
+    follows each, back to a quantity with units."""
+    _with_references(references)
+    build, hand = _PLAIN_FORMS[form]
+    _COUNT[0] += 1
+    L = uw.expression(rf"L_{{back,{_COUNT[0]}}}", q(2.0, "m"), "length")
+    P = build(L)
+    L.sym = 5.0
+    _reads_like(P, hand(5.0))
+    L.sym = q(4.0, "m")
+    _reads_like(P, hand(q(4.0, "m")))
+
+
+@pytest.mark.tier_a
+@pytest.mark.parametrize("references", [False, True], ids=["no_references", "references"])
+def test_a_product_built_on_a_number_follows_it_into_a_quantity(references):
+    """``2*L`` built while L held a number is a plain symbolic product; L then
+    becomes a quantity, and unwrap and evaluate give the quantity's product."""
+    _with_references(references)
+    _COUNT[0] += 1
+    L = uw.expression(rf"L_{{num,{_COUNT[0]}}}", 5.0, "length")
+    P = 2 * L
+    L.sym = q(3.0, "m")
+    assert _unwrapped(P) == pytest.approx(_held_alone(q(6.0, "m")), rel=1e-12)
+    assert _evaluated_si(P) == pytest.approx(6.0, rel=1e-12)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("references", [False, True], ids=["no_references", "references"])
+def test_a_solve_reads_a_named_product_whose_operand_became_a_number(references):
+    """``2*L`` with L a quantity, then ``L.sym = 5.0``: a Poisson solve reads the
+    product as 10, as a solver built fresh on 10 does. Without reference
+    quantities it is the source; with them, a model refuses a plain diffusivity,
+    so it scales one (1 m^2/s times the product)."""
+    _with_references(references)
+
+    def poisson(factor):
+        mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                                 cellSize=0.25)
+        _COUNT[0] += 1
+        u = uw.discretisation.MeshVariable(f"Up{_COUNT[0]}", mesh, 1, degree=2)
+        solver = uw.systems.Poisson(mesh, u_Field=u)
+        solver.constitutive_model = uw.constitutive_models.DiffusionModel
+        if references:
+            solver.constitutive_model.Parameters.diffusivity = q(1.0, "m**2/s") * factor
+            solver.f = q(1.0e-6, "1/s")
+        else:
+            solver.constitutive_model.Parameters.diffusivity = 1.0
+            solver.f = factor
+        for wall in ("Left", "Right", "Top", "Bottom"):
+            solver.add_dirichlet_bc(0.0, wall)
+        solver.tolerance = 1e-10
+        return solver, u
+
+    _COUNT[0] += 1
+    L = uw.expression(rf"L_{{solve,{_COUNT[0]}}}", q(2.0, "m"), "length")
+    P = 2 * L
+    L.sym = 5.0
+    solver, u = poisson(P)
+    solver.solve()
+    fresh, uf = poisson(uw.expression(rf"F_{{solve,{_COUNT[0]}}}", 10.0, "fresh"))
+    fresh.solve()
+    a, b = np.asarray(u.array).ravel(), np.asarray(uf.array).ravel()
+    assert np.linalg.norm(b) > 0
+    assert np.linalg.norm(a - b) <= 1e-9 * np.linalg.norm(b)

@@ -22,6 +22,12 @@
     followed, to the quantity at its end; the workaround (assigning the
     parameter again after changing its value) is no longer needed.
 
+    Also since #1465: once its named operand was given a plain number
+    (``L.sym = 5.0`` after building ``2*L``), reading such a product's
+    ``.value``, ``.units`` or ``.to()`` raised ``AttributeError``, as did a solve
+    that read it. It now reads as the plain product (``10.0``, no units), and as
+    a quantity again if the operand becomes one.
+
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
     ``mesh.data``, which is in metres when the model has reference quantities,
