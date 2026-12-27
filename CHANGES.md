@@ -2,6 +2,24 @@
 
 ## 2026-12-27
 
+  - **``evaluate(..., evalf=True)`` flags only the points it could not locate
+    (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
+    warned that all its query points were "not located on this rank", and every
+    swarm advection (``Swarm.estimate_dt`` evaluates this way on the swarm's own
+    particles) printed the warning on every rank, every step. ``evaluate``'s
+    values were right. ``global_evaluate(..., evalf=True)``'s were not always:
+    at np > 1 it sent every point through its all-rank fallback, which takes
+    the value from the rank with the nearest cell centroid, not from the rank
+    holding the point. At np 2 it differed from the serial value at 6 of 6308
+    points, by up to 2e-2 in a field of order 1. It now gives the serial value.
+    ``rbf=True`` still reports every point as extrapolated, which is what it
+    asks for.
+
+    ``evaluate(..., evalf=True)`` on an expression that reads mesh data is now
+    collective, as the default mode already was, because it locates the points
+    in the mesh. Calling it on one rank alone, which happened to work before,
+    now hangs.
+
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
     ``mesh.data``, which is in metres when the model has reference quantities,
