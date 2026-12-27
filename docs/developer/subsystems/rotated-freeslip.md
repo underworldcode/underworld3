@@ -240,7 +240,43 @@ path uses**:
    ranks as soon as the builder returns, or a check on allreduced sizes
    (`custom_mg.CollectiveBuildError`). Any other exception is one rank's while
    the others are inside the build's collectives, so it is raised rather than
-   retried alone (#886).
+   retried alone (#886);
+3. for a Stokes velocity block, the **mesh's own refinement levels**
+   (`dm_hierarchy`, wrapped in `custom_mg._DMLevelView`), taken automatically
+   when the mesh was built with `refinement=N`. `rotated_bc._rotated_mesh_levels_wanted`
+   decides it, on settings every rank holds: a `SNES_Stokes` (the mixed
+   elasticity solver, a subclass, is left out), a mesh with at least two levels
+   and no split-node fault, and a preconditioner that is `"auto"` or `"fmg"`, with
+   no velocity `pc_type` of the user's own in `petsc_options` (which is told, not
+   read; see below). The build is barycentric only. A failure goes
+   straight to GAMG with one notice on rank 0, is recorded in `pc_fallbacks`,
+   and is not tried again until the mesh moves; a moved mesh that fails again
+   gives the notice again, so the fallback is never silent. There is no RBF
+   retry, whose wider stencils are a poorer transfer. The pickup is kept on the solver as a
+   resolution product (`auto_cached`): an explicit preconditioner choice drops
+   it, and after a move of the mesh it is resolved again, so the levels follow
+   the finest mesh and the transfers are rebuilt on them.
+
+Before step 3, a refined mesh's levels reached a rotated solve only through a
+hand registration: native FMG is what the options give a P2 Stokes velocity on a
+refined mesh, and the rotated route does not read it. On a spherical shell at
+np 4 with one refinement, GAMG hit its 200-iteration cap (105 s) where the
+registered levels took 9 iterations (40 s).
+
+`preconditioner="fmg"` on a mesh without refinement levels says so in the
+fallback notice. An explicit `preconditioner="gamg"` is a choice, not a symptom,
+and is not told to register levels.
+
+The rotated route does not read `fieldsplit_velocity_pc_type` from
+`petsc_options`: it builds its velocity block from index sets, as geometric
+multigrid or GAMG. A value of the user's own (one that differs from what UW3
+recorded writing) is told once per solver and value, with the method the solve
+used and a pointer to `preconditioner=` and `set_custom_fmg`. Set before the
+first solve, such a value also turns the automatic levels off, so a refined
+mesh gets GAMG (33 velocity iterations against 5 on one annulus); set after an
+automatic solve, the levels already taken are kept. A user's `"gamg"` is not told, since UW3
+writes that value there itself, and the automatic levels are still taken, as on
+the standard route; `preconditioner="gamg"` is the way to insist on GAMG.
 
 Step 2 used to be unreachable from here. The standard path's injection hook runs
 *after* the rotated dispatch has already returned, and the rotated builder
