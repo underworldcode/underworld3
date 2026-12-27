@@ -7203,12 +7203,15 @@ class SolverBaseClass(uw_object):
 
     def _rotated_tolerances(self):
         """The rotated loop's ``(rtol, atol, stol)`` (#924): a user-set ``snes_rtol``,
-        ``snes_atol`` or ``snes_stol``, else ``tolerance``, 1e-11 and 1e-8, the loop's
-        own defaults. The ``tolerance`` setter writes ``snes_rtol``, so the key reads
-        as the tolerance until the user moves it; nothing in the library writes the
-        other two. ``SNES_Stokes_SaddlePt`` owns ``snes_rtol`` and overrides this."""
+        ``snes_atol`` or ``snes_stol``, else ``tolerance``, None and 1e-8, the loop's
+        own defaults. ``atol=None`` makes the loop's absolute floor follow the
+        problem's size, ``min(1e-9, rtol)`` times the residual at rest (#1423); a set
+        ``snes_atol``, zero included, is absolute and used as given. The
+        ``tolerance`` setter writes ``snes_rtol``, so the key reads as the tolerance
+        until the user moves it. ``SNES_Stokes_SaddlePt`` owns ``snes_rtol`` and
+        overrides this."""
         return (self._rotated_tolerance_key("snes_rtol", float(self.tolerance)),
-                self._rotated_tolerance_key("snes_atol", 1.0e-11),
+                self._rotated_tolerance_key("snes_atol", None),
                 self._rotated_tolerance_key("snes_stol", 1.0e-8))
 
     def _solve_rotated_if_registered(self, zero_init_guess, verbose, picard, time):
@@ -11750,10 +11753,12 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         """The rotated loop's ``(rtol, atol, stol)`` (#924): ``snes_rtol`` through the
         owned-option record, as ``_rotated_max_it`` takes the cap, since a rotated solve
         returns before ``_reassert_outer_tolerances``; a user-set ``snes_atol`` or
-        ``snes_stol``, else the loop's own 1e-11 and 1e-8."""
+        ``snes_stol``, else the loop's own None and 1e-8. ``atol=None`` makes the
+        absolute floor follow the problem's size, ``min(1e-9, rtol)`` times the
+        residual at rest (#1423); a set ``snes_atol``, zero included, is absolute."""
         rtol = self._resolve_owned_option("snes_rtol", float(self._tolerance))
         self._push_owned_option("snes_rtol", rtol)
-        return (rtol, self._rotated_tolerance_key("snes_atol", 1.0e-11),
+        return (rtol, self._rotated_tolerance_key("snes_atol", None),
                 self._rotated_tolerance_key("snes_stol", 1.0e-8))
 
     def _reassert_outer_tolerances(self):
