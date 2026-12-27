@@ -4583,7 +4583,14 @@ class Mesh(Stateful, uw_object):
         from mpi4py import MPI
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
-        coords = numpy.ascontiguousarray(self.data)
+        # Model coordinates, the units of the points the restore is given
+        # (particles, semi-Lagrangian trace-back feet). Not mesh.data (nor
+        # mesh.X.coords), which is in metres when the model has reference
+        # quantities: facets in metres sent every foot to a wall a million times
+        # too far away, and one swarm advection step deleted every particle
+        # (#1462).
+        coords = numpy.ascontiguousarray(
+            self.dm.getCoordinatesLocal().array_r.reshape(-1, self.cdim))
         # Keyed on the geometry counter, which every coordinate change through the
         # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
         # the smoothing API, remesh, the old-frame trace-back), which does not clear
