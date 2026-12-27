@@ -100,9 +100,10 @@ How to get it:
   `solver.preconditioner = "fmg"` is the *preference* form, which warns and
   falls back to GAMG; `set_custom_fmg` is the *demand* form and raises.
 - On an `adapt()` child the mesh-owned custom-prolongation tail is picked up
-  automatically, rotated free-slip included. On a plain refined annulus with
-  rotated free-slip the native hierarchy is not read, and a coarse-mesh tail
-  must be registered by hand (see
+  automatically, rotated free-slip included. On a plain refined mesh, a Stokes
+  solve with rotated free-slip takes the mesh's own levels automatically. A
+  faulted (split-node) mesh is left out of that choice, so a solver on one still
+  registers its levels by hand, as above (see
   [Adapt-on-top faults](adapt-on-top-faults.md)).
 
 **What production runs do.** The campaign drivers (the zg95 annulus and slab
