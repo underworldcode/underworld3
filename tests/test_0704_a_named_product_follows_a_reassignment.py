@@ -119,20 +119,22 @@ def test_a_rate_times_a_named_time_is_a_length_in_centimetres():
         assert _si(q(product.value, str(product.units))) == pytest.approx(metres)
 
 
-def test_a_bare_point_less_a_named_point_follows_a_reassignment():
-    """``q - T``: a difference, 10 K, then 5 K after ``T`` is reassigned."""
-    T = _expr("T_rs", q(20, "degC"))
-    d = q(30, "degC") - T
+def test_a_bare_temperature_less_a_named_one_follows_a_reassignment():
+    """``q - T`` in kelvin: a difference, 10 K, then 5 K after ``T`` is reassigned."""
+    T = _expr("T_rs", q(20, "degC").to("K"))
+    d = q(30, "degC").to("K") - T
     assert _reduce(d) == pytest.approx(_reduced(q(10, "K")))
-    T.sym = q(25, "degC")
+    T.sym = q(25, "degC").to("K")
     assert _reduce(d) == pytest.approx(_reduced(q(5, "K")))
     assert _si(q(d.value, str(d.units))) == pytest.approx(5.0)
 
 
-def test_a_bare_difference_less_a_named_point_is_still_refused():
+@pytest.mark.parametrize("bare", [q(30, "degC"), q(5, "delta_degC")], ids=["point", "difference"])
+def test_a_bare_quantity_less_a_named_degC_temperature_is_refused(bare):
+    """Arithmetic with a temperature needs kelvin: in degC it is refused."""
     T = _expr("T_rf", q(20, "degC"))
-    with pytest.raises(ValueError, match="a temperature difference less a temperature"):
-        q(5, "delta_degC") - T
+    with pytest.raises(ValueError, match=r'needs kelvin.*\.to\("K"\)'):
+        _reduce(bare - T)
 
 
 def test_hash_and_equality_do_not_change_with_an_operand():
