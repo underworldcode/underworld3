@@ -3568,7 +3568,13 @@ class Mesh(Stateful, uw_object):
         cached against the coordinate-array version so it refreshes after a deform."""
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
-        coords = numpy.ascontiguousarray(self.data)
+        # Model coordinates, the units of the points the restore is given
+        # (particles, semi-Lagrangian trace-back feet). Not mesh.data (nor
+        # mesh.X.coords), which is in metres when the model has reference
+        # quantities: facets in metres sent every point to a wall a million
+        # times too far away (#1462).
+        coords = numpy.ascontiguousarray(
+            self.dm.getCoordinatesLocal().array_r.reshape(-1, self.cdim))
         stamp = (coords.shape, float(coords.sum()))
         cache = getattr(self, "_bnd_restore_cache", None)
         if cache is not None and cache[0] == stamp:
