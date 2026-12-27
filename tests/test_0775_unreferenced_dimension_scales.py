@@ -87,12 +87,13 @@ def test_the_normalised_arrhenius_factor_evaluates_to_its_value(thermal_model, f
 
 
 def test_the_arrhenius_factor_integrates_to_its_value(thermal_model):
-    """The JIT reads the constants as model values: one unit area of model."""
+    """The JIT reads the constants as model values. The box is one model unit
+    on a side, 30 km, so the integral is the factor times 900 km^2 (#1466)."""
     mesh = _box()
     T = _temperature(mesh)
     E, R, T0 = _constants()
     value = uw.maths.Integral(mesh, sympy.exp(E * (1 / T - 1 / T0) / R)).evaluate()
-    assert float(np.asarray(getattr(value, "magnitude", value))) == pytest.approx(_ARRHENIUS, rel=1e-6)
+    assert value.to("km**2").magnitude == pytest.approx(_ARRHENIUS * 900.0, rel=1e-6)
 
 
 def test_without_a_temperature_reference_kelvin_is_the_scale():
