@@ -329,3 +329,15 @@ smoothing below Courant one), `test_1061` (the forward flavour on Waters and
 King), `tests/parallel/test_1062` (the forward flavour at np 2), `test_1063`
 (save and restore), `test_1106` (a stored stress carried by a rigid rotation:
 the trace-back itself, which the uniform benchmarks cannot see).
+
+## A smooth yield law in the history
+
+Every history stores the stress the law produced, so a law that sits below the
+exact one is paid for again at every step. The default smooth yield law
+(`yield_mode = "softmin"`, δ = 0.1) gives up about $\delta^2 f/(4(1-f))$ of the
+stress short of yield, $f$ being the trial stress over the yield stress: a stress
+held near 0.8 of yield loses a further 10.8 % over 16 steps (VEP and TI-VEP
+measured). An elastic yielding model on softmin is told so at the first step it
+runs with that law, by every solver that carries a stress history (#1432). The
+measurements and the options (`"min"`, a smaller δ, a δ march inside each step)
+are in the plasticity-solvers guide.

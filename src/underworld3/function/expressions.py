@@ -680,8 +680,18 @@ def unwrap_for_evaluate(expr, scaling_active=None):
             # UWexpression: nondimensionalize based on whether it has units
             elif isinstance(sym, UWexpression):
                 if sym.has_units:
+                    held = sym.sym
+                    while isinstance(held, UWexpression):
+                        held = held.sym
                     if should_scale:
                         substitutions[sym] = float(sym.data)
+                    elif isinstance(held, sympy.Basic) and not isinstance(held, sympy.Number):
+                        # a named product (#1447) holds its operands symbolically;
+                        # its .value is the fold's magnitude in the fold's own
+                        # unit (600 for 600 mm/s), not the SI number unwrap
+                        # gives, so it is unwrapped as unwrap does
+                        substitutions[sym], _ = unwrap_for_evaluate(
+                            held, scaling_active=should_scale)
                     else:
                         substitutions[sym] = float(unscaled(sym))
                 else:
@@ -744,12 +754,24 @@ def live_expressions():
     return [UWexpression._expr_names[k] for k in sorted(UWexpression._expr_names)]
 
 
+def _a_temperature_sum(a, b):
+    """Whether two held quantities are both temperatures (points or differences).
+    Their sum stays lazy, as a difference does, so a later reassignment of a
+    named one is seen, and is labelled from the sum (_temperature_sum_units: a
+    point and a difference make a temperature)."""
+    qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
+    if qa is None or qb is None:
+        return False
+    kelvin = qa._REGISTRY.kelvin.dimensionality
+    return qa.dimensionality == kelvin and qb.dimensionality == kelvin
+
+
 def _a_lazy_sum(a, b):
     """Whether the sum of two held quantities stays symbolic (#1334): both have
-    units of one dimension, and it is not a temperature. A temperature sum is
-    folded, so the offset-temperature rules refuse what they refuse (a point
-    plus a point); quantities of different dimensions are folded, so pint
-    refuses them."""
+    units of one dimension, and it is not a temperature. A temperature sum stays
+    a plain sum after the quantity sum has refused what the offset rules refuse
+    (a point plus a point; _a_temperature_sum); quantities of different
+    dimensions are folded, so pint refuses them."""
     qa, qb = getattr(a, "_pint_qty", None), getattr(b, "_pint_qty", None)
     if qa is None or qb is None or qa.dimensionality != qb.dimensionality:
         return False
@@ -1651,6 +1673,12 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # does, so reassigning either later is seen (folded, it kept
                     # the old value; #1334)
                     return _LazySum(self, other)
+                if _a_temperature_sum(self._sym, other._sym):
+                    # the quantity sum only refuses what the offset rules refuse
+                    # (a point plus a point); the sum stays lazy, labelled from
+                    # its terms, so reassigning either later is seen
+                    self._sym + other._sym
+                    return Symbol.__add__(self, other)
                 # Both contain UWQuantity - use proper unit-aware addition
                 # Pint will handle 10cm + 1m = 110cm automatically
                 result_qty = self._sym + other._sym
@@ -1674,6 +1702,10 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
                     # stays a sum, as a difference does, so reassigning the named
                     # one later is seen (#1334)
                     return _LazySum(self, _quantity_as_expression(other))
+                if _a_temperature_sum(self._sym, other):
+                    # as above: refuse by the quantity sum, keep the sum lazy
+                    self._sym + other
+                    return Symbol.__add__(self, _quantity_as_expression(other))
                 # Both are UWQuantity - Pint handles unit conversion
                 result_qty = self._sym + other
                 return UWexpression(
@@ -1717,6 +1749,8 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
 
         # Handle UWexpression - UWQuantity: Wrap in UWexpression first (LAZY)
         if isinstance(other, UWQuantity):
+            # a temperature difference too: lazy, labelled from the sum
+            # (_temperature_sum_units), so a later reassignment of self is seen
             return Symbol.__sub__(self, _quantity_as_expression(other))
 
         return Symbol.__sub__(self, other)
@@ -2010,6 +2044,175 @@ class UWDerivativeExpression(UWexpression):
         for arg in self._args:
             result = result.diff(arg)
         return result
+
+
+# ============================================================================
+# A named product that follows its operands (#1447)
+# ============================================================================
+
+class _NamedProduct(UWexpression):
+    """A named quantity times or over a number or a bare quantity, or a bare
+    temperature less a named one, kept symbolic so that a later reassignment of
+    the named operand is seen (#1447). Folded, the result was a new quantity
+    with the operand's value at build time.
+
+    ``.sym`` is the symbolic product of the operands (a named operand as
+    itself, a bare quantity as its own atom), which unwrap, evaluate and the
+    solvers read. ``.value``, ``.units``, ``.data`` and the conversions come
+    from the folded product, formed from the operands' current values each
+    time they are read: the same value and units the folded product had, but
+    never stale. Assigning ``.sym`` makes it an ordinary named expression."""
+
+    _recipe = None          # (the folding method, its two operands)
+    _cached = None          # (the operands' held values when folded, the fold)
+
+    def _held_values(self):
+        """The objects the fold reads: each named operand's held value, through
+        nested products. A writer of any of them (the .sym setter, or a direct
+        ._sym assignment, as constitutive models and snapshots make) replaces
+        the object, so a fold cached against these identities is current."""
+        method, a, b = self._recipe
+        held = []
+        for operand in (a, b):
+            if isinstance(operand, _NamedProduct) and operand._recipe is not None:
+                held.extend(operand._held_values())
+            elif isinstance(operand, UWexpression):
+                held.append(operand._sym)
+        return held
+
+    def _folded(self):
+        held = self._held_values()
+        cached = self._cached
+        if cached is not None and len(cached[0]) == len(held) \
+                and all(x is y for x, y in zip(cached[0], held)):
+            return cached[1]
+        method, a, b = self._recipe
+        fold = method(a, b)._sym
+        self._cached = (held, fold)
+        return fold
+
+    def _snapshot(self):
+        return UWexpression(self.name, self._folded(), _unique_name_generation=True)
+
+    @property
+    def sym(self):
+        return self._sym
+
+    @sym.setter
+    def sym(self, new_value):
+        self._recipe = None
+        self._cached = None
+        UWexpression.sym.fset(self, new_value)
+
+    @property
+    def value(self):
+        return UWexpression.value.fget(self) if self._recipe is None else self._folded().value
+
+    @property
+    def data(self):
+        return UWexpression.data.fget(self) if self._recipe is None else self._folded().data
+
+    @property
+    def units(self):
+        return UWexpression.units.fget(self) if self._recipe is None else self._folded().units
+
+    @property
+    def dimensionality(self):
+        if self._recipe is None:
+            return UWexpression.dimensionality.fget(self)
+        return getattr(self._folded(), "dimensionality", {})
+
+    @property
+    def quantity(self):
+        return UWexpression.quantity.fget(self) if self._recipe is None else self._folded()
+
+    def to(self, target_units):
+        return super().to(target_units) if self._recipe is None \
+            else self._snapshot().to(target_units)
+
+    def to_base_units(self):
+        return super().to_base_units() if self._recipe is None \
+            else self._snapshot().to_base_units()
+
+    def to_reduced_units(self):
+        return super().to_reduced_units() if self._recipe is None \
+            else self._snapshot().to_reduced_units()
+
+    def to_compact(self):
+        return super().to_compact() if self._recipe is None \
+            else self._snapshot().to_compact()
+
+
+def _a_held_named_quantity(x):
+    """A named expression holding a quantity, or a named product: an operand
+    whose folding froze its value."""
+    return isinstance(x, _NamedProduct) or (
+        isinstance(x, UWexpression) and isinstance(x._sym, UWQuantity))
+
+
+def _as_atom(x):
+    if isinstance(x, UWexpression):
+        return x
+    if isinstance(x, UWQuantity):
+        return _quantity_as_expression(x)
+    return sympy.sympify(x)
+
+
+def _following_its_operands(tree):
+    """Wrap a folding operator: where it folded a held named quantity into a new
+    quantity, return a _NamedProduct instead, whose symbolic product is
+    ``tree(self, other)`` and whose folded value replays the operator. The fold
+    still runs once here, so whatever it refuses (an offset temperature,
+    another dimension) is refused as before."""
+    import functools
+
+    def wrap(method):
+        @functools.wraps(method)
+        def operator(self, other):
+            result = method(self, other)
+            if (isinstance(result, UWexpression) and not isinstance(result, _NamedProduct)
+                    and isinstance(result._sym, UWQuantity)
+                    and result is not self and result is not other
+                    and (_a_held_named_quantity(self) or _a_held_named_quantity(other))):
+                product = _NamedProduct(result.name, tree(_as_atom(self), _as_atom(other)),
+                                        _unique_name_generation=True)
+                product._recipe = (method, self, other)
+                return product
+            return result
+        return operator
+    return wrap
+
+
+def _product(a, b):
+    return sympy.Mul(a, b)
+
+
+def _reflected_product(a, b):
+    return sympy.Mul(b, a)
+
+
+def _quotient(a, b):
+    return sympy.Mul(a, sympy.Pow(b, -1))
+
+
+def _reflected_quotient(a, b):
+    return sympy.Mul(b, sympy.Pow(a, -1))
+
+
+def _reflected_difference(a, b):
+    return sympy.Add(b, sympy.Mul(-1, a))
+
+
+UWexpression.__mul__ = _following_its_operands(_product)(UWexpression.__mul__)
+UWexpression.__rmul__ = _following_its_operands(_reflected_product)(UWexpression.__rmul__)
+UWexpression.__truediv__ = _following_its_operands(_quotient)(UWexpression.__truediv__)
+UWexpression.__rtruediv__ = _following_its_operands(_reflected_quotient)(
+    UWexpression.__rtruediv__)
+UWexpression.__rsub__ = _following_its_operands(_reflected_difference)(UWexpression.__rsub__)
+# a bare quantity times or over a named one folds in UWQuantity's own operators
+# (UWexpression.__rmul__ hands q*L to them); this module defines the wrapper
+UWQuantity.__mul__ = _following_its_operands(_product)(UWQuantity.__mul__)
+UWQuantity.__truediv__ = _following_its_operands(_quotient)(UWQuantity.__truediv__)
 
 
 # ============================================================================

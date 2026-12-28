@@ -18,6 +18,8 @@ pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
 
 def _angle_error(midtime, nsteps=10, dt=0.1):
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(-1.0, -1.0), maxCoords=(1.0, 1.0), cellSize=0.2, qdegree=2)
+    # (does not let particles leave: the facet restore takes over; see
+    # swarm.outflow_boundaries)
     mesh.return_coords_to_bounds = None
     x, y = mesh.X
     c = uw.expression(r"c_{rate}", 1.0, "rotation rate")

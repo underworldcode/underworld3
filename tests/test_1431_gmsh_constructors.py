@@ -66,7 +66,6 @@ _CASES = [
         "TETRAHEDRON",
         "Fault Left Right",
     ),
-    ("QuarterAnnulus", dict(cellSize=0.2), "TRIANGLE", "Left Right Lower Upper"),
     ("Annulus", dict(cellSize=0.2), "TRIANGLE", "Lower Upper"),
     (
         "Annulus",

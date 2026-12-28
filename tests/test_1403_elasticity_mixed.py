@@ -45,11 +45,13 @@ PRESSURE_TIGHT = 1.0e-8
 pytestmark = pytest.mark.level_2
 
 MU = 1.0
-# Lamé's cylinder at h = 0.1, P2-P1, relative L2 error, measured 2026-12-11 on the
-# mixed form: 2.905e-4 at nu = 1/4 (the compressible Stokes route, the same
-# continuous problem, gives 2.9111e-4, test_1393) and 1.627e-4 at nu = 0.4999 (the
-# displacement form locks there at 9.16e-4). Within 5%.
-LAME_BOUND = {0.25: 1.05 * 2.905e-4, 0.4999: 1.05 * 1.627e-4}
+# Lamé's cylinder at h = 0.1, P2-P1, relative L2 error, measured 2026-12-26 on the
+# mixed form on SegmentofAnnulus(angleExtent=90): 1.118e-3 at nu = 1/4 (the
+# compressible Stokes route, the same continuous problem, gives 1.1146e-3, test_1393)
+# and 2.172e-4 at nu = 0.4999 (the displacement form locks there at 1.399e-3).
+# Within 5% at nu = 1/4, and 10% at 0.4999, where the error is small enough that
+# the meshes from different platforms' gmsh builds move it by 5%.
+LAME_BOUND = {0.25: 1.05 * 1.118e-3, 0.4999: 1.10 * 2.172e-4}
 
 
 def _mixed(mesh, K, degree=2, tolerance=1.0e-10):
@@ -101,8 +103,8 @@ A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
 
 
 def _lame(K, penalty=None):
-    mesh = uw.meshing.QuarterAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angle=45,
-                                     cellSize=0.1, qdegree=4)
+    mesh = uw.meshing.SegmentofAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angleExtent=90.0,
+                                       cellSize=0.1, qdegree=4)
     x, y = mesh.X
     r = sympy.sqrt(x**2 + y**2)
     lam = K - 2.0 * MU / 3.0
@@ -124,8 +126,8 @@ def _lame(K, penalty=None):
 @pytest.mark.parametrize("nu", [0.25, 0.4999])
 def test_lame_cylinder_does_not_lock(nu):
     """:math:`K = 2\\mu(1+\\nu)/(3(1-2\\nu))`: :math:`5\\mu/3` at :math:`\\nu = 1/4` and
-    :math:`4999.67\\mu` at 0.4999. One Newton step, and an error within 5% of the
-    measured one at each (no locking: the displacement form's is 9.16e-4 at
+    :math:`4999.67\\mu` at 0.4999. One Newton step, and an error within 5% (10% at
+    0.4999) of the measured one at each (no locking: the displacement form's is 1.40e-3 at
     0.4999)."""
     K = 2 * MU * (1 + nu) / (3 * (1 - 2 * nu))
     solver, mesh, exact = _lame(K)
@@ -269,8 +271,12 @@ def test_the_penalty_is_checked_against_the_moduli_at_every_solve():
         named.penalty = -1.0
 
     rigidless = _mixed(mesh, 5.0 / 3.0)
-    rigidless.constitutive_model.Parameters.shear_modulus = 0.0
-    rigidless.penalty = 1.0
+    with pytest.raises(ValueError, match="shear_modulus must be positive"):
+        rigidless.constitutive_model.Parameters.shear_modulus = 0.0
+    rigidless.constitutive_model.Parameters.shear_modulus.sym = 0.0     # past the setter
+    rigidless.penalty = 1.0                                             # no division
+    with pytest.raises(ValueError, match="shear_modulus must be positive"):
+        rigidless.solve()
 
 
 @pytest.mark.tier_b
@@ -476,3 +482,94 @@ def test_a_mixed_solve_at_rest_converges_at_once():
     for var in (solver.u, solver.p):
         assert uw.mpi.comm.allreduce(float(np.abs(np.asarray(var.array)).max(initial=0.0)),
                                      op=uw.MPI.MAX) == 0.0
+
+
+def _pulled_block(form, load, rotated=False, tolerance=None):
+    """A unit block, its base fixed, pulled up by ``load`` on its top; with
+    ``rotated``, its left side slips freely on the rotated route."""
+    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=0.1)
+    solver = getattr(uw.systems, form)(mesh)
+    solver.constitutive_model = uw.constitutive_models.solid.LinearElastic
+    solver.constitutive_model.Parameters.shear_modulus = MU
+    solver.constitutive_model.Parameters.bulk_modulus = 5.0 / 3.0
+    if tolerance is not None:
+        solver.tolerance = tolerance
+    solver.add_essential_bc([0.0, 0.0], "Bottom")
+    if rotated:
+        solver.add_rotated_freeslip_bc(0.0, "Left")
+    solver.add_natural_bc([0.0, -load], "Top")
+    return solver
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("rotated", [False, True], ids=["plain", "rotated"])
+@pytest.mark.parametrize("form", ["Elasticity", "Elasticity_Mixed"])
+def test_a_small_load_has_the_unit_loads_answer_scaled(form, rotated):
+    """A linear problem's answer scales with its load, however small the load is in
+    model units. With the shared solvers' absolute tolerances (1e-6 of the
+    tolerance on the linear solve, 1e-11 on the rotated Newton loop) it did not: at
+    a load of 1e-7 the displacement was 1e-6 to 1e-5 off, at 1e-12 16% to all of
+    it, reported converged except in the mixed form's last case (2026-12-23)."""
+    unit = None
+    for load in (1.0, 1.0e-7, 1.0e-12):
+        solver = _pulled_block(form, load, rotated)
+        solver.solve()
+        assert solver.snes.getConvergedReason() > 0
+        u = np.array(solver.u.data) / load
+        unit = u if unit is None else unit
+        size, error = (uw.mpi.comm.allreduce(float(np.abs(a).max(initial=0.0)), op=uw.MPI.MAX)
+                       for a in (unit, u - unit))
+        assert error < 1.0e-9 * size, (load, error / size)
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("form", ["Elasticity", "Elasticity_Mixed"])
+def test_the_solves_targets_are_relative_unless_the_user_sets_one(form):
+    """The solvers put no absolute tolerance and no step-norm test on a solve, at
+    their default tolerance or one that is set. A user's own values are the ones
+    the solve uses: the SNES's whenever they are set, the linear solve's until
+    ``tolerance`` is set again, which derives the linear tolerances anew."""
+    solver = _pulled_block(form, 1.0)
+    for tolerance in (None, 1.0e-8):
+        if tolerance is not None:
+            solver.tolerance = tolerance
+        solver.solve()
+        _rtol, atol, stol, _max_it = solver.snes.getTolerances()
+        assert (atol, stol) == (0.0, 0.0)
+        assert solver.snes.getKSP().getTolerances()[1] == 0.0
+    own = {"snes_atol": 1.0e-13, "snes_stol": 1.0e-9, "ksp_atol": 1.0e-15}
+    for key, value in own.items():
+        solver.petsc_options[key] = value
+    for tolerance, linear in ((None, own["ksp_atol"]), (1.0e-7, 0.0)):
+        if tolerance is not None:
+            solver.tolerance = tolerance
+        for _again in range(2):
+            solver.solve()
+            _rtol, atol, stol, _max_it = solver.snes.getTolerances()
+            assert (atol, stol) == (own["snes_atol"], own["snes_stol"])
+            assert solver.snes.getKSP().getTolerances()[1] == linear
+
+
+@pytest.mark.tier_b
+@pytest.mark.parametrize("rotated", [False, True], ids=["plain", "rotated"])
+@pytest.mark.parametrize("form", ["Elasticity", "Elasticity_Mixed"])
+def test_a_spring_loaded_solve_repeated_at_its_answer_converges(form, rotated):
+    """A stiff spring pushes the top of a block down. The solve measures its
+    increment (the spring's term at rest is the penalty, not the load), so one
+    repeated at its own answer has only round-off to reduce. It converges, and the
+    displacement stays."""
+    solver = _pulled_block(form, 0.0, rotated)
+    depth, stiffness = 1.0e-2, 1.0e3 * MU
+    # minus the traction; the block's own (zero) load on the top stays beside it
+    solver.add_natural_bc(stiffness * (solver.u.sym[1] + depth) * sympy.Matrix([[0, 1]]), "Top")
+    for _first in range(2):              # the first is held to the penalty's scale, 1e3 loose
+        solver.solve()
+    first = np.array(solver.u.data)
+    for _again in range(3):
+        solver.solve()
+        assert solver.snes.getConvergedReason() > 0
+    assert solver._resolved_reference_rule() == "increment"
+    moved = uw.mpi.comm.allreduce(float(np.abs(np.asarray(solver.u.data) - first).max(initial=0.0)),
+                                  op=uw.MPI.MAX)
+    assert moved < 1.0e-6 * depth

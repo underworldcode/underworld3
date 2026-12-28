@@ -113,6 +113,8 @@ def test_population_control_keeps_an_extending_box_sampled():
     population control the inflow cells empty."""
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(-1.0, -0.5), maxCoords=(1.0, 0.5),
                                              cellSize=0.15, qdegree=2)
+    # (does not let particles leave: the facet restore takes over; see
+    # swarm.outflow_boundaries)
     mesh.return_coords_to_bounds = None
     x, y = mesh.X
     V = sympy.Matrix([[x, -y]])

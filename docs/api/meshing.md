@@ -7,7 +7,7 @@
 
 ## In-memory Gmsh transfer
 
-All 20 Gmsh constructors accept `in_memory=True`. UW3 transfers coordinates,
+All 19 Gmsh constructors accept `in_memory=True`. UW3 transfers coordinates,
 cell connectivity and physical groups directly to PETSc DMPlex, skipping
 intermediate `.msh` and `.h5` files. Omit `filename` and leave
 `write_mesh_files_only` off. To keep the existing file workflow, omit
@@ -322,16 +322,16 @@ Use `smooth_refinement=False` without a repair target to retain that path.
 .. autofunction:: underworld3.meshing.Annulus
 ```
 
-### QuarterAnnulus
-
-```{eval-rst}
-.. autofunction:: underworld3.meshing.QuarterAnnulus
-```
-
 ### SegmentofAnnulus
 
 ```{eval-rst}
 .. autofunction:: underworld3.meshing.SegmentofAnnulus
+```
+
+### QuarterAnnulus (removed)
+
+```{eval-rst}
+.. autofunction:: underworld3.meshing.QuarterAnnulus
 ```
 
 ### AnnulusWithSpokes

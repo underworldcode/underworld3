@@ -1,5 +1,103 @@
 # CHANGES: Underworld3
 
+## 2026-12-27
+
+  - **``evaluate(..., evalf=True)`` flags only the points it could not locate
+    (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
+    warned that all its query points were "not located on this rank", and every
+    swarm advection (``Swarm.estimate_dt`` evaluates this way on the swarm's own
+    particles) printed the warning on every rank, every step. ``evaluate``'s
+    values were right. ``global_evaluate(..., evalf=True)``'s were not always:
+    at np > 1 it sent every point through its all-rank fallback, which takes
+    the value from the rank with the nearest cell centroid, not from the rank
+    holding the point. At np 2 it differed from the serial value at 6 of 6308
+    points, by up to 2e-2 in a field of order 1. It now gives the serial value.
+    ``rbf=True`` still reports every point as extrapolated, which is what it
+    asks for.
+
+    ``evaluate(..., evalf=True)`` on an expression that reads mesh data is now
+    collective, as the default mode already was, because it locates the points
+    in the mesh. Calling it on one rank alone, which happened to work before,
+    now hangs.
+
+  - **The boundary restore works in model units with reference quantities
+    (#1462)**: the general facet restore built its boundary facets from
+    ``mesh.data``, which is in metres when the model has reference quantities,
+    while the points it restores are in model units. It sent every point outside
+    the mesh to a wall about a million times too far away. Affected, in a model
+    with reference quantities set:
+    - every mesh with no analytic restore, ``SphericalShell`` and meshes read from
+      a file among them, and every mesh once deformed (free surface, movers,
+      ``mesh.deform``);
+    - swarm advection on those meshes: one step lost all 48200 particles of an
+      undeformed ``SphericalShell``, and 5533 of 6140 of a deformed box;
+    - semi-Lagrangian transport on those meshes (``AdvDiffusionSLCN``,
+      ``SemiLagrangian`` histories, the default ``semi_lagrangian`` stress
+      history of viscoelastic solvers): one ``AdvDiffusionSLCN`` step on a
+      ``SphericalShell`` differed from the same problem without units by up to
+      0.61 in a temperature of order 1 (mean temperature 0.16 against 0.32;
+      mean error over the nodes 0.16), and on a deformed box by up to 8e-4. A
+      viscoelastic stress history on the shell was off by up to 0.99 (53%).
+
+    Models without reference quantities, and meshes whose analytic restore was in
+    use (an undeformed box, annulus or ``CubedSphere``), were not affected. The
+    facets are now built from the mesh's model coordinates; the same problem now
+    gives the same answer with and without units to round-off.
+  - **Swarm outflow walls (#1446)**: ``swarm.outflow_boundaries = ["Bottom"]``
+    names the walls particles may leave through. A particle that crosses one is
+    removed at the end of the step and counted per wall in ``swarm.left_through``
+    (cumulative) and ``swarm.left_through_last_step``. Every other wall is closed.
+    Nothing enters through any wall, so where flow comes in through an outflow
+    wall the region behind it empties until inflow is built. Setting
+    ``mesh.return_coords_to_bounds = None``, which older docs gave as the way to
+    delete leaving particles, has not done that since the facet restore became
+    the fallback: it restores them against the facets. Nor does a closure of
+    your own that leaves points outside the mesh, such as an identity
+    (``lambda coords: coords``) or one that returns only some walls (an inflow
+    wall, leaving the outlet open): swarm advection now restores what the
+    closure leaves outside against the facets, so those particles stay on the
+    wall instead of leaving. Until now such a closure was the one way left to
+    let particles go. Name the open walls in ``outflow_boundaries`` instead.
+    The closure is still applied first, and the semi-Lagrangian trace-back,
+    which calls ``mesh.return_coords_to_bounds`` alone, is unchanged.
+    ``outflow_boundaries`` needs a simplicial mesh (triangles or tetrahedra)
+    and is refused on others when the walls are set; ``All_Boundaries`` opens
+    every wall.
+  - **A closed curved wall keeps its particles (#1446)**: an annulus or shell's
+    outer wall is straight edges (flat faces) between nodes on the circle
+    (sphere). A particle between an edge and the arc was not restored by the
+    radial closure, and the advection's migrate deleted it silently (12 of 13940
+    in 100 steps of convection). Swarm advection now also restores against the
+    real boundary facets. A box's face clamp is exact, so a box skips that step
+    while its walls have not moved.
+  - **A box whose wall a mover has moved keeps its particles (#1446)**: the face
+    clamp tested the old wall, and 646 of 2420 particles were lost in five steps
+    of flow towards a dented wall. Once the geometry changes, the facet step runs.
+  - **``restore_points_to_domain_func`` is deprecated (#1446)**: the argument to
+    ``Swarm.advection`` has had no effect since 2024 and now warns.
+    ``ddt.Lagrangian`` and ``FreeSurface`` no longer pass it, and
+    ``FreeSurface``'s ``swarm_restore_fn`` is deprecated with it.
+
+## 2026-12-26
+
+  - **QuarterAnnulus is removed in favour of SegmentofAnnulus (#1442)**: with an
+    inner radius, ``QuarterAnnulus`` built a skewed region. At its default
+    ``angle=45`` the outer arc spanned 90 to 135 degrees and the inner arc 45 to
+    90, half the area of a quarter annulus, with no warning. It now raises an
+    error that gives the equivalent call,
+    ``SegmentofAnnulus(radiusOuter=..., radiusInner=..., angleExtent=90, cellSize=...)``,
+    a quarter annulus from 45 to 135 degrees. An error rather than a silent
+    redirect, for two reasons: scripts that used an inner radius have been
+    solving on the wrong region and should be told, and the two functions name
+    the radial edges the other way round (``SegmentofAnnulus``'s ``Right`` is the
+    edge at the smaller angle, which ``QuarterAnnulus`` called ``Left``), so
+    conditions written for one put the other's edges wrong. Scripts that used
+    ``radiusInner=0`` had a proper 90-degree sector and need the one-line change.
+  - **SegmentofAnnulus takes radiusInner=0**: a sector of a disc, with its
+    corner at the centre and the centre vertex in the ``Centre`` label. The
+    extent stays strictly between 0 and 180 degrees, and refinement works as for
+    the annular segment.
+
 ## 2026-11-27
 
   - **The rotated free-slip operator is bit-identical from run to run (#1341)**:

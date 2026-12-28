@@ -4,8 +4,8 @@
 label, so a Dirichlet condition on ``"Centre"`` pins the field at r = 0.
 AnnulusWithSpokes accepted ``centre`` and ignored it: the gmsh model had no
 physical group for the centre point, and a condition on Centre was refused
-(the example sweep for #944, 2026-11-21). QuarterAnnulus
-marks the centre always. SegmentedSphericalBall's docstring promised a
+(the example sweep for #944, 2026-11-21). SegmentofAnnulus
+marks the centre always when radiusInner=0. SegmentedSphericalBall's docstring promised a
 Centre point that it never labelled (its tag was taken by the north pole).
 """
 import numpy as np
@@ -24,9 +24,9 @@ GENERATORS = {
         radiusOuter=1.5, radiusInternal=1.0, radiusInner=0.0, cellSize=0.2, centre=True),
     "SegmentedSphericalBall": lambda: uw.meshing.SegmentedSphericalBall(
         radius=1.0, cellSize=0.4),
-    # marks the centre always (QuarterAnnulus does not use ``centre``)
-    "QuarterAnnulus": lambda: uw.meshing.QuarterAnnulus(
-        radiusOuter=1.0, radiusInner=0.0, cellSize=0.2),
+    # marks the centre always (SegmentofAnnulus does not use ``centre``)
+    "SegmentofAnnulus": lambda: uw.meshing.SegmentofAnnulus(
+        radiusOuter=1.0, radiusInner=0.0, angleExtent=90.0, cellSize=0.2),
 }
 
 

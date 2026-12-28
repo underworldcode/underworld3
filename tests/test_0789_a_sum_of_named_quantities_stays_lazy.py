@@ -4,9 +4,9 @@ r"""A sum of named quantities follows a later reassignment (#1334).
 was built, so reassigning ``L1`` afterwards changed nothing: ``W = L1 + L2`` kept
 the old value, in ``unwrap`` and in every later solve. A difference, ``L1 - L2``,
 already stayed a sum of the two named expressions. Now a sum does too, while its
-operands have units of one dimension and are not temperatures. A temperature sum
-is still folded (the offset-temperature rules refuse a point plus a point), and
-quantities of different dimensions are still refused by pint. Without reference
+operands have units of one dimension. A temperature sum stays lazy as well
+(#1401), after the offset-temperature rules have refused a point plus a point,
+and quantities of different dimensions are still refused by pint. Without reference
 quantities each term counts at its SI value (#1325), so a sum in mixed
 units of one dimension is right: 1 km + 500 m is 1500 m.
 """
@@ -108,12 +108,16 @@ def test_a_reassignment_reaches_the_next_solve(route):
         uw.use_jit_route(None)
 
 
-def test_a_temperature_sum_is_still_folded():
-    """The offset-temperature rules work on the folded quantity."""
+def test_a_temperature_sum_follows_a_reassignment():
+    """A temperature sum stays lazy too (#1401); the offset-temperature rules
+    still refuse a point plus a point when it is built (test_0748)."""
     dT1, dT2 = _expr("dT1_lazy", q(5, "delta_degC")), _expr("dT2_lazy", q(3, "delta_degC"))
     S = dT1 + dT2
-    assert isinstance(S, uw.function.expressions.UWexpression)
-    assert isinstance(S._sym, uw.function.quantities.UWQuantity)
+    assert _reduce(S) == pytest.approx(8.0)
+    dT1.sym = q(7, "delta_degC")
+    assert _reduce(S) == pytest.approx(10.0)
+    units = uw.get_units(S)
+    assert units is not None and (1 * units).dimensionality == q(1, "K")._pint_qty.dimensionality
 
 
 def test_quantities_of_different_dimensions_are_still_refused():

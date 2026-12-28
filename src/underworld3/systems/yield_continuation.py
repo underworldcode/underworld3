@@ -402,7 +402,8 @@ def yield_continuation(
         ``ViscousFlowModel.yield_anchor``. Applies to BOTH families. Default (``None``)
         leaves the model's own choice. ``"yield"`` keeps the stress exact at the yield
         point for every δ and puts the law on or above the exact one throughout;
-        ``"onset"`` (the model default) is exact on the unyielded branch but sits
+        ``"onset"`` (the model default) is exact on the unyielded branch only as
+        f → 0 (just short of yield it sits slightly below, #1432) and sits further
         BELOW the exact law at and above the yield point, which makes the entry problem
         WEAKER than the sharp problem it is supposed to lead to. The march therefore
         runs under ``"onset"`` unless ``anchor="yield"`` is passed; for an approach

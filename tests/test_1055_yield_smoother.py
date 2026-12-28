@@ -160,8 +160,8 @@ def test_yield_softness_runtime_no_recompile():
 @pytest.mark.tier_a
 def test_dp_model_smoother_optin():
     """The non-elastic Drucker–Prager model defaults to the SMOOTH yield law (since
-    2026-10-05: softmin, sqrt, anchor "onset", delta 0.1 — the viscous branch and the
-    plastic limit exact, the yield point itself 4.5% under-stressed); the exact hard
+    2026-10-05: softmin, sqrt, anchor "onset", delta 0.1 — the viscous branch exact as
+    f -> 0 and the plastic limit exact, the yield point itself 4.5% under-stressed); the exact hard
     Min and the power-mean homotopy are explicit choices. Hard baselines: the closed
     form eta_ve / g(f), g = 1 + (f - 1 + sqrt((f-1)^2 + d^2))/2 - (sqrt(1 + d^2) - 1)/2."""
     mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4))

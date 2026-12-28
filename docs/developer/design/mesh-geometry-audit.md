@@ -4,7 +4,7 @@
 **Current Status:** Mesh generation functions reorganized into specialized modules:
 - **Cartesian**: `src/underworld3/meshing/cartesian.py` - UnstructuredSimplexBox, StructuredQuadBox, BoxInternalBoundary
 - **Spherical**: `src/underworld3/meshing/spherical.py` - SphericalShell, SphericalShellInternalBoundary, SegmentofSphere, CubedSphere
-- **Annulus**: `src/underworld3/meshing/annulus.py` - Annulus, QuarterAnnulus, SegmentofAnnulus, AnnulusWithSpokes, AnnulusInternalBoundary, DiscInternalBoundaries
+- **Annulus**: `src/underworld3/meshing/annulus.py` - Annulus, SegmentofAnnulus, AnnulusWithSpokes, AnnulusInternalBoundary, DiscInternalBoundaries
 - **Geographic**: `src/underworld3/meshing/geographic.py` - RegionalSphericalBox
 - **Segmented**: `src/underworld3/meshing/segmented.py` - SegmentedSphericalSurface2D, SegmentedSphericalShell, SegmentedSphericalBall
 
@@ -38,8 +38,8 @@ def unit_vertical(self):
 
 ### Cylindrical/Polar Meshes  
 - **Annulus** (`CoordinateSystemType.CYLINDRICAL2D`)
-- **QuarterAnnulus** (`CoordinateSystemType.CYLINDRICAL2D`)
-- **SegmentofAnnulus** (`CoordinateSystemType.CYLINDRICAL2D`)
+- **SegmentofAnnulus** (`CoordinateSystemType.CYLINDRICAL2D`); QuarterAnnulus is
+  removed in its favour (#1442)
 - **AnnulusWithSpokes** (`CoordinateSystemType.CYLINDRICAL2D`)
 - **AnnulusInternalBoundary** (`CoordinateSystemType.CYLINDRICAL2D`)
 

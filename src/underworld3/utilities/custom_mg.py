@@ -3144,7 +3144,7 @@ def set_custom_fmg(solver, coarse_meshes, *, builder="barycentric",
     solver.is_setup = False
 
 
-def build_transfers(solver, field_id=None):
+def build_transfers(solver, field_id=None, prefer_mesh_levels=False):
     """The custom-P prolongations this solver should drive, built and ready to
     install — from a solver-set hierarchy (``set_custom_fmg``), a **mesh-owned**
     one (a ``mesh.adapt`` refinement child), or a **requested-native** one
@@ -3180,6 +3180,14 @@ def build_transfers(solver, field_id=None):
     field_id : int or None
         Field index for multi-field solvers (0 = Stokes velocity), None = single
         field.
+    prefer_mesh_levels : bool
+        Take the mesh's own ``dm_hierarchy`` tail (the requested-native source)
+        when neither of the first two sources applies, without the solver having
+        asked for it. The rotated free-slip route passes it for a Stokes velocity
+        block it has judged eligible (``rotated_bc._rotated_mesh_levels_wanted``).
+        This automatic choice is a preference that degrades straight to the
+        default preconditioner: no RBF retry, whose wider stencils are a poorer
+        transfer than GAMG is a preconditioner.
 
     Returns
     -------
@@ -3189,6 +3197,7 @@ def build_transfers(solver, field_id=None):
         default preconditioner. A build failure on a solver-set hierarchy raises
         instead: the user asked for it explicitly.
     """
+    automatic = False                       # set by the prefer_mesh_levels arm
     cfg = getattr(solver, "_custom_mg", None)
     if cfg is not None:
         if not (isinstance(cfg, dict) and cfg.get("mode") == "hierarchy"):
@@ -3231,7 +3240,12 @@ def build_transfers(solver, field_id=None):
             return None, None
         level_tail = list(coarse)
         builder = getattr(solver.mesh, "_custom_mg_builder", "barycentric")
-    elif getattr(solver, "_pc_single_field_geo_requested", False):
+    elif (getattr(solver, "_pc_single_field_geo_requested", False)
+          or (prefer_mesh_levels
+              and len(getattr(solver.mesh, "dm_hierarchy", None) or ()) > 1)):
+        # The automatic rotated pickup takes the same levels as the request; the
+        # caller has already decided, on settings every rank holds, that it may.
+        automatic = not getattr(solver, "_pc_single_field_geo_requested", False)
         # Requested-native source (#478): an explicit `preconditioner="fmg"`
         # on a single-field solver. The gate in _apply_preconditioner_options
         # set the flag only when the mesh reported a hierarchy, but re-check
@@ -3284,7 +3298,7 @@ def build_transfers(solver, field_id=None):
     # that caught it and retried would meet them in different ones (#886).
     # It is raised.
     _retryable = CollectiveBuildError if solver.dm.comm.getSize() > 1 else Exception
-    _attempts = [builder] + (["rbf"] if builder != "rbf" else [])
+    _attempts = [builder] + (["rbf"] if builder != "rbf" and not automatic else [])
     h = Ps = None
     for _i, _b in enumerate(_attempts):
         h = CustomMGHierarchy(
@@ -3327,11 +3341,33 @@ def build_transfers(solver, field_id=None):
                 installed="default preconditioner",
                 reason="build_failed",
                 detail=str(exc))
+            if automatic:
+                # The verdict is agreed (CollectiveBuildError in parallel), so
+                # every rank records it; rank 0 says it once per solver and mesh
+                # position, and the build is not tried again until the mesh
+                # moves. A moved mesh that still fails is told again: a
+                # fallback is never silent.
+                position = getattr(solver.mesh, "_move_version", None)
+                solver._auto_mesh_levels_failed_at = position
+                if getattr(solver, "_auto_mesh_levels_failure_told",
+                           "never") != position:
+                    from underworld3 import mpi
+                    mpi.pprint(
+                        f"[custom_mg] NOTICE: the mesh's refinement levels could "
+                        f"not be used for geometric multigrid ({exc}); the "
+                        f"velocity block uses GAMG. Register levels with "
+                        f"custom_mg.set_custom_fmg to insist, or set "
+                        f"preconditioner='gamg' to choose GAMG.")
+                    solver._auto_mesh_levels_failure_told = position
+                return None, None
             warnings.warn(
                 f"custom_mg: opportunistic custom-P FMG build failed ({exc}); "
                 "using the solver's default preconditioner.")
             return None, None
 
+    # the rotated route keeps an automatic pickup as a resolution product, not a
+    # registration: a later explicit choice or a move of the mesh drops it
+    h._automatic_source = automatic
     return h, Ps
 
 

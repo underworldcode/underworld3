@@ -438,6 +438,7 @@ cdef class KDTree:
             verbose = False,
             order = 0,
             monotone = False,
+            amplification_limit = None,
         ):
         """
         Interpolate data from the KD-tree points to arbitrary target coordinates.
@@ -490,6 +491,12 @@ cdef class KDTree:
             reconstruction is never clipped — so linear reproduction survives
             the limiter and it is a no-op on any field the scheme already
             reproduces exactly. It bounds new oscillation, not absolute range.
+        amplification_limit : float, optional
+            ``order=1`` only. A row whose weights amplify by more than this,
+            ``sum_j |w_j|`` (the bound on how far the result can leave the
+            neighbouring values, relative to their spread), is treated as a
+            stencil that cannot support the linear fit: widened, then given
+            the inverse-distance weights. ``None`` (default): no such test.
 
         Returns
         -------
@@ -503,6 +510,7 @@ cdef class KDTree:
         """
         return self.rbf_interpolator_local_from_kdtree(
             coords, data, nnn, p, verbose, order, monotone,
+            amplification_limit=amplification_limit,
         )
 
     def old_rbf_interpolator_local_from_kdtree(self,
@@ -642,7 +650,7 @@ cdef class KDTree:
         return 2 * (self.ndim + 1) if order == 1 else 4
 
     def _retry_degenerate_stencils(self, coords_converted, tree_points,
-                                   degenerate, nnn):
+                                   degenerate, nnn, amplification_limit=None):
         """Re-solve the failed points on a wider stencil.
 
         A neighbourhood that cannot support an affine fit is usually a local
@@ -670,7 +678,8 @@ cdef class KDTree:
             return None, None, None, degenerate
 
         weights, still_degenerate = linear_exact_weights(
-            targets, tree_points[indices]
+            targets, tree_points[indices],
+            amplification_limit=amplification_limit,
         )
 
         remaining = degenerate.copy()
@@ -683,7 +692,8 @@ cdef class KDTree:
         return (failed[recovered], indices[recovered], weights[recovered],
                 remaining)
 
-    def _local_stencil(self, coords_converted, nnn, p, order):
+    def _local_stencil(self, coords_converted, nnn, p, order,
+                       amplification_limit=None):
         """Neighbour indices and weights for every target point.
 
         The single source of the interpolation weights: both
@@ -756,11 +766,13 @@ cdef class KDTree:
 
         tree_points = np.asarray(self.points)
         linear_weights, degenerate = linear_exact_weights(
-            coords_converted, tree_points[closest_n[:]]
+            coords_converted, tree_points[closest_n[:]],
+            amplification_limit=amplification_limit,
         )
         # A stencil that cannot support an affine fit (collinear in 2D,
-        # coplanar in 3D) keeps the inverse-distance weights: finite and
-        # bounded, but not linear-exact.
+        # coplanar in 3D, or, with amplification_limit, a target so far outside
+        # its neighbours that the fit amplifies past the limit) keeps the
+        # inverse-distance weights: finite and bounded, but not linear-exact.
         linear_weights[degenerate] = n_weights[degenerate]
 
         wide = None
@@ -770,7 +782,8 @@ cdef class KDTree:
             # and integrals than a smooth error of the same size.
             rows, wide_indices, wide_weights, degenerate = (
                 self._retry_degenerate_stencils(
-                    coords_converted, tree_points, degenerate, nnn
+                    coords_converted, tree_points, degenerate, nnn,
+                    amplification_limit,
                 )
             )
             if rows is not None:
@@ -783,8 +796,9 @@ cdef class KDTree:
             warnings.warn(
                 f"rbf_interpolator_local(order=1): {n_degenerate} of "
                 f"{degenerate.size} stencils could not support an affine fit "
-                "(collinear/coplanar neighbours) even after widening, and fell "
-                "back to inverse-distance weighting.",
+                "(collinear/coplanar neighbours, or the target so far outside "
+                "them that the fit amplifies past its limit) even after "
+                "widening, and fell back to inverse-distance weighting.",
                 # 2 = whichever public method called _local_stencil. The two
                 # entry points sit at different depths below that, so this is
                 # the deepest frame that is correct for both.
@@ -793,7 +807,8 @@ cdef class KDTree:
 
         return closest_n, linear_weights, wide, degenerate
 
-    def interpolation_matrix(self, coords, nnn=None, p=1, order=0):
+    def interpolation_matrix(self, coords, nnn=None, p=1, order=0,
+                             amplification_limit=None):
         """Sparse operator mapping values on the KD-tree points to ``coords``.
 
         ``T @ data`` is exactly what :meth:`rbf_interpolator_local` returns for
@@ -817,6 +832,8 @@ cdef class KDTree:
         order : int, optional
             Polynomial reproduction order, 0 or 1. See
             :meth:`rbf_interpolator_local`.
+        amplification_limit : float, optional
+            ``order=1`` only; see :meth:`rbf_interpolator_local`.
 
         Returns
         -------
@@ -852,7 +869,7 @@ cdef class KDTree:
         nnn = self._resolve_nnn(nnn, order)
 
         indices, weights, wide, _ = self._local_stencil(
-            coords_converted, nnn, p, order
+            coords_converted, nnn, p, order, amplification_limit
         )
 
         n_targets = coords_converted.shape[0]
@@ -877,7 +894,8 @@ cdef class KDTree:
         )
 
     def rbf_interpolator_local_from_kdtree(self, coords, data, nnn, p, verbose,
-                                           order=0, monotone=False):
+                                           order=0, monotone=False,
+                                           amplification_limit=None):
         """
         Map data held on the KD-tree points onto the target `coords`.
 
@@ -948,7 +966,7 @@ cdef class KDTree:
             return data[closest_n.reshape(-1)]
 
         closest_n, n_weights, wide, degenerate = self._local_stencil(
-            coords_converted, nnn, p, order
+            coords_converted, nnn, p, order, amplification_limit
         )
         kdata = data[closest_n[:]]
 

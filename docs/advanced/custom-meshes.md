@@ -306,7 +306,9 @@ boundary, or a crease in the boundary's triangulation.
 
 ### Return Coords to Bounds
 
-For simulations with inflow boundaries, particles may escape. Use this callback to push them back:
+For simulations with inflow boundaries, particles may escape. Without a callback the
+mesh puts them back against its boundary facets, which is general but slower; this
+callback does it analytically:
 
 ```python
 def keep_particles_inside(coords):
@@ -389,11 +391,14 @@ class boundaries(Enum):
 
 **Fix**: Use a `refinement_callback` (see above).
 
-### Particles escape at inflow
+### Particles escape through a wall
 
-**Cause**: Advection pushes particles outside domain.
+**Cause**: Advection pushes particles outside the domain.
 
-**Fix**: Use `return_coords_to_bounds` callback (see above).
+**Fix**: Swarm advection puts them back inside against the mesh's boundary
+facets on its own. A `return_coords_to_bounds` callback (see above) does it
+analytically first, which is cheaper. To let particles leave through a wall
+instead, name it in `swarm.outflow_boundaries`.
 
 ### "No elements found" error
 

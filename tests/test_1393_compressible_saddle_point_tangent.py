@@ -21,8 +21,9 @@ annulus, posed as a Stokes problem: viscosity :math:`\mu`, constraint
 :math:`2\mu\boldsymbol\varepsilon` is not deviatoric, so the pressure that makes it
 Hooke's law is :math:`-\lambda\operatorname{tr}\boldsymbol\varepsilon`, the constant
 :math:`-\lambda A/(\lambda + \mu) = -1/6`). Baselines at :math:`h = 0.1`, P2–P1,
-measured 2026-12-10 and reproduced by the slow iteration run to convergence:
-displacement relative :math:`L^2` error 2.9111e-4, pressure 3.885e-3.
+measured 2026-12-26 on SegmentofAnnulus(angleExtent=90) (the earlier
+QuarterAnnulus region was skewed, #1442): displacement relative :math:`L^2`
+error 1.1146e-3, pressure 6.041e-3.
 
 An incompressible constraint does not depend on the pressure: its tangent and
 preconditioner are unchanged, which the existing Stokes suites hold.
@@ -38,12 +39,13 @@ pytestmark = pytest.mark.level_2
 
 MU, LAM = 1.0, 1.0
 A_IN, B_OUT, P_IN = 0.5, 1.0, 1.0
-U_ERROR, P_ERROR = 2.9111e-4, 3.885e-3
+# relative L2 errors at h = 0.1 on SegmentofAnnulus(angleExtent=90), measured 2026-12-26
+U_ERROR, P_ERROR = 1.1146e-3, 6.041e-3
 
 
 def _cylinder(sign=1, saddle_preconditioner=None):
-    mesh = uw.meshing.QuarterAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angle=45,
-                                     cellSize=0.1, qdegree=4)
+    mesh = uw.meshing.SegmentofAnnulus(radiusOuter=B_OUT, radiusInner=A_IN, angleExtent=90.0,
+                                       cellSize=0.1, qdegree=4)
     x, y = mesh.X
     r = sympy.sqrt(x**2 + y**2)
     A = P_IN * A_IN**2 / (B_OUT**2 - A_IN**2)
