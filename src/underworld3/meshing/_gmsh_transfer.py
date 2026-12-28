@@ -82,6 +82,17 @@ def _extract(gmsh, coordinate_dim, label_mode):
     xyz = np.ascontiguousarray(
         flat.reshape(-1, 3)[rows, : coordinate_dim or dim], dtype=PETSc.RealType
     )
+    if kind == 2 and xyz.shape[1] == 2:
+        # Planar triangle refinement compares nearly equal edge lengths. Gmsh
+        # writes 16 significant digits to ASCII MSH. Match that input before
+        # refining so a round-off tie cannot change subsequent split passes.
+        # Bound temporary string storage independently of mesh size.
+        for start in range(0, len(xyz), 16384):
+            block = xyz[start:start + 16384]
+            block.flat = np.fromiter(
+                (float(format(x, ".16g")) for x in block.flat),
+                dtype=xyz.dtype, count=block.size,
+            )
     if len(used) > np.iinfo(PETSc.IntType).max:
         raise OverflowError("Too many vertices for PETSc indices")
     cells = indices.reshape(-1, width).astype(PETSc.IntType)

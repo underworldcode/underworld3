@@ -234,3 +234,15 @@ def test_explicit_filename(name, options, cell_type, labels, tmp_path):
     constructor(filename=filename, **options)
     if uw.mpi.rank == 0:
         assert path.stat().st_size > 0
+
+
+@pytest.mark.tier_b
+@pytest.mark.skipif(uw.mpi.size != 1, reason="Compare serial vertex ordering")
+def test_planar_refinement_starts_from_the_same_coordinates(tmp_path, monkeypatch):
+    """A one-ulp difference on this box changes edge-split choices (#1122)."""
+    monkeypatch.setenv("UW_MESH_CACHE_DIR", str(tmp_path))
+    options = dict(minCoords=(0, 0), maxCoords=(1, 1), cellSize=0.1, refinement=1)
+    memory = uw.meshing.UnstructuredSimplexBox(**options)
+    assert not list(tmp_path.glob("*.msh*"))
+    disk = uw.meshing.UnstructuredSimplexBox(**options, in_memory=False)
+    np.testing.assert_array_equal(memory.X.coords, disk.X.coords)
