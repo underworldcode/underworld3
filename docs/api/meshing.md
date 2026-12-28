@@ -224,6 +224,12 @@ uniform refinement. This works with file and in-memory transfer. Direct
 meshes keep the Gmsh coordinates unless you supply a target. Triangles,
 quadrilaterals and hexahedra skip this step.
 
+The target applies to the finest mesh. Earlier levels retain their original
+coordinates and can have smaller scaled Jacobians. Uniform refinement gives
+PETSc a nested reference-element map. Projecting a boundary or smoothing
+vertices can move fine nodes away from their original physical midpoints.
+Use the fine mesh's coordinates when evaluating its geometry.
+
 | Constructor | Constraints |
 |---|---|
 | `UnstructuredSimplexBox` (3D) | Repair can slide vertices along box faces. Edges and corners stay fixed. |
