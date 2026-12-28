@@ -1625,13 +1625,11 @@ def CubedSphere(
 
         return
 
-    # what to do when the refinement holds wall vertices back (#949, item 1):
-    # measured on development, a simplex mesh at numElements 4 held none at
-    # refinement 1 and 2, where 2 and 3 held up to 24
+    # The affected resolutions depend on the triangulation and Gmsh version.
     spherical_mesh_refinement_callback.remedy = (
         "CubedSphere(simplex=True) leaves them on a crease between two wall "
-        "patches (#949). numElements=4 held none at refinements 1 and 2 "
-        "(measured); simplex=False has no such crease."
+        "patches (#949). Try a different numElements value or use "
+        "simplex=False to avoid this crease."
         if simplex else None)
 
     new_mesh = Mesh(
