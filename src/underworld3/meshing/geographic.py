@@ -48,7 +48,7 @@ def RegionalSphericalBox(
     in_memory=False,
     gmsh_algorithm=None,
     gmsh_threads=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -97,12 +97,12 @@ def RegionalSphericalBox(
     verbose : bool, default=False
         Print diagnostic information.
 
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
@@ -260,7 +260,10 @@ def RegionalSphericalBox(
             import gmsh
 
             gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
-            gmsh.option.setNumber("Mesh.Algorithm3D", 4)
+            # Advancing-front meshes can trap thin tetrahedra against constrained
+            # walls. Prefer Delaunay for quality requests. An explicit algorithm
+            # supplied to _configure_volume below still takes precedence.
+            gmsh.option.setNumber("Mesh.Algorithm3D", 1 if target is not None else 4)
             gmsh.model.add("Cubed Sphere")
 
             center_point = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=1)
@@ -469,7 +472,7 @@ def RegionalGeographicBox(
     depth_blocks=1,
     hxt_ranks=None,
     gmsh_size_max=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
 ):
     """
@@ -513,12 +516,12 @@ def RegionalGeographicBox(
     simplex : bool, optional
         If True, use tetrahedral elements. If False, use hexahedral elements.
         Default: True
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     gmsh_algorithm : int, optional
         Tetrahedral algorithm (1, 10, or 11 on Gmsh 5).
     gmsh_threads : int, optional

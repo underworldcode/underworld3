@@ -219,10 +219,17 @@ come from `numElements`.
 
 ## Tetrahedral mesh quality
 
-By default, UW3 smooths and repairs the finest tetrahedral mesh after
-uniform refinement. This works with file and in-memory transfer. Direct
-meshes keep the Gmsh coordinates unless you supply a target. Triangles,
-quadrilaterals and hexahedra skip this step.
+Standard constructors retain the original refinement coordinates by default,
+including the usual boundary projections. This applies to file and in-memory
+transfer. Leave both quality options unset when a solver relies on physically
+nested coordinates. Moving fine vertices can affect multigrid transfers and
+adaptive refinement.
+
+- Set `smooth_refinement=True` to smooth refined tetrahedra and repair them
+  with a target of 0.2, or supply a different `min_scaled_jacobian`.
+- Supply only `min_scaled_jacobian` for repair without smoothing.
+- Explicit distributed HXT and eight-block workflows retain their required
+  quality checks. Triangles, quadrilaterals and hexahedra skip optimisation.
 
 The target applies to the finest mesh. Earlier levels retain their original
 coordinates and can have smaller scaled Jacobians. Uniform refinement gives
@@ -248,7 +255,7 @@ box = dict(minCoords=(0., 0., 0.), maxCoords=(1., 1., 1.),
            cellSize=1/28, refinement=1, in_memory=True)
 
 # Smooth and repair the refined mesh with the default target of 0.2.
-mesh = uw.meshing.UnstructuredSimplexBox(**box)
+mesh = uw.meshing.UnstructuredSimplexBox(**box, smooth_refinement=True)
 
 # Repair only. Omit the explicit target to disable both steps.
 mesh = uw.meshing.UnstructuredSimplexBox(
@@ -288,8 +295,9 @@ planes. Corners stay fixed. UW3 checks the original planes and orientation of
 all sliding triangles before committing the coordinates. Repair changes
 neither connectivity nor cell counts. The target is a quality goal.
 
-For `CubedSphere(simplex=True)`, enabling optimisation also selects Gmsh
-Delaunay volume meshing before refinement. This reduces thin cells whose
+For simplex `CubedSphere` and `RegionalSphericalBox` meshes, requesting
+optimisation selects Delaunay volume meshing unless an explicit regional
+algorithm overrides it. This reduces thin cells whose
 four vertices lie on the same spherical wall. The base connectivity and
 cell count can therefore differ from the legacy advancing-front mesh.
 Use `smooth_refinement=False` without a repair target to retain that path.

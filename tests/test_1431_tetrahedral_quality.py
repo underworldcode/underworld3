@@ -59,7 +59,9 @@ def test_refined_tetrahedra(name, options, labels, in_memory, monkeypatch):
         return original(dm, x, cells, *args)
 
     monkeypatch.setattr(quality, "_smooth", record)
-    mesh = getattr(uw.meshing, name)(**options, refinement=1, in_memory=in_memory)
+    mesh = getattr(uw.meshing, name)(
+        **options, refinement=1, in_memory=in_memory, smooth_refinement=True
+    )
     dm = mesh.dm
     comm = uw.mpi.comm
     assert len(mesh.multigrid_levels) == 2
@@ -149,7 +151,7 @@ def test_spherical_grading(name, options, labels, monkeypatch):
 
     monkeypatch.setattr(quality, "_grade", record)
     mesh = getattr(uw.meshing, name)(
-        **options, in_memory=True, radial_grading=True, refinement=1
+        **options, in_memory=True, radial_grading=True, refinement=1, smooth_refinement=True
     )
     comm = uw.mpi.comm
     if comm.allreduce(bool(mesh._refinement_left_off_surface), op=MPI.LOR):
@@ -198,11 +200,13 @@ def test_direct_and_disabled_quality(monkeypatch):
     monkeypatch.setattr(quality, "_smooth", record)
     uw.meshing.UnstructuredSimplexBox(**_BOX, in_memory=True)
     uw.meshing.UnstructuredSimplexBox(
-        **_BOX, in_memory=True, refinement=1, smooth_refinement=False
+        **_BOX, in_memory=True, refinement=1
     )
     uw.meshing.BoxInternalBoundary(simplex=False, in_memory=True, refinement=1)
     assert not calls
     uw.meshing.UnstructuredSimplexBox(**_BOX, in_memory=True, min_scaled_jacobian=0.2)
+    assert not calls
+    uw.meshing.UnstructuredSimplexBox(**_BOX, in_memory=True, refinement=1, smooth_refinement=True)
     assert calls == [True]
 
 

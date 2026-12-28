@@ -189,7 +189,7 @@ def SegmentedSphericalShell(
     verbose=False,
     *,
     in_memory=False,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -216,12 +216,12 @@ def SegmentedSphericalShell(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
@@ -612,7 +612,7 @@ def SegmentedSphericalBall(
     verbose=False,
     *,
     in_memory=False,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -636,12 +636,12 @@ def SegmentedSphericalBall(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.

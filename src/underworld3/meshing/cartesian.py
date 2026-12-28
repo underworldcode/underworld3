@@ -50,7 +50,7 @@ def UnstructuredSimplexBox(
     hxt_ranks=None,
     gmsh_algorithm=None,
     gmsh_threads=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
 ):
     r"""
@@ -82,12 +82,12 @@ def UnstructuredSimplexBox(
     regular : bool, default=False
         If True, use transfinite meshing for a more structured layout.
         Currently only works for 2D meshes.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     gmsh_algorithm : int, optional
         Tetrahedral algorithm (1, 10, or 11 on Gmsh 5).
     gmsh_threads : int, optional
@@ -459,7 +459,7 @@ def BoxInternalBoundary(
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
 ):
     r"""
@@ -498,12 +498,12 @@ def BoxInternalBoundary(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     hxt_ranks : int, optional
         Distribute surface and volume generation over 8, 16, 32, 64 or 128 workers.
         Leave gmsh_blocks at 1. Requires in-memory Morton tetrahedra.
@@ -1145,7 +1145,7 @@ def BoxInternalPatch(
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
 ):
     r"""
@@ -1184,12 +1184,12 @@ def BoxInternalPatch(
         Distance from the patch at which the size reaches ``cellSize``
         (default ``8 * patch_cellSize``). Only used with
         ``patch_cellSize``.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     hxt_ranks : int, optional
         Distribute surface and volume generation over 8, 16, 32, 64 or 128 workers.
         Leave gmsh_blocks at 1. Requires in-memory Morton tetrahedra.

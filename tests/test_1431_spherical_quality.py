@@ -15,7 +15,7 @@ def test_refined_shell_quality():
     from underworld3.meshing._tetrahedral_quality import _signed_quality
 
     mesh = uw.meshing.SphericalShell(
-        radiusInner=0.5, cellSize=0.2, refinement=2, in_memory=True
+        radiusInner=0.5, cellSize=0.2, refinement=2, in_memory=True, smooth_refinement=True
     )
     assert len(mesh.multigrid_levels) == 3
     points = mesh.dm.getCoordinatesLocal().array.reshape(-1, 3)
@@ -37,9 +37,9 @@ def test_shell_options(monkeypatch):
     monkeypatch.setattr(quality, "_smooth", record)
     options = dict(radiusInner=0.5, cellSize=0.25, in_memory=True)
     uw.meshing.SphericalShell(**options)
-    uw.meshing.SphericalShell(**options, refinement=1, smooth_refinement=False)
-    assert calls == []
     uw.meshing.SphericalShell(**options, refinement=1)
+    assert calls == []
+    uw.meshing.SphericalShell(**options, refinement=1, smooth_refinement=True)
     assert calls == ["smooth"]
     with pytest.raises(ValueError, match="radial_grading"):
         uw.meshing.SphericalShell(**options, radial_grading=True)
@@ -90,7 +90,7 @@ def test_graded_regional_shell(monkeypatch):
 
     monkeypatch.setattr(quality, "_improve_tetrahedra", check)
     uw.meshing.RegionalSphericalBox(
-        radiusInner=0.5, simplex=True, in_memory=True, refinement=1, radial_grading=True
+        radiusInner=0.5, simplex=True, in_memory=True, refinement=1, smooth_refinement=True, radial_grading=True
     )
     assert checked
 

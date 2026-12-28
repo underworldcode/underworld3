@@ -47,7 +47,7 @@ def SphericalShell(
     hxt_ranks=None,
     gmsh_algorithm=None,
     gmsh_threads=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -84,12 +84,12 @@ def SphericalShell(
     verbose : bool, default=False
         Print diagnostic information.
 
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
@@ -623,7 +623,7 @@ def SphericalShellInternalBoundary(
     hxt_ranks=None,
     gmsh_algorithm=None,
     gmsh_threads=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -663,12 +663,12 @@ def SphericalShellInternalBoundary(
         :class:`underworld3.discretisation.Mesh`, including the ``Inner`` and
         ``Outer`` cell-region labels. Default is False.
 
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
@@ -1015,7 +1015,7 @@ def SegmentofSphere(
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -1041,12 +1041,12 @@ def SegmentofSphere(
         ``degree`` sets the order of its field.
     qdegree : int, optional
         The quadrature degree for integration. Default is 2.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
@@ -1349,7 +1349,7 @@ def CubedSphere(
     verbose=False,
     *,
     in_memory=False,
-    smooth_refinement=True,
+    smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
 ):
@@ -1379,12 +1379,12 @@ def CubedSphere(
         If False, use hexahedra. Tetrahedral quality optimisation uses
         Delaunay volume meshing to avoid cells with four vertices on a wall.
         Disabling optimisation retains the original advancing-front method.
-    smooth_refinement : bool, default=True
+    smooth_refinement : bool, default=False
         Smooth refined tetrahedra before repair. False disables both steps
         unless a repair target is supplied.
     min_scaled_jacobian : float, optional
-        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
-        target also enables optimisation on direct tetrahedral meshes.
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
