@@ -32,8 +32,16 @@ class SimplexLocator:
     ----------
     dm : PETSc.DMPlex
         The DM whose cell numbers are returned.
-    vertex_coords : callable
+    vertex_coords : callable, optional
         ``vertex_coords(vertex_points) -> (n, dim)`` coordinates of vertices.
+        Used when ``cell_vertex_coords`` is not given.
+    cell_vertex_coords : numpy.ndarray, optional
+        ``(n_cells, dim + 1, dim)`` per-cell vertex coordinates, in each cell's
+        own chart. Takes precedence over ``vertex_coords``. A per-cell table is
+        needed because an identified periodic vertex has two positions — the
+        seam cell puts it at ``x = L``, its neighbour at ``x = 0`` — so a
+        per-vertex callable cannot describe both cells. One of the two inputs
+        is required unless the rank holds no cells.
     """
 
     # Rounding guard on a barycentric coordinate (dimensionless). A coordinate at
@@ -41,7 +49,7 @@ class SimplexLocator:
     # affine inverse, not any geometry: it is the only tolerance in the locator.
     ROUNDOFF = 1.0e-12
 
-    def __init__(self, dm, vertex_coords):
+    def __init__(self, dm, vertex_coords=None, cell_vertex_coords=None):
         from underworld3.utilities._plex_topology import closure_points, supports
 
         self.dim = dm.getDimension()
@@ -62,8 +70,18 @@ class SimplexLocator:
         verts = closure_points(dm, cells, 0)                       # (n, d+1)
         if verts.shape[1] != d + 1 or (verts < 0).any():
             raise ValueError("SimplexLocator: the cells are not all simplices")
-        V = np.asarray(vertex_coords(verts.ravel()), dtype=np.float64).reshape(
-            self.n_cells, d + 1, -1)
+        if cell_vertex_coords is not None:
+            V = np.asarray(cell_vertex_coords, dtype=np.float64)
+            if V.ndim != 3 or V.shape[:2] != (self.n_cells, d + 1):
+                raise ValueError(
+                    "SimplexLocator: cell_vertex_coords must be "
+                    f"({self.n_cells}, {d + 1}, dim), got {V.shape}")
+        elif vertex_coords is not None:
+            V = np.asarray(vertex_coords(verts.ravel()), dtype=np.float64).reshape(
+                self.n_cells, d + 1, -1)
+        else:
+            raise ValueError(
+                "SimplexLocator: supply vertex_coords or cell_vertex_coords")
         if V.shape[2] != d:
             raise ValueError("SimplexLocator: a manifold mesh needs its tangent-plane map")
         self.v0 = V[:, 0, :].copy()
