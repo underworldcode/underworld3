@@ -1,7 +1,7 @@
 """A refinement that leaves wall vertices off their wall says which walls, and
 what to do (#949, item 1).
 
-CubedSphere(simplex=True) holds wall vertices back at refinement: the guard
+The legacy CubedSphere(simplex=True) path holds wall vertices back at refinement: the guard
 keeps the cells valid by leaving vertices where refinement put them, on a crease
 between two wall patches. How many depends on the platform's gmsh mesh:
 numElements 3 at refinement 2 held 21 vertices on macOS (12-core Apple M4) and
@@ -26,7 +26,7 @@ def _messages(numElements):
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         uw.meshing.CubedSphere(radiusOuter=1.0, radiusInner=0.547, numElements=numElements,
-                               simplex=True, refinement=2)
+                               simplex=True, refinement=2, smooth_refinement=False)
     return [str(w.message) for w in record if "stay where refinement placed them" in str(w.message)]
 
 

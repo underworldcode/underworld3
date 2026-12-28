@@ -52,15 +52,13 @@ def test_memory_shell(kind, tmp_path, monkeypatch):
 
 
 @pytest.mark.tier_b
-def test_memory_transfer_rejects_file_and_hex_options():
+def test_memory_transfer_rejects_file_options():
     with pytest.raises(ValueError, match="filename"):
         uw.meshing.SphericalShell(in_memory=True, filename="unused.msh")
     with pytest.raises(ValueError, match="cannot write mesh files"):
         uw.meshing.SphericalShellInternalBoundary(
             in_memory=True, write_mesh_files_only=True
         )
-    with pytest.raises(ValueError, match="simplex=True"):
-        uw.meshing.RegionalSphericalBox(in_memory=True, simplex=False)
 
 
 @pytest.mark.tier_b

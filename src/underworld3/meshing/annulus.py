@@ -15,11 +15,11 @@ import os
 import math
 
 import underworld3 as uw
-from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
+from ._gmsh_transfer import _generate_mesh, _composite_source
+from underworld3.meshing._mesh_files import mesh_file_dir
 from underworld3.discretisation import Mesh
 from underworld3 import VarType
 from underworld3.coordinates import CoordinateSystemType
-from underworld3.discretisation import _from_gmsh as gmsh2dmplex
 import underworld3.timing as timing
 import underworld3.cython.petsc_discretisation
 
@@ -42,6 +42,8 @@ def QuarterAnnulus(
     filename=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     r"""
     Create a quarter-annulus (wedge) mesh in 2D.
@@ -72,6 +74,8 @@ def QuarterAnnulus(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     gmsh_verbosity : int, default=0
@@ -133,7 +137,11 @@ def QuarterAnnulus(
         Right = 4
         Centre = 10
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -141,10 +149,9 @@ def QuarterAnnulus(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("QuarterAnnulus")
 
@@ -243,11 +250,10 @@ def QuarterAnnulus(
 
         print("generate")
 
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -292,6 +298,8 @@ def Annulus(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     r"""
     Create a full 2D annulus mesh.
@@ -322,6 +330,8 @@ def Annulus(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -409,7 +419,11 @@ def Annulus(
         Upper = 2
         Centre = 10
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -423,10 +437,9 @@ def Annulus(
     if cellSizeOuter is None:
         cellSizeOuter = cellSize
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Annulus")
 
@@ -480,8 +493,8 @@ def Annulus(
         gmsh.model.geo.synchronize()
 
         gmsh.model.mesh.generate(2)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
 
     # Ensure boundaries conform (if refined)
     # This is equivalent to a partial function because it already
@@ -531,7 +544,7 @@ def Annulus(
         return coords
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -582,6 +595,8 @@ def SegmentofAnnulus(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     """
     Generates a segment of an annulus using Gmsh. This function creates a 2D mesh of an annular segment defined by outer and inner radii,
@@ -605,6 +620,8 @@ def SegmentofAnnulus(
         ``degree`` sets the order of its field.
     qdegree : int, optional
         The quadrature degree for integration. Default is 2.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         The name of the file where the mesh will be saved. Default is None.
     refinement : optional
@@ -645,7 +662,11 @@ def SegmentofAnnulus(
         Right = 4
         Centre = 10
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -661,10 +682,9 @@ def SegmentofAnnulus(
             "and angleExtent must be within the range (0, 180)."
         )
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("SegmentofAnnulus")
 
@@ -742,8 +762,8 @@ def SegmentofAnnulus(
         gmsh.model.geo.synchronize()
 
         gmsh.model.mesh.generate(2)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
 
     # Ensure boundaries conform (if refined)
     # This is equivalent to a partial function because it already
@@ -792,7 +812,7 @@ def SegmentofAnnulus(
         return coords
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -833,6 +853,8 @@ def AnnulusWithSpokes(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     """
     Create an annulus mesh divided into sectors by radial spokes.
@@ -862,6 +884,8 @@ def AnnulusWithSpokes(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -924,7 +948,11 @@ def AnnulusWithSpokes(
         Centre = 1
         Spokes = 99
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -935,10 +963,9 @@ def AnnulusWithSpokes(
     if cellSizeInner is None:
         cellSizeInner = cellSizeOuter
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Annulus")
 
@@ -1038,56 +1065,10 @@ def AnnulusWithSpokes(
 
         gmsh.model.mesh.generate(2)
 
-        write_gmsh(uw_filename)
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
+    walls = (boundaries.Upper, boundaries.Lower) if radiusInner > 0 else (boundaries.Upper,)
+    source = _composite_source(source, in_memory, boundaries, boundaries.Spokes, walls)
 
-        # We need to build the plex here in order to make some changes
-        # before the mesh gets built
-
-        plex_0 = gmsh2dmplex(
-            uw_filename,
-            useMultipleTags=True,
-            useRegions=True,
-            markVertices=True,
-            comm=PETSc.COMM_SELF,
-        )
-
-        # Composite label - upper + wedge slices
-
-        ul = plex_0[1].getLabel(boundaries.Upper.name)
-        sl = plex_0[1].getLabel(boundaries.Spokes.name)
-
-        ul_is = ul.getStratumIS(boundaries.Upper.value)
-        sl_is = sl.getStratumIS(boundaries.Spokes.value)
-
-        new_is = ul_is.union(sl_is)
-
-        plex_0[1].createLabel(boundaries.UpperPlus.name)
-        both_lab = plex_0[1].getLabel(boundaries.UpperPlus.name)
-        both_lab.setStratumIS(boundaries.UpperPlus.value, new_is)
-
-        if radiusInner > 0.0:
-            ll = plex_0[1].getLabel(boundaries.Lower.name)
-            sl = plex_0[1].getLabel(boundaries.Spokes.name)
-
-            ll_is = ll.getStratumIS(boundaries.Lower.value)
-            sl_is = sl.getStratumIS(boundaries.Spokes.value)
-
-            new_is = ll_is.union(sl_is)
-
-            plex_0[1].createLabel(boundaries.LowerPlus.name)
-            both_lab = plex_0[1].getLabel(boundaries.LowerPlus.name)
-            both_lab.setStratumIS(boundaries.LowerPlus.value, new_is)
-
-        ####
-
-        viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
-
-        viewer(plex_0[1])
-        viewer.destroy()
-
-    # Every rank reads this file next, collectively. Wait until rank 0 has
-    # written and closed it.
-    uw.mpi.barrier()
 
     # Ensure boundaries conform (if refined)
     # This is equivalent to a partial function because it already
@@ -1133,7 +1114,7 @@ def AnnulusWithSpokes(
         return coords
 
     new_mesh = Mesh(
-        uw_filename + ".h5",
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -1186,6 +1167,8 @@ def AnnulusInternalBoundary(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     """
     Create an annulus mesh with a circular internal boundary.
@@ -1218,6 +1201,8 @@ def AnnulusInternalBoundary(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     gmsh_verbosity : int, default=0
@@ -1294,7 +1279,11 @@ def AnnulusInternalBoundary(
     if cellSize_Internal is None:
         cellSize_Internal = cellSize
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -1302,10 +1291,9 @@ def AnnulusInternalBoundary(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("AnnulusFS")
 
@@ -1392,8 +1380,8 @@ def AnnulusInternalBoundary(
         gmsh.model.geo.synchronize()
 
         gmsh.model.mesh.generate(2)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
 
     ## This is the same as the simple annulus
     def annulus_internal_return_coords_to_bounds(coords):
@@ -1442,7 +1430,7 @@ def AnnulusInternalBoundary(
         return
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -1502,6 +1490,8 @@ def DiscInternalBoundaries(
     refinement=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     """
     Create a disc mesh with multiple concentric internal boundaries.
@@ -1534,6 +1524,8 @@ def DiscInternalBoundaries(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -1612,7 +1604,11 @@ def DiscInternalBoundaries(
     if cellSize_Centre is None:
         cellSize_Centre = cellSize
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -1620,10 +1616,9 @@ def DiscInternalBoundaries(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("AnnulusFS")
 
@@ -1699,8 +1694,8 @@ def DiscInternalBoundaries(
         gmsh.model.geo.synchronize()
 
         gmsh.model.mesh.generate(2)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
 
     ## This is the same as the simple annulus
     def annulus_internal_return_coords_to_bounds(coords):
@@ -1751,7 +1746,7 @@ def DiscInternalBoundaries(
         return
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,

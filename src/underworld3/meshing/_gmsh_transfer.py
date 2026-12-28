@@ -1,4 +1,4 @@
-"""Transfer first-order spherical tetrahedra and physical groups to PETSc."""
+"""Transfer first-order Gmsh cells and physical groups to PETSc."""
 
 import os
 from contextlib import contextmanager
@@ -42,99 +42,199 @@ def _configure_volume(gmsh, algorithm=None, threads=None):
         gmsh.option.setNumber("Mesh.MaxNumThreads3D", threads)
 
 
-def _extract(gmsh):
-    # Sizing fields may leave unattached nodes. Only vertices belonging to
-    # volume elements should become points of the interpolated DMPlex.
+def _configure_box_volume(gmsh, partition, algorithm, threads):
+    """Morton import remaps node tags and ignores Gmsh element numbers."""
+    _configure_volume(gmsh, algorithm, threads)
+    if partition == "morton":
+        gmsh.option.setNumber("Mesh.Renumber", 0)
+
+
+# Gmsh element numbers for the homogeneous first-order cells supported by UW3.
+_CELLS = {2: (2, 3), 3: (2, 4), 4: (3, 4), 5: (3, 8)}
+_ENTITY_TYPES = {0: (15,), 1: (1,), 2: (2, 3)}
+
+
+def _indices(sorted_ids, tags):
+    """Resolve sparse Gmsh tags without assuming contiguous numbering."""
+    rows = sorted_ids.searchsorted(tags)
+    if np.any(rows >= len(sorted_ids)) or not np.array_equal(sorted_ids[rows], tags):
+        raise ValueError("Physical group or cell references a missing Gmsh entity")
+    return rows
+
+
+def _extract(gmsh, coordinate_dim, label_mode):
+    """Read the cell connectivity and physical groups on the generating rank."""
     api = gmsh.model.mesh
-    if set(api.getElementTypes(3)) != {4}:
-        raise ValueError("In-memory transfer requires linear tetrahedra")
-    cell_ids, connectivity = api.getElementsByType(4)
+    dim = gmsh.model.getDimension()
+    types = api.getElementTypes(dim)
+    if len(types) != 1 or types[0] not in _CELLS:
+        raise ValueError(
+            "In-memory transfer requires one linear triangle, quad, tetrahedron or hex cell type"
+        )
+    kind = int(types[0])
+    dim, width = _CELLS[kind]
+    cell_ids, connectivity = api.getElementsByType(kind)
+    # Construction points outside the mesh must not become isolated DM vertices.
     used, indices = np.unique(connectivity, return_inverse=True)
     node_ids, flat, _ = api.getNodes()
     order = node_ids.argsort()
-    positions = node_ids[order].searchsorted(used)
-    if np.any(positions >= len(order)):
-        raise ValueError("Missing Gmsh vertex")
-    rows = order[positions]
-    if not np.array_equal(node_ids[rows], used):
-        raise ValueError("Missing Gmsh vertex")
-    xyz = np.ascontiguousarray(flat.reshape(-1, 3)[rows], dtype=PETSc.RealType)
+    rows = order[_indices(node_ids[order], used)]
+    xyz = np.ascontiguousarray(
+        flat.reshape(-1, 3)[rows, : coordinate_dim or dim], dtype=PETSc.RealType
+    )
     if len(used) > np.iinfo(PETSc.IntType).max:
         raise OverflowError("Too many vertices for PETSc indices")
-    cells = indices.reshape(-1, 4).astype(PETSc.IntType)
-    # DMPlex expects the base normal pointing away from the fourth vertex.
-    for start in range(0, len(cells), 65536):
-        block = cells[start : start + 65536]
-        a, b, c, d = xyz[block].transpose(1, 0, 2)
-        signed = np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a)
-        if not np.all(signed > 0):
-            raise ValueError("Degenerate or inverted Gmsh tetrahedron")
-        block[:, [2, 3]] = block[:, [3, 2]]
+    cells = indices.reshape(-1, width).astype(PETSc.IntType)
+    # DMPlex expects the bottom face of a 3-D cell to point outwards.
+    if kind == 4:
+        for start in range(0, len(cells), 65536):
+            block = cells[start : start + 65536]
+            a, b, c, d = xyz[block].transpose(1, 0, 2)
+            signed = np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a)
+            if not np.all(signed > 0):
+                raise ValueError("Degenerate or inverted Gmsh tetrahedron")
+            block[:, [2, 3]] = block[:, [3, 2]]
+    elif kind == 5:
+        cells[:, [1, 3]] = cells[:, [3, 1]]
+
     groups = []
-    for dim, value in gmsh.model.getPhysicalGroups():
-        name = gmsh.model.getPhysicalName(dim, value)
-        if dim not in (0, 2, 3) or not name:
-            raise ValueError(f"Unsupported shell physical group {dim}, {value}")
-        for entity in gmsh.model.getEntitiesForPhysicalGroup(dim, value):
-            tags, nodes = api.getElementsByType({0: 15, 2: 2, 3: 4}[dim], entity)
-            if dim == 3:
-                loc = np.argsort(cell_ids)
-                mapped = loc[cell_ids[loc].searchsorted(tags)]
-            else:
-                mapped = used.searchsorted(nodes)
-                if np.any(mapped >= len(used)) or not np.array_equal(
-                    used[mapped], nodes
-                ):
-                    raise ValueError(f"{name} has nodes outside the volume")
-                mapped = mapped.reshape(-1, dim + 1)
-            groups.append((name, int(value), dim, mapped))
-    return xyz, cells, groups
+    order = cell_ids.argsort()
+    sorted_cells = cell_ids[order]
+    for depth, value in gmsh.model.getPhysicalGroups():
+        name = gmsh.model.getPhysicalName(depth, value)
+        if label_mode == "sets":
+            name = "Cell Sets" if depth == dim else "Face Sets"
+        if not name:
+            raise ValueError(f"Unnamed Gmsh physical group {depth}, {value}")
+        for entity in gmsh.model.getEntitiesForPhysicalGroup(depth, value):
+            # PETSc's Gmsh reader marks vertices classified on the entity.
+            # Boundary nodes classified on a different entity have their own tags.
+            if label_mode == "regions" and depth > 0:
+                classified = api.getNodes(depth, entity, includeBoundary=False)[0]
+                if len(classified):
+                    groups.append((name, int(value), 0, _indices(used, classified)))
+            kinds, tags, nodes = api.getElements(depth, entity)
+            for element, ids, points in zip(kinds, tags, nodes):
+                if depth == dim:
+                    mapped = order[_indices(sorted_cells, ids)]
+                else:
+                    if element not in _ENTITY_TYPES[depth]:
+                        raise ValueError(
+                            f"Unsupported Gmsh element {element} in {name}"
+                        )
+                    mapped = _indices(used, points).reshape(len(ids), -1)
+                groups.append((name, int(value), int(depth), mapped))
+    return dim, xyz, cells, groups
 
 
-def _plex(arrays):
-    xyz, cells, groups = arrays
+def _plex(arrays, label_mode):
+    # DMPlexCreateFromCellListPetsc is collective. Only rank zero has input
+    # cells. Even empty ranks must supply the same cell and coordinate widths.
+    layout = None
+    if uw.mpi.rank == 0:
+        dim, xyz, cells, groups = arrays
+        layout = dim, xyz.shape[1], cells.shape[1], sorted({g[0] for g in groups})
+    dim, cdim, width, names = uw.mpi.comm.bcast(layout, root=0)
+    if uw.mpi.rank != 0:
+        xyz = np.empty((0, cdim), dtype=PETSc.RealType)
+        cells = np.empty((0, width), dtype=PETSc.IntType)
+        groups = []
     dm = PETSc.DMPlex().createFromCellList(
-        3, cells, xyz, interpolate=True, comm=PETSc.COMM_WORLD
+        dim, cells, xyz, interpolate=True, comm=PETSc.COMM_WORLD
     )
     dm.setName("uw_mesh")
     dm.markBoundaryFaces("All_Boundaries", 1001)
-    names = uw.mpi.comm.bcast(sorted({g[0] for g in groups}), root=0)
     for name in names:
         dm.createLabel(name)
     vertex = dm.getDepthStratum(0)[0]
     first = dm.getHeightStratum(0)[0]
     problem = None
     try:
-        for name, value, dim, mapped in groups:
-            if dim == 3:
+        for name, value, depth, mapped in groups:
+            if depth == dim:
                 for i in mapped:
                     dm.setLabelValue(name, first + int(i), value)
-            elif dim == 0:
+            elif depth == 0:
                 for i in mapped.ravel():
                     dm.setLabelValue(name, vertex + int(i), value)
             else:
-                for tri in mapped:
-                    (face,) = dm.getFullJoin((tri + vertex).astype(PETSc.IntType))
-                    for point in dm.getTransitiveClosure(face)[0]:
+                for nodes in mapped:
+                    (point,) = dm.getFullJoin((nodes + vertex).astype(PETSc.IntType))
+                    if label_mode == "shell":
+                        # Preserve the complete wall closures of the original tetrahedral shells.
+                        for member in dm.getTransitiveClosure(point)[0]:
+                            dm.setLabelValue(name, int(member), value)
+                    else:
                         dm.setLabelValue(name, int(point), value)
     except Exception as exc:
-        problem = f"Cannot reconstruct spherical physical groups: {exc}"
+        problem = f"Cannot reconstruct Gmsh physical groups: {exc}"
     uw.mpi.collective_raise(problem)
     return dm
 
 
+def _generate_mesh(
+    build, filename, in_memory, *, coordinate_dim=None, label_mode="regions", parallel_partition=None
+):
+    """Run a geometry builder on rank zero, then return a filename or collective DM."""
+    with _generation(
+        filename, in_memory, coordinate_dim=coordinate_dim, label_mode=label_mode, parallel_partition=parallel_partition
+    ) as result:
+        if uw.mpi.rank == 0:
+            build()
+    return result[0]
+
+
+def _composite_source(source, in_memory, boundaries, seams, walls):
+    """Combine radial walls with spokes or slices before distribution."""
+    if not in_memory:
+        from underworld3.discretisation import _from_gmsh
+    problem = None
+    try:
+        if in_memory:
+            dm = source
+        elif uw.mpi.rank == 0:
+            _, dm = _from_gmsh(
+                source,
+                useMultipleTags=True,
+                useRegions=True,
+                markVertices=True,
+                comm=PETSc.COMM_SELF,
+            )
+        if in_memory or uw.mpi.rank == 0:
+            for wall in walls:
+                both = boundaries[wall.name + "Plus"]
+                dm.createLabel(both.name)
+                for part in (wall, seams):
+                    points = dm.getStratumIS(part.name, part.value)
+                    if points:
+                        for point in points.getIndices():
+                            dm.setLabelValue(both.name, int(point), both.value)
+        if not in_memory and uw.mpi.rank == 0:
+            viewer = PETSc.ViewerHDF5().create(
+                source + ".h5", "w", comm=PETSc.COMM_SELF
+            )
+            try:
+                viewer(dm)
+            finally:
+                viewer.destroy()
+    except Exception as exc:
+        problem = f"Cannot combine mesh boundary labels: {exc}"
+    uw.mpi.collective_raise(problem)
+    return source if in_memory else source + ".h5"
+
+
 @contextmanager
-def _generation(filename, in_memory):
+def _generation(filename, in_memory, *, coordinate_dim=None, label_mode="regions", parallel_partition=None):
     """Finish root-only Gmsh work before collective DMPlex construction."""
     import gmsh
 
     problem = None
+    if parallel_partition is not None:
+        if not in_memory or parallel_partition not in ("contiguous", "morton", "parmetis"):
+            raise ValueError("parallel_partition requires in_memory=True and contiguous, morton or parmetis")
+        from ._parallel_tets import extract_tets, parallel_plex
     result = []
-    arrays = (
-        np.empty((0, 3), dtype=PETSc.RealType),
-        np.empty((0, 4), dtype=PETSc.IntType),
-        [],
-    )
+    arrays = None
     try:
         if uw.mpi.rank == 0:
             _initialize_gmsh(gmsh)
@@ -143,7 +243,8 @@ def _generation(filename, in_memory):
         if uw.mpi.rank == 0:
             if in_memory:
                 with PETSc.Log.Event("UW_GmshExtract"):
-                    arrays = _extract(gmsh)
+                    arrays = (_extract(gmsh, coordinate_dim, label_mode) if parallel_partition is None
+                              else extract_tets(gmsh, label_mode))
             else:
                 if gmsh.GMSH_API_VERSION_MAJOR >= 5:
                     gmsh.option.setNumber("Mesh.MshFileVersion", 4.1)
@@ -152,10 +253,22 @@ def _generation(filename, in_memory):
     except Exception as exc:
         if uw.mpi.size == 1:
             raise
-        problem = f"Gmsh shell generation failed: {exc}"
+        problem = f"Gmsh mesh generation failed: {exc}"
     finally:
         if uw.mpi.rank == 0 and gmsh.isInitialized():
             gmsh.finalize()
+    if parallel_partition == "morton" and uw.mpi.size > 1:
+        # Avoid busy-polling on the other ranks during root-only generation.
+        # Every rank enters this barrier even when Gmsh reports an error.
+        import time
+        ready = uw.mpi.comm.Ibarrier()
+        delay = 0.00005
+        while not ready.Test():
+            time.sleep(delay)
+            delay = min(0.002, 2 * delay)
     uw.mpi.collective_raise(problem)
     with PETSc.Log.Event("UW_GmshPlex"):
-        result.append(_plex(arrays) if in_memory else filename)
+        if parallel_partition is None:
+            result.append(_plex(arrays, label_mode) if in_memory else filename)
+        else:
+            result.append(parallel_plex(arrays, label_mode, parallel_partition))

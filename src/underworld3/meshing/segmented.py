@@ -16,12 +16,12 @@ import os
 import math
 
 import underworld3 as uw
-from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
+from ._gmsh_transfer import _generate_mesh, _composite_source
+from underworld3.meshing._mesh_files import mesh_file_dir
 from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
 from underworld3 import VarType
 from underworld3.coordinates import CoordinateSystemType
-from underworld3.discretisation import _from_gmsh as gmsh2dmplex
 import underworld3.timing as timing
 import underworld3.cython.petsc_discretisation
 
@@ -50,13 +50,14 @@ def SegmentedSphericalSurface2D(
     filename=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     r"""
     Create a 2D spherical surface mesh using orange-peel segmentation.
 
-    Generates a mesh on the surface of a sphere by dividing it into
-    longitudinal segments (like an orange peel), with coordinates
-    converted to :math:`(\lambda, \phi)` (longitude, latitude).
+    The in-memory path embeds the surface in three Cartesian coordinates.
+    The legacy longitude-latitude mode remains unavailable.
 
     Parameters
     ----------
@@ -72,8 +73,10 @@ def SegmentedSphericalSurface2D(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
-        Path to save the mesh file.
+        Omit this parameter for the Cartesian surface.
     gmsh_verbosity : int, default=0
         Gmsh output verbosity level.
     verbose : bool, default=False
@@ -88,75 +91,49 @@ def SegmentedSphericalSurface2D(
         - ``SPole``: South pole point
         - ``Poles``: Both poles combined
 
-        Uses SPHERE_SURFACE_NATIVE coordinate system with
-        :math:`(\lambda, \phi)` coordinates.
-
-    See Also
-    --------
-    SegmentedSphericalShell : 3D segmented spherical shell.
-    SphericalShell : Standard unstructured spherical shell.
-
-    Warnings
-    --------
-    This mesh uses PETSc periodicity features that may be unreliable.
-    Consider using alternative mesh types for production work.
-
-    Notes
-    -----
-    The mesh is constructed by creating curved triangular segments from
-    pole to pole, then converting the Cartesian coordinates to longitude-
-    latitude representation. Periodicity is set up to handle the :math:`\pm\pi`
-    longitude wrap-around.
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
-    _refuse_native_coordinates(
-        "SegmentedSphericalSurface2D",
-        "For a mesh of the sphere's surface use uw.meshing.SphericalManifold, which "
-        "keeps Cartesian coordinates on the sphere.")
+    if not in_memory:
+        _refuse_native_coordinates(
+            "SegmentedSphericalSurface2D",
+            "Use in_memory=True or uw.meshing.SphericalManifold for a Cartesian embedding.",
+        )
+    if filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if numSegments < 3:
+        raise ValueError("At least three segments are required")
+
+    class boundaries(Enum):
+        NPole = 1000
+        SPole = 2000
+        Poles = 3000
 
     num_segments = numSegments
     meshRes = cellSize
+    uw_filename = None
 
-    if filename is None:
-        if uw.mpi.rank == 0:
-            os.makedirs(mesh_file_dir(), exist_ok=True)
-        uw_filename = f"{mesh_file_dir()}/uw_segmented_spherical_surface_r{radius}_csize{cellSize}_segs{num_segments}.msh"
-    else:
-        uw_filename = filename
-
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        options = PETSc.Options()
-        options["dm_plex_gmsh_multiple_tags"] = None
-        options["dm_plex_gmsh_spacedim"] = 2
-        options["dm_plex_gmsh_use_regions"] = None
-        options["dm_plex_gmsh_mark_vertices"] = None
-
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Segmented Sphere 2D Surface")
 
         # Mesh like an orange
 
-        surflist = []
         longitudesN = []
         longitudesS = []
-        segments_clps = []
         segments_surfs = []
         equator_pts = []
 
         centre = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=-1)
-        poleN = gmsh.model.geo.addPoint(0.0, 0.0, 1.0, tag=-1, meshSize=0.5 * meshRes)
-        poleS = gmsh.model.geo.addPoint(0.0, 0.0, -1.0, tag=-1, meshSize=0.5 * meshRes)
-
-        dtheta = 2 * np.pi / num_segments
+        poleN = gmsh.model.geo.addPoint(0.0, 0.0, radius, tag=-1, meshSize=0.5 * meshRes)
+        poleS = gmsh.model.geo.addPoint(0.0, 0.0, -radius, tag=-1, meshSize=0.5 * meshRes)
 
         for i in range(num_segments):
             theta = i * 2 * np.pi / num_segments
-            x1 = np.cos(theta)
-            y1 = np.sin(theta)
+            x1 = radius * np.cos(theta)
+            y1 = radius * np.sin(theta)
             equator_pts.append(gmsh.model.geo.addPoint(x1, y1, 0.0, tag=-1, meshSize=meshRes))
 
         for i in range(num_segments):
@@ -166,30 +143,17 @@ def SegmentedSphericalSurface2D(
 
         gmsh.model.geo.synchronize()
 
-        # Curve loops:
-
+        # Traverse the western meridian southwards for outward-facing triangles.
         for i in range(num_segments):
-            loops = [
-                longitudesN[i],
-                longitudesS[i],
-                longitudesS[np.mod(i + 1, num_segments)],
-                longitudesN[np.mod(i + 1, num_segments)],
-            ]
-            segments_clps.append(gmsh.model.geo.addCurveLoop(loops[::-1], tag=-1, reorient=True))
-
-        gmsh.model.geo.synchronize()
-
-        # Surfaces
-
-        for i in range(num_segments):
+            j = (i + 1) % num_segments
+            loop = gmsh.model.geo.addCurveLoop(
+                [longitudesN[i], longitudesS[i], -longitudesS[j], -longitudesN[j]]
+            )
             segments_surfs.append(
-                gmsh.model.geo.addSurfaceFilling([segments_clps[i]], tag=-1, sphereCenterTag=centre)
+                gmsh.model.geo.addSurfaceFilling([loop], sphereCenterTag=centre)
             )
 
         gmsh.model.geo.synchronize()
-
-        # Add some physical labels etc.
-
         gmsh.model.addPhysicalGroup(0, [poleN], 1000)
         gmsh.model.addPhysicalGroup(0, [poleS], 2000)
         gmsh.model.addPhysicalGroup(0, [poleN, poleS], 3000)
@@ -200,66 +164,14 @@ def SegmentedSphericalSurface2D(
         gmsh.model.addPhysicalGroup(2, segments_surfs, 10000)
         gmsh.model.setPhysicalName(2, 10000, "Elements")
 
-        gmsh.model.mesh.remove_duplicate_nodes()
-        gmsh.model.remove_entities([(0, centre)])
-
-        # Generate Mesh
         gmsh.model.mesh.generate(2)
-        write_gmsh(uw_filename)
 
-        # xyz coordinates of the mesh
-        xyz = gmsh.model.mesh.get_nodes()[1].reshape(-1, 3)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory, coordinate_dim=3)
 
-        plex_0 = gmsh2dmplex(
-            uw_filename,
-            useMultipleTags=True,
-            useRegions=True,
-            markVertices=True,
-            comm=PETSc.COMM_SELF,
-        )
-
-        # Re-interpret the DM coordinates
-        lonlat_vec = plex_0[1].getCoordinates()
-        lonlat = np.empty_like(xyz[:, 0:2])
-        lonlat[:, 0] = np.mod(np.arctan2(xyz[:, 1], xyz[:, 0]), 2.0 * np.pi) - np.pi
-        lonlat[:, 1] = np.arcsin(xyz[:, 2])
-        lonlat_vec.array[...] = lonlat.reshape(-1)
-        plex_0[1].setCoordinates(lonlat_vec)
-
-        # Does this get saved by the viewer ?
-        uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-            plex_0[1], [np.pi, 0.0], [-np.pi, 0.0], [np.pi * 2, -1.0]
-        )
-
-        viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
-        viewer(plex_0[1])
-        viewer.destroy()
-
-    # Every rank reads this file next, collectively. Wait until rank 0 has
-    # written and closed it.
-    uw.mpi.barrier()
-
-    # Now do this collectively
-
-    # TODO: add callbacks for refinement and out-of-box returns
-    new_mesh = Mesh(
-        uw_filename + ".h5",
-        degree=degree,
-        qdegree=qdegree,
-        coordinate_system_type=CoordinateSystemType.SPHERE_SURFACE_NATIVE,
-        verbose=verbose,
+    return Mesh(
+        source, degree=degree, qdegree=qdegree, boundaries=boundaries,
+        coordinate_system_type=CoordinateSystemType.SPHERICAL, verbose=verbose,
     )
-
-    #### May have been causing the script to hang - BK
-
-    # # This may not be needed
-    # uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-    #     new_mesh.dm, [np.pi, 0.0], [-np.pi, 0.0], [np.pi * 2, 0.0]
-    # )
-
-    return new_mesh
 
 
 @timing.routine_timer_decorator
@@ -275,6 +187,11 @@ def SegmentedSphericalShell(
     coordinatesNative=False,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
+    smooth_refinement=True,
+    min_scaled_jacobian=None,
+    radial_grading=False,
 ):
     r"""
     Create a 3D spherical shell mesh using orange-peel segmentation.
@@ -299,14 +216,23 @@ def SegmentedSphericalShell(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    smooth_refinement : bool, default=True
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
+        target also enables optimisation on direct tetrahedral meshes.
+    radial_grading : bool, default=False
+        Bias spacing towards smaller radii before repair. Requires smoothing
+        and positive tetrahedral refinement.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
         Number of uniform refinement levels to apply.
     coordinatesNative : bool, default=False
-        If True, use native :math:`(r, \theta, \phi)` coordinates
-        with periodicity in :math:`\phi`. If False, use Cartesian
-        coordinates with spherical coordinate system overlay.
+        Only Cartesian coordinates are supported. True raises NotImplementedError.
     gmsh_verbosity : int, default=0
         Gmsh output verbosity level.
     verbose : bool, default=False
@@ -332,12 +258,6 @@ def SegmentedSphericalShell(
     SphericalShell : Standard unstructured spherical shell.
     CubedSphere : Alternative structured spherical mesh.
 
-    Warnings
-    --------
-    When ``coordinatesNative=True``, this mesh uses PETSc periodicity
-    features that may be unreliable. Consider using ``coordinatesNative=False``
-    or alternative mesh types for production work.
-
     Notes
     -----
     The ``LowerPlus`` and ``UpperPlus`` boundaries combine the radial
@@ -352,6 +272,12 @@ def SegmentedSphericalShell(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=True, radial_grading=radial_grading,
+    )
 
     class boundaries(Enum):
         Lower = 20
@@ -370,24 +296,22 @@ def SegmentedSphericalShell(
             "Use coordinatesNative=False (Cartesian coordinates).")
     coordinate_system = CoordinateSystemType.SPHERICAL
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         uw_filename = f"{mesh_file_dir()}/uw_segmented_sphere_ro{radiusOuter}_ri{radiusInner}_csize{cellSize}_segs{num_segments}.msh"
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
-
-        options = PETSc.Options()
-        options["dm_plex_gmsh_multiple_tags"] = None
-        options["dm_plex_gmsh_use_regions"] = None
-        options["dm_plex_gmsh_mark_vertices"] = None
 
         ## Follow the lead of the cubed sphere and make copies of a segment
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.option.setNumber("Mesh.Algorithm3D", 4)
         gmsh.model.add("Segmented Sphere 3D")
@@ -577,76 +501,10 @@ def SegmentedSphericalShell(
 
         _generate_volume_on_convex_spheres()
 
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
+    walls = (boundaries.Upper, boundaries.Lower)
+    source = _composite_source(source, in_memory, boundaries, boundaries.Slices, walls)
 
-        # We need to build the plex here in order to make some changes
-        # before the mesh gets built
-        plex_0 = gmsh2dmplex(
-            uw_filename,
-            useMultipleTags=True,
-            useRegions=True,
-            markVertices=True,
-            comm=PETSc.COMM_SELF,
-        )
-
-        if coordinatesNative:
-            xyz_vec = plex_0[1].getCoordinates()
-            xyz = xyz_vec.array.reshape(-1, 3)
-
-            rthph = np.empty_like(xyz)
-            rthph[:, 0] = np.sqrt(xyz[:, 0] ** 2 + xyz[:, 1] ** 2 + xyz[:, 2] ** 2)
-            rthph[:, 1] = np.arccos((xyz[:, 2]) / (rthph[:, 0] + 1.0e-6))
-            rthph[:, 2] = np.arctan2(xyz[:, 1], xyz[:, 0] + 1.0e-6) - np.pi
-
-            rthph_vec = xyz_vec.copy()
-            rthph_vec.array[...] = rthph.reshape(-1)[...]
-            plex_0[1].setCoordinates(rthph_vec)
-
-            uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-                plex_0[1], [0.0, 0.0, np.pi], [0.0, 0.0, -np.pi], [-1.0, -1.0, np.pi * 2]
-            )
-
-        # Composite label - upper + wedge slices
-
-        ul = plex_0[1].getLabel(boundaries.Upper.name)
-        sl = plex_0[1].getLabel(boundaries.Slices.name)
-
-        ul_is = ul.getStratumIS(boundaries.Upper.value)
-        sl_is = sl.getStratumIS(boundaries.Slices.value)
-
-        new_is = ul_is.union(sl_is)
-
-        plex_0[1].createLabel(boundaries.UpperPlus.name)
-        both_lab = plex_0[1].getLabel(boundaries.UpperPlus.name)
-        both_lab.setStratumIS(boundaries.UpperPlus.value, new_is)
-
-        # Composite label - lower + wedge slices  (Combine with above to eliminate sl)
-
-        ll = plex_0[1].getLabel(boundaries.Lower.name)
-        sl = plex_0[1].getLabel(boundaries.Slices.name)
-
-        ll_is = ll.getStratumIS(boundaries.Lower.value)
-        sl_is = sl.getStratumIS(boundaries.Slices.value)
-
-        new_is = ll_is.union(sl_is)
-
-        plex_0[1].createLabel(boundaries.LowerPlus.name)
-        both_lab = plex_0[1].getLabel(boundaries.LowerPlus.name)
-        both_lab.setStratumIS(boundaries.LowerPlus.value, new_is)
-
-        ####
-
-        viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
-
-        viewer(plex_0[1])
-        viewer.destroy()
-
-    # Every rank reads this file next, collectively. Wait until rank 0 has
-    # written and closed it.
-    uw.mpi.barrier()
-
-    ## Are these needed for native coordinates ?
     def sphere_return_coords_to_bounds(coords):
         Rsq = coords[:, 0] ** 2 + coords[:, 1] ** 2 + coords[:, 2] ** 2
 
@@ -691,7 +549,7 @@ def SegmentedSphericalShell(
         return
 
     new_mesh = Mesh(
-        uw_filename + ".h5",
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -705,6 +563,14 @@ def SegmentedSphericalShell(
         return_coords_to_bounds=sphere_return_coords_to_bounds,
         verbose=verbose,
     )
+
+    if target is not None:
+        _improve_tetrahedra(
+            new_mesh, target, smooth_refinement,
+            radii={"Lower": radiusInner, "Upper": radiusOuter},
+            pinned=("PoleAxisN", "PoleAxisS"), slide_on=("Slices",),
+            radial_grading=radial_grading,
+        )
 
     class boundary_normals(Enum):
         Lower = sympy.UnevaluatedExpr(new_mesh.CoordinateSystem.unit_e_0) * sympy.UnevaluatedExpr(
@@ -744,6 +610,11 @@ def SegmentedSphericalBall(
     verbosity=0,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=False,
+    smooth_refinement=True,
+    min_scaled_jacobian=None,
+    radial_grading=False,
 ):
     r"""
     Create a 3D solid spherical ball mesh using orange-peel segmentation.
@@ -765,14 +636,23 @@ def SegmentedSphericalBall(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    smooth_refinement : bool, default=True
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
+        target also enables optimisation on direct tetrahedral meshes.
+    radial_grading : bool, default=False
+        Bias spacing towards smaller radii before repair. Requires smoothing
+        and positive tetrahedral refinement.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
         Number of uniform refinement levels to apply.
     coordinatesNative : bool, default=False
-        If True, use native :math:`(r, \theta, \phi)` coordinates
-        with periodicity in :math:`\phi`. If False, use Cartesian
-        coordinates with spherical coordinate system overlay.
+        Only Cartesian coordinates are supported. True raises NotImplementedError.
     verbosity : int, default=0
         Deprecated. Use ``verbose`` instead.
     gmsh_verbosity : int, default=0
@@ -798,12 +678,6 @@ def SegmentedSphericalBall(
     SegmentedSphericalShell : Shell version with inner boundary.
     SphericalShell : Standard unstructured spherical shell.
 
-    Warnings
-    --------
-    When ``coordinatesNative=True``, this mesh uses PETSc periodicity
-    features that may be unreliable. Consider using ``coordinatesNative=False``
-    or alternative mesh types for production work.
-
     Notes
     -----
     This mesh is useful for modelling solid bodies (e.g., planetary cores,
@@ -818,6 +692,12 @@ def SegmentedSphericalBall(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=True, radial_grading=radial_grading,
+    )
 
     class boundaries(Enum):
         Upper = 30
@@ -834,24 +714,22 @@ def SegmentedSphericalBall(
             "Use coordinatesNative=False (Cartesian coordinates).")
     coordinate_system = CoordinateSystemType.SPHERICAL
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         uw_filename = f"{mesh_file_dir()}/uw_segmented_ball_ro{radius}_csize{cellSize}_segs{num_segments}.msh"
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
-
-        options = PETSc.Options()
-        options["dm_plex_gmsh_multiple_tags"] = None
-        options["dm_plex_gmsh_use_regions"] = None
-        options["dm_plex_gmsh_mark_vertices"] = None
 
         ## Follow the lead of the cubed sphere and make copies of a segment
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.option.setNumber("Mesh.Algorithm3D", 4)
         gmsh.model.add("Segmented Sphere 3D")
@@ -1018,76 +896,10 @@ def SegmentedSphericalBall(
 
         _generate_volume_on_convex_spheres()
 
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
+    walls = (boundaries.Upper,)
+    source = _composite_source(source, in_memory, boundaries, boundaries.Slices, walls)
 
-        # We need to build the plex here in order to make some changes
-        # before the mesh gets built
-        plex_0 = gmsh2dmplex(
-            uw_filename,
-            useMultipleTags=True,
-            useRegions=True,
-            markVertices=True,
-            comm=PETSc.COMM_SELF,
-        )
-
-        if coordinatesNative:
-            xyz_vec = plex_0[1].getCoordinates()
-            xyz = xyz_vec.array.reshape(-1, 3)
-
-            rthph = np.empty_like(xyz)
-            rthph[:, 0] = np.sqrt(xyz[:, 0] ** 2 + xyz[:, 1] ** 2 + xyz[:, 2] ** 2)
-            rthph[:, 1] = np.arccos((xyz[:, 2]) / (rthph[:, 0] + 1.0e-6))
-            rthph[:, 2] = np.arctan2(xyz[:, 1], xyz[:, 0] + 1.0e-6) - np.pi
-
-            rthph_vec = xyz_vec.copy()
-            rthph_vec.array[...] = rthph.reshape(-1)[...]
-            plex_0[1].setCoordinates(rthph_vec)
-
-            uw.cython.petsc_discretisation.petsc_dm_set_periodicity(
-                plex_0[1], [0.0, 0.0, np.pi], [0.0, 0.0, -np.pi], [-1.0, -1.0, np.pi * 2]
-            )
-
-        # Composite label - upper + wedge slices
-
-        ul = plex_0[1].getLabel(boundaries.Upper.name)
-        sl = plex_0[1].getLabel(boundaries.Slices.name)
-
-        ul_is = ul.getStratumIS(boundaries.Upper.value)
-        sl_is = sl.getStratumIS(boundaries.Slices.value)
-
-        new_is = ul_is.union(sl_is)
-
-        plex_0[1].createLabel(boundaries.UpperPlus.name)
-        both_lab = plex_0[1].getLabel(boundaries.UpperPlus.name)
-        both_lab.setStratumIS(boundaries.UpperPlus.value, new_is)
-
-        # # Composite label - lower + wedge slices  (Combine with above to eliminate sl)
-
-        # ll = plex_0[1].getLabel(boundaries.Lower.name)
-        # sl = plex_0[1].getLabel(boundaries.Slices.name)
-
-        # ll_is = ll.getStratumIS(boundaries.Lower.value)
-        # sl_is = sl.getStratumIS(boundaries.Slices.value)
-
-        # new_is = ll_is.union(sl_is)
-
-        # plex_0[1].createLabel(boundaries.LowerPlus.name)
-        # both_lab = plex_0[1].getLabel(boundaries.LowerPlus.name)
-        # both_lab.setStratumIS(boundaries.LowerPlus.value, new_is)
-
-        ####
-
-        viewer = PETSc.ViewerHDF5().create(uw_filename + ".h5", "w", comm=PETSc.COMM_SELF)
-
-        viewer(plex_0[1])
-        viewer.destroy()
-
-    # Every rank reads this file next, collectively. Wait until rank 0 has
-    # written and closed it.
-    uw.mpi.barrier()
-
-    ## Are these needed for native coordinates ?
     def sphere_return_coords_to_bounds(coords):
         Rsq = coords[:, 0] ** 2 + coords[:, 1] ** 2 + coords[:, 2] ** 2
 
@@ -1134,7 +946,7 @@ def SegmentedSphericalBall(
         return
 
     new_mesh = Mesh(
-        uw_filename + ".h5",
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -1148,6 +960,14 @@ def SegmentedSphericalBall(
         return_coords_to_bounds=sphere_return_coords_to_bounds,
         verbose=verbose,
     )
+
+    if target is not None:
+        _improve_tetrahedra(
+            new_mesh, target, smooth_refinement,
+            radii={"Centre": 0.0, "Upper": radius},
+            pinned=("PoleAxisN", "PoleAxisS"), slide_on=("Slices",),
+            radial_grading=radial_grading,
+        )
 
     class boundary_normals(Enum):
         Upper = sympy.UnevaluatedExpr(new_mesh.CoordinateSystem.unit_e_0) * sympy.UnevaluatedExpr(

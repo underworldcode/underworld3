@@ -16,11 +16,11 @@ import os
 import math
 
 import underworld3 as uw
-from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
+from ._gmsh_transfer import _configure_box_volume, _generate_mesh
+from underworld3.meshing._mesh_files import mesh_file_dir
 from underworld3.discretisation import Mesh
 from underworld3 import VarType
 from underworld3.coordinates import CoordinateSystemType
-from underworld3.discretisation import _from_gmsh as gmsh2dmplex
 import underworld3.timing as timing
 import underworld3.cython.petsc_discretisation
 
@@ -43,6 +43,15 @@ def UnstructuredSimplexBox(
     gmsh_verbosity=0,
     units=None,
     verbose=False,
+    *,
+    in_memory=False,
+    parallel_partition=None,
+    gmsh_blocks=1,
+    hxt_ranks=None,
+    gmsh_algorithm=None,
+    gmsh_threads=None,
+    smooth_refinement=True,
+    min_scaled_jacobian=None,
 ):
     r"""
     Create an unstructured simplex mesh on a rectangular box domain.
@@ -73,6 +82,28 @@ def UnstructuredSimplexBox(
     regular : bool, default=False
         If True, use transfinite meshing for a more structured layout.
         Currently only works for 2D meshes.
+    smooth_refinement : bool, default=True
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
+        target also enables optimisation on direct tetrahedral meshes.
+    gmsh_algorithm : int, optional
+        Tetrahedral algorithm (1, 10, or 11 on Gmsh 5).
+    gmsh_threads : int, optional
+        Number of Gmsh threads on the generating rank. Reserve separate cores.
+    hxt_ranks : int, optional
+        Distribute surface and volume generation over 8, 16, 32, 64 or 128 workers.
+        Leave gmsh_blocks at 1. Requires in-memory Morton tetrahedra.
+    gmsh_blocks : int, default=1
+        Set to 8 for concurrent HXT volumes on at least eight MPI ranks.
+        Requires in-memory Morton tetrahedra. The minimum scaled Jacobian
+        must exceed 0.2 or a higher requested target.
+    parallel_partition : str, optional
+        For in-memory tetrahedra, choose contiguous, morton or parmetis.
+        None retains the original rank-zero construction.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file. If None, generates a unique name
         in the mesh-file directory (``.meshes/`` by default, or
@@ -155,6 +186,12 @@ def UnstructuredSimplexBox(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _BOX_PLANES, _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=len(minCoords) == 3,
+    )
 
     class boundaries_2D(Enum):
         Bottom = 11
@@ -199,7 +236,11 @@ def UnstructuredSimplexBox(
         boundaries = boundaries_3D
         boundary_normals = boundary_normals_3D
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -207,10 +248,9 @@ def UnstructuredSimplexBox(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Box")
 
@@ -250,9 +290,6 @@ def UnstructuredSimplexBox(
                 gmsh.model.mesh.set_transfinite_surface(surface, cornerTags=[p1, p2, p3, p4])
 
         else:
-            boundaries = boundaries_3D
-            boundary_normals = boundary_normals_3D
-
             xmin, ymin, zmin = minCoords
             xmax, ymax, zmax = maxCoords
 
@@ -312,9 +349,25 @@ def UnstructuredSimplexBox(
             gmsh.model.setPhysicalName(3, 99999, "Elements")
 
         # Generate Mesh
+        if dim == 3:
+            _configure_box_volume(gmsh, parallel_partition, gmsh_algorithm, gmsh_threads)
         gmsh.model.mesh.generate(dim)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+
+    from ._hxt_blocks import _validate, _generate, _check_quality, _box
+
+    block_minimum = _validate(
+        gmsh_blocks, in_memory, parallel_partition, dim == 3,
+        gmsh_algorithm, target, ranks=hxt_ranks,
+    )
+    if gmsh_blocks == 8 or hxt_ranks is not None:
+        target = block_minimum
+        if not refinement:
+            smooth_refinement = False
+        source = _generate(
+            _box, (minCoords, maxCoords), cellSize, boundaries, "regions", gmsh_threads, ranks=hxt_ranks
+        )
+    else:
+        source = _generate_mesh(_build_geometry, uw_filename, in_memory, parallel_partition=parallel_partition)
 
     def box_return_coords_to_bounds(coords):
         # Onto the boundary, as StructuredQuadBox does: a continuous map. An
@@ -343,8 +396,13 @@ def UnstructuredSimplexBox(
 
         return coords
 
+    # Correct the distributed linear mesh before constructing coordinate caches.
+    if parallel_partition is not None and target is not None and not refinement and not smooth_refinement:
+        _improve_tetrahedra(source, target, False, sides=_BOX_PLANES)
+        target = None
+
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         boundaries=boundaries,
@@ -360,11 +418,19 @@ def UnstructuredSimplexBox(
         verbose=verbose,
     )
 
+    if target is not None:
+        _improve_tetrahedra(
+            new_mesh, target, smooth_refinement,
+            sides=_BOX_PLANES,
+        )
+
     # Bounding-surface objects for tangent slip: axis-aligned box faces are
     # planes (see docs/developer/design/boundary-slip-strategy.md).
     from underworld3.meshing.bounding_surface import register_box_face_surfaces
     register_box_face_surfaces(new_mesh, minCoords, maxCoords)
 
+    if gmsh_blocks == 8 or hxt_ranks is not None:
+        _check_quality(new_mesh, block_minimum)
     return new_mesh
 
 
@@ -384,6 +450,13 @@ def BoxInternalBoundary(
     gmsh_verbosity=0,
     units=None,
     verbose=False,
+    *,
+    in_memory=False,
+    parallel_partition=None,
+    gmsh_blocks=1,
+    hxt_ranks=None,
+    smooth_refinement=True,
+    min_scaled_jacobian=None,
 ):
     r"""
     Create a box mesh with an internal horizontal boundary.
@@ -421,6 +494,24 @@ def BoxInternalBoundary(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    smooth_refinement : bool, default=True
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
+        target also enables optimisation on direct tetrahedral meshes.
+    hxt_ranks : int, optional
+        Distribute surface and volume generation over 8, 16, 32, 64 or 128 workers.
+        Leave gmsh_blocks at 1. Requires in-memory Morton tetrahedra.
+    gmsh_blocks : int, default=1
+        Set to 8 for concurrent HXT volumes on at least eight MPI ranks.
+        Requires in-memory Morton tetrahedra. The minimum scaled Jacobian
+        must exceed 0.2 or a higher requested target.
+    parallel_partition : str, optional
+        Use "morton", "contiguous" or "parmetis" for distributed construction
+        of in-memory tetrahedra. None keeps the original transfer.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file. If None, auto-generates in the mesh-file
         directory (``.meshes/`` by default, or ``UW_MESH_CACHE_DIR``).
@@ -492,6 +583,12 @@ def BoxInternalBoundary(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _BOX_PLANES, _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=simplex and len(minCoords) == 3,
+    )
 
     class boundaries_2D(Enum):
         Bottom = 11
@@ -550,7 +647,11 @@ def BoxInternalBoundary(
         boundaries = boundaries_3D
         boundary_normals = boundary_normals_3D
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         if not simplex:
@@ -561,29 +662,28 @@ def BoxInternalBoundary(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Box")
 
+        size = cellSize if simplex else 0.0
         if dim == 2:
             xmin, ymin = minCoords
             xmax, ymax = maxCoords
             yint = zintCoord
 
             if not simplex:
-                cellSize = 0.0
                 nx, ny = elementRes
                 ny_a, ny_b = zelementRes
 
-            p1 = gmsh.model.geo.add_point(xmin, ymin, 0.0, cellSize)
-            p2 = gmsh.model.geo.add_point(xmax, ymin, 0.0, cellSize)
-            p3 = gmsh.model.geo.add_point(xmin, ymax, 0.0, cellSize)
-            p4 = gmsh.model.geo.add_point(xmax, ymax, 0.0, cellSize)
-            p5 = gmsh.model.geo.add_point(xmin, yint, 0.0, cellSize)
-            p6 = gmsh.model.geo.add_point(xmax, yint, 0.0, cellSize)
+            p1 = gmsh.model.geo.add_point(xmin, ymin, 0.0, size)
+            p2 = gmsh.model.geo.add_point(xmax, ymin, 0.0, size)
+            p3 = gmsh.model.geo.add_point(xmin, ymax, 0.0, size)
+            p4 = gmsh.model.geo.add_point(xmax, ymax, 0.0, size)
+            p5 = gmsh.model.geo.add_point(xmin, yint, 0.0, size)
+            p6 = gmsh.model.geo.add_point(xmax, yint, 0.0, size)
 
             l1 = gmsh.model.geo.add_line(p1, p2)
             l2 = gmsh.model.geo.add_line(p3, p4)
@@ -610,15 +710,15 @@ def BoxInternalBoundary(
                 ],
                 boundaries.Bottom.value,
             )
-            gmsh.model.set_physical_name(1, l1, boundaries.Bottom.name)
+            gmsh.model.set_physical_name(1, boundaries.Bottom.value, boundaries.Bottom.name)
             gmsh.model.add_physical_group(1, [l2], boundaries.Top.value)
-            gmsh.model.set_physical_name(1, l2, boundaries.Top.name)
+            gmsh.model.set_physical_name(1, boundaries.Top.value, boundaries.Top.name)
             gmsh.model.add_physical_group(1, [l3, l4], boundaries.Left.value)
-            gmsh.model.set_physical_name(1, l34, boundaries.Left.name)
+            gmsh.model.set_physical_name(1, boundaries.Left.value, boundaries.Left.name)
             gmsh.model.add_physical_group(1, [l5, l6], boundaries.Right.value)
-            gmsh.model.set_physical_name(1, l56, boundaries.Right.name)
+            gmsh.model.set_physical_name(1, boundaries.Right.value, boundaries.Right.name)
             gmsh.model.add_physical_group(1, [l7], boundaries.Internal.value)
-            gmsh.model.set_physical_name(1, l7, boundaries.Internal.name)
+            gmsh.model.set_physical_name(1, boundaries.Internal.value, boundaries.Internal.name)
             # Region physical groups — surface1 is below, surface2 is above
             gmsh.model.addPhysicalGroup(2, [surface1], regions_2D.Inner.value, name=regions_2D.Inner.name)
             gmsh.model.addPhysicalGroup(2, [surface2], regions_2D.Outer.value, name=regions_2D.Outer.name)
@@ -658,8 +758,6 @@ def BoxInternalBoundary(
                 gmsh.model.mesh.set_recombine(2, surface2)
 
             gmsh.model.mesh.generate(dim)
-            write_gmsh(uw_filename)
-            gmsh.finalize()
 
         if dim == 3:
             xmin, ymin, zmin = minCoords
@@ -667,22 +765,21 @@ def BoxInternalBoundary(
             zint = zintCoord
 
             if not simplex:
-                cellSize = 0.0
                 nx, ny, nz = elementRes
                 nzt, nzb = zelementRes
 
-            p1t = gmsh.model.geo.add_point(xmin, ymin, zmax, cellSize)
-            p2t = gmsh.model.geo.add_point(xmax, ymin, zmax, cellSize)
-            p3t = gmsh.model.geo.add_point(xmin, ymax, zmax, cellSize)
-            p4t = gmsh.model.geo.add_point(xmax, ymax, zmax, cellSize)
-            p1b = gmsh.model.geo.add_point(xmin, ymin, zmin, cellSize)
-            p2b = gmsh.model.geo.add_point(xmax, ymin, zmin, cellSize)
-            p3b = gmsh.model.geo.add_point(xmin, ymax, zmin, cellSize)
-            p4b = gmsh.model.geo.add_point(xmax, ymax, zmin, cellSize)
-            p1i = gmsh.model.geo.add_point(xmin, ymin, zint, cellSize)
-            p2i = gmsh.model.geo.add_point(xmax, ymin, zint, cellSize)
-            p3i = gmsh.model.geo.add_point(xmin, ymax, zint, cellSize)
-            p4i = gmsh.model.geo.add_point(xmax, ymax, zint, cellSize)
+            p1t = gmsh.model.geo.add_point(xmin, ymin, zmax, size)
+            p2t = gmsh.model.geo.add_point(xmax, ymin, zmax, size)
+            p3t = gmsh.model.geo.add_point(xmin, ymax, zmax, size)
+            p4t = gmsh.model.geo.add_point(xmax, ymax, zmax, size)
+            p1b = gmsh.model.geo.add_point(xmin, ymin, zmin, size)
+            p2b = gmsh.model.geo.add_point(xmax, ymin, zmin, size)
+            p3b = gmsh.model.geo.add_point(xmin, ymax, zmin, size)
+            p4b = gmsh.model.geo.add_point(xmax, ymax, zmin, size)
+            p1i = gmsh.model.geo.add_point(xmin, ymin, zint, size)
+            p2i = gmsh.model.geo.add_point(xmax, ymin, zint, size)
+            p3i = gmsh.model.geo.add_point(xmin, ymax, zint, size)
+            p4i = gmsh.model.geo.add_point(xmax, ymax, zint, size)
 
             l1t = gmsh.model.geo.add_line(p1t, p2t)
             l2t = gmsh.model.geo.add_line(p2t, p4t)
@@ -757,19 +854,19 @@ def BoxInternalBoundary(
             gmsh.model.geo.synchronize()
 
             gmsh.model.add_physical_group(2, [bottom], boundaries.Bottom.value)
-            gmsh.model.set_physical_name(2, bottom, boundaries.Bottom.name)
+            gmsh.model.set_physical_name(2, boundaries.Bottom.value, boundaries.Bottom.name)
             gmsh.model.add_physical_group(2, [top], boundaries.Top.value)
-            gmsh.model.set_physical_name(2, top, boundaries.Top.name)
+            gmsh.model.set_physical_name(2, boundaries.Top.value, boundaries.Top.name)
             gmsh.model.add_physical_group(2, [internal], boundaries.Internal.value)
-            gmsh.model.set_physical_name(2, internal, boundaries.Internal.name)
+            gmsh.model.set_physical_name(2, boundaries.Internal.value, boundaries.Internal.name)
             gmsh.model.add_physical_group(2, [left_t, left_b], boundaries.Left.value)
-            gmsh.model.set_physical_name(2, left, boundaries.Left.name)
+            gmsh.model.set_physical_name(2, boundaries.Left.value, boundaries.Left.name)
             gmsh.model.add_physical_group(2, [right_t, right_b], boundaries.Right.value)
-            gmsh.model.set_physical_name(2, right, boundaries.Right.name)
+            gmsh.model.set_physical_name(2, boundaries.Right.value, boundaries.Right.name)
             gmsh.model.add_physical_group(2, [front_t, front_b], boundaries.Front.value)
-            gmsh.model.set_physical_name(2, front, boundaries.Front.name)
+            gmsh.model.set_physical_name(2, boundaries.Front.value, boundaries.Front.name)
             gmsh.model.add_physical_group(2, [back_t, back_b], boundaries.Back.value)
-            gmsh.model.set_physical_name(2, back, boundaries.Back.name)
+            gmsh.model.set_physical_name(2, boundaries.Back.value, boundaries.Back.name)
 
             # Region physical groups — volume_b is below, volume_t is above
             gmsh.model.addPhysicalGroup(3, [volume_b], regions_3D.Inner.value, name=regions_3D.Inner.name)
@@ -895,8 +992,22 @@ def BoxInternalBoundary(
                 gmsh.model.mesh.set_recombine(3, volume_b)
 
             gmsh.model.mesh.generate(dim)
-            write_gmsh(uw_filename)
-            gmsh.finalize()
+
+    from ._hxt_blocks import _validate, _generate, _check_quality, _box
+
+    block_minimum = _validate(
+        gmsh_blocks, in_memory, parallel_partition, dim == 3 and simplex,
+        None, target, ranks=hxt_ranks,
+    )
+    if gmsh_blocks == 8 or hxt_ranks is not None:
+        target = block_minimum
+        if not refinement:
+            smooth_refinement = False
+        source = _generate(
+            _box, (minCoords, maxCoords, zintCoord), cellSize, boundaries, "sets", ranks=hxt_ranks
+        )
+    else:
+        source = _generate_mesh(_build_geometry, uw_filename, in_memory, label_mode="sets", parallel_partition=parallel_partition)
 
     def box_return_coords_to_bounds(coords):
         # Onto the wall the point left by, that coordinate only (as
@@ -908,8 +1019,16 @@ def BoxInternalBoundary(
 
         return coords
 
+    if target is not None:
+        quality_options = dict(
+            sides=_BOX_PLANES, pinned=("Internal",),
+        )
+        if parallel_partition is not None and not refinement and not smooth_refinement:
+            _improve_tetrahedra(source, target, False, **quality_options)
+            target = None
+
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         boundaries=boundaries,
@@ -926,6 +1045,9 @@ def BoxInternalBoundary(
     )
     uw.adaptivity._dm_unstack_bcs(new_mesh.dm, new_mesh.boundaries, "Face Sets")
 
+    if target is not None:
+        _improve_tetrahedra(new_mesh, target, smooth_refinement, **quality_options)
+
     # Create region labels by classifying cells based on centroid position
     # relative to the internal boundary coordinate
     if dim == 2:
@@ -934,6 +1056,28 @@ def BoxInternalBoundary(
         new_mesh.regions = regions_3D
 
     dm = new_mesh.dm
+    if parallel_partition is not None:
+        # Bulk classification of fitted layers, including refined cells.
+        from underworld3.utilities._plex_topology import closure_points
+        from petsc4py import PETSc
+
+        cells = np.arange(*dm.getHeightStratum(0), dtype=PETSc.IntType)
+        z = dm.getCoordinatesLocal().array.reshape(-1, 3)[:, 2]
+        inner = np.empty(len(cells), dtype=bool)
+        for start in range(0, len(cells), 65536):
+            block = slice(start, start+65536)
+            vertices = closure_points(dm, cells[block], 0) - dm.getDepthStratum(0)[0]
+            inner[block] = z[vertices].mean(axis=1) < zintCoord
+        for region, subset in ((regions_3D.Inner, inner), (regions_3D.Outer, ~inner)):
+            dm.createLabel(region.name)
+            index = PETSc.IS().createGeneral(cells[subset], comm=PETSc.COMM_SELF)
+            for label in (region.name, "Cell Sets"):
+                dm.getLabel(label).setStratumIS(region.value, index)
+            index.destroy()
+        if gmsh_blocks == 8 or hxt_ranks is not None:
+            _check_quality(new_mesh, block_minimum)
+        return new_mesh
+
     depth_label = dm.getLabel("depth")
     cell_is = depth_label.getStratumIS(dim)
 
@@ -988,6 +1132,13 @@ def BoxInternalPatch(
     gmsh_verbosity=0,
     units=None,
     verbose=False,
+    *,
+    in_memory=False,
+    parallel_partition=None,
+    gmsh_blocks=1,
+    hxt_ranks=None,
+    smooth_refinement=True,
+    min_scaled_jacobian=None,
 ):
     r"""
     Create a 3-D simplex box with an interior conforming surface patch.
@@ -1025,6 +1176,24 @@ def BoxInternalPatch(
         Distance from the patch at which the size reaches ``cellSize``
         (default ``8 * patch_cellSize``). Only used with
         ``patch_cellSize``.
+    smooth_refinement : bool, default=True
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Refined tetrahedra default to 0.2. An explicit
+        target also enables optimisation on direct tetrahedral meshes.
+    hxt_ranks : int, optional
+        Distribute surface and volume generation over 8, 16, 32, 64 or 128 workers.
+        Leave gmsh_blocks at 1. Requires in-memory Morton tetrahedra.
+    gmsh_blocks : int, default=1
+        Set to 8 for concurrent HXT volumes on at least eight MPI ranks.
+        Requires in-memory Morton tetrahedra. The minimum scaled Jacobian
+        must exceed 0.2 or a higher requested target.
+    parallel_partition : str, optional
+        Use "morton", "contiguous" or "parmetis" for distributed construction
+        of in-memory tetrahedra. None keeps the original transfer.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     degree : int, default=1
         Degree of the mesh coordinates. Only 1, straight-sided cells, is
         supported, and any other value raises (#978). A variable's own
@@ -1041,6 +1210,12 @@ def BoxInternalPatch(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _BOX_PLANES, _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=True,
+    )
 
     class boundaries_3D(Enum):
         Bottom = 11
@@ -1139,7 +1314,11 @@ def BoxInternalPatch(
     if grading_distance is None and patch_cellSize is not None:
         grading_distance = 8.0 * patch_cellSize
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         grade = ("" if patch_cellSize is None
@@ -1151,10 +1330,9 @@ def BoxInternalPatch(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
+    def _build_geometry():
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("BoxInternalPatch")
 
@@ -1231,18 +1409,36 @@ def BoxInternalPatch(
         # make the 3-D mesher fail with a raw "PLC Error" from tetgen;
         # the embed should catch that and re-raise with its own
         # message. Fault-session follow-up.
-        try:
-            gmsh.model.mesh.generate(3)
-            write_gmsh(uw_filename)
-        finally:
-            # A mesher failure must not leave the gmsh session
-            # initialized: a poisoned session makes the NEXT mesh
-            # constructor in the same process write an invalid .msh,
-            # which PETSc rejects with error 79 ("expecting $Nodes").
-            gmsh.finalize()
+        gmsh.model.mesh.generate(3)
+
+    from ._hxt_blocks import _validate, _generate, _check_quality, _box
+
+    block_minimum = _validate(
+        gmsh_blocks, in_memory, parallel_partition, True,
+        None, target, ranks=hxt_ranks,
+    )
+    if gmsh_blocks == 8 or hxt_ranks is not None:
+        if patch_cellSize is not None:
+            raise ValueError("Use gmsh_blocks=1 for local patch grading")
+        target = block_minimum
+        if not refinement:
+            smooth_refinement = False
+        source = _generate(
+            _box, (minCoords, maxCoords, None, patches), cellSize, boundaries, "regions", ranks=hxt_ranks
+        )
+    else:
+        source = _generate_mesh(_build_geometry, uw_filename, in_memory, parallel_partition=parallel_partition)
+
+    if target is not None:
+        quality_options = dict(
+            sides=_BOX_PLANES, pinned=tuple(name for name, _, _ in patches),
+        )
+        if parallel_partition is not None and not refinement and not smooth_refinement:
+            _improve_tetrahedra(source, target, False, **quality_options)
+            target = None
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         boundaries=boundaries,
@@ -1257,6 +1453,9 @@ def BoxInternalPatch(
         verbose=verbose,
     )
 
+    if target is not None:
+        _improve_tetrahedra(new_mesh, target, smooth_refinement, **quality_options)
+
     from underworld3.meshing.bounding_surface import register_box_face_surfaces
     register_box_face_surfaces(new_mesh, minCoords, maxCoords)
 
@@ -1264,6 +1463,8 @@ def BoxInternalPatch(
     if stored:
         new_mesh._fault_surfaces = stored
 
+    if gmsh_blocks == 8 or hxt_ranks is not None:
+        _check_quality(new_mesh, block_minimum)
     return new_mesh
 
 
@@ -1279,6 +1480,8 @@ def StructuredQuadBox(
     gmsh_verbosity=0,
     units=None,
     verbose=False,
+    *,
+    in_memory=False,
 ):
     r"""
     Create a structured quadrilateral or hexahedral box mesh.
@@ -1306,6 +1509,8 @@ def StructuredQuadBox(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
+    in_memory : bool, default=False
+        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
     filename : str, optional
         Path to save the mesh file. If None, auto-generates in the mesh-file
         directory (``.meshes/`` by default, or ``UW_MESH_CACHE_DIR``).
@@ -1432,7 +1637,11 @@ def StructuredQuadBox(
         boundaries = boundaries_3D
         boundary_normals = boundary_normals_3D
 
-    if filename is None:
+    if in_memory and filename is not None:
+        raise ValueError("in_memory=True cannot be combined with filename")
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
 
@@ -1449,8 +1658,7 @@ def StructuredQuadBox(
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
-        gmsh.initialize()
+    def _build_geometry():
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Box")
 
@@ -1638,8 +1846,8 @@ def StructuredQuadBox(
 
         # Generate Mesh
         gmsh.model.mesh.generate(dim)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+
+    source = _generate_mesh(_build_geometry, uw_filename, in_memory)
 
     def box_return_coords_to_bounds(coords):
 
@@ -1664,7 +1872,7 @@ def StructuredQuadBox(
         return coords
 
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         boundaries=boundaries,
