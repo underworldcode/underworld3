@@ -2488,14 +2488,9 @@ class _BaseMeshVariable(Stateful, uw_object):
         if self._lvec is None:
             self._set_vec(available=True)
 
-        # The default path maps the file's points onto this mesh's through the
-        # topology SF that loading the mesh's own file returned. A mesh built
-        # from a DMPlex object (SphericalManifold, a mesh handed a DM) has
-        # none, and the path failed inside sectionLoad (a TypeError on
-        # development; a segfault when found, #870). Refused here, with the two
-        # routes that do apply to it. (read_timestep, the coordinate remap, is
-        # not one on a manifold yet: it sizes coordinates by mesh.dim, #870.)
-        if not same_layout and self.mesh.sf is None:
+        # Embedded manifolds still need an explicit same-layout read (#870).
+        if (not same_layout and self.mesh.sf is None
+                and self.mesh.dm.getCoordinateDim() != self.mesh.dim):
             raise RuntimeError(
                 f"read_checkpoint({filename!r}): mesh '{self.mesh.name}' was built "
                 f"from a DMPlex object, not loaded from a mesh file, so it has no "
@@ -2506,6 +2501,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                 f"a variable on that.")
         import h5py
 
+        serial_layout = None
         open_error = None
         if uw.mpi.rank == 0:
             try:
@@ -2541,6 +2537,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # reload files written before 2026-09-18 keep their topologies
                 # there (review of #1310)
                 prefix = (f"{checkpoint_group.strip('/')}/" if checkpoint_group else "")
+                if uw.mpi.size == 1 and self.mesh.sf is None:
+                    group = checkpoint_h5.get(f"{prefix}topologies/uw_mesh/dms/{data_name}")
+                    if group is not None:
+                        serial_layout = group.attrs.get("uw_serial_layout")
                 for key in (f"{prefix}topologies/uw_mesh/dms/uw_mesh/order",
                             "topologies/uw_mesh/dms/uw_mesh/order"):
                     if key in checkpoint_h5:
@@ -2569,15 +2569,23 @@ class _BaseMeshVariable(Stateful, uw_object):
         # written at np 3 and read at np 1 is numbered for another layout. Only
         # the writing mesh's own layout is trusted then, as on a mismatch.
         unverified = point_map in (None, "gone", "no order")
-        if not same_layout and (point_map == "mismatch" or unverified):
+        if not same_layout and (self.mesh.sf is None or point_map == "mismatch" or unverified):
             written = getattr(self.mesh, "_petsc_reload_written", None) or {}
             token = written.get(os.path.realpath(filename))
             mine = token is not None and token == self.mesh._petsc_layout_token()
-            # every rank's layout must be the one it wrote with
+            if serial_layout is not None and not mine:
+                mine = serial_layout == self.mesh._serial_field_layout(self)
+            # Every rank must agree before bypassing the topology map.
             from mpi4py import MPI as _MPI
             if uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN):
                 same_layout = True
             else:
+                if self.mesh.sf is None:
+                    raise RuntimeError(
+                        f"read_checkpoint({filename!r}): no verified layout for this "
+                        "in-memory mesh. The point map may not apply. Rebuild the "
+                        "mesh from the checkpoint or pass same_layout=True only "
+                        "if the field ordering is known to be identical.")
                 source = getattr(self.mesh, "_sf_source_file", None)
                 why = {
                     "mismatch": ("its points are numbered for another topology "
@@ -2609,6 +2617,9 @@ class _BaseMeshVariable(Stateful, uw_object):
                     f"(written with create_xdmf=True), read it with read_timestep "
                     f"(the coordinate remap); or pass same_layout=True if this "
                     f"mesh, in this parallel layout, wrote the file.")
+        if same_layout and checkpoint_group is None and serial_layout is not None:
+            # Older files place the PETSc topology at the HDF5 root.
+            checkpoint_group = ""
         grouped_checkpoint = checkpoint_group is not None
         legacy_direct_vector = direct_vector_group is not None
 

@@ -6940,6 +6940,30 @@ class Mesh(Stateful, uw_object):
             iset.destroy()
             subdm.destroy()
 
+    def _serial_field_layout(self, var):
+        """Identify ordered geometry, connectivity and field rows for serial reload."""
+        import hashlib
+        from underworld3.utilities._plex_topology import closure_dof_rows
+
+        dm = self.dm
+        digest = hashlib.sha256()
+        digest.update(str((dm.getDimension(), dm.getChart(), var.degree,
+                           var.num_components, var.continuous)).encode())
+        digest.update(dm.getCoordinatesLocal().array_r)
+        iset, subdm = dm.createSubDM(var.field_id)
+        try:
+            first, last = dm.getHeightStratum(0)
+            for start in range(first, last, 16384):
+                cells = numpy.arange(start, min(start + 16384, last))
+                for section in (dm.getCoordinateSection(), subdm.getSection()):
+                    rows = closure_dof_rows(dm, section, cells, 1)
+                    digest.update(str(rows.shape).encode())
+                    digest.update(rows)
+        finally:
+            subdm.destroy()
+            iset.destroy()
+        return digest.hexdigest()
+
     def _petsc_layout_token(self):
         """This rank's part of the mesh's parallel layout: the chart, the cell
         count and the point SF's graph. Adding a variable rebuilds the DM but
@@ -6994,6 +7018,15 @@ class Mesh(Stateful, uw_object):
                 viewer.destroy()
                 if old_dm_name is not None:
                     self.dm.setName(old_dm_name)
+
+        # A fresh serial in-memory mesh has no topology migration SF. Record
+        # enough information to verify its field order before a direct read.
+        if uw.mpi.size == 1 and self.sf is None and self.dm.getCoordinateDim() == self.dim:
+            import h5py
+            with h5py.File(written_key, "r+") as handle:
+                for var in variables:
+                    group = handle[f"restart/petsc/topologies/uw_mesh/dms/{var.clean_name}"]
+                    group.attrs["uw_serial_layout"] = self._serial_field_layout(var)
 
     @timing.routine_timer_decorator
     def write_checkpoint(

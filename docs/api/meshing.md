@@ -35,9 +35,23 @@ cell geometry. Both spherical surface constructors keep three Cartesian
 coordinates. `SegmentedSphericalSurface2D` supports only the in-memory path.
 Its legacy longitude–latitude mode remains unavailable.
 
-You can still write the final mesh explicitly. When reading a checkpoint
-into a mesh created directly from a DM, use `same_layout=True` only if the
-layout matches. Otherwise reload the mesh from its checkpoint first.
+For planar triangles, UW3 matches the 16 significant digits of Gmsh's
+ASCII mesh coordinates before refinement. This keeps nearly tied edge
+lengths consistent across both transfer paths.
+
+### Checkpoint reads
+
+You can still save the final mesh and fields explicitly. After
+`write_timestep(..., petsc_reload=True)`, a full-dimensional in-memory mesh
+can read its own fields back with `read_checkpoint()` while its layout is
+unchanged. A fresh serial mesh can also read a field when the saved geometry,
+connectivity and field ordering match.
+
+For a fresh MPI mesh, a different rank count, or an older file without
+verifiable layout information, reconstruct the mesh from its saved mesh
+checkpoint first. Embedded manifolds also require a rebuilt mesh or an
+explicit `same_layout=True` read. Only use that override if the field order
+and parallel ownership are known to be identical.
 
 ### Distributed tetrahedral construction
 
