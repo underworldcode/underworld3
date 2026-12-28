@@ -55,13 +55,11 @@ def _scatter_cells(dmod, seed=1103):
     from petsc4py import PETSc
     import underworld3 as uw
 
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
 
-    def load(*args, **kwargs):
-        result = original(*args, **kwargs)
-        if not isinstance(result, tuple):
-            return result
-        sf0, dm = result
+    def load(mesh, *args, **kwargs):
+        result = original(mesh, *args, **kwargs)
+        dm = mesh.dm
         cs, ce = dm.getHeightStratum(0)
         owner = np.random.default_rng(seed).integers(0, uw.mpi.size, ce - cs)
         partitioner = dm.getPartitioner()
@@ -69,9 +67,9 @@ def _scatter_cells(dmod, seed=1103):
         partitioner.setShellPartition(
             uw.mpi.size, sizes=np.bincount(owner, minlength=uw.mpi.size).astype(np.int32),
             points=np.argsort(owner, kind="stable").astype(np.int32))
-        return sf0, dm
+        return result
 
-    dmod._from_plexh5 = load
+    dmod.Mesh._load_dm_from_file = load
     return original
 
 
@@ -96,7 +94,7 @@ def _move(case, out):
                                                      maxCoords=(1.0,) * dim, cellSize=cell_size)
     finally:
         if original is not None:
-            dmod._from_plexh5 = original
+            dmod.Mesh._load_dm_from_file = original
     for label in list(mesh.bounding_surfaces):
         del mesh.bounding_surfaces[label]
     before = np.asarray(mesh.X.coords).copy()

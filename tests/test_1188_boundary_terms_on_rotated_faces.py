@@ -240,11 +240,11 @@ def _internal_load_moments(monkeypatch, seed):
     from petsc4py import PETSc
     from underworld3.discretisation import discretisation_mesh
 
-    read_plex = discretisation_mesh._from_plexh5
+    read_plex = discretisation_mesh.Mesh._load_dm_from_file
 
-    def read_and_deal_cells_at_random(*args, **kwargs):
-        result = read_plex(*args, **kwargs)
-        dm = result[1] if isinstance(result, tuple) else result
+    def read_and_deal_cells_at_random(mesh, *args, **kwargs):
+        result = read_plex(mesh, *args, **kwargs)
+        dm = mesh.dm
         c_start, c_end = dm.getHeightStratum(0)
         assign = np.random.default_rng(seed).integers(0, uw.mpi.size, c_end - c_start)
         part = dm.getPartitioner()
@@ -256,7 +256,7 @@ def _internal_load_moments(monkeypatch, seed):
         return result
 
     if seed is not None and uw.mpi.size > 1:
-        monkeypatch.setattr(discretisation_mesh, "_from_plexh5", read_and_deal_cells_at_random)
+        monkeypatch.setattr(discretisation_mesh.Mesh, "_load_dm_from_file", read_and_deal_cells_at_random)
     mesh = uw.meshing.SphericalShellInternalBoundary(
         radiusOuter=1.0, radiusInternal=0.775, radiusInner=0.55, cellSize=0.2, qdegree=2)
     monkeypatch.undo()

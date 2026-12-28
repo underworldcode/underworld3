@@ -59,13 +59,11 @@ def _scatter(dmod, ranks=None):
     ``ranks`` only, if given, so the others hold no cells."""
     from petsc4py import PETSc
 
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
 
-    def load(*args, **kwargs):
-        result = original(*args, **kwargs)
-        if not isinstance(result, tuple):
-            return result
-        sf0, dm = result
+    def load(mesh, *args, **kwargs):
+        result = original(mesh, *args, **kwargs)
+        dm = mesh.dm
         cs, ce = dm.getHeightStratum(0)
         owner = np.random.default_rng(1093).integers(0, ranks or uw.mpi.size, ce - cs)
         partitioner = dm.getPartitioner()
@@ -73,9 +71,9 @@ def _scatter(dmod, ranks=None):
         partitioner.setShellPartition(
             uw.mpi.size, sizes=np.bincount(owner, minlength=uw.mpi.size).astype(np.int32),
             points=np.argsort(owner, kind="stable").astype(np.int32))
-        return sf0, dm
+        return result
 
-    dmod._from_plexh5 = load
+    dmod.Mesh._load_dm_from_file = load
     return original
 
 
@@ -85,13 +83,11 @@ def _slabs(dmod):
     constructor distributes it."""
     from petsc4py import PETSc
 
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
 
-    def load(*args, **kwargs):
-        result = original(*args, **kwargs)
-        if not isinstance(result, tuple):
-            return result
-        sf0, dm = result
+    def load(mesh, *args, **kwargs):
+        result = original(mesh, *args, **kwargs)
+        dm = mesh.dm
         cs, ce = dm.getHeightStratum(0)
         x = np.array([dm.computeCellGeometryFVM(c)[1][0] for c in range(cs, ce)])
         cuts = np.linspace(-R_OUTER, R_OUTER, uw.mpi.size + 1)[1:-1] + 0.3
@@ -101,9 +97,9 @@ def _slabs(dmod):
         partitioner.setShellPartition(
             uw.mpi.size, sizes=np.bincount(owner, minlength=uw.mpi.size).astype(np.int32),
             points=np.argsort(owner, kind="stable").astype(np.int32))
-        return sf0, dm
+        return result
 
-    dmod._from_plexh5 = load
+    dmod.Mesh._load_dm_from_file = load
     return original
 
 
@@ -119,7 +115,7 @@ def _annulus(layout):
                                   refinement=2, qdegree=3)
     finally:
         if original is not None:
-            dmod._from_plexh5 = original
+            dmod.Mesh._load_dm_from_file = original
     f = uw.discretisation.MeshVariable(f"f1093{layout or ''}", mesh, 1, degree=1)
     X = np.asarray(f.coords)
     f.array[:, 0, 0] = 2 * X[:, 0] + 3 * X[:, 1]

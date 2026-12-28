@@ -43,15 +43,13 @@ def _ribbon_solve(empty_last_rank=False, explicit=True, bodyforce=(0.0, 0.0)):
     S = float(np.linalg.norm(B - A)) / N_RUNGS
     trace = A + (np.arange(N_RUNGS + 1) * S)[:, None] * (B - A) / np.linalg.norm(B - A)
     dmod = uw.discretisation.discretisation_mesh
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
     if empty_last_rank:
         from petsc4py import PETSc
 
-        def load(*a, **k):
-            res = original(*a, **k)
-            if not isinstance(res, tuple):
-                return res
-            sf0, dm = res
+        def load(mesh, *a, **k):
+            res = original(mesh, *a, **k)
+            dm = mesh.dm
             cS, cE = dm.getHeightStratum(0)
             # every cell on the ranks before the last: the last holds none
             owner = np.arange(cE - cS) % max(uw.mpi.size - 1, 1)
@@ -60,14 +58,14 @@ def _ribbon_solve(empty_last_rank=False, explicit=True, bodyforce=(0.0, 0.0)):
             part.setShellPartition(uw.mpi.size,
                                    sizes=np.bincount(owner, minlength=uw.mpi.size).astype(np.int32),
                                    points=np.argsort(owner, kind="stable").astype(np.int32))
-            return sf0, dm
-        dmod._from_plexh5 = load
+            return res
+        dmod.Mesh._load_dm_from_file = load
     try:
         base = uw.meshing.UnstructuredSimplexBox(minCoords=(0, 0), maxCoords=(1, 1),
                                                  cellSize=1 / 8, regular=False, qdegree=2,
                                                  refinement=2)
     finally:
-        dmod._from_plexh5 = original
+        dmod.Mesh._load_dm_from_file = original
     levels = base._coarse_level_meshes()[:-1] + [base]
     mesh = place_fault_ribbon_2d(base, [("Fault", trace)], 2 * S, spines=[("Fault", trace)],
                                  margin_rings=1, clearance=0.7, split=True,
