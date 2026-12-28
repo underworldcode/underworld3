@@ -52,13 +52,16 @@ def test_memory_shell(kind, tmp_path, monkeypatch):
 
 
 @pytest.mark.tier_b
-def test_memory_transfer_rejects_file_options():
-    with pytest.raises(ValueError, match="filename"):
-        uw.meshing.SphericalShell(in_memory=True, filename="unused.msh")
-    with pytest.raises(ValueError, match="cannot write mesh files"):
-        uw.meshing.SphericalShellInternalBoundary(
-            in_memory=True, write_mesh_files_only=True
-        )
+def test_files_only_selects_disk(tmp_path, monkeypatch):
+    directory = uw.mpi.comm.bcast(str(tmp_path), root=0)
+    monkeypatch.setenv("UW_MESH_CACHE_DIR", directory)
+    uw.meshing.SphericalShellInternalBoundary(
+        radiusInner=0.5, radiusInternal=0.8, radiusOuter=1.0,
+        cellSize=0.3, write_mesh_files_only=True,
+    )
+    if uw.mpi.rank == 0:
+        assert list(tmp_path.glob("*.msh"))
+        assert list(tmp_path.glob("*.msh.h5"))
 
 
 @pytest.mark.tier_b

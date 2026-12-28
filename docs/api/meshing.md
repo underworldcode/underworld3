@@ -7,16 +7,20 @@
 
 ## In-memory Gmsh transfer
 
-All 19 Gmsh constructors accept `in_memory=True`. UW3 transfers coordinates,
-cell connectivity and physical groups directly to PETSc DMPlex, skipping
-intermediate `.msh` and `.h5` files. Omit `filename` and leave
-`write_mesh_files_only` off. To keep the existing file workflow, omit
-`in_memory` or set it to `False`.
+All 19 Gmsh constructors default to `in_memory=True`. UW3 transfers
+coordinates, cell connectivity and physical groups directly to PETSc DMPlex
+without creating intermediate `.msh` or `.h5` files.
+
+To use the file workflow, set `in_memory=False` for automatic naming or
+supply a `filename`. A filename takes precedence over `in_memory`, as does
+`write_mesh_files_only=True` on `SphericalShellInternalBoundary`.
+Distributed partitioning and HXT require in-memory transfer.
 
 ```python
 import underworld3 as uw
 
-mesh = uw.meshing.StructuredQuadBox(elementRes=(32, 16), in_memory=True)
+mesh = uw.meshing.StructuredQuadBox(elementRes=(32, 16))
+disk_mesh = uw.meshing.StructuredQuadBox(elementRes=(32, 16), in_memory=False)
 ```
 
 Under MPI, call the constructor on every rank. By default rank 0 runs Gmsh and holds
@@ -28,7 +32,7 @@ in rank 0 memory.
 The transfer supports one first-order cell type per mesh (triangles,
 quadrilaterals, tetrahedra or hexahedra). Field degree is independent of
 cell geometry. Both spherical surface constructors keep three Cartesian
-coordinates. For `SegmentedSphericalSurface2D`, use `in_memory=True`.
+coordinates. `SegmentedSphericalSurface2D` supports only the in-memory path.
 Its legacy longitude–latitude mode remains unavailable.
 
 You can still write the final mesh explicitly. When reading a checkpoint

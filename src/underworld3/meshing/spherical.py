@@ -41,7 +41,7 @@ def SphericalShell(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
@@ -103,9 +103,9 @@ def SphericalShell(
     parallel_partition : str, optional
         For in-memory tetrahedra, choose contiguous, morton or parmetis.
         None retains the original rank-zero construction.
-    in_memory : bool, optional
+    in_memory : bool, default=True
         Transfer first-order cells directly to PETSc without temporary mesh files.
-        Supply no filename. Distribution precedes uniform refinement.
+        A filename selects file-based transfer. Distribution precedes refinement.
     gmsh_algorithm : int, optional
         Override volume meshing with Delaunay (1), HXT (10), or parallel
         Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
@@ -187,8 +187,7 @@ def SphericalShell(
 
     import gmsh
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -383,7 +382,7 @@ def SphericalManifold(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     r"""
     Create a 2-manifold mesh of a spherical surface, embedded in 3-D.
@@ -414,8 +413,8 @@ def SphericalManifold(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the gmsh ``.msh`` file.
     refinement : int, optional
@@ -473,8 +472,7 @@ def SphericalManifold(
 
     import gmsh
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -617,7 +615,7 @@ def SphericalShellInternalBoundary(
     verbose=False,
     write_mesh_files_only=False,
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
@@ -656,6 +654,7 @@ def SphericalShellInternalBoundary(
     verbose : bool, optional
         If True, print additional information. Default is False.
     write_mesh_files_only : bool, optional
+        Select file-based transfer even when no filename is supplied.
         If True, write the Gmsh ``.msh`` and PETSc ``.msh.h5`` files, return
         the HDF5 path as a string, and stop without constructing an in-memory
         Underworld mesh. This skips HDF5 reloading, coordinate-system setup,
@@ -682,9 +681,9 @@ def SphericalShellInternalBoundary(
     parallel_partition : str, optional
         Use "morton", "contiguous" or "parmetis" for distributed construction
         of in-memory tetrahedra. None keeps the original transfer.
-    in_memory : bool, optional
+    in_memory : bool, default=True
         Transfer first-order cells directly to PETSc without temporary mesh files.
-        Supply no filename. Distribution precedes uniform refinement.
+        A filename selects file-based transfer. Distribution precedes refinement.
     gmsh_algorithm : int, optional
         Override volume meshing with Delaunay (1), HXT (10), or parallel
         Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
@@ -730,10 +729,7 @@ def SphericalShellInternalBoundary(
 
     import gmsh
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
-    if in_memory and write_mesh_files_only:
-        raise ValueError("in_memory=True cannot write mesh files")
+    in_memory = in_memory and filename is None and not write_mesh_files_only
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -1011,7 +1007,7 @@ def SegmentofSphere(
     verbose=False,
     centroid: Tuple = (0.0, 0.0, 0.0),
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
@@ -1060,8 +1056,8 @@ def SegmentofSphere(
     parallel_partition : str, optional
         Use "morton", "contiguous" or "parmetis" for distributed construction
         of in-memory tetrahedra. None keeps the original transfer.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         The name of the file where the mesh will be saved. Default is None.
     refinement : optional
@@ -1108,8 +1104,7 @@ def SegmentofSphere(
 
     import gmsh
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -1348,7 +1343,7 @@ def CubedSphere(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
@@ -1388,8 +1383,8 @@ def CubedSphere(
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -1454,8 +1449,7 @@ def CubedSphere(
     r1 = radiusInner / np.sqrt(3)
     r2 = radiusOuter / np.sqrt(3)
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:

@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.level_1, pytest.mark.tier_b]
 
 
 @pytest.mark.parametrize("make, alternative", [
-    (lambda: uw.meshing.SegmentedSphericalSurface2D(cellSize=0.2, numSegments=3),
+    (lambda: uw.meshing.SegmentedSphericalSurface2D(cellSize=0.2, numSegments=3, in_memory=False),
      "SphericalManifold"),
     (lambda: uw.meshing.SegmentedSphericalShell(cellSize=0.3, numSegments=3,
                                                 coordinatesNative=True),

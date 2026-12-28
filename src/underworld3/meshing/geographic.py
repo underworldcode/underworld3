@@ -45,7 +45,7 @@ def RegionalSphericalBox(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     gmsh_algorithm=None,
     gmsh_threads=None,
     smooth_refinement=False,
@@ -106,9 +106,9 @@ def RegionalSphericalBox(
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
-    in_memory : bool, optional
+    in_memory : bool, default=True
         Transfer first-order cells directly to PETSc without temporary mesh files.
-        Supply no filename. Distribution precedes uniform refinement.
+        A filename selects file-based transfer. Distribution precedes refinement.
     gmsh_algorithm : int, optional
         Override volume meshing with Delaunay (1), HXT (10), or parallel
         Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
@@ -244,8 +244,7 @@ def RegionalSphericalBox(
     # r1 = radiusInner / np.sqrt(3)
     # r2 = radiusOuter / np.sqrt(3)
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -465,7 +464,7 @@ def RegionalGeographicBox(
     gmsh_verbosity: int = 0,
     verbose: bool = False,
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_algorithm=None,
     gmsh_threads=None,
@@ -540,10 +539,10 @@ def RegionalGeographicBox(
     parallel_partition : str, optional
         Use "morton", "contiguous" or "parmetis" for distributed construction
         of in-memory tetrahedra. None keeps the original transfer.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
-        Path to save generated mesh file. If None, uses automatic naming.
+        Path to save the mesh. With ``in_memory=False``, omit for automatic naming.
         Default: None
     refinement : int, optional
         Number of uniform refinement steps to apply.
@@ -685,6 +684,8 @@ def RegionalGeographicBox(
         depth_min = float(depth_min_nd)
         depth_max = float(depth_max_nd)
 
+    in_memory = in_memory and filename is None
+
     # Unpack element counts (angles already processed above)
     numLon, numLat, numDepth = numElements
 
@@ -737,8 +738,6 @@ def RegionalGeographicBox(
         West = 6  # lon = lon_min
 
     # Generate mesh filename if not provided
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
     if in_memory:
         uw_filename = None
     elif filename is None:

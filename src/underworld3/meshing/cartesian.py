@@ -44,7 +44,7 @@ def UnstructuredSimplexBox(
     units=None,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
@@ -102,10 +102,10 @@ def UnstructuredSimplexBox(
     parallel_partition : str, optional
         For in-memory tetrahedra, choose contiguous, morton or parmetis.
         None retains the original rank-zero construction.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
-        Path to save the mesh file. If None, generates a unique name
+        Path to save the mesh file. With ``in_memory=False``, omit for a name
         in the mesh-file directory (``.meshes/`` by default, or
         ``UW_MESH_CACHE_DIR``) based on mesh parameters.
     refinement : int, optional
@@ -236,8 +236,7 @@ def UnstructuredSimplexBox(
         boundaries = boundaries_3D
         boundary_normals = boundary_normals_3D
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -455,7 +454,7 @@ def BoxInternalBoundary(
     units=None,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
@@ -514,11 +513,11 @@ def BoxInternalBoundary(
     parallel_partition : str, optional
         Use "morton", "contiguous" or "parmetis" for distributed construction
         of in-memory tetrahedra. None keeps the original transfer.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
-        Path to save the mesh file. If None, auto-generates in the mesh-file
-        directory (``.meshes/`` by default, or ``UW_MESH_CACHE_DIR``).
+        Path to save the mesh file. With ``in_memory=False``, omit for a name
+        in the mesh-file directory (``.meshes/`` by default, or ``UW_MESH_CACHE_DIR``).
     refinement : int, optional
         Number of uniform refinement levels to apply.
     gmsh_verbosity : int, default=0
@@ -651,8 +650,7 @@ def BoxInternalBoundary(
         boundaries = boundaries_3D
         boundary_normals = boundary_normals_3D
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -1141,7 +1139,7 @@ def BoxInternalPatch(
     units=None,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     parallel_partition=None,
     gmsh_blocks=1,
     hxt_ranks=None,
@@ -1200,8 +1198,8 @@ def BoxInternalPatch(
     parallel_partition : str, optional
         Use "morton", "contiguous" or "parmetis" for distributed construction
         of in-memory tetrahedra. None keeps the original transfer.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     degree : int, default=1
         Degree of the mesh coordinates. Only 1, straight-sided cells, is
         supported, and any other value raises (#978). A variable's own
@@ -1322,8 +1320,7 @@ def BoxInternalPatch(
     if grading_distance is None and patch_cellSize is not None:
         grading_distance = 8.0 * patch_cellSize
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -1489,7 +1486,7 @@ def StructuredQuadBox(
     units=None,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     r"""
     Create a structured quadrilateral or hexahedral box mesh.
@@ -1517,11 +1514,11 @@ def StructuredQuadBox(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
-        Path to save the mesh file. If None, auto-generates in the mesh-file
-        directory (``.meshes/`` by default, or ``UW_MESH_CACHE_DIR``).
+        Path to save the mesh file. With ``in_memory=False``, omit for a name
+        in the mesh-file directory (``.meshes/`` by default, or ``UW_MESH_CACHE_DIR``).
     refinement : int, optional
         Number of uniform refinement levels to apply.
     gmsh_verbosity : int, default=0
@@ -1645,8 +1642,7 @@ def StructuredQuadBox(
         boundaries = boundaries_3D
         boundary_normals = boundary_normals_3D
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:

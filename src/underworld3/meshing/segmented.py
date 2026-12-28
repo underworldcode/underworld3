@@ -51,7 +51,7 @@ def SegmentedSphericalSurface2D(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     r"""
     Create a 2D spherical surface mesh using orange-peel segmentation.
@@ -73,8 +73,8 @@ def SegmentedSphericalSurface2D(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Use the Cartesian surface. The legacy native mode is unavailable.
     filename : str, optional
         Omit this parameter for the Cartesian surface.
     gmsh_verbosity : int, default=0
@@ -188,7 +188,7 @@ def SegmentedSphericalShell(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
@@ -225,8 +225,8 @@ def SegmentedSphericalShell(
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -296,8 +296,7 @@ def SegmentedSphericalShell(
             "Use coordinatesNative=False (Cartesian coordinates).")
     coordinate_system = CoordinateSystemType.SPHERICAL
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -611,7 +610,7 @@ def SegmentedSphericalBall(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
     smooth_refinement=False,
     min_scaled_jacobian=None,
     radial_grading=False,
@@ -645,8 +644,8 @@ def SegmentedSphericalBall(
     radial_grading : bool, default=False
         Bias spacing towards smaller radii before repair. Requires smoothing
         and positive tetrahedral refinement.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -714,8 +713,7 @@ def SegmentedSphericalBall(
             "Use coordinatesNative=False (Cartesian coordinates).")
     coordinate_system = CoordinateSystemType.SPHERICAL
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:

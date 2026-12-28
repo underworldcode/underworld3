@@ -137,10 +137,10 @@ _CASES = [
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("name,options,cell_type,labels", _CASES)
-def test_memory_constructor(name, options, cell_type, labels, tmp_path, monkeypatch):
+def test_default_memory_constructor(name, options, cell_type, labels, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("UW_MESH_CACHE_DIR", str(tmp_path))
-    mesh = getattr(uw.meshing, name)(in_memory=True, **options)
+    mesh = getattr(uw.meshing, name)(**options)
     dm = mesh.dm
     comm = uw.mpi.comm
     surface = name in ("SphericalManifold", "SegmentedSphericalSurface2D")
@@ -187,7 +187,7 @@ def test_file_transfer_equivalence(
     monkeypatch.setenv("UW_MESH_CACHE_DIR", str(tmp_path))
     constructor = getattr(uw.meshing, name)
     memory = constructor(in_memory=True, **options)
-    disk = constructor(**options)
+    disk = constructor(in_memory=False, **options)
     assert list(tmp_path.glob("*.msh"))
     assert memory.dm.getCoordinateDim() == disk.dm.getCoordinateDim()
     for depth in range(memory.dm.getDimension() + 1):
@@ -222,6 +222,15 @@ def test_file_transfer_equivalence(
 
 @pytest.mark.tier_b
 @pytest.mark.parametrize("name,options,cell_type,labels", _CASES)
-def test_memory_rejects_filename(name, options, cell_type, labels):
-    with pytest.raises(ValueError, match="filename"):
-        getattr(uw.meshing, name)(in_memory=True, filename="unused.msh", **options)
+def test_explicit_filename(name, options, cell_type, labels, tmp_path):
+    constructor = getattr(uw.meshing, name)
+    path = tmp_path / "requested.msh"
+    if name == "SegmentedSphericalSurface2D":
+        with pytest.raises(ValueError, match="filename"):
+            constructor(filename=str(path), **options)
+        return
+    # MPI ranks have independent pytest temporary directories.
+    filename = uw.mpi.comm.bcast(str(path), root=0)
+    constructor(filename=filename, **options)
+    if uw.mpi.rank == 0:
+        assert path.stat().st_size > 0

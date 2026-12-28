@@ -103,7 +103,7 @@ def Annulus(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     r"""
     Create a full 2D annulus mesh.
@@ -134,8 +134,8 @@ def Annulus(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -223,8 +223,7 @@ def Annulus(
         Upper = 2
         Centre = 10
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -400,7 +399,7 @@ def SegmentofAnnulus(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     r"""
     Create a segment of an annulus, or a sector of a disc, in 2D.
@@ -431,8 +430,8 @@ def SegmentofAnnulus(
         ``degree`` sets the order of its field.
     qdegree : int, optional
         The quadrature degree for integration. Default is 2.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         The name of the file where the mesh will be saved. Default is None.
     refinement : optional
@@ -498,8 +497,7 @@ def SegmentofAnnulus(
         Right = 4
         Centre = 10
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -682,7 +680,7 @@ def AnnulusWithSpokes(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     """
     Create an annulus mesh divided into sectors by radial spokes.
@@ -712,8 +710,8 @@ def AnnulusWithSpokes(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -776,8 +774,7 @@ def AnnulusWithSpokes(
         Centre = 1
         Spokes = 99
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -996,7 +993,7 @@ def AnnulusInternalBoundary(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     """
     Create an annulus mesh with a circular internal boundary.
@@ -1029,8 +1026,8 @@ def AnnulusInternalBoundary(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     gmsh_verbosity : int, default=0
@@ -1107,8 +1104,7 @@ def AnnulusInternalBoundary(
     if cellSize_Internal is None:
         cellSize_Internal = cellSize
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
@@ -1319,7 +1315,7 @@ def DiscInternalBoundaries(
     gmsh_verbosity=0,
     verbose=False,
     *,
-    in_memory=False,
+    in_memory=True,
 ):
     """
     Create a disc mesh with multiple concentric internal boundaries.
@@ -1352,8 +1348,8 @@ def DiscInternalBoundaries(
         ``degree`` sets the order of its field.
     qdegree : int, default=2
         Quadrature degree for numerical integration.
-    in_memory : bool, default=False
-        Transfer the mesh directly to PETSc without intermediate files. Omit filename.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
         Path to save the mesh file.
     refinement : int, optional
@@ -1432,8 +1428,7 @@ def DiscInternalBoundaries(
     if cellSize_Centre is None:
         cellSize_Centre = cellSize
 
-    if in_memory and filename is not None:
-        raise ValueError("in_memory=True cannot be combined with filename")
+    in_memory = in_memory and filename is None
     if in_memory:
         uw_filename = None
     elif filename is None:
