@@ -34,8 +34,21 @@ def variable(request):
     uw.reset_default_model()
 
 
-def _shown(S, rows=slice(0, 2)):
-    return np.asarray(S.array[rows].to("1/s")).ravel()
+def _owned_rows_hold(S, inside, outside, n=2):
+    """The rows this rank owns hold ``inside`` in ``.array[:n]`` and ``outside``
+    elsewhere, in 1/s. A write through the variable is rank-local by local row
+    and is then synchronised, so a ghost copy of a node owned elsewhere takes
+    its owner's value; only owned rows are checked (every row in serial).
+    Reduced over the ranks (LAND) so they pass or fail together."""
+    owned = np.asarray(getattr(S, "_base_var", S)._owned_row_mask(), dtype=bool)  # collective
+    values = np.asarray(S.array.to("1/s")).ravel()
+    first = np.arange(values.size) < n
+    ok = bool(np.all(np.isclose(values[owned & first], inside))
+              and np.all(np.isclose(values[owned & ~first], outside)))
+    comm = uw.mpi.comm
+    checked = comm.allreduce(int(np.count_nonzero(owned & first)), op=uw.mpi._MPI.SUM)
+    assert checked > 0, "no rank owns a row of the slice: nothing was checked"
+    return comm.allreduce(ok, op=uw.mpi._MPI.LAND)
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -50,10 +63,9 @@ def test_a_slice_fill_converts_a_value_with_units(variable, value, expected):
             S.array[0:2].fill(value)
         return
     S.array[0:2].fill(value)
-    assert np.allclose(_shown(S), expected)
-    assert np.allclose(_shown(S, slice(2, None)), 1.0)     # the rest untouched
+    assert _owned_rows_hold(S, expected, 1.0)               # the rest untouched
     S.array[0:2] = value                                     # the assignment agrees
-    assert np.allclose(_shown(S), expected)
+    assert _owned_rows_hold(S, expected, 1.0)
 
 
 def test_a_slice_fill_refuses_a_different_dimension(variable):
@@ -61,7 +73,7 @@ def test_a_slice_fill_refuses_a_different_dimension(variable):
     match = "write through the variable" if mode == "references" else "cannot write a value in"
     with pytest.raises(ValueError, match=match):
         S.array[0:2].fill(q(2, "m"))
-    assert np.allclose(_shown(S), 1.0)
+    assert _owned_rows_hold(S, 1.0, 1.0)
 
 
 def test_a_slice_fill_with_a_plain_number_is_as_before(variable):
@@ -71,4 +83,4 @@ def test_a_slice_fill_with_a_plain_number_is_as_before(variable):
             S.array[0:2].fill(2.0)
         return
     S.array[0:2].fill(2.0)
-    assert np.allclose(_shown(S), 2.0)
+    assert _owned_rows_hold(S, 2.0, 1.0)
