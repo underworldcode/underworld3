@@ -240,7 +240,43 @@ path uses**:
    ranks as soon as the builder returns, or a check on allreduced sizes
    (`custom_mg.CollectiveBuildError`). Any other exception is one rank's while
    the others are inside the build's collectives, so it is raised rather than
-   retried alone (#886).
+   retried alone (#886);
+3. for a Stokes velocity block, the **mesh's own refinement levels**
+   (`dm_hierarchy`, wrapped in `custom_mg._DMLevelView`), taken automatically
+   when the mesh was built with `refinement=N`. `rotated_bc._rotated_mesh_levels_wanted`
+   decides it, on settings every rank holds: a `SNES_Stokes` (the mixed
+   elasticity solver, a subclass, is left out), a mesh with at least two levels
+   and no split-node fault, and a preconditioner that is `"auto"` or `"fmg"`, with
+   no velocity `pc_type` of the user's own in `petsc_options` (which is told, not
+   read; see below). The build is barycentric only. A failure goes
+   straight to GAMG with one notice on rank 0, is recorded in `pc_fallbacks`,
+   and is not tried again until the mesh moves; a moved mesh that fails again
+   gives the notice again, so the fallback is never silent. There is no RBF
+   retry, whose wider stencils are a poorer transfer. The pickup is kept on the solver as a
+   resolution product (`auto_cached`): an explicit preconditioner choice drops
+   it, and after a move of the mesh it is resolved again, so the levels follow
+   the finest mesh and the transfers are rebuilt on them.
+
+Before step 3, a refined mesh's levels reached a rotated solve only through a
+hand registration: native FMG is what the options give a P2 Stokes velocity on a
+refined mesh, and the rotated route does not read it. On a spherical shell at
+np 4 with one refinement, GAMG hit its 200-iteration cap (105 s) where the
+registered levels took 9 iterations (40 s).
+
+`preconditioner="fmg"` on a mesh without refinement levels says so in the
+fallback notice. An explicit `preconditioner="gamg"` is a choice, not a symptom,
+and is not told to register levels.
+
+The rotated route does not read `fieldsplit_velocity_pc_type` from
+`petsc_options`: it builds its velocity block from index sets, as geometric
+multigrid or GAMG. A value of the user's own (one that differs from what UW3
+recorded writing) is told once per solver and value, with the method the solve
+used and a pointer to `preconditioner=` and `set_custom_fmg`. Set before the
+first solve, such a value also turns the automatic levels off, so a refined
+mesh gets GAMG (33 velocity iterations against 5 on one annulus); set after an
+automatic solve, the levels already taken are kept. A user's `"gamg"` is not told, since UW3
+writes that value there itself, and the automatic levels are still taken, as on
+the standard route; `preconditioner="gamg"` is the way to insist on GAMG.
 
 Step 2 used to be unreachable from here. The standard path's injection hook runs
 *after* the rotated dispatch has already returned, and the rotated builder
@@ -420,6 +456,33 @@ and an unverified tiny step goes back through the line search (a slow crawl
 continues; a genuine stall ends the loop with an explicit warning). An
 unconverged exit warns and leaves the last iterate in the fields, except for the
 one case that raises, below.
+
+**The absolute floor follows the problem's size (#1423).** With no `snes_atol`
+set, `atol = c·S` with `c = min(1e-9, rtol)` and `S` the residual of the problem
+at rest: zero velocity and pressure, the wall datum imposed, the stress history
+in the fields. On a cold start and on a warm start of a stationary equation,
+`S = max(r0, ‖F̂(0)‖)` (a cold start's `r0` is `‖F̂(0)‖`, with a lifted datum's
+forcing joined to it); a warm start of an equation with memory, or with a datum,
+evaluates one more residual, at zero velocity and pressure with the datum
+imposed, and takes the larger of it and the reference. The loop's target is
+then `T = rtol·ref + c·S <= 2 rtol max(ref, S)`. A linear problem therefore gives the same answer,
+divided by its load, at every load. The fixed floor it replaces, 1e-11, decided
+alone below a load of about 1e-7 and accepted the zero guess as converged from
+1e-10, and a warm viscoelastic step was accepted unchanged once its residual fell
+below it. A user's `snes_atol` is absolute and used as given; an explicit zero
+(the elasticity solvers set one) is a zero floor. A tolerance of 0 now gives a
+zero target, so the loop runs to its iteration cap (the old fixed floor stopped
+it at 1e-11). The result dictionary reports `atol_floor` and `floor_scale`.
+
+The constant was set from the round-off a converged solve reaches, `‖F̂‖/S`:
+1e-15 to 1e-13 at viscosity contrasts up to 1e4, 2e-12 to 2e-11 at 1e6 and
+8e-11 at 1e8 (annuli at three mesh sizes, a spherical shell, a large hydrostatic
+pressure, a wall datum, a viscoelastic split fault near steady state). 1e-9 is
+ten times the worst, and at load 1 it is looser than the old floor on those
+meshes, never tighter. Round-off grows with the contrast and with refinement:
+**viscosity contrasts of 1e8 to 1e10 may need a user `snes_atol`**. A solve that
+ends above its target but within 100 times the floor says so and points at
+`snes_atol`.
 
 A cold start whose only forcing is the prescribed datum has a zero residual at
 `u = 0`, before the lift. Its reference is then taken from the lifted iterate:

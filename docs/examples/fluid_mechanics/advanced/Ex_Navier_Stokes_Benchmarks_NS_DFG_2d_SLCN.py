@@ -310,6 +310,10 @@ St = uw.discretisation.MeshVariable(
 # %%
 passive_swarm = uw.swarm.Swarm(mesh=pipemesh)
 passive_swarm.populate(fill_param=1)
+# The outlet is open: particles that cross the right wall leave the swarm.
+# Every other wall is closed (pipemesh_return_coords_to_bounds, then the
+# boundary facets), whatever the closure leaves outside.
+passive_swarm.outflow_boundaries = ["right"]
 
 # Add seed points at inflow
 npoints = 100

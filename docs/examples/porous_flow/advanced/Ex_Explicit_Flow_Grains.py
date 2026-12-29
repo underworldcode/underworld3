@@ -334,6 +334,10 @@ vorticity = uw.discretisation.MeshVariable("omega", pipemesh, 1, degree=1)
 # %%
 passive_swarm = uw.swarm.Swarm(mesh=pipemesh)
 passive_swarm.populate(fill_param=0)
+# The outlet is open: particles that cross the right wall leave the swarm.
+# Every other wall is closed (pipemesh_return_coords_to_bounds, then the
+# boundary facets), whatever the closure leaves outside.
+passive_swarm.outflow_boundaries = ["right"]
 
 # Add new points at the inflow
 new_points = 5000
@@ -464,14 +468,9 @@ for step in range(0, int(max_time / dt)):
     passive_swarm.advection(v_soln.sym, dt)
     uw.pprint(f"{steps:04d} - t = {time:0.4f} - particles {passive_swarm.dm.getLocalSize()}")
 
-    # Remove particles that exit the domain
-    with passive_swarm.access(passive_swarm._particle_coordinates):
-        p_no = passive_swarm.dm.getLocalSize()
-        XY = passive_swarm._particle_coordinates.data
-        XY[XY[:, 0] > 0.95 * width] = width + 1
-
-    p_no_1 = passive_swarm.dm.getLocalSize()
-    num_finishing.append(p_no - p_no_1)
+    # Particles that left through the outlet this step (outflow_boundaries
+    # removes them and counts them per wall)
+    num_finishing.append(passive_swarm.left_through_last_step.get("right", 0))
 
     if steps % 50 == 0:
         passive_swarm.write_timestep(

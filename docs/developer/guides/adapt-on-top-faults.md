@@ -238,20 +238,19 @@ xs, sig = stokes.boundary_normal_traction("Upper")            # or the raw σ_nn
 
 `rotated_bc.solve_rotated_freeslip` builds its OWN fieldsplit KSP, but it resolves
 the multigrid hierarchy through the same `custom_mg.build_transfers` rule as the
-standard path: an explicit `set_custom_fmg` registration wins, otherwise a
-mesh-owned adapt tail is picked up opportunistically. So:
+standard path: an explicit `set_custom_fmg` registration wins, then a mesh-owned
+adapt tail, then, for a Stokes solve, the mesh's own refinement levels. So:
 - On an `adapt()` **child**, the mesh-owned custom-P tail is auto-picked-up for the
   velocity block → FMG for free, **rotated free-slip included** (the old
   unreachability — rotated solves silently falling back to GAMG on adapt
   children — was #467, fixed).
-- On a plain **refined `Annulus`** with **rotated** free-slip, the native
-  `dm_hierarchy` is still not read; to get FMG you must build a coarse-mesh tail
-  and call:
-  ```python
-  from underworld3.utilities.custom_mg import set_custom_fmg
-  set_custom_fmg(stokes, [Annulus(cs=0.16), Annulus(cs=0.08)], field_id=0)   # velocity block
-  ```
-  (~4 velocity iters vs ~26 GAMG). Otherwise it falls back to GAMG (fine, just slower).
+- On a mesh built with **`refinement=N`** (an `Annulus`, a `SphericalShell`, a box),
+  a Stokes solve with rotated free-slip takes the mesh's own levels automatically:
+  nothing to call. A failed transfer build falls back to GAMG with one notice, given again if the mesh moves and the build fails again.
+  `preconditioner="gamg"` chooses GAMG; `set_custom_fmg(stokes, levels,
+  field_id=0)` insists on a hierarchy of your own. A faulted (split-node) mesh, the
+  mixed elasticity solver and single-field solvers are left out of the automatic
+  choice and still take `set_custom_fmg` for FMG.
 
 The default velocity-block preconditioner and the pressure Schur (`1/η`) are already
 near-optimal for TI — do **not** hand-roll a "TI-aware Schur"; measured, the default
@@ -382,7 +381,7 @@ Measured guidance, all at matched cell count:
 | surface-breaking fault: huge local vmax; topo peak keeps growing | real stress singularity at the outcrop. Topo peak **saturates** (integrable/log, bounded by finite buoyancy) — far field is fine; only the pointwise outcrop value is mesh-dependent. |
 | rotated free-slip Stokes "not converged" | `s.snes` isn't the solving object (manual loop). Read `stokes._rotated_freeslip_info['ksp_reason']` / `['nonlinear_iterations']` (PR #298); sanity-check v·n leakage. A cold solve whose first linear solve fails RAISES, naming the reason, after recording that record (#907); `stokes.tolerate_linear_failure = True` warns instead. |
 | nonlinear TI/VEP + rotated free-slip + timestepping gives a wrong (frozen) answer | pre-#298 the rotated path is ONE linear solve (one Newton step from u=0). PR #298 runs it inside a Newton/Picard loop — ensure it's merged for nonlinear/warm-start runs. |
-| FMG under rotated free-slip on a plain (non-adapt) refined mesh | the rotated KSP resolves hierarchies via `custom_mg.build_transfers`: an adapt child's mesh-owned tail is picked up AUTOMATICALLY (#467 fixed the old silent GAMG fallback), but the native `dm_hierarchy` is still not read — on a plain refined mesh, `set_custom_fmg(..., field_id=0)`. |
+| FMG under rotated free-slip on a plain (non-adapt) refined mesh | the rotated KSP resolves hierarchies via `custom_mg.build_transfers`: an adapt child's mesh-owned tail is picked up AUTOMATICALLY (#467 fixed the old silent GAMG fallback), and a Stokes solve now takes a refined mesh's own levels automatically too. On a faulted mesh, and for the mixed elasticity solver, `set_custom_fmg(..., field_id=0)`. |
 | NVB at np>1 raises NotImplementedError | native `_nvb_transform` extension not built (needs the custom-PETSc/amr env). Both `nvb` and `edge_split` are otherwise fully parallel, 2-D and 3-D. |
 | high stress appears in the matrix beside the fault | elements STRADDLING the weak-zone margin: one end sees high strain rate, the other high viscosity. The FE forms `mean(η)·mean(ε̇)`; the honest cell average is `mean(η ε̇)`, and the difference is `−2 Cov(η, ε̇)` across the cell. Zero for any cell wholly in or wholly out. See the band-width section below. |
 | scattered 1-level refinement across the WHOLE domain; far-field quality drops | the metric's far clip ``h_far`` sits below the base mesh's cell DIAMETERS (gmsh ``cellSize`` is a target edge length; diameters run 1.2–2.5x it — measured 0.108–0.223 for cellSize 0.18+ref 1). ``edge_split`` marks on diameter, so 100% of the domain refines once and the unrequested bisection DE-CONDITIONS the grid (far-field median q 0.372 -> 0.295, measured). Set ``h_far >= 1.05 * cell_diameters(base.dm).max()``. |
