@@ -203,7 +203,7 @@ if [ $PARALLEL_ONLY -eq 0 ]; then
   # Diffusion / Advection tests
   "${PYTEST[@]}" tests/test_1100*py || status=1
   "${PYTEST[@]}" tests/test_1110*py tests/test_1120*py || status=1  # Annulus + vector SL
-  "${PYTEST[@]}" tests/test_1450*py || status=1
+  "${PYTEST[@]}" tests/test_1450*py tests/test_1462*py || status=1
 
   # Named (un-numbered) test files - JIT, docstrings, projections
   "${PYTEST[@]}" tests/test_docstring_utils.py tests/test_jit_cache.py \
