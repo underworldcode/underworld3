@@ -206,13 +206,13 @@ def Annulus(
 
     # Convert unit-aware quantities to non-dimensional units
     # This enables: Annulus(radiusOuter=uw.quantity(6370, "km"), ...)
-    radiusOuter = uw.scaling.non_dimensionalise(radiusOuter)
-    radiusInner = uw.scaling.non_dimensionalise(radiusInner)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
     if cellSizeOuter is not None:
-        cellSizeOuter = uw.scaling.non_dimensionalise(cellSizeOuter)
+        cellSizeOuter = uw.scaling._length_in_model_units(cellSizeOuter, "cellSizeOuter")
     if cellSizeInner is not None:
-        cellSizeInner = uw.scaling.non_dimensionalise(cellSizeInner)
+        cellSizeInner = uw.scaling._length_in_model_units(cellSizeInner, "cellSizeInner")
 
     class boundaries(Enum):
         Lower = 1
@@ -465,9 +465,9 @@ def SegmentofAnnulus(
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     # Convert unit-aware quantities to non-dimensional units
-    radiusOuter = uw.scaling.non_dimensionalise(radiusOuter)
-    radiusInner = uw.scaling.non_dimensionalise(radiusInner)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
     # angleExtent is in degrees, not a length - don't convert
 
     if radiusInner < 0:
@@ -743,11 +743,11 @@ def AnnulusWithSpokes(
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     # Convert unit-aware quantities to non-dimensional units
-    radiusOuter = uw.scaling.non_dimensionalise(radiusOuter)
-    radiusInner = uw.scaling.non_dimensionalise(radiusInner)
-    cellSizeOuter = uw.scaling.non_dimensionalise(cellSizeOuter)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSizeOuter = uw.scaling._length_in_model_units(cellSizeOuter, "cellSizeOuter")
     if cellSizeInner is not None:
-        cellSizeInner = uw.scaling.non_dimensionalise(cellSizeInner)
+        cellSizeInner = uw.scaling._length_in_model_units(cellSizeInner, "cellSizeInner")
     # spokes is a count, not a length - don't convert
 
     class boundaries(Enum):
@@ -1098,16 +1098,16 @@ def AnnulusInternalBoundary(
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     # Convert unit-aware quantities to non-dimensional units
-    radiusOuter = uw.scaling.non_dimensionalise(radiusOuter)
-    radiusInternal = uw.scaling.non_dimensionalise(radiusInternal)
-    radiusInner = uw.scaling.non_dimensionalise(radiusInner)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInternal = uw.scaling._length_in_model_units(radiusInternal, "radiusInternal")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
     if cellSize_Outer is not None:
-        cellSize_Outer = uw.scaling.non_dimensionalise(cellSize_Outer)
+        cellSize_Outer = uw.scaling._length_in_model_units(cellSize_Outer, "cellSize_Outer")
     if cellSize_Inner is not None:
-        cellSize_Inner = uw.scaling.non_dimensionalise(cellSize_Inner)
+        cellSize_Inner = uw.scaling._length_in_model_units(cellSize_Inner, "cellSize_Inner")
     if cellSize_Internal is not None:
-        cellSize_Internal = uw.scaling.non_dimensionalise(cellSize_Internal)
+        cellSize_Internal = uw.scaling._length_in_model_units(cellSize_Internal, "cellSize_Internal")
 
     class boundaries(Enum):
         Lower = 1
@@ -1415,18 +1415,18 @@ def DiscInternalBoundaries(
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
 
     # Convert unit-aware quantities to non-dimensional units
-    radiusUpper = uw.scaling.non_dimensionalise(radiusUpper)
-    radiusInternal = uw.scaling.non_dimensionalise(radiusInternal)
-    radiusLower = uw.scaling.non_dimensionalise(radiusLower)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
+    radiusUpper = uw.scaling._length_in_model_units(radiusUpper, "radiusUpper")
+    radiusInternal = uw.scaling._length_in_model_units(radiusInternal, "radiusInternal")
+    radiusLower = uw.scaling._length_in_model_units(radiusLower, "radiusLower")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
     if cellSize_Upper is not None:
-        cellSize_Upper = uw.scaling.non_dimensionalise(cellSize_Upper)
+        cellSize_Upper = uw.scaling._length_in_model_units(cellSize_Upper, "cellSize_Upper")
     if cellSize_Lower is not None:
-        cellSize_Lower = uw.scaling.non_dimensionalise(cellSize_Lower)
+        cellSize_Lower = uw.scaling._length_in_model_units(cellSize_Lower, "cellSize_Lower")
     if cellSize_Internal is not None:
-        cellSize_Internal = uw.scaling.non_dimensionalise(cellSize_Internal)
+        cellSize_Internal = uw.scaling._length_in_model_units(cellSize_Internal, "cellSize_Internal")
     if cellSize_Centre is not None:
-        cellSize_Centre = uw.scaling.non_dimensionalise(cellSize_Centre)
+        cellSize_Centre = uw.scaling._length_in_model_units(cellSize_Centre, "cellSize_Centre")
 
     class boundaries(Enum):
         Lower = 1

@@ -80,10 +80,58 @@ COEFFICIENTS = None
 pint_degc_labels = ["degC", "degreeC", "degree_Celsius", "celsius"]
 
 
+_FUNDAMENTAL = (("[length]", "length", "meter"), ("[time]", "time", "second"),
+                ("[mass]", "mass", "kilogram"), ("[temperature]", "temperature", "kelvin"),
+                ("[substance]", "substance", "mole"))
+
+
+class _ModelScales(TransformedDict):
+    """The current model's fundamental scales, read as scaling coefficients.
+    They belong to the model's reference quantities, so a write is refused:
+    it would be ignored, and the two would disagree."""
+    __slots__ = ()
+
+    def _refuse(self, *args, **kwargs):
+        raise ValueError(
+            "The scaling coefficients are set by the model's reference quantities. "
+            "Change them with model.set_reference_quantities(...), or call "
+            "uw.reset_default_model() first to set coefficients by hand for a "
+            "script with no reference quantities.")
+
+    __setitem__ = __delitem__ = setdefault = pop = update = _refuse
+
+
+def _model_scales():
+    """The current model's fundamental scales, where it has reference
+    quantities: the scales its mesh coordinates and ``uw.non_dimensionalise``
+    use. A fundamental dimension the references leave out has the SI base
+    unit, as in the model (#1284). None when the model has no references."""
+    model = uw.get_default_model()
+    scales = getattr(model, "_fundamental_scales", None)
+    if not scales or not model.has_units_active():
+        return None
+    return _ModelScales({key: scales[name] if name in scales else 1.0 * u.parse_expression(unit)
+                         for key, name, unit in _FUNDAMENTAL})
+
+
 def get_coefficients():
     """
-    Returns the global scaling dictionary.
+    Returns the scaling coefficients that ``non_dimensionalise`` and
+    ``dimensionalise`` use.
+
+    With a model that has reference quantities, these are the model's
+    fundamental scales, read only (#1474): a scale belongs to its model, so
+    nothing is left over when the model is reset. With no reference
+    quantities, the module's own dictionary, which a script may set by hand
+    (meter, kilogram, year, kelvin and mole until it does).
     """
+    model_scales = _model_scales()
+    if model_scales is not None:
+        return model_scales
+    return _module_coefficients()
+
+
+def _module_coefficients():
     global COEFFICIENTS
     if COEFFICIENTS is None:
         COEFFICIENTS = TransformedDict()
@@ -290,6 +338,20 @@ def non_dimensionalise(dimValue):
         return dimValue.magnitude
     else:
         raise ValueError("Dimension Error")
+
+
+def _length_in_model_units(value, name):
+    """A mesh constructor's length argument in model units, refused where it
+    carries units that are not a length (a radius of 1 s made a mesh)."""
+    from underworld3.function.expressions import UWexpression
+    held = value._sym if isinstance(value, UWexpression) else value
+    units = getattr(held, "units", None)
+    dimensionality = getattr(units, "dimensionality", None)
+    if dimensionality and dict(dimensionality) != {"[length]": 1}:
+        raise ValueError(
+            f"{name} = {value}: a mesh's {name} must be a length "
+            f"(this has units of {units}).")
+    return non_dimensionalise(value)
 
 
 def dimensionalise(value, units):

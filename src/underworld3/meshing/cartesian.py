@@ -187,9 +187,9 @@ def UnstructuredSimplexBox(
         Back = sympy.Matrix([0, 1, 0])
 
     # Convert coordinates to non-dimensional units (handles UWQuantity objects)
-    minCoords = tuple(uw.scaling.non_dimensionalise(c) for c in minCoords)
-    maxCoords = tuple(uw.scaling.non_dimensionalise(c) for c in maxCoords)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
+    minCoords = tuple(uw.scaling._length_in_model_units(c, "minCoords") for c in minCoords)
+    maxCoords = tuple(uw.scaling._length_in_model_units(c, "maxCoords") for c in maxCoords)
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     dim = len(minCoords)
     if dim == 2:
@@ -1066,9 +1066,9 @@ def BoxInternalPatch(
         Front = sympy.Matrix([0, 1, 0])
         Back = sympy.Matrix([0, 1, 0])
 
-    minCoords = tuple(uw.scaling.non_dimensionalise(c) for c in minCoords)
-    maxCoords = tuple(uw.scaling.non_dimensionalise(c) for c in maxCoords)
-    cellSize = uw.scaling.non_dimensionalise(cellSize)
+    minCoords = tuple(uw.scaling._length_in_model_units(c, "minCoords") for c in minCoords)
+    maxCoords = tuple(uw.scaling._length_in_model_units(c, "maxCoords") for c in maxCoords)
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     if len(minCoords) != 3:
         raise ValueError("BoxInternalPatch is 3-D; in 2-D a fault is a "
@@ -1141,7 +1141,7 @@ def BoxInternalPatch(
     patch_tag = patch_tags[patch_name]
 
     if patch_cellSize is not None:
-        patch_cellSize = uw.scaling.non_dimensionalise(patch_cellSize)
+        patch_cellSize = uw.scaling._length_in_model_units(patch_cellSize, "patch_cellSize")
         if not 0 < patch_cellSize <= cellSize:
             raise ValueError("patch_cellSize must be in (0, cellSize].")
     if grading_distance is None and patch_cellSize is not None:
@@ -1428,9 +1428,9 @@ def StructuredQuadBox(
 
     # Convert coordinates to non-dimensional units (handles UWQuantity objects)
     if minCoords is not None:
-        minCoords = tuple(uw.scaling.non_dimensionalise(c) for c in minCoords)
+        minCoords = tuple(uw.scaling._length_in_model_units(c, "minCoords") for c in minCoords)
     if maxCoords is not None:
-        maxCoords = tuple(uw.scaling.non_dimensionalise(c) for c in maxCoords)
+        maxCoords = tuple(uw.scaling._length_in_model_units(c, "maxCoords") for c in maxCoords)
 
     dim = len(minCoords)
     if dim == 2:

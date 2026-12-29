@@ -1,5 +1,35 @@
 # CHANGES: Underworld3
 
+## 2026-12-29
+
+  - **``uw.scaling`` reads the current model's scales (#1474)**:
+    ``set_reference_quantities()`` copied the model's scales into the module
+    coefficients of ``uw.scaling``, and ``reset_default_model()`` left them
+    there. A second model in the same process, set up with no reference
+    quantities, still had ``uw.scaling.non_dimensionalise`` divide by the
+    first model's scales. An Annulus of 6370 km came out with an outer radius
+    of 6.37, not 6.37e6, with no warning. ``uw.scaling.non_dimensionalise`` and
+    ``dimensionalise`` now read the current model's fundamental scales when
+    it has reference quantities, and the module coefficients only when it has
+    none, so nothing is left over.
+
+    Three things a user may notice:
+
+    - With reference quantities that leave a fundamental dimension out (only a
+      length, say), that dimension is scaled by its SI base unit, as in
+      ``uw.non_dimensionalise``. Time was scaled by the module's default of one
+      year, so ``uw.scaling.non_dimensionalise(uw.quantity(1, "s"))`` was
+      3.2e-8 with a length-only model, and is now 1.
+    - ``uw.scaling.get_coefficients()`` gives the model's scales while it has
+      reference quantities, and refuses a write: it would have been ignored.
+    - Coefficients set by hand in a script with no reference quantities work
+      as before, and come back after a model with references is reset.
+
+    The Annulus constructors, ``UnstructuredSimplexBox``, ``BoxInternalPatch``
+    and ``StructuredQuadBox`` refuse a radius, corner or cell size that carries
+    units other than a length. A radius of 1 s built a mesh, and a cell size
+    of 1 Pa made the mesher run on without end.
+
 ## 2026-12-27
 
   - **``evaluate(..., evalf=True)`` flags only the points it could not locate
