@@ -263,17 +263,17 @@ def test_a_swarm_step_on_a_fixed_particle_set_is_supported(mesh):
 
 
 def test_a_swarm_step_that_loses_particles_refuses_with_the_count():
-    """Particles leave the domain, the mesh's return-to-bounds is switched
-    off, so the migrate deletes them: the state changed dimension, and no
-    linear map can be transposed across that.
+    """Particles leave the domain through an outflow wall and are removed:
+    the state changed dimension, and no linear map can be transposed across
+    that.
 
-    On its own mesh: switching the return-to-bounds off is a change to the
-    mesh, and the module's shared one is used by the semi-Lagrangian test.
+    On its own mesh, as the outflow wall belongs to this swarm and the
+    module's shared mesh is used by the semi-Lagrangian test.
 
-    Switched off means an IDENTITY closure, not ``None``: ``None`` now selects
-    the general facet restore (a mesh with no analytic closure, every mesh read
-    from a file, used to restore nothing at all), so it returns the particles
-    rather than letting them go.
+    Through ``swarm.outflow_boundaries``, the one way particles leave: every
+    wall not named there is closed, and swarm advection returns a particle
+    that crosses it to the wall, whatever the mesh's ``return_coords_to_bounds``
+    (an identity closure no longer lets them go).
     """
     uw, model = _fresh_model()
     own = uw.meshing.UnstructuredSimplexBox(
@@ -281,10 +281,11 @@ def test_a_swarm_step_that_loses_particles_refuses_with_the_count():
     )
     V = sympy.Matrix([[10.0, 0.0]])            # the right-hand share exits
     swarm = _swarm_in_flow(uw, own, V)
-    own.return_coords_to_bounds = lambda coords: coords
+    swarm.outflow_boundaries = ["Right"]
     model.tracker.time, model.tracker.step = 0.0, 0
     # Partially, so the refusal is read off a genuine change of dimension
-    # rather than an empty swarm: measured 972 -> 482 at this step.
+    # rather than an empty swarm: measured 972 -> 481 at this step, 491 counted
+    # on the Right wall.
     with model.step(0.05):
         swarm.advection(V, 0.05)
     event = [e for e in model.transcript[0].events if e["kind"] == "swarm_advect"][-1]

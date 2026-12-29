@@ -215,11 +215,11 @@ class FreeSurface:
         ``composition`` is a ``MaterialSwarm``, and dropped silently if that
         build's ``advection`` does not take an ``order`` keyword.
     swarm_restore_fn : callable or None, optional
-        Hook passed as ``restore_points_to_domain_func`` to
-        ``MaterialSwarm.advection``, for particles whose RK feet land outside the
-        domain. ``None`` (default) uses the mesh's own deform-aware
-        ``return_coords_to_bounds`` when it exists — the same primitive the
-        semi-Lagrangian trace-back relies on — and otherwise passes nothing.
+        Deprecated. Passed as ``restore_points_to_domain_func`` to
+        ``MaterialSwarm.advection``, which ignores it and warns: the swarm puts
+        its particles back with the mesh's own deform-aware
+        ``return_coords_to_bounds`` and its boundary facets. ``None`` (default)
+        passes nothing.
     verbose : bool, optional
         Report per-step surface diagnostics through :func:`uw.mpi.rank`-safe output.
     """
@@ -340,9 +340,10 @@ class FreeSurface:
         self.composition = composition
         self._advection = advection
         self._swarm_advection_order = int(swarm_advection_order)
-        self._swarm_restore_fn = (
-            swarm_restore_fn if swarm_restore_fn is not None
-            else getattr(stokes.mesh, "return_coords_to_bounds", None))
+        # Swarm.advection no longer applies restore_points_to_domain_func (it
+        # warns that it is deprecated); the swarm restores its particles
+        # itself, so the mesh's restore is not passed by default.
+        self._swarm_restore_fn = swarm_restore_fn
         self._swarm_adv_kwargs = {}   
         self._conserve_integrand = conserve
         self._smooth_length = smooth_length
