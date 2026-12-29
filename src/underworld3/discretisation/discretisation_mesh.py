@@ -785,30 +785,50 @@ def _labels_holding_vertices(dm, vertices, names):
     return {name for name, held in zip(names, anywhere) if held}
 
 
-def _facets_that_can_hold_the_nearest_point(pts, fpts, centroids, tree):
-    """For each point, the facets (indices in ascending order) on which its nearest
-    point over all facets ``fpts`` can lie. ``tree`` holds the facet ``centroids``.
+def _facet_candidate_table(pts, fpts, centroids, tree):
+    """For each point, the facets on which its nearest point over all facets
+    ``fpts`` can lie, as tables of facet indices: a list of ``(where, table)``,
+    the points ``where`` and their (len(where), k) table, one per width k, so a
+    point that needs many facets does not widen every other point's row. Each row
+    is in ascending order, then padded with repeats of its first entry (a repeat
+    later in a row cannot change which facet is nearest, nor the first on a tie).
+    ``tree`` holds the facet ``centroids``.
 
     A facet's centroid lies on the facet, so the nearest point is no farther than
     the nearest centroid, at distance ``d1``. A facet holding a point that near has
     its centroid within ``d1 + reach``, where ``reach`` is the largest distance from
     a centroid to its facet's vertices. Exact: the nearest point taken over these
     facets, in ascending order, is the one taken over all of them, ties included."""
+    nf = len(fpts)
     reach = float(numpy.sqrt(((fpts - centroids[:, None, :]) ** 2).sum(axis=2).max()))
-    candidates = [None] * len(pts)
+    done = []                                   # (point indices, their table rows)
     todo = numpy.arange(len(pts))
-    k = min(16, len(fpts))
+    k = min(16, nf)
     while len(todo):
         d, idx = tree.query(pts[todo], k, sqr_dists=False)
         d = numpy.asarray(d, dtype=float).reshape(len(todo), k)
-        idx = numpy.asarray(idx).reshape(len(todo), k)
+        idx = numpy.asarray(idx, dtype=numpy.int64).reshape(len(todo), k)
         bound = d[:, :1] + reach
-        complete = (d[:, -1] > bound[:, 0]) | (k == len(fpts))
-        for row in numpy.flatnonzero(complete):
-            candidates[todo[row]] = numpy.sort(idx[row][d[row] <= bound[row, 0]])
+        complete = (d[:, -1] > bound[:, 0]) | (k == nf)
+        keep = d[complete] <= bound[complete]
+        table = numpy.sort(numpy.where(keep, idx[complete], nf), axis=1)
+        table = numpy.where(table == nf, table[:, :1], table)
+        if len(table):
+            done.append((todo[complete], table))
         todo = todo[~complete]
-        k = min(2 * k, len(fpts))
-    return candidates
+        k = min(2 * k, nf)
+    return done
+
+
+def _facets_that_can_hold_the_nearest_point(pts, fpts, centroids, tree):
+    """For each point, the facets (indices in ascending order) on which its nearest
+    point over all facets ``fpts`` can lie: the rows of :func:`_facet_candidate_table`
+    without their padding."""
+    out = [None] * len(pts)
+    for where, table in _facet_candidate_table(pts, fpts, centroids, tree):
+        for i, row in zip(where, table):
+            out[i] = numpy.unique(row)
+    return out
 
 
 def _corner_normals(fpts, normals, vertex_ids):
@@ -4573,6 +4593,75 @@ class Mesh(Stateful, uw_object):
     def return_coords_to_bounds(self, fn):
         self._analytic_return_coords_to_bounds = fn
 
+    def _coordinates_record(self):
+        """A record of this rank's current coordinates for
+        :meth:`_coordinates_unchanged_since`: the geometry counter, the local
+        coordinate vector's handle and object state, and a digest of its values."""
+        import hashlib
+
+        cvec = self.dm.getCoordinatesLocal()
+        digest = hashlib.blake2b(cvec.array_r.tobytes(), digest_size=16).digest()
+        return [getattr(self, "_geometry_version", 0), cvec.handle, cvec.stateGet(), digest]
+
+    def _coordinates_unchanged_since(self, record):
+        """Whether this rank's coordinates are those ``record`` was taken of.
+
+        Every write to the coordinate vector moves its object state, so an
+        unchanged state is the cheap answer. The state also moves when a writable
+        view of the vector is released with no value changed (``.array`` rather
+        than ``.array_r``: the domain boxes of a parallel point location did it on
+        every advection step), so a changed state is settled by the digest of the
+        values, and the record takes the new state when they are the same. The
+        geometry counter and the vector's handle catch a rebuild or a replaced
+        vector; the state and digest catch a move made through another Mesh on
+        the same DM, which bumps neither of this mesh's counters. Rank-local."""
+        import hashlib
+
+        cvec = self.dm.getCoordinatesLocal()
+        if record[0] != getattr(self, "_geometry_version", 0) or record[1] != cvec.handle:
+            return False
+        state = cvec.stateGet()
+        if record[2] == state:
+            return True
+        if hashlib.blake2b(cvec.array_r.tobytes(), digest_size=16).digest() != record[3]:
+            return False
+        record[2] = state
+        return True
+
+    def _declare_analytic_closure_exact(self):
+        """Record that the constructor's analytic closure puts a point exactly on
+        the mesh's boundary facets (a box: flat faces, clamped onto their planes),
+        so swarm advection need not test its particles against the facets. Holds
+        for the closure and geometry it was declared with: see
+        :attr:`_analytic_closure_is_exact`."""
+        self._exact_closure_at = (self._analytic_return_coords_to_bounds,
+                                  self._coordinates_record())
+
+    @property
+    def _analytic_closure_is_exact(self):
+        """True while the closure declared exact is the mesh's restore and the
+        geometry has not changed since: any deform, direct coordinate write,
+        mover or remesh (each bumps ``_geometry_version`` or sets
+        ``_geometry_deformed``), a move through another Mesh on the same DM
+        (the coordinate vector's state) and any assigned closure turn it off,
+        and an adapted mesh is a new mesh that was never declared."""
+        declared = getattr(self, "_exact_closure_at", None)
+        if declared is None or getattr(self, "_geometry_deformed", False):
+            return False
+        # the coordinates themselves as well (:meth:`_coordinates_unchanged_since`):
+        # a move made through another Mesh on the same DM bumps neither this
+        # mesh's version nor its deformed flag
+        return (declared[0] is self._analytic_return_coords_to_bounds
+                and self._coordinates_unchanged_since(declared[1]))
+
+    def _analytic_closure_is_exact_on_every_rank(self):
+        """:attr:`_analytic_closure_is_exact`, agreed over the ranks (true only if
+        it holds on every rank). The answer chooses whether the collective facet
+        test runs, so every rank must take it alike. Collective."""
+        from mpi4py import MPI
+
+        return bool(uw.mpi.comm.allreduce(bool(self._analytic_closure_is_exact), op=MPI.LAND))
+
     def _boundary_facet_geometry(self, with_corner_normals=False):
         """Boundary facets of the CURRENT geometry of the whole mesh, gathered from
         every rank, as ``(facet_pts, outward_normals)``: the same arrays, in the same
@@ -4583,27 +4672,43 @@ class Mesh(Stateful, uw_object):
         from mpi4py import MPI
         from underworld3.meshing.smoothing.graph import _boundary_facets
 
-        # Model coordinates, the units of the points the restore is given
-        # (particles, semi-Lagrangian trace-back feet). Not mesh.data (nor
-        # mesh.X.coords), which is in metres when the model has reference
-        # quantities: facets in metres sent every foot to a wall a million times
-        # too far away, and one swarm advection step deleted every particle
-        # (#1462).
-        coords = numpy.ascontiguousarray(
-            self.dm.getCoordinatesLocal().array_r.reshape(-1, self.cdim))
-        # Keyed on the geometry counter, which every coordinate change through the
-        # rebuild bumps: deform, and also _deform_mesh called directly (the movers,
-        # the smoothing API, remesh, the old-frame trace-back), which does not clear
-        # this cache. A key on the coordinates alone missed a move that kept their
-        # sum, and points went back to the old walls. The shape and sum stay in the
-        # key for a write that reaches the coordinates without the rebuild.
-        stamp = (getattr(self, "_geometry_version", 0), coords.shape, float(coords.sum()))
+        if self.dim != self.cdim:
+            raise NotImplementedError(
+                f"The facet restore needs a mesh whose dimension equals its "
+                f"coordinate dimension; this is a {self.dim}-D mesh in "
+                f"{self.cdim}-D (a surface mesh). Assign its "
+                f"return_coords_to_bounds a function that puts a point back on "
+                f"the surface."
+            )
         cache = self._bnd_restore_cache
+        # Inside _facet_geometry_held the geometry was checked, collectively, on
+        # entry and cannot change, so the per-call reduction is skipped.
+        if getattr(self, "_facet_geometry_hold", False) and cache is not None:
+            return cache[1:4] if with_corner_normals else cache[1:3]
+        # Keyed on the coordinates (:meth:`_coordinates_unchanged_since`): the
+        # geometry counter, which every coordinate change through the rebuild
+        # bumps (deform, and _deform_mesh called directly by the movers, the
+        # smoothing API, remesh, the old-frame trace-back); the coordinate
+        # vector's handle and state, for a write that reaches it without the
+        # rebuild or a move made through another Mesh on the same DM; and a digest
+        # of the values where the state moved, since releasing a writable view
+        # moves it with nothing changed. A key on the coordinates' sum alone
+        # missed a move that kept it, and points went back to the old walls.
         # A rank whose own coordinates did not change rebuilds with the others:
         # the gather below is collective.
-        stale = cache is None or cache[0] != stamp
+        stale = cache is None or not self._coordinates_unchanged_since(cache[0])
         if not uw.mpi.comm.allreduce(stale, op=MPI.LOR):
-            return cache[1:] if with_corner_normals else cache[1:3]
+            return cache[1:4] if with_corner_normals else cache[1:3]
+        stamp = self._coordinates_record()
+        # Model coordinates, the units particles and trace-back feet are in, read
+        # from the DM's current local coordinate vector (the one the record holds,
+        # so a move made through another Mesh on the same DM is seen). Not
+        # mesh.X.coords, which is in metres when the model has reference
+        # quantities: a facet geometry in metres put every particle outside the
+        # mesh, and one advection step deleted them all (#1462). Read-only: a
+        # writable view moves the vector's state.
+        cvec = self.dm.getCoordinatesLocal()
+        coords = numpy.ascontiguousarray(cvec.array_r.reshape(-1, self.cdim))
 
         cdim = self.cdim
         # The DM's boundary label separates domain faces from partition faces;
@@ -4611,16 +4716,18 @@ class Mesh(Stateful, uw_object):
         # on a distributed mesh would restore every foot crossing a rank seam to
         # that seam. Only a mesh without the label falls back to the search.
         facets, opp = self._labelled_boundary_facets()
+        values = self._labelled_facet_values
         if facets is None:
             # TODO(BUG): on a distributed mesh without the All_Boundaries label the
             # topological search also returns partition faces, and gathering them
             # restores interior points to a seam (#1176).
             facets, opp = _boundary_facets(self, cdim)
+            values = None
         # Non-simplicial: no general restore. Agreed over ranks, so that every rank
         # takes the same path (a rank with no cells finds no facets, not None).
         if uw.mpi.comm.allreduce(facets is None, op=MPI.LOR):
-            self._bnd_restore_cache = (stamp, None, None, None)
-            return self._bnd_restore_cache[1:] if with_corner_normals else (None, None)
+            self._bnd_restore_cache = (stamp, None, None, None, None)
+            return self._bnd_restore_cache[1:4] if with_corner_normals else (None, None)
         fpts = coords[facets]                   # (nf, k, cdim)
         numbering = numpy.asarray(self.dm.getVertexNumbering().getIndices(), dtype=numpy.int64)
         gid = numpy.where(numbering < 0, -numbering - 1, numbering)[facets]
@@ -4644,26 +4751,58 @@ class Mesh(Stateful, uw_object):
         fpts = numpy.concatenate(uw.mpi.comm.allgather(fpts.reshape(-1, k, cdim)))
         n = numpy.concatenate(uw.mpi.comm.allgather(n.reshape(-1, cdim)))
         gid = numpy.concatenate(uw.mpi.comm.allgather(gid.reshape(-1, k)))
+        # each facet's boundaries, as bits over list(self.boundaries) (none where
+        # the mesh has no UW_Boundaries label, or the facets came from the
+        # topological search)
+        if values is None or len(values) != len(facets):
+            values = numpy.zeros(len(facets), dtype=numpy.int64)
+        values = numpy.concatenate(uw.mpi.comm.allgather(values.reshape(-1)))
         # A facet two ranks both hold is gathered twice: keep its first copy, so
         # that the facets meeting at a corner each count once in its normal.
         _, first = numpy.unique(numpy.sort(gid, axis=1), axis=0, return_index=True)
         keep = numpy.sort(first)
-        fpts, n, gid = fpts[keep], n[keep], gid[keep]
+        fpts, n, gid, values = fpts[keep], n[keep], gid[keep], values[keep]
         # The normals at the boundary's vertices and edges are built here, once per
         # geometry, not on every call.
         corners = _corner_normals(fpts, n, gid)
-        self._bnd_restore_cache = (stamp, fpts, n, corners)
+        self._bnd_restore_cache = (stamp, fpts, n, corners, values)
         return (fpts, n, corners) if with_corner_normals else (fpts, n)
+
+    @contextmanager
+    def _facet_geometry_held(self):
+        """Check the boundary facet geometry once, collectively, and use it as it is
+        for the rest of the block: for an operation (a swarm advection step) that
+        reads it many times and does not move the mesh. Collective on entry."""
+        self._boundary_facet_geometry()
+        held, self._facet_geometry_hold = getattr(self, "_facet_geometry_hold", False), True
+        try:
+            yield
+        finally:
+            self._facet_geometry_hold = held
+
+    def _boundary_facet_labels(self):
+        """Each boundary facet's boundaries, as bits over ``list(self.boundaries)``
+        (bit k for member k), aligned with :meth:`_boundary_facet_geometry`, or
+        None where the mesh has no facet geometry. Collective."""
+        fpts, _ = self._boundary_facet_geometry()
+        return None if fpts is None else self._bnd_restore_cache[4]
 
     def _labelled_boundary_facets(self):
         """Boundary facets and the opposite cell vertex from the DM's own
         ``All_Boundaries`` label: ``(facets, opp)`` as :func:`_boundary_facets`
         returns them (vertex indices in point order), or ``(None, None)`` when
-        the label is absent or the mesh is not simplicial."""
+        the label is absent or the mesh is not simplicial. Which boundaries each
+        facet belongs to is kept in ``self._labelled_facet_values``, in the same
+        order: bit k set for ``list(self.boundaries)[k]`` (a face is in its own
+        wall and in ``All_Boundaries`` at once, so one label value cannot say)."""
         dm = self.dm
+        self._labelled_facet_values = None
         if not dm.hasLabel("All_Boundaries"):
             return None, None
         label = dm.getLabel("All_Boundaries")
+        named = dm.getLabel("UW_Boundaries") if dm.hasLabel("UW_Boundaries") else None
+        members = list(self.boundaries) if named is not None else []
+        values = []
         d = self.dim
         f0, f1 = dm.getHeightStratum(1)
         v0, v1 = dm.getDepthStratum(0)
@@ -4677,6 +4816,9 @@ class Mesh(Stateful, uw_object):
                 return None, None
             facets.append([p - v0 for p in fverts])
             opp.append([p for p in cverts if p not in fverts][0] - v0)
+            values.append(sum(1 << k for k, b in enumerate(members)
+                              if named.stratumHasPoint(b.value, f)))
+        self._labelled_facet_values = numpy.array(values, dtype=numpy.int64)
         return (numpy.array(facets, dtype=int).reshape(-1, d),
                 numpy.array(opp, dtype=int).reshape(-1))
 
@@ -4688,15 +4830,30 @@ class Mesh(Stateful, uw_object):
         The facets are those of the whole mesh, so a point gets the same answer on
         every rank that asks about it. Collective: every rank calls it, with or
         without points of its own."""
-        from underworld3.meshing.smoothing.graph import (
-            _nearest_on_facets_2d, _nearest_on_facets_3d)
-
-        fpts, nrm, corners = self._boundary_facet_geometry(with_corner_normals=True)
+        fpts, _, _ = self._boundary_facet_geometry(with_corner_normals=True)
         if fpts is None:                        # fall back to the analytic closure
             fn = self._analytic_return_coords_to_bounds
             return fn(coords) if fn is not None else coords
 
         pts = numpy.ascontiguousarray(numpy.asarray(coords, dtype=float))
+        closest, found, nvec, outside = self._nearest_boundary_facets(pts)
+        # get_min_radius is collective: read it on every rank, not only on the
+        # ranks that have a point to restore
+        eps = 1.0e-3 * float(self.get_min_radius())
+        if numpy.any(outside):
+            pts[outside] = closest[outside] - eps * nvec[outside]
+        return pts
+
+    def _nearest_boundary_facets(self, pts):
+        """For each point: the nearest point on the boundary, the index of the facet
+        it lies on, the outward normal there, and whether the point is outside (the
+        side test). Facets are those of :meth:`_boundary_facet_geometry`, which must
+        exist. Collective."""
+        from underworld3.meshing.smoothing.graph import (
+            _nearest_on_facets_2d, _nearest_on_facets_3d)
+
+        fpts, nrm, corners = self._boundary_facet_geometry(with_corner_normals=True)
+        pts = numpy.ascontiguousarray(numpy.asarray(pts, dtype=float))
         cdim = self.cdim
         nearest_on = _nearest_on_facets_2d if cdim == 2 else _nearest_on_facets_3d
         centroids = numpy.ascontiguousarray(fpts.mean(axis=1))
@@ -4704,21 +4861,17 @@ class Mesh(Stateful, uw_object):
         closest = numpy.empty_like(pts)
         found = numpy.empty(len(pts), dtype=int)
         span = numpy.empty((len(pts), fpts.shape[1]), dtype=bool)
-        for i, candidates in enumerate(_facets_that_can_hold_the_nearest_point(
-                pts, fpts, centroids, tree)):
-            near, which, held = nearest_on(pts[i:i + 1], fpts[candidates], with_facet=True)
-            closest[i], found[i], span[i] = near[0], candidates[which[0]], held[0]
+        # every point against its own candidate facets, a table of points at once
+        for where, table in _facet_candidate_table(pts, fpts, centroids, tree):
+            near, which, held = nearest_on(pts[where], fpts, with_facet=True, index=table)
+            closest[where], span[where] = near, held
+            found[where] = table[numpy.arange(len(where)), which]
         # side test against the outward normal where the nearest point lies: the
         # facet's, or the corner's where facets meet
         closest, nvec = _outward_normals_at_nearest_points(
             closest, nrm, corners, found, span)
         outside = numpy.einsum("ij,ij->i", pts - closest, nvec) > 0.0
-        # get_min_radius is collective: read it on every rank, not only on the
-        # ranks that have a point to restore
-        eps = 1.0e-3 * float(self.get_min_radius())
-        if numpy.any(outside):
-            pts[outside] = closest[outside] - eps * nvec[outside]
-        return pts
+        return closest, found, nvec, outside
 
     @property
     def bounding_surfaces(self):
@@ -9192,7 +9345,9 @@ class Mesh(Stateful, uw_object):
         an empty box (``lo = +inf``). Collective: one small allgather."""
         import underworld3 as uw
 
-        coords = numpy.asarray(self.dm.getCoordinatesLocal().array).reshape(-1, self.cdim)
+        # read-only: releasing a writable view moves the coordinate vector's state,
+        # which caches and the exact-clamp flag key on, with no value changed
+        coords = numpy.asarray(self.dm.getCoordinatesLocal().array_r).reshape(-1, self.cdim)
         if coords.size:
             lo, hi = coords.min(axis=0), coords.max(axis=0)
         else:

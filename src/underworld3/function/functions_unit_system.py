@@ -1553,7 +1553,8 @@ def evaluate(
     .. note::
        The answer is rank-local (below), but the call is collective: every
        rank makes it, together, when the expression reads mesh data in the
-       default mode, and in every mode (``rbf=True`` and ``evalf=True``
+       default mode or with ``evalf=True`` (the points are located in the
+       mesh either way), and in every mode (``rbf=True`` and ``evalf=True``
        included) when it reads a swarm variable. A swarm variable's proxy is
        refreshed here, agreed over the ranks, and a migration that was
        pending runs first (see ``docs/developer/subsystems/data-access.md``).

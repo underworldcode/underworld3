@@ -35,7 +35,9 @@ def lax_units_without_references():
 
 
 def _mesh():
-    return uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+    """4x4 elements, so every rank holds cells and nodes at up to 4 ranks: the
+    checks read each rank's own values (a 2x2 box leaves two of four empty)."""
+    return uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
                                         maxCoords=(1.0, 1.0))
 
 
@@ -58,7 +60,8 @@ def test_an_assigned_quantity_is_stored_as_its_si_value_and_evaluates_alike():
     L.array[...] = q(1, "km")
     assert L.data.ravel()[0] == pytest.approx(1000.0)
     assert np.asarray(L.array).ravel()[0] == pytest.approx(1.0)
-    result = uw.function.evaluate(L.sym[0], np.array([[0.5, 0.5]]))
+    # evaluate is rank-local: ask it at a point inside this rank's own cells
+    result = uw.function.evaluate(L.sym[0], np.asarray(mesh._centroids)[:1])
     joined = q(float(np.asarray(result).ravel()[0]), str(result.units))
     assert joined.to("km")._pint_qty.magnitude == pytest.approx(1.0)
 

@@ -2,6 +2,60 @@
 
 ## 2026-12-27
 
+  - **A changed constitutive parameter reaches every product of it, with units
+    (#1463)**: with reference quantities, a number or a quantity times (or over)
+    a named quantity follows a reassignment since #1465, but only one name deep.
+    A constitutive parameter is itself a named expression holding the user's, so
+    after ``eta.sym = ...`` or ``G.sym = ...`` between two solves of one solver,
+    the products the solvers build from the parameter kept their old value:
+    - ``LinearElastic`` and ``ElastoPlastic``, displacement and mixed forms:
+      a changed shear modulus gave the **old modulus's answer** (15% off after
+      a threefold change for ``LinearElastic``, 2% for ``ElastoPlastic``); a
+      changed bulk modulus gave the right answer in 20 to 28 Newton steps
+      instead of 1 or 2;
+    - Stokes: a changed viscosity reached the residual but not the Jacobian or
+      the pressure preconditioner, so a linear problem took 50 to 60 Newton
+      steps or stopped at the iteration limit, on every solver route tested.
+
+    Models without reference quantities were not affected, nor were changes of a
+    body force or a viscoelastic time step. The whole chain of names is now
+    followed, to the quantity at its end; the workaround (assigning the
+    parameter again after changing its value) is no longer needed.
+
+    Also since #1465: once its named operand was given a plain number
+    (``L.sym = 5.0`` after building ``2*L``), reading such a product's
+    ``.value``, ``.units`` or ``.to()`` raised ``AttributeError``, as did a solve
+    that read it. It now reads as the plain product (``10.0``, no units), and as
+    a quantity again if the operand becomes one.
+
+  - **``evaluate(..., evalf=True)`` flags only the points it could not locate
+    (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
+    warned that all its query points were "not located on this rank", and every
+    swarm advection (``Swarm.estimate_dt`` evaluates this way on the swarm's own
+    particles) printed the warning on every rank, every step. ``evaluate``'s
+    values were right. ``global_evaluate(..., evalf=True)``'s were not always:
+    at np > 1 it sent every point through its all-rank fallback, which takes
+    the value from the rank with the nearest cell centroid, not from the rank
+    holding the point. At np 2 it differed from the serial value at 6 of 6308
+    points, by up to 2e-2 in a field of order 1. It now gives the serial value.
+    ``rbf=True`` still reports every point as extrapolated, which is what it
+    asks for.
+
+    ``evaluate(..., evalf=True)`` on an expression that reads mesh data is now
+    collective, as the default mode already was, because it locates the points
+    in the mesh. Calling it on one rank alone, which happened to work before,
+    now hangs.
+
+  - **The facet restore's nearest-facet search is vectorised (#1460)**: it
+    looped over the points in Python, each against its own candidate facets.
+    It now takes a table of points at a time, in blocks of bounded size, and
+    gives the same answers bit for bit. For 24k points the restore went from
+    0.99 to 0.10 s on an annulus, 3.4 to 0.62 s on a spherical shell, and 3.3 to
+    0.55 s on a dented 3-D box; five swarm advection steps on that box went
+    from 22 to 2.9 s. Every mesh without an analytic restore uses it
+    (``SphericalShell``, meshes read from a file, deformed meshes), as does
+    swarm advection near a curved wall.
+
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
     ``mesh.data``, which is in metres when the model has reference quantities,
@@ -17,13 +71,48 @@
       ``SemiLagrangian`` histories, the default ``semi_lagrangian`` stress
       history of viscoelastic solvers): one ``AdvDiffusionSLCN`` step on a
       ``SphericalShell`` differed from the same problem without units by up to
-      0.61 in a temperature of order 1 (mean 0.16), and on a deformed box by up
-      to 8e-4.
+      0.61 in a temperature of order 1 (mean temperature 0.16 against 0.32;
+      mean error over the nodes 0.16), and on a deformed box by up to 8e-4. A
+      viscoelastic stress history on the shell was off by up to 0.99 (53%).
 
     Models without reference quantities, and meshes whose analytic restore was in
     use (an undeformed box, annulus or ``CubedSphere``), were not affected. The
     facets are now built from the mesh's model coordinates; the same problem now
     gives the same answer with and without units to round-off.
+  - **Swarm outflow walls (#1446)**: ``swarm.outflow_boundaries = ["Bottom"]``
+    names the walls particles may leave through. A particle that crosses one is
+    removed at the end of the step and counted per wall in ``swarm.left_through``
+    (cumulative) and ``swarm.left_through_last_step``. Every other wall is closed.
+    Nothing enters through any wall, so where flow comes in through an outflow
+    wall the region behind it empties until inflow is built. Setting
+    ``mesh.return_coords_to_bounds = None``, which older docs gave as the way to
+    delete leaving particles, has not done that since the facet restore became
+    the fallback: it restores them against the facets. Nor does a closure of
+    your own that leaves points outside the mesh, such as an identity
+    (``lambda coords: coords``) or one that returns only some walls (an inflow
+    wall, leaving the outlet open): swarm advection now restores what the
+    closure leaves outside against the facets, so those particles stay on the
+    wall instead of leaving. Until now such a closure was the one way left to
+    let particles go. Name the open walls in ``outflow_boundaries`` instead.
+    The closure is still applied first, and the semi-Lagrangian trace-back,
+    which calls ``mesh.return_coords_to_bounds`` alone, is unchanged.
+    ``outflow_boundaries`` needs a simplicial mesh (triangles or tetrahedra)
+    and is refused on others when the walls are set; ``All_Boundaries`` opens
+    every wall.
+  - **A closed curved wall keeps its particles (#1446)**: an annulus or shell's
+    outer wall is straight edges (flat faces) between nodes on the circle
+    (sphere). A particle between an edge and the arc was not restored by the
+    radial closure, and the advection's migrate deleted it silently (12 of 13940
+    in 100 steps of convection). Swarm advection now also restores against the
+    real boundary facets. A box's face clamp is exact, so a box skips that step
+    while its walls have not moved.
+  - **A box whose wall a mover has moved keeps its particles (#1446)**: the face
+    clamp tested the old wall, and 646 of 2420 particles were lost in five steps
+    of flow towards a dented wall. Once the geometry changes, the facet step runs.
+  - **``restore_points_to_domain_func`` is deprecated (#1446)**: the argument to
+    ``Swarm.advection`` has had no effect since 2024 and now warns.
+    ``ddt.Lagrangian`` and ``FreeSurface`` no longer pass it, and
+    ``FreeSurface``'s ``swarm_restore_fn`` is deprecated with it.
 
 ## 2026-12-26
 

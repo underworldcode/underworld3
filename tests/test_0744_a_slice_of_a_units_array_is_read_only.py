@@ -23,6 +23,10 @@ pytestmark = [pytest.mark.level_1, pytest.mark.tier_a]
 q = uw.quantity
 _HINT = "write through the variable"
 
+# The meshes are 4x4 elements so that every rank holds nodes at up to 4 ranks:
+# the checks read each rank's own values, and a 2x2 box leaves two of four
+# ranks with none (an empty slice, an IndexError).
+
 
 @pytest.fixture(params=["with-references", "without-references"])
 def units_model(request):
@@ -35,7 +39,7 @@ def units_model(request):
             temperature=q(1000, "K"))
     else:
         uw.use_strict_units(False)
-    yield uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(q(0, "km"), q(0, "km")),
+    yield uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(q(0, "km"), q(0, "km")),
                                        maxCoords=(q(1000, "km"), q(1000, "km")))
     uw.use_strict_units(strict)
     uw.reset_default_model()
@@ -48,7 +52,7 @@ def scaled_model():
     uw.get_default_model().set_reference_quantities(
         length=q(1000, "km"), time=q(1, "Myr"), mass=q(1e24, "kg"),
         temperature=q(1000, "K"))
-    yield uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(q(0, "km"), q(0, "km")),
+    yield uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(q(0, "km"), q(0, "km")),
                                        maxCoords=(q(1000, "km"), q(1000, "km")))
     uw.reset_default_model()
 
@@ -61,7 +65,7 @@ def si_model():
     uw.reset_default_model()
     strict = uw.is_strict_units_active()
     uw.use_strict_units(False)
-    yield uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(q(0, "km"), q(0, "km")),
+    yield uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(q(0, "km"), q(0, "km")),
                                        maxCoords=(q(1000, "km"), q(1000, "km")))
     uw.use_strict_units(strict)
     uw.reset_default_model()
@@ -75,6 +79,28 @@ def _field(mesh, name, units, value, ncomp=1):
 
 def _values(var):
     return np.asarray(var.array, dtype=float).ravel()
+
+
+def _assert_slice_written(var, n, written, start):
+    """``var.array[:n] = x`` was stored as ``written`` (in the variable's units),
+    and the other rows kept ``start``.
+
+    A write through the variable is rank-local by local row and is then
+    synchronised, so a row that is a ghost copy of a node owned elsewhere takes
+    its owner's value. Only the rows this rank owns are checked: owned rows in the
+    slice hold ``written``, owned rows outside it hold ``start``. In serial every
+    row is owned. Reduced over the ranks (LAND) so they pass or fail together,
+    and a rank that dropped its part of the write fails all of them."""
+    values = _values(var)
+    # which local rows this rank owns (collective); on the wrapped base variable
+    owned = np.asarray(getattr(var, "_base_var", var)._owned_row_mask(), dtype=bool)
+    inside = np.arange(values.size) < n
+    ok = bool(np.all(np.isclose(values[owned & inside], written))
+              and np.all(np.isclose(values[owned & ~inside], start)))
+    comm = uw.mpi.comm
+    checked = comm.allreduce(int(np.count_nonzero(owned & inside)), op=uw.mpi._MPI.SUM)
+    assert checked > 0, "no rank owns a row of the slice: nothing was checked"
+    assert comm.allreduce(ok, op=uw.mpi._MPI.LAND), "an owned row is not the written or kept value"
 
 
 # --- a held slice refuses writes, with the hint ---------------------------------
@@ -231,10 +257,10 @@ def test_the_augmented_statement_itself_works(units_model):
 def test_a_slice_assigned_through_the_variable_converts(units_model):
     T = _field(units_model, "T_conv", "K", q(500, "K"))
     T.array[:2] = q(800000, "mK")
-    assert _values(T)[:2] == pytest.approx(800.0)
+    _assert_slice_written(T, 2, 800.0, 500.0)
     C = _field(units_model, "C_conv", "K", q(20, "degC"))
     C.array[:2] = q(30, "degC")
-    assert _values(C)[:2] == pytest.approx(303.15)
+    _assert_slice_written(C, 2, 303.15, 293.15)
 
 
 # --- copies and results are ordinary arrays --------------------------------------
@@ -251,11 +277,14 @@ def test_a_copy_and_a_result_are_writable(units_model):
 
 def test_a_variable_without_units_keeps_its_views():
     uw.reset_default_model()
-    mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+    mesh = uw.meshing.StructuredQuadBox(elementRes=(4, 4), minCoords=(0.0, 0.0),
                                         maxCoords=(1.0, 1.0))
     U = uw.discretisation.MeshVariable("U_view", mesh, 1, degree=1)
     U.data[:] = 1.0
     v = U.array[:2]
     v[...] = 5.0
-    assert np.asarray(U.data).ravel()[:3] == pytest.approx([5.0, 5.0, 1.0])
+    if uw.mpi.size == 1:
+        assert np.asarray(U.data).ravel()[:3] == pytest.approx([5.0, 5.0, 1.0])
+    else:
+        _assert_slice_written(U, 2, 5.0, 1.0)         # ghost rows take their owner's value
     uw.reset_default_model()

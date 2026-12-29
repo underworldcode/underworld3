@@ -2125,29 +2125,45 @@ class _NamedProduct(UWexpression):
 
     _recipe = None          # (the folding method, its two operands)
     _cached = None          # (the operands' held values when folded, the fold)
+    _tree = None            # the symbolic operator, whose plain fold _PLAIN_FOLDS holds
 
     def _held_values(self):
-        """The objects the fold reads: each named operand's held value, through
-        nested products. A writer of any of them (the .sym setter, or a direct
-        ._sym assignment, as constitutive models and snapshots make) replaces
-        the object, so a fold cached against these identities is current."""
+        """The objects the fold reads: each named operand's held value, at the
+        end of its chain of names and through nested products. A writer of any
+        of them (the .sym setter, or a direct ._sym assignment, as constitutive
+        models and snapshots make) replaces the object, so a fold cached
+        against these identities is current. The end of the chain, not the
+        operand's own ``_sym``: a constitutive parameter holds the user's
+        named expression, whose reassignment leaves the parameter's ``_sym``
+        the same object (#1463)."""
         method, a, b = self._recipe
         held = []
         for operand in (a, b):
-            if isinstance(operand, _NamedProduct) and operand._recipe is not None:
-                held.extend(operand._held_values())
-            elif isinstance(operand, UWexpression):
-                held.append(operand._sym)
+            if not isinstance(operand, UWexpression):
+                continue
+            end, value = _end_of_names(operand)
+            if isinstance(end, _NamedProduct) and end._recipe is not None:
+                held.extend(end._held_values())
+            else:
+                held.append(value)
         return held
 
     def _folded(self):
+        """The product of the operands' current values: a quantity, or, where an
+        operand now holds a plain number or expression, the plain product (the
+        quantity operator then returns a bare symbolic product, which has no
+        value of its own)."""
         held = self._held_values()
         cached = self._cached
         if cached is not None and len(cached[0]) == len(held) \
                 and all(x is y for x, y in zip(cached[0], held)):
             return cached[1]
         method, a, b = self._recipe
-        fold = method(a, b)._sym
+        result = method(a, b)
+        if isinstance(result, UWexpression):
+            fold = result._sym
+        else:
+            fold = _PLAIN_FOLDS[self._tree](_value_of(a), _value_of(b))
         self._cached = (held, fold)
         return fold
 
@@ -2164,17 +2180,29 @@ class _NamedProduct(UWexpression):
         self._cached = None
         UWexpression.sym.fset(self, new_value)
 
+    # The fold is read as an expression reads what it holds (UWexpression.value,
+    # .data, .units), so a plain product reads as a plain number.
     @property
     def value(self):
-        return UWexpression.value.fget(self) if self._recipe is None else self._folded().value
+        if self._recipe is None:
+            return UWexpression.value.fget(self)
+        fold = self._folded()
+        return getattr(fold, "value", fold)
 
     @property
     def data(self):
-        return UWexpression.data.fget(self) if self._recipe is None else self._folded().data
+        if self._recipe is None:
+            return UWexpression.data.fget(self)
+        fold = self._folded()
+        data = getattr(fold, "data", _ABSENT)
+        if data is not _ABSENT:
+            return data
+        return getattr(fold, "value", fold)
 
     @property
     def units(self):
-        return UWexpression.units.fget(self) if self._recipe is None else self._folded().units
+        return UWexpression.units.fget(self) if self._recipe is None \
+            else getattr(self._folded(), "units", None)
 
     @property
     def dimensionality(self):
@@ -2184,7 +2212,10 @@ class _NamedProduct(UWexpression):
 
     @property
     def quantity(self):
-        return UWexpression.quantity.fget(self) if self._recipe is None else self._folded()
+        if self._recipe is None:
+            return UWexpression.quantity.fget(self)
+        fold = self._folded()
+        return fold if isinstance(fold, UWQuantity) else UWQuantity(self.value, units=None)
 
     def to(self, target_units):
         return super().to(target_units) if self._recipe is None \
@@ -2203,11 +2234,43 @@ class _NamedProduct(UWexpression):
             else self._snapshot().to_compact()
 
 
+_A_CYCLE = object()     # the held value of a chain of names that returns to itself
+
+
+def _end_of_names(x):
+    """Follow a chain of named expressions, each holding the next, to its end:
+    ``(the last name, the object it holds)``. A named product that keeps its
+    recipe is an end in itself (its own operands are followed by its
+    ``_held_values``). A chain that returns to a name it has passed ends there,
+    holding ``_A_CYCLE``; such a chain cannot be evaluated anyway (its
+    ``.value`` recurses), and the walk must not. Each name is visited once, so
+    a chain of n names costs n attribute reads."""
+    seen = set()
+    while isinstance(x, UWexpression) and not (
+            isinstance(x, _NamedProduct) and x._recipe is not None):
+        if id(x) in seen:
+            return x, _A_CYCLE
+        seen.add(id(x))
+        inner = x._sym
+        if not isinstance(inner, UWexpression):
+            return x, inner
+        x = inner
+    return x, None
+
+
 def _a_held_named_quantity(x):
-    """A named expression holding a quantity, or a named product: an operand
-    whose folding froze its value."""
-    return isinstance(x, _NamedProduct) or (
-        isinstance(x, UWexpression) and isinstance(x._sym, UWQuantity))
+    """A named expression whose chain of names ends in a quantity, or a named
+    product: an operand whose folding froze its value. The whole chain: a
+    constitutive parameter is a named expression holding the user's named
+    expression, and a product of the parameter must follow the user's
+    reassignment as a product of the user's expression does (#1463)."""
+    if isinstance(x, _NamedProduct):
+        return True
+    if not isinstance(x, UWexpression):
+        return False
+    end, value = _end_of_names(x)
+    return (isinstance(end, _NamedProduct) and end._recipe is not None) \
+        or isinstance(value, UWQuantity)
 
 
 def _as_atom(x):
@@ -2237,6 +2300,7 @@ def _following_its_operands(tree):
                 product = _NamedProduct(result.name, tree(_as_atom(self), _as_atom(other)),
                                         _unique_name_generation=True)
                 product._recipe = (method, self, other)
+                product._tree = tree
                 return product
             return result
         return operator
@@ -2262,6 +2326,25 @@ def _reflected_quotient(a, b):
 def _reflected_difference(a, b):
     return sympy.Add(b, sympy.Mul(-1, a))
 
+
+def _value_of(x):
+    """An operand's current value for a plain fold: a name's value (to the end of
+    its chain), a bare quantity as itself."""
+    if not isinstance(x, UWexpression):
+        return x
+    value = x.value
+    # a SymPy number as a Python one, so a bare quantity's arithmetic takes it
+    return float(value) if isinstance(value, sympy.Number) else value
+
+
+# The plain fold of each operator, for operands that no longer hold quantities.
+_PLAIN_FOLDS = {
+    _product: lambda a, b: a * b,
+    _reflected_product: lambda a, b: b * a,
+    _quotient: lambda a, b: a / b,
+    _reflected_quotient: lambda a, b: b / a,
+    _reflected_difference: lambda a, b: b - a,
+}
 
 UWexpression.__mul__ = _following_its_operands(_product)(UWexpression.__mul__)
 UWexpression.__rmul__ = _following_its_operands(_reflected_product)(UWexpression.__rmul__)
