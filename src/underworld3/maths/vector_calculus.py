@@ -106,14 +106,16 @@ class mesh_vector_calculus:
             In 2D: scalar (out-of-plane component, i.e., vorticity).
         """
 
-        vector = self.to_vector(matrix)
-        vector_curl = sympy.vector.curl(vector)
+        V = self._components(matrix)
+        x, y, z = self.mesh.N.base_scalars()
+        d = self._d
+        curl_z = d(V[1], x) - d(V[0], y)
 
         if self.dim == 3:
-            return self.to_matrix(vector_curl)
+            return sympy.Matrix([[d(V[2], y) - d(V[1], z), d(V[0], z) - d(V[2], x), curl_z]])
         else:
             # if 2d, the out-of-plane vector is not defined in the basis so a scalar is returned (cf. vorticity)
-            return vector_curl.dot(self.mesh.N.k)
+            return curl_z
 
     def divergence(self, matrix):
         r"""
@@ -129,9 +131,8 @@ class mesh_vector_calculus:
         sympy.Expr
             Scalar divergence.
         """
-        vector = self.to_vector(matrix)
-        scalar_div = sympy.vector.divergence(vector)
-        return scalar_div
+        V = self._components(matrix)
+        return sympy.Add(*[self._d(V[i], x) for i, x in enumerate(self.mesh.N.base_scalars())])
 
     def gradient(self, scalar):
         r"""
@@ -150,8 +151,7 @@ class mesh_vector_calculus:
         if isinstance(scalar, sympy.Matrix) and scalar.shape == (1, 1):
             scalar = scalar[0, 0]
 
-        vector_gradient = sympy.vector.gradient(scalar)
-        return self.to_matrix(vector_gradient)
+        return sympy.Matrix([[self._d(scalar, x) for x in self.mesh.N.base_scalars()[: self.dim]]])
 
     def strain_tensor(self, vector):
         r"""
@@ -178,7 +178,7 @@ class mesh_vector_calculus:
         # Coerce vector to sympy.Matrix form
         matrix = self.to_matrix(vector)
 
-        L = matrix.jacobian(self.mesh.CoordinateSystem.N)
+        L = self.jacobian(matrix)
         E = (L + L.transpose()) / 2
 
         return E
@@ -265,9 +265,31 @@ class mesh_vector_calculus:
         else:
             matrix_form = matrix
 
-        jac = matrix_form.jacobian(self.mesh.CoordinateSystem.N)
+        if not isinstance(matrix_form, sympy.MatrixBase):
+            matrix_form = sympy.Matrix([matrix_form])
+        if matrix_form.rows != 1 and matrix_form.cols != 1:
+            raise TypeError("jacobian: the field must be a row or a column matrix")
+        X = self.mesh.CoordinateSystem.N
+        return sympy.Matrix(len(matrix_form), len(X),
+                            lambda i, j: self._d(matrix_form[i], X[j]))
 
-        return jac
+    @staticmethod
+    def _d(expr, coordinate):
+        """d expr / d coordinate through named expressions (#1484): sympy alone
+        takes a named expression, the mesh's r and theta among them, as a
+        constant."""
+        from underworld3.function.expressions import derivative_through_names
+
+        return derivative_through_names(expr, coordinate)
+
+    def _components(self, matrix):
+        """The three Cartesian components of a vector field (row or column
+        matrix, or sympy vector), the missing ones 0."""
+        if isinstance(matrix, sympy.vector.Vector):
+            return [matrix.dot(e) for e in self.mesh.N.base_vectors()]
+        if matrix.shape not in ((1, 2), (1, 3), (2, 1), (3, 1)):
+            raise ValueError(f"Unable to treat a matrix of size {matrix.shape} as a vector")
+        return list(matrix) + [sympy.S.Zero] * (3 - len(matrix))
 
 
 class mesh_vector_calculus_cylindrical(mesh_vector_calculus):

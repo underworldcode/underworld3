@@ -1507,7 +1507,11 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
         return is_constant_expr(self)
 
     def diff(self, *args, **kwargs):
-        """Differentiation - delegate to Symbol."""
+        """Differentiation as a ``Symbol``: by a coordinate this is 0, whatever
+        the expression's value (sympy calls it inside its own product and chain
+        rules, so it cannot follow the value without counting terms twice). For
+        the derivative through the value use ``uw.function.derivative(f, x)``
+        or ``mesh.vector.gradient`` and the other mesh operators (#1484)."""
         return Symbol.diff(self, *args, **kwargs)
 
     # =========================================================================
@@ -2296,6 +2300,49 @@ UWexpression.__rsub__ = _following_its_operands(_reflected_difference)(UWexpress
 # (UWexpression.__rmul__ hands q*L to them); this module defines the wrapper
 UWQuantity.__mul__ = _following_its_operands(_product)(UWQuantity.__mul__)
 UWQuantity.__truediv__ = _following_its_operands(_quotient)(UWQuantity.__truediv__)
+
+
+# ============================================================================
+# Differentiation by a coordinate through named expressions (#1484)
+# ============================================================================
+
+def derivative_through_names(expr, coordinate):
+    r"""The derivative of ``expr`` by a coordinate, through its named expressions.
+
+    A named expression is a sympy ``Symbol``, so sympy differentiates it as a
+    constant. Here each named expression ``e`` in ``expr`` whose value depends
+    on the coordinate adds its chain-rule term:
+
+    .. math::
+
+        \frac{dF}{dx} = \frac{\partial F}{\partial x}\Big|_{e}
+            + \sum_e \frac{\partial F}{\partial e}\,\frac{de}{dx},
+
+    with :math:`de/dx` taken the same way on ``e``'s value. The names stay in
+    the result as names (``f**2`` gives ``2*f*(df/dx)``), and are unwrapped,
+    as everywhere else, when the expression is compiled or evaluated.
+
+    ``coordinate`` is a mesh coordinate (``mesh.X[i]`` or ``mesh.N.x``);
+    another mesh's coordinates are constants to it.
+    """
+    known = {}
+
+    def through(f):
+        f = sympy.sympify(f)
+        result = sympy.diff(f, coordinate)  # every name held fixed
+        for name in sorted(f.atoms(UWexpression), key=lambda n: n.name):
+            key = id(name)
+            if key not in known:
+                known[key] = (name, sympy.S.Zero)  # also stops a cycle of names
+                value = name._sym
+                if isinstance(value, sympy.Basic) and not isinstance(value, sympy.MatrixBase):
+                    known[key] = (name, through(value))
+            inner = known[key][1]
+            if inner != 0:
+                result += sympy.diff(f, name) * inner
+        return result
+
+    return through(expr)
 
 
 # ============================================================================

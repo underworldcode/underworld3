@@ -1,5 +1,24 @@
 # CHANGES: Underworld3
 
+## 2026-12-30
+
+  - **The mesh's vector operators differentiate through named expressions
+    (#1484)**: ``mesh.vector.gradient``, ``divergence``, ``curl``, ``jacobian``
+    and ``strain_tensor`` treated every named expression as a constant,
+    silently. That included a user's ``uw.expression("f", x**2*y)`` (its
+    gradient was ``[0, 0]``) and the mesh's own ``r``, ``theta`` and ``phi``:
+    ``-mesh.vector.divergence(mesh.vector.gradient(r**4))`` was 0 on an
+    annulus, and a Poisson solve with it as the source was 38% off. The
+    operators now apply the chain rule through each named expression, one name
+    at a time, so names stay in the result as names (the gradient of ``f**2``
+    is ``2 f`` times the gradient of ``f``) and are unwrapped when compiled, as
+    before. Another mesh's coordinates are constants to them, as to
+    ``uw.function.derivative``.
+
+    ``sympy.diff(f, x)`` and ``f.diff(x)`` are unchanged and still 0 for a
+    named ``f``, as for any symbol (now documented): use
+    ``uw.function.derivative(f, x)``, which unwraps first, or the operators.
+
 ## 2026-12-29
 
   - **Each mesh's coordinates are its own (#1483)**: once a process had built a
