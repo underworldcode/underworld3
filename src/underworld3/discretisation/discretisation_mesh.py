@@ -7013,6 +7013,36 @@ class Mesh(Stateful, uw_object):
                 if old_dm_name is not None:
                     self.dm.setName(old_dm_name)
 
+        # The numbering the file's points are in, for read_checkpoint to check
+        # the reading mesh's against: the same point counts do not make the
+        # same points (#1477).
+        from ._point_numbering import ATTRIBUTE
+        digest = self._numbering_digest("own")
+        problem = None
+        if uw.mpi.rank == 0:
+            import h5py
+            try:
+                with h5py.File(checkpoint_file, "r+") as checkpoint_h5:
+                    checkpoint_h5.attrs[ATTRIBUTE] = digest
+            except OSError as err:     # rank 0 alone: agreed just below
+                problem = f"{type(err).__name__}: {err}"
+        problem = uw.mpi.comm.bcast(problem, root=0)
+        if problem is not None:
+            raise OSError(f"cannot record the mesh numbering in {checkpoint_file!r} "
+                          f"({problem})")
+
+    def _numbering_digest(self, kind):
+        """The digest of this mesh's point numbering (#1477, see
+        ``_point_numbering``): ``kind="own"`` in the numbering this mesh writes
+        sections in, ``"file"`` in the numbering of the file its topology SF
+        maps from (None when it has none). Collective."""
+        from ._point_numbering import numbering_digest, own_point_numbers, file_point_numbers
+        if kind == "own":
+            return numbering_digest(self.dm, own_point_numbers(self.dm))
+        if self.sf is None:
+            return None
+        return numbering_digest(self.dm, file_point_numbers(self.dm, self.sf))
+
     @timing.routine_timer_decorator
     def write_checkpoint(
         self,

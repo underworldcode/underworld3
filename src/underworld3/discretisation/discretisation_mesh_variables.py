@@ -542,6 +542,57 @@ def _point_map_verdict(saved_order, source_file):
     return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
 
 
+def _saved_mesh_file_for(filename):
+    """The mesh file written beside a variable file, by name:
+    ``<base>.mesh.<index>.h5`` for ``<base>.<variable>.<index>.h5``
+    (write_checkpoint) and ``<base>.mesh.<variable>.<index>.h5``
+    (write_timestep). None when the name has neither form."""
+    import re
+    match = re.match(r"^(.*?)\.(?:mesh\.)?[^.]+\.(\d+)\.h5$", os.path.basename(filename))
+    if match is None:
+        return None
+    return os.path.join(os.path.dirname(filename),
+                        f"{match.group(1)}.mesh.{match.group(2)}.h5")
+
+
+def _saved_mesh_digest(mesh_file):
+    """The numbering digest of the topology in ``mesh_file``, in its own point
+    numbers (``_point_numbering``), or None, on every rank, if it cannot be
+    loaded. Collective."""
+    from mpi4py import MPI as _MPI
+    from ._point_numbering import numbering_digest, file_point_numbers
+    digest, failed = None, 0
+    try:
+        with _short_io_path(mesh_file) as io_filename:
+            viewer = PETSc.ViewerHDF5().create(io_filename, "r", comm=PETSc.COMM_WORLD)
+            plex = PETSc.DMPlex().create(comm=PETSc.COMM_WORLD)
+            plex.setName("uw_mesh")
+            viewer.pushFormat(PETSc.Viewer.Format.HDF5_PETSC)
+            try:
+                sf = plex.topologyLoad(viewer)
+                digest = numbering_digest(plex, file_point_numbers(plex, sf))
+            finally:
+                viewer.popFormat()
+                viewer.destroy()
+                plex.destroy()
+    except Exception:          # sanctioned: unknown, agreed over the ranks below
+        failed = 1
+    if uw.mpi.comm.allreduce(failed, op=_MPI.MAX):
+        return None
+    return digest
+
+
+def _written_here(mesh, filename):
+    """Whether ``mesh``, in its present parallel layout, wrote ``filename``, on
+    every rank (agreed). Collective."""
+    from mpi4py import MPI as _MPI
+    written = getattr(mesh, "_petsc_reload_written", None) or {}
+    token = written.get(os.path.realpath(filename))
+    mine = token is not None and token == mesh._petsc_layout_token()
+    # every rank's layout must be the one it wrote with
+    return bool(uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN))
+
+
 def _si_array_in(values, var_units, var=None):
     """``values``, SI numbers of a variable declared in ``var_units``, as a
     UnitAwareArray in those units (a variable with units works in SI without
@@ -2546,14 +2597,30 @@ class _BaseMeshVariable(Stateful, uw_object):
                     if key in checkpoint_h5:
                         saved_order = checkpoint_h5[key][()]
                         break
+                from ._point_numbering import ATTRIBUTE as _NUMBERING
+                file_digest = checkpoint_h5.attrs.get(_NUMBERING)
+            if isinstance(file_digest, bytes):
+                file_digest = file_digest.decode()
             point_map = _point_map_verdict(saved_order, getattr(self.mesh, "_sf_source_file", None))
+            # a file written before #1477 has no digest; the mesh file written
+            # with it stands in if it is there and in the same layout
+            legacy_mesh_file = None
+            if file_digest is None:
+                candidate = _saved_mesh_file_for(filename)
+                if (candidate and os.path.exists(candidate)
+                        and _point_map_verdict(saved_order, candidate) == "match"):
+                    legacy_mesh_file = candidate
         else:
             checkpoint_group = None
             direct_vector_group = None
             point_map = None
+            file_digest = None
+            legacy_mesh_file = None
         checkpoint_group = uw.mpi.comm.bcast(checkpoint_group, root=0)
         direct_vector_group = uw.mpi.comm.bcast(direct_vector_group, root=0)
         point_map = uw.mpi.comm.bcast(point_map, root=0)
+        file_digest = uw.mpi.comm.bcast(file_digest, root=0)
+        legacy_mesh_file = uw.mpi.comm.bcast(legacy_mesh_file, root=0)
 
         # The default path maps the file's points through the mesh's topology SF,
         # which maps from the file the mesh was loaded from. That holds only when
@@ -2570,12 +2637,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         # the writing mesh's own layout is trusted then, as on a mismatch.
         unverified = point_map in (None, "gone", "no order")
         if not same_layout and (point_map == "mismatch" or unverified):
-            written = getattr(self.mesh, "_petsc_reload_written", None) or {}
-            token = written.get(os.path.realpath(filename))
-            mine = token is not None and token == self.mesh._petsc_layout_token()
-            # every rank's layout must be the one it wrote with
-            from mpi4py import MPI as _MPI
-            if uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN):
+            if _written_here(self.mesh, filename):
                 same_layout = True
             else:
                 source = getattr(self.mesh, "_sf_source_file", None)
@@ -2617,6 +2679,59 @@ class _BaseMeshVariable(Stateful, uw_object):
                 f"{filename} has no direct checkpoint vector for {data_name!r}. "
                 "Reload it with same_layout=False."
             )
+
+        # The point map, or the direct read, puts each stored value on the point
+        # with the same number. That is the point it was written on only if the
+        # two meshes number their points alike, and the same point counts do
+        # not make it so: the same geometry built by another route (another
+        # gmsh version, the cells or their vertices in another order) numbers
+        # its edges and faces differently, and values of degree 2 or more landed
+        # on the wrong ones with no error (#1477). The file's digest of the
+        # writing mesh's numbering is compared with this mesh's, in the file's
+        # point numbers (the direct read: in this mesh's own). A file written
+        # before has none: the mesh file written with it stands in where it is
+        # there, in the same layout; otherwise the read goes ahead with a
+        # warning, since most such files are read onto the mesh that wrote them.
+        if file_digest is None and legacy_mesh_file is not None:
+            file_digest = _saved_mesh_digest(legacy_mesh_file)
+        saved_mesh = _saved_mesh_file_for(filename) or "<name>.mesh.<index>.h5"
+        if file_digest is not None:
+            this_digest = self.mesh._numbering_digest("own" if same_layout else "file")
+            if this_digest != file_digest:
+                if same_layout:
+                    raise RuntimeError(
+                        f"read_checkpoint({filename!r}, same_layout=True): the "
+                        f"points of mesh '{self.mesh.name}' are numbered "
+                        f"differently from those of the mesh that wrote the file "
+                        f"(another partition, or the same geometry built by "
+                        f"another route), so the stored "
+                        f"vector would land on the wrong points. Rebuild the mesh "
+                        f"from the mesh file saved with the checkpoint "
+                        f"(uw.discretisation.Mesh({saved_mesh!r})) and read into a "
+                        f"variable on that, with same_layout=False.")
+                raise RuntimeError(
+                    f"read_checkpoint({filename!r}): its points are numbered for "
+                    f"another mesh than '{self.mesh.name}'. The point counts agree "
+                    f"but the edges, faces or cells are numbered differently (the "
+                    f"same geometry built by another route: another gmsh version, "
+                    f"or the cells or their vertices listed in another order), so "
+                    f"values would land on the wrong points. Rebuild the mesh from "
+                    f"the mesh file saved with the checkpoint "
+                    f"(uw.discretisation.Mesh({saved_mesh!r})) and read into a "
+                    f"variable on that; or, if the file holds fields/ (written "
+                    f"with create_xdmf=True), read it with read_timestep (the "
+                    f"coordinate remap).")
+        elif not _written_here(self.mesh, filename) and uw.mpi.rank == 0:
+            import warnings
+            warnings.warn(
+                f"read_checkpoint({filename!r}): the file was written before "
+                f"checkpoints recorded their mesh's numbering, and the mesh file "
+                f"written with it ({saved_mesh}) is not there in the same layout, "
+                f"so its numbering cannot be checked. If mesh '{self.mesh.name}' "
+                f"was built by another route than the mesh that wrote the file, "
+                f"values on edges and faces may land on the wrong ones; rebuilding "
+                f"the mesh from the mesh file saved with the checkpoint avoids "
+                f"that.", UserWarning, stacklevel=2)
 
         indexset, subdm = self.mesh.dm.createSubDM(self.field_id)
         sectiondm = self.mesh.dm.clone()
