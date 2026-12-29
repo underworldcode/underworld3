@@ -64,26 +64,47 @@ def _annulus(route):
     return st, v, A
 
 
+def _rows(v):
+    return np.asarray(v.array).reshape(np.asarray(v.array).shape[0], -1).copy()
+
+
+def _relative_error(v, scale, uref):
+    """Global ||scale*v - uref|| / ||uref|| over the rows this rank owns, so each
+    node counts once at any np (a local norm counts ghosts and differs by rank)."""
+    owned = np.asarray(getattr(v, "_base_var", v)._owned_row_mask(), dtype=bool)
+    diff = (scale * _rows(v) - uref)[owned]
+    num = uw.mpi.comm.allreduce(float(np.sum(diff ** 2)))
+    den = uw.mpi.comm.allreduce(float(np.sum(uref[owned] ** 2)))
+    return float(np.sqrt(num / den))
+
+
 def _tight_then_loose(st, v):
     st.tolerance = 1e-10
     st.solve()
-    uref = np.asarray(v.array).ravel().copy()
+    uref = _rows(v)
     st.tolerance = 1e-4
     st.solve()
     return uref
 
 
-@pytest.mark.parametrize("drop", [10.0, 100.0])
+@pytest.mark.parametrize("drop", [10.0, 100.0, 1000.0])
 @pytest.mark.parametrize("route", ["standard", "rotated"])
 def test_a_solve_after_a_load_drop_starts_from_zero_and_is_right(route, drop):
     st, v, A = _annulus(route)
     uref = _tight_then_loose(st, v)
     A.sym = sympy.Float(1.0 / drop)
+    st.tolerance = 1e-5
     st.solve()                                      # zero_init_guess=None
     assert _started_from_zero(st) is True
-    err = np.linalg.norm(np.asarray(v.array).ravel() * drop - uref) / np.linalg.norm(uref)
-    # from zero at tolerance 1e-4 the error is that of a cold solve; before the
-    # change the warm solve was 5.4e-3 / 6.3e-2 (standard), 3.9e-4 / 4.3e-3 (rotated)
+    err = _relative_error(v, drop, uref)
+    # From zero the error is that of a cold solve, a fraction of the tolerance:
+    # 2.4e-6 (standard) and 2.5e-6 (rotated) at np 1. At tolerance 1e-4 it was
+    # 5.0e-5, 7.8e-5 and 1.35e-4 at np 1, 2 and 4, so allow 3 times np 1's
+    # factor: the bound 1e-4 leaves a margin of at least 10 at np 4.
+    # The old warm start at this tolerance, global norm, np 1 (standard / rotated):
+    # 2.1e-5 / 2.2e-5 for a drop of 10, inside the bound, where the record above
+    # is what tells the two apart; 2.3e-4 / 2.4e-4 for 100 and about ten times
+    # that for 1000, outside it.
     assert err < 1e-4, err
 
 
@@ -104,7 +125,7 @@ def test_an_explicit_choice_is_honoured(route):
     A.sym = sympy.Float(1.0 / 100.0)
     st.solve(zero_init_guess=False)
     assert not _started_from_zero(st)
-    err = np.linalg.norm(np.asarray(v.array).ravel() * 100.0 - uref) / np.linalg.norm(uref)
+    err = _relative_error(v, 100.0, uref)
     assert err > 1e-3, err                          # the old field, as asked
     st.solve(zero_init_guess=True)
     assert not _started_from_zero(st)               # a cold start is not a switch
@@ -191,5 +212,5 @@ def test_an_elastic_solve_after_a_load_drop_starts_from_zero_and_is_right():
     fresh, uf, Af = block()
     Af.sym = sympy.Float(0.01)
     fresh.solve()
-    a, b = np.asarray(u.array).ravel(), np.asarray(uf.array).ravel()
-    assert np.linalg.norm(a - b) <= 1e-5 * np.linalg.norm(b)
+    # the two meshes are built alike, so their rows match on every rank
+    assert _relative_error(u, 1.0, _rows(uf)) <= 1e-5
