@@ -1419,6 +1419,29 @@ class UnitAwareArray(NDArray_With_Callback):
             return self._offset_element(value)
         return value
 
+    def take(self, indices, axis=None, out=None, mode="raise"):
+        """numpy's take(); one element of an array in degC or degF is a 0-d array
+        in that unit, as from indexing (C.take(0) * alpha gave 0.0300 for
+        1000 degC with no message)."""
+        result = super().take(indices, axis=axis, out=out, mode=mode)
+        if out is None and not isinstance(result, np.ndarray) and self._in_an_offset_unit():
+            return self._offset_element(result)
+        return result
+
+    @property
+    def flat(self):
+        """numpy's flat iterator; for an array in degC or degF, an element read
+        through it (C.flat[0], iterating) is a 0-d array in that unit, as from
+        indexing. Writing through it is numpy's."""
+        flat = np.ndarray.flat.__get__(self)
+        if not self._in_an_offset_unit():
+            return flat
+        return _OffsetFlat(self, flat)
+
+    @flat.setter
+    def flat(self, value):
+        np.ndarray.flat.__set__(self, value)
+
     def __round__(self, ndigits=None):
         """round() of one element (a 0-d array): with ``ndigits``, still in its
         units; without, the nearest int, as for a number."""
@@ -2247,6 +2270,45 @@ def _carry_row_owner(result, operands):
         result._row_owner = tag
     except AttributeError:
         pass                     # a plain ndarray (a comparison): no global reductions
+
+
+class _OffsetFlat:
+    """The flat iterator of an array in degC or degF. Reading an element
+    (``C.flat[0]``, iterating) gives a 0-d array in that unit, as indexing does,
+    so arithmetic with it is refused; a slice or a list of indices gives an array
+    in that unit. Writing, ``len``, ``index``, ``coords`` and ``np.asarray`` are
+    numpy's flat iterator's."""
+
+    def __init__(self, array, flat):
+        self._array = array
+        self._flat = flat
+
+    def __getitem__(self, key):
+        result = self._flat[key]
+        if isinstance(result, np.ndarray):
+            return UnitAwareArray(result, units=self._array._units,
+                                  unit_checking=self._array._unit_checking,
+                                  auto_convert=self._array._auto_convert)
+        return self._array._offset_element(result)
+
+    def __setitem__(self, key, value):
+        self._flat[key] = value
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return self._array._offset_element(next(self._flat))
+
+    def __len__(self):
+        return len(self._flat)
+
+    def __array__(self, dtype=None, copy=None):
+        result = np.asarray(self._flat.__array__())
+        return result if dtype is None else result.astype(dtype)
+
+    def __getattr__(self, name):
+        return getattr(self._flat, name)
 
 
 def _is_offset_unit(units, _cache={}):

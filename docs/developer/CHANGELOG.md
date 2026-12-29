@@ -36,7 +36,8 @@ What you must change:
   back. A file written when a field could be declared in degC is still read,
   into a field in K, with one message; a swarm variable gives the same message.
 - One element of an array in degC or degF (`A[0]`, `T.array.to("degC")[0, 0, 0]`,
-  `A.item(0)`, iterating) is a 0-d array in that unit. It used to be a bare
+  `A.item(0)`, iterating, `A.flat[0]`, iterating `A.flat`, `A.take(0)`) is a 0-d
+  array in that unit. It used to be a bare
   number holding the degC magnitude, so `T.array.to("degC")[0, 0, 0] * alpha`
   gave 0.0300 for 1000 degC, where 0.0382 is right, with no message. Arithmetic
   with an element is now refused like the array's, and `.to("K")` converts it.
@@ -44,8 +45,18 @@ What you must change:
   `np.savetxt(np.asarray(A))` still give the degC numbers, and `A.tolist()` still
   gives plain degC numbers. An element of an array in other units is a plain
   number, as before. Arithmetic on a 0-d array with units gives a quantity: it
-  used to give a bare number with the units dropped. For an array, the message
-  suggests `A.to("K")`.
+  used to give a bare number with the units dropped. `abs()` and `round()` of
+  such a quantity give a quantity in the same units (`round(q)` with no digits
+  gives an int). Two things change with it: `json.dumps` of the result raises
+  `TypeError` (it gave the number; use `float()` or `.magnitude`), and
+  `np.array([r1, r2])` of results is an object array of quantities (its sum is
+  still right). For an array, the message suggests `A.to("K")`.
+- These forms give the plain degC numbers and are taken as an explicit choice,
+  with no check: `float(t)`, `A.tolist()`, `np.asarray(A)`, `A.magnitude`,
+  `A.view(np.ndarray)`, and a list of elements made into an array,
+  `np.array([A[0], A[1]])`, which is read like `np.asarray(A)`. Arithmetic on
+  what they give is the user's: multiply a degC number by `alpha` and you get
+  the degC answer.
 - Give a reference temperature (`set_reference_quantities`) in K: one in degC or
   degF is refused (`1000 degC`, meant as a temperature scale, became 1273.15 K).
 

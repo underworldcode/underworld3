@@ -831,6 +831,35 @@ class UWQuantity:
         else:
             return UWQuantity(-self._value)
 
+    def __abs__(self) -> 'UWQuantity':
+        """abs(), in the same units. Refused for a point on a degC/degF scale,
+        as negation is. A 0-d result with units is a UWQuantity where it was a
+        bare number, so abs() of it must keep working."""
+        self._refuse_temperature_arithmetic()
+        if self._pint_qty is not None:
+            result = abs(self._pint_qty)
+            return UWQuantity(result.magnitude, result.units)
+        return UWQuantity(abs(self._value))
+
+    def __round__(self, ndigits=None):
+        """round(): with ``ndigits``, a quantity in the same units; without, the
+        nearest int, as for a number."""
+        if ndigits is None:
+            return round(float(self))
+        return self.round(ndigits)
+
+    def round(self, decimals=0, out=None):
+        """np.round() of the value, in the same units (an offset unit kept)."""
+        if out is not None:
+            raise TypeError("UWQuantity.round() does not take out=")
+        value = np.round(self._value, decimals)
+        if self._pint_qty is None:
+            return UWQuantity(value)
+        result = UWQuantity(value, self._pint_unit, _normalise_offset=False)
+        if hasattr(self, "_offset_unit"):
+            result._offset_unit = self._offset_unit
+        return result
+
     # =========================================================================
     # Comparisons - Via Pint
     # =========================================================================

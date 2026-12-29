@@ -327,6 +327,9 @@ _ELEMENT = {
     "item": lambda A: A.item(0),
     "iterate": lambda A: next(iter(A)),
     "negative-index": lambda A: A[-1],
+    "flat-index": lambda A: A.flat[0],
+    "flat-iterate": lambda A: next(iter(A.flat)),
+    "take": lambda A: A.take(0),
 }
 
 
@@ -393,8 +396,11 @@ def test_one_element_of_a_field_read_in_degC_is_refused_in_arithmetic(model):
     reads = {}
     if T.array.shape[0]:
         reads["array"] = T.array.to("degC")[0, 0, 0]
+        reads["array-flat"] = T.array.to("degC").flat[0]
+        reads["array-take"] = T.array.to("degF").take(0).to("degC")
     if at.size:
         reads["evaluate"] = at[0, 0, 0]
+        reads["evaluate-flat"] = at.flat[0]
     for how, t in reads.items():
         with pytest.raises(ValueError, match=_REFUSED):
             t * _ALPHA
@@ -467,6 +473,105 @@ def test_one_element_of_a_degC_array_rounds():
     with pytest.raises(ValueError, match=_REFUSED):
         t * 2
     assert round(_degC((20.6,))[0]) == 21
+
+
+# --- .flat and .take() of a degC array -------------------------------------------
+# C.flat[0], iterating C.flat and C.take(0) gave the bare degC number, so
+# C.flat[0] * alpha gave 0.0300 for 1000 degC with no message (right: 0.0382).
+# They give one element, as indexing does; on arrays in other units they are
+# numpy's.
+
+def test_flat_and_take_of_a_many_dimensional_degC_array_give_elements():
+    C = _degC((1000.0, 20.0, 30.0, 40.0)).reshape(2, 2, 1)
+    for how, t in {"flat": C.flat[0], "flat-iterate": next(iter(C.flat)),
+                   "take": C.take(0), "take-negative": C.take(-1)}.items():
+        with pytest.raises(ValueError, match=_REFUSED):
+            t * _ALPHA
+    assert float(C.flat[0].to("K") * _ALPHA) == pytest.approx(1273.15 * 3e-5)
+    assert [float(x) for x in C.flat] == [1000.0, 20.0, 30.0, 40.0]
+    assert len(C.flat) == 4
+    part = C.flat[1:3]                       # a slice is an array in degC, refused
+    assert np.allclose(np.asarray(part), [20.0, 30.0])
+    with pytest.raises(ValueError, match=_ARRAY_REFUSED):
+        part * 2
+    taken = C.take([0, 3])
+    assert np.allclose(np.asarray(taken), [1000.0, 40.0])
+    with pytest.raises(ValueError, match=_ARRAY_REFUSED):
+        taken * 2
+
+
+def test_flat_and_take_of_a_kelvin_array_are_numpy_s():
+    A = _degC((293.15, 300.0, 310.0), unit="K")
+    assert type(A.flat[0]) is np.float64 and A.flat[0] == pytest.approx(293.15)
+    assert type(A.take(1)) is np.float64 and A.take(1) == pytest.approx(300.0)
+    assert [type(x) for x in A.flat] == [np.float64] * 3
+    A.flat[2] = 5.0                          # writing through .flat still works
+    assert np.asarray(A)[2] == 5.0
+
+
+def test_writing_through_flat_into_a_degC_array_still_works():
+    C = _degC((20.0, 30.0))
+    C.flat[1] = 35.0
+    assert np.allclose(np.asarray(C), [20.0, 35.0])
+
+
+def test_an_element_from_flat_assigned_into_a_kelvin_field_converts(model):
+    if model == "references":
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2), minCoords=(0.0, 0.0),
+                                            maxCoords=(q(1, "km"), q(1, "km")))
+    else:
+        mesh = uw.meshing.StructuredQuadBox(elementRes=(2, 2))
+    strict = uw.is_strict_units_active()
+    uw.use_strict_units(model == "references")
+    try:
+        T = uw.discretisation.MeshVariable("Tflat", mesh, 1, degree=1, units="K")
+        C = _degC((1000.0, 20.0))
+        with uw.synchronised_array_update():
+            T.array[...] = C.flat[0]
+        values = np.asarray(T.array.to("K")).ravel()
+        assert np.allclose(values, 1273.15), (values.min(), values.max())
+    finally:
+        uw.use_strict_units(strict)
+
+
+# --- abs() and round() of a quantity ----------------------------------------------
+# A 0-d result with units is now a UWQuantity where it was a bare number, so
+# abs() and round() of it must still work: they give a quantity in its units.
+
+def _metres(value):
+    from underworld3.utilities.unit_aware_array import UnitAwareArray
+    return UnitAwareArray(np.asarray(value), units="m")
+
+
+def test_abs_of_a_quantity_keeps_its_units():
+    for v in (q(-3.0, "m"), -_metres(2.0) * 1.5):
+        a = abs(v)
+        assert a.to("m").magnitude == pytest.approx(abs(float(np.asarray(v.to("m").magnitude))))
+        b = np.abs(v)
+        assert float(np.asarray(b.to("m").magnitude)) == pytest.approx(
+            float(a.to("m").magnitude))
+    assert abs(q(-2.0, "km")).to("m").magnitude == pytest.approx(2000.0)
+    assert abs(q(-4.0)) == pytest.approx(4.0)
+
+
+def test_abs_of_a_degC_temperature_is_refused_like_its_negation():
+    with pytest.raises(ValueError, match=_REFUSED):
+        -q(20, "degC")
+    with pytest.raises(ValueError, match=_REFUSED):
+        abs(q(20, "degC"))
+    assert abs(q(20, "degC").to("K")).to("K").magnitude == pytest.approx(293.15)
+
+
+def test_round_of_a_quantity_keeps_its_units():
+    r = round(q(3.333, "m"), 1)
+    assert r.to("m").magnitude == pytest.approx(3.3) and str(r.units) == "meter"
+    assert round(q(3.6, "m")) == 4 and isinstance(round(q(3.6, "m")), int)
+    n = np.round(q(3.333, "m"), 1)
+    assert n.to("m").magnitude == pytest.approx(3.3)
+    m = round(_metres(2.0) * 3.333, 2)
+    assert float(np.asarray(m.to("m").magnitude)) == pytest.approx(6.67)
+    assert float(np.asarray(np.round(_metres(2.0) * 3.333, 1).to("m").magnitude)) \
+        == pytest.approx(6.7)
 
 
 # --- the notice of an old degC file is collective ---------------------------------
