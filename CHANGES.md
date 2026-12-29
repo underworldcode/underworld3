@@ -20,6 +20,16 @@
     in the mesh. Calling it on one rank alone, which happened to work before,
     now hangs.
 
+  - **The facet restore's nearest-facet search is vectorised (#1460)**: it
+    looped over the points in Python, each against its own candidate facets.
+    It now takes a table of points at a time, in blocks of bounded size, and
+    gives the same answers bit for bit. For 24k points the restore went from
+    0.99 to 0.10 s on an annulus, 3.4 to 0.62 s on a spherical shell, and 3.3 to
+    0.55 s on a dented 3-D box; five swarm advection steps on that box went
+    from 22 to 2.9 s. Every mesh without an analytic restore uses it
+    (``SphericalShell``, meshes read from a file, deformed meshes), as does
+    swarm advection near a curved wall.
+
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
     ``mesh.data``, which is in metres when the model has reference quantities,
