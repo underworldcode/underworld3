@@ -2368,21 +2368,33 @@ class SolverBaseClass(uw_object):
         zero, and ``||F(x0)||``, the old load's size, made the target d times too
         loose: a drop of 100 left an annulus 6% wrong and reported converged. So a
         warm start that ``zero_init_guess=None`` chose starts from zero when
-        ``||F(x0)|| > F_0``, with ``F_0`` the equation's own reference at rest: the
-        stationary ``||F(0)||``, elasticity's floored one, the rotated route's load
-        scale S (#1458). An ordinary warm start, a better guess than zero, keeps its
-        field. Excluded, each keeping its field: an explicit ``zero_init_guess``, a
-        solve with memory (its old field is the last step's answer and its reference
-        the step's increment), a weakly imposed datum (``||F(0)||`` measures the
-        penalty) and a projection. The norms are global and the verdict is reduced
-        over the ranks, so it is the same on every rank. COLLECTIVE."""
+        ``||F(x0)|| > F_0 > 0``, with ``F_0`` the equation's own reference at rest:
+        the stationary ``||F(0)||``, elasticity's floored one, the rotated route's
+        load scale S (#1458). An ordinary warm start, a better guess than zero, keeps
+        its field; so does a solve whose ``F_0`` is zero, where zero is itself a root
+        and round-off in ``F(x0)`` is no reason to leave a converged answer (a
+        homogeneous nonlinear problem with a nonzero solution).
+
+        Ordinary stepping can switch too, where the last step's field is a worse guess
+        than zero (a strong viscosity anomaly that moves). A problem with several
+        solutions whose answer must be followed from one to the next should pass
+        ``zero_init_guess=False``, which is always honoured.
+
+        Excluded, each keeping its field: an explicit ``zero_init_guess``, a solve
+        whose reference is its own increment (:meth:`_carries_memory`: a history in
+        ``DuDt``/``DFDt``, whose old field is the last step's answer), a weakly
+        imposed datum (``||F(0)||`` measures the penalty) and a projection. A solid
+        law that keeps its history in its own state (Maxwell, power-law
+        viscoelastic, elastoplastic) is stationary at each step and eligible. The
+        norms are global and the verdict is reduced over the ranks, so it is the
+        same on every rank. COLLECTIVE."""
         from mpi4py import MPI
         eligible = (self._start_from_zero_if_worse and self._may_start_from_zero
                     and self._resolved_reference_rule() == "stationary"
                     and not self._carries_memory() and not self._weak_datum())
         if not eligible:
             return False
-        worse = int(bool(np.isfinite(F_0) and F_x0 > F_0))
+        worse = int(bool(np.isfinite(F_0) and F_0 > 0.0 and F_x0 > F_0))
         return bool(uw.mpi.comm.allreduce(worse, op=MPI.MAX))
 
     def _solve_yield_homotopy(self, homotopy_options=None, verbose=False,

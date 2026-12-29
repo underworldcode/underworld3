@@ -8,9 +8,12 @@ the target was d times too loose: on an annulus, a drop of 100 left the answer
 
 With ``zero_init_guess=None`` (the default) a solve now starts from zero when
 ``||F(x0)|| > ||F(0)||``: the rotated route compares with its load scale S
-(#1458), elasticity with its floored reference. An explicit ``True`` or
-``False`` is always honoured. A solve with memory, a weakly imposed datum or a
-projection keeps the old field. The decision is the same on every rank.
+(#1458), elasticity with its floored reference. Where that reference is zero
+the old field is kept: zero is then itself a root. An explicit ``True`` or
+``False`` is always honoured. A solve whose reference is its own increment (a
+history in DuDt/DFDt), a weakly imposed datum or a projection keeps the old
+field; a solid law with its history in its own state is eligible, and so is
+ordinary stepping. The decision is the same on every rank.
 """
 import numpy as np
 import pytest
@@ -214,3 +217,137 @@ def test_an_elastic_solve_after_a_load_drop_starts_from_zero_and_is_right():
     fresh.solve()
     # the two meshes are built alike, so their rows match on every rank
     assert _relative_error(u, 1.0, _rows(uf)) <= 1e-5
+
+
+def _box(cell=0.12):
+    return uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
+                                             cellSize=cell, qdegree=3)
+
+
+def test_a_converged_root_of_a_problem_with_zero_residual_at_rest_is_kept():
+    """Where F(0) = 0, zero is itself a root, and round-off in F(x0) is no reason to
+    leave a converged answer. Poisson with source lam T - T^3, zero walls: from a
+    guess, the solve finds the nonzero root (max 5.54 at lam 40); solved again with
+    the default, and then at a slightly larger lam, it keeps following that root.
+    Before this was guarded the repeat returned T = 0 and reported convergence."""
+    _COUNT[0] += 1
+    mesh = _box()
+    lam = uw.function.expression(rf"\lambda_{{{_COUNT[0]}}}", sympy.Float(40.0), "lam")
+    s = uw.systems.Poisson(mesh)
+    s.tolerance = 1e-6
+    s.constitutive_model = uw.constitutive_models.DiffusionModel
+    s.constitutive_model.Parameters.diffusivity = 1.0
+    T = s.u.sym[0]
+    s.f = lam * T - T ** 3
+    for wall in ("Bottom", "Top", "Left", "Right"):
+        s.add_essential_bc((0.0,), wall)
+    s.petsc_options["ksp_type"] = "preonly"
+    s.petsc_options["pc_type"] = "lu"
+    xy = np.asarray(s.u.coords)
+    s.u.data[:, 0] = 5 * np.sin(np.pi * xy[:, 0]) * np.sin(np.pi * xy[:, 1])
+    s.solve(zero_init_guess=False)
+    top = uw.mpi.comm.allreduce(float(np.abs(s.u.data).max()), op=__import__("mpi4py").MPI.MAX)
+    assert top > 5.0, top
+    for value in (40.0, 40.4):
+        lam.sym = sympy.Float(value)
+        s.solve()
+        assert not s._convergence_reference["started_from_zero"], value
+        top = uw.mpi.comm.allreduce(float(np.abs(s.u.data).max()), op=__import__("mpi4py").MPI.MAX)
+        assert top > 5.0, (value, top)
+
+
+def test_a_power_law_solve_that_starts_from_zero_takes_the_picard_step():
+    """A nonlinear solve that leaves its old field for zero takes the cold start's
+    automatic Picard step, as a first solve from zero does."""
+    _COUNT[0] += 1
+    k = _COUNT[0]
+    mesh = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.15)
+    x, y = mesh.X
+    r = sympy.sqrt(x**2 + y**2)
+    th = sympy.atan2(y, x)
+    v = uw.discretisation.MeshVariable(f"V{k}", mesh, 2, degree=2)
+    p = uw.discretisation.MeshVariable(f"P{k}", mesh, 1, degree=1)
+    st = uw.systems.Stokes(mesh, velocityField=v, pressureField=p)
+    st.constitutive_model = uw.constitutive_models.ViscousFlowModel
+    E = st.strainrate
+    e2 = sympy.sqrt(sum(E[i, j] ** 2 for i in range(2) for j in range(2)) / 2 + 1e-8)
+    st.constitutive_model.Parameters.shear_viscosity_0 = e2 ** (-2.0 / 3.0)   # n = 3
+    st.petsc_use_pressure_nullspace = True
+    A = uw.function.expression(rf"A_{{{k}}}", sympy.Float(1.0), "load")
+    st.bodyforce = A * sympy.Matrix([x / r, y / r]) * sympy.cos(2 * th)
+    st.add_dirichlet_bc((0.0, 0.0), "Lower")
+    st.add_dirichlet_bc((0.0, 0.0), "Upper")
+    st.tolerance = 1e-5
+    st.solve()
+    assert st._picard_stages, "the first, cold solve takes the Picard step"
+    st.solve()                                       # an ordinary warm start: no Picard
+    assert not st._convergence_reference["started_from_zero"]
+    assert not st._picard_stages
+    A.sym = sympy.Float(0.1)
+    st.solve()
+    assert st._convergence_reference["started_from_zero"] is True
+    assert st._picard_stages and st._picard_stages["picard_iterations"] >= 1, st._picard_stages
+    assert st.snes.getConvergedReason() > 0
+
+
+def test_ordinary_stepping_can_start_from_zero_and_is_right():
+    """Ordinary stepping can switch: a constant load and a strong viscosity anomaly
+    (contrast e^12) that moves a fifth of its width each step make the last step's
+    field a worse guess than zero. Each such step is as right as a cold solve."""
+    _COUNT[0] += 1
+    k = _COUNT[0]
+    mesh = _box(0.1)
+    X = mesh.X
+    psi = uw.function.expression(rf"\psi_{{{k}}}", sympy.Float(0.0), "centre angle")
+    c = (0.5 + 0.25 * sympy.cos(psi), 0.45 + 0.2 * sympy.sin(psi))
+    T = sympy.exp(-((X[0] - c[0]) ** 2 + (X[1] - c[1]) ** 2) / 0.015)
+
+    def stokes(tol):
+        st = uw.systems.Stokes(mesh)
+        st.tolerance = tol
+        st.constitutive_model = uw.constitutive_models.ViscousFlowModel
+        st.constitutive_model.Parameters.shear_viscosity_0 = sympy.exp(-12.0 * T)
+        st.bodyforce = sympy.Matrix([0, T])
+        st.add_essential_bc((0.0, 0.0), "Bottom")
+        st.add_essential_bc((0.0, None), "Left")
+        st.add_essential_bc((0.0, None), "Right")
+        return st
+
+    st, tight = stokes(1e-4), stokes(1e-9)
+    switched = 0
+    for i in range(4):
+        psi.sym = sympy.Float(0.2 * i)
+        st.solve()
+        tight.solve(zero_init_guess=True)
+        if i:
+            switched += bool(st._convergence_reference["started_from_zero"])
+        assert _relative_error(st.u, 1.0, _rows(tight.u)) < 1e-3, i
+    assert switched >= 1, switched
+
+
+def test_a_viscoelastic_step_after_a_load_drop_starts_from_zero():
+    """A law that keeps its history in its own state (here Maxwell, on Elasticity)
+    is eligible: its stationary step after a tenfold drop of the wall load starts
+    from zero, and gives the step a cold start from the same state gives."""
+    def block():
+        _COUNT[0] += 1
+        mesh = _box(0.2)
+        X = mesh.X
+        s = uw.systems.Elasticity(mesh, degree=2)
+        s.constitutive_model = uw.constitutive_models.solid.MaxwellViscoelastic
+        P = s.constitutive_model.Parameters
+        P.shear_modulus, P.bulk_modulus, P.shear_viscosity = 1.0, 5.0 / 3.0, 2.0
+        amp = uw.function.expression(rf"a_{{mx{_COUNT[0]}}}", sympy.Float(1.0), "amp")
+        s.add_essential_bc((0.0, 0.0), "Bottom")
+        s.add_essential_bc((0.02 * amp, -0.01 * amp * (1 + X[0])), "Top")
+        s.tolerance = 1e-8
+        return s, amp
+
+    (a, amp_a), (b, amp_b) = block(), block()
+    for step in range(3):
+        if step == 2:
+            amp_a.sym = amp_b.sym = sympy.Float(0.1)
+        a.solve(timestep=0.4)
+        b.solve(timestep=0.4, zero_init_guess=(step == 2))
+    assert a._convergence_reference["started_from_zero"] is True
+    assert _relative_error(a.u, 1.0, _rows(b.u)) < 1e-6
