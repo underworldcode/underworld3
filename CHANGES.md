@@ -1,5 +1,33 @@
 # CHANGES: Underworld3
 
+## 2026-12-29
+
+  - **Each mesh's coordinates are its own (#1483)**: once a process had built a
+    second mesh, ``uw.function.derivative`` by that mesh's coordinates could
+    return **0** for a derivative that is not zero, silently. A convergence
+    study that built its source term this way solved -lap(u) = 0 on every mesh
+    after the first (relative error 1.0). ``sympy.diff`` of an unwrapped
+    expression, or of one written in ``mesh.N``, did the same, and so did
+    differentiating after moving an expression to another mesh with ``subs``.
+    One mesh was enough if anything else had built the expression in a
+    coordinate system named ``N``.
+
+    Every mesh built its coordinate system as ``CoordSys3D("N")``, and the
+    coordinates of two systems with one name are equal to sympy, so its cache
+    gave the second mesh the first mesh's expressions. Each mesh now has a
+    coordinate system of its own. Its coordinates still print as ``N.x``,
+    ``N.y``, ``N.z`` (``\Gamma.x`` ... for the normal), in ``str``, LaTeX and
+    the generated code, which is unchanged. A derivative by another mesh's
+    coordinate is 0, as the coordinate design intends; an expression meant for
+    another mesh is moved with ``expr.subs({m1.X[i]: m2.X[i]})``.
+    ``mesh.N`` itself prints under its new name (``N_uw0``, ...).
+
+    A coordinate system of the user's own, ``CoordSys3D("N")``, is no longer
+    the mesh's. Expressions in it still evaluate and solve as before, by axis,
+    but ``sympy.diff`` by ``mesh.N.x`` gives 0 and vector products with the
+    mesh's unit vectors stay unevaluated (printing as ``Dot(N.i, N.i)``):
+    write such expressions in ``mesh.X`` or ``mesh.N``.
+
 ## 2026-12-27
 
   - **A changed constitutive parameter reaches every product of it, with units

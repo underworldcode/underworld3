@@ -70,12 +70,15 @@ def _reference(e, P):
     return np.moveaxis(out, -1, 0)
 
 
-def test_the_coordinate_objects_are_equal_but_not_transitively():
-    """The premise: if this ever stops holding, the test below proves less."""
+def test_the_coordinates_of_two_meshes_are_no_longer_equal():
+    """The premise of the failure, as it stood: two meshes' plain scalars were
+    equal and hashed alike. Since #1483 each mesh has a coordinate system of its
+    own, so they are not; the replacement by type and axis checked below holds
+    either way, and still matters for a coordinate system of the user's own."""
     m1, m2 = _boxes()
     y1, y2, Y2 = m1.N.base_scalars()[1], m2.N.base_scalars()[1], m2.X[1]
-    assert y1 == y2 and y2 == Y2 and not (y1 == Y2)
-    assert hash(y1) == hash(y2) == hash(Y2)
+    assert not (y1 == y2) and y2 == Y2 and not (y1 == Y2)
+    assert hash(y1) != hash(y2) and hash(y2) == hash(Y2)
 
 
 def test_every_coordinate_becomes_the_argument_whatever_its_system():

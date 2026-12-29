@@ -124,6 +124,9 @@ class UWCoordinate(BaseScalar):
         # Cache the original BaseScalar for equality comparison
         # This is what makes sympy.diff() work!
         self._original_base_scalar = system.base_scalars()[index]
+        # print under the plain scalar's name: a mesh's system has a name of
+        # its own (#1483) but its scalars print as N.x, N.y, N.z
+        self._name = self.name = self._original_base_scalar._name
 
         # Track for debugging
         UWCoordinate._coordinate_count += 1

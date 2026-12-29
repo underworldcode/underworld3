@@ -2,6 +2,7 @@ from typing import Optional, Tuple, Union
 from enum import Enum
 from contextlib import contextmanager
 
+import itertools
 import numbers
 import os
 import weakref
@@ -32,6 +33,31 @@ import underworld3.timing as timing
 ## Introduce these two specific types of coordinate tracking vector objects
 
 from sympy.vector import CoordSys3D
+
+
+# Every mesh used to build its coordinate system as CoordSys3D("N"). The base
+# scalars of two systems with the same name are equal and hash alike, so
+# sympy's cache handed one mesh expressions built from another mesh's scalars,
+# and a derivative by the second mesh's coordinate came back 0 (#1483). Each
+# mesh now has a system of its own, under a name used once per process; its
+# scalars and unit vectors keep the printed names of the plain system, so
+# str(), latex and the generated code read as before.
+_own_coordinate_systems = itertools.count()
+
+
+def _own_coordinate_system(shown_as):
+    """A ``CoordSys3D`` used by one mesh only, printing as ``CoordSys3D(shown_as)``."""
+    stem = shown_as.lstrip("\\")
+    own = CoordSys3D(f"{stem}_uw{next(_own_coordinate_systems)}")
+    plain = CoordSys3D(shown_as)
+    for mine, shown in zip(own.base_scalars() + own.base_vectors(),
+                           plain.base_scalars() + plain.base_vectors()):
+        mine._name = shown._name
+        mine._pretty_form = shown._pretty_form
+        mine._latex_form = shown._latex_form
+        if hasattr(shown, "name"):
+            mine.name = shown.name
+    return own
 
 
 class _SolverRegister:
@@ -2061,7 +2087,7 @@ class Mesh(Stateful, uw_object):
 
         from sympy.vector import CoordSys3D
 
-        self._N = CoordSys3D(f"N")
+        self._N = _own_coordinate_system("N")
 
         # Tidy some of this printing without changing the
         # underlying vector names (as these are part of the code generation system)
@@ -2073,7 +2099,7 @@ class Mesh(Stateful, uw_object):
         self._N.j._latex_form = r"\mathbf{\hat{\mathbf{e}}_1}"
         self._N.k._latex_form = r"\mathbf{\hat{\mathbf{e}}_2}"
 
-        self._Gamma = CoordSys3D(r"\Gamma")
+        self._Gamma = _own_coordinate_system(r"\Gamma")
 
         self._Gamma.x._latex_form = r"\Gamma_x"
         self._Gamma.y._latex_form = r"\Gamma_y"
