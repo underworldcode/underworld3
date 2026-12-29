@@ -9,8 +9,8 @@ facet index decides ties, and the span decides which normal the side test uses.
 The reference below is the per-point loop as it was, verbatim.
 
 The cost is checked by counting, not timing: the kernels are called once per
-width of candidate table, not once per point, and no block holds more pairs
-than its budget.
+block of a candidate table, not once per point, and no block holds more than
+its budget of 250,000 pairs.
 """
 
 import numpy as np
@@ -223,7 +223,8 @@ def test_the_restore_finds_what_the_loop_over_every_facet_finds(make):
 def test_the_search_calls_its_kernel_per_table_not_per_point(make, monkeypatch):
     mesh = make()
     fpts, _, _ = mesh._boundary_facet_geometry(with_corner_normals=True)
-    pts = _points_near_the_walls(mesh, fpts, np.random.default_rng(11))
+    # tiled, so that the tables are wider than one block and must split
+    pts = np.tile(_points_near_the_walls(mesh, fpts, np.random.default_rng(11)), (24, 1))
     name = "_nearest_on_facets_2d" if mesh.cdim == 2 else "_nearest_on_facets_3d"
 
     calls, blocks = [], []
@@ -243,9 +244,12 @@ def test_the_search_calls_its_kernel_per_table_not_per_point(make, monkeypatch):
     mesh._nearest_boundary_facets(pts)
 
     widths = int(np.ceil(np.log2(max(1, len(fpts)) / 16))) + 1
-    assert sum(calls) == len(pts)
-    assert len(calls) <= widths, (len(calls), len(pts))
     pairs = [int(np.prod(b)) for b in blocks]
-    assert max(pairs) <= 2_000_000
+    budget = 250_000
+    assert sum(calls) == len(pts)
+    assert sum(pairs) > 2 * budget, sum(pairs)          # the blocks are exercised
+    assert max(pairs) <= budget, max(pairs)
+    # one call per block: a table splits into ceil(its pairs / budget) blocks
+    assert len(calls) <= widths + sum(pairs) // budget, (len(calls), widths, sum(pairs))
     # each point against its own candidates, not against every facet
     assert sum(pairs) < 0.5 * len(pts) * len(fpts), (sum(pairs), len(pts), len(fpts))

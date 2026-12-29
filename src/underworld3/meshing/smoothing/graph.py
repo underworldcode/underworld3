@@ -793,9 +793,12 @@ def _resolve_slip(mesh, slip_spec):
     return labels
 
 
-def _point_blocks(npts, pairs_per_point, budget=2_000_000):
+def _point_blocks(npts, pairs_per_point, budget=250_000):
     """(start, stop) blocks of points for a pass over (point, facet) pairs, each
-    block holding at most ``budget`` pairs (and at least one point)."""
+    block holding at most ``budget`` pairs (and at least one point). Measured at
+    1e6 points, 250,000 pairs against 2,000,000: same answers bit for bit,
+    faster (shell 9.5 against 11 s, box 9.2 against 11 s) and half the memory
+    per rank (533 against 1088 MB on the shell)."""
     m = max(1, budget // max(1, pairs_per_point))
     return [(s0, min(s0 + m, npts)) for s0 in range(0, npts, m)]
 
