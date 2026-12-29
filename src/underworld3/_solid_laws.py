@@ -450,23 +450,26 @@ class MaxwellViscoelastic(LinearElastic):
             alpha2 = ratio ** 2 / (1 + 2 * ratio)
         else:
             beta, alpha1, alpha2 = 1.0, 1.0, 0.0
-        P = self.Parameters
-        P.time_step = timestep
-        P.rate_weight = beta
-        P.history_weight = alpha1
-        P.history_weight_previous = alpha2
+        self._set_step(timestep, beta, alpha1, alpha2)
         return order
+
+    def _set_step(self, timestep, beta, alpha1, alpha2):
+        """The step length and the BDF weights, set on the parameters' expressions:
+        runtime constants that every solve packs afresh. Set as parameters, they have
+        the solver derive its forms again at every step, to find the same kernels."""
+        P = self.Parameters
+        P.time_step.sym = timestep
+        P.rate_weight.sym = beta
+        P.history_weight.sym = alpha1
+        P.history_weight_previous.sym = alpha2
 
     def _end_step(self):
         """Back to between steps: a zero step, backward-Euler weights. In a model
         with reference quantities the zero is a time, so the stress keeps its
         units where ``uw.function.evaluate`` reads it; a plain 0 made the step
         dimensionless and the stress Pa s."""
-        P = self.Parameters
-        P.time_step = uw.quantity(0, "s") if uw.get_default_model().has_units() else 0
-        P.rate_weight = 1.0
-        P.history_weight = 1.0
-        P.history_weight_previous = 0.0
+        zero = uw.quantity(0, "s") if uw.get_default_model().has_units() else 0
+        self._set_step(zero, 1.0, 1.0, 0.0)
 
     def _history(self):
         r"""The viscous strain the step starts from,
