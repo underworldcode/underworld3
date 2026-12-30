@@ -154,8 +154,9 @@ def test_an_add_fault_child_keeps_the_declaration_on_every_rank(monkeypatch):
         if moved:
             break
     if not moved:
-        pytest.skip(f"at np {uw.mpi.size} the add-on partition moves the faulted level for "
-                    "none of the four fault positions: the case has no power here")
+        pytest.skip(f"at np {uw.mpi.size} the add-on partition moved the faulted level for "
+                    f"none of the four positions tried (the fault {FAULT.tolist()} turned by 0, 90, 180 "
+                    "and 270 degrees about the centre): the case has no power at this rank count")
     declared = uw.mpi.comm.allgather(None if child._nullspace_rotations is None
                                      else len(child._nullspace_rotations))
     v = uw.discretisation.MeshVariable("Vf", child, 2, degree=2)

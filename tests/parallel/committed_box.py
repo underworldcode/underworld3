@@ -52,14 +52,19 @@ def committed_box(name, minCoords, maxCoords, qdegree=2, refinement=None, degree
         return coords
 
     # read a copy in the mesh cache: the import writes an HDF5 copy beside the
-    # file it reads, which should not land in the source tree
+    # file it reads, which should not land in the source tree. The copy goes to a
+    # name of this process's own and is renamed into place, so another job that
+    # shares the cache reads the old file or the new one, never half of one
+    # (as _gmsh_to_h5 does for its output, #563).
     import shutil
     from underworld3.meshing._mesh_files import mesh_file_dir
 
     copy = os.path.join(mesh_file_dir(), f"committed_{name}.msh")
     if uw.mpi.rank == 0:
         os.makedirs(mesh_file_dir(), exist_ok=True)
-        shutil.copyfile(os.path.join(HERE, f"{name}.msh"), copy)
+        scratch = f"{copy}.{os.getpid()}.part"
+        shutil.copyfile(os.path.join(HERE, f"{name}.msh"), scratch)
+        os.replace(scratch, copy)
     uw.mpi.barrier()
     mesh = uw.discretisation.Mesh(
         copy,

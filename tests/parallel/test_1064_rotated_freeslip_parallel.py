@@ -218,12 +218,19 @@ def _spherical3d_diagnostics():
             max(info["ksp_its"]), int(info["ksp_reason"]))
 
 
-# The 3D topography solve stops at this relative tolerance, so its answer moves with
-# the partition by up to about this much (1.45e-6 on one vertex coefficient at np 4
-# on an HPC cluster, against np 1). The partition comparison is held to it, not to
-# a tenth of it: a partition difference smaller than the solve tolerance is not a
-# fault, and the absolute anchor below still holds the physics.
-_SPHERICAL3D_TOPO_TOLERANCE = 1.0e-5
+# The 3D topography solve tolerance. At 1e-7 the np 1 coefficients are within 3e-9
+# of a 1e-9 solve.
+_SPHERICAL3D_TOPO_TOLERANCE = 1.0e-7
+# The partition comparison's rtol. The coefficients move with the partition by an
+# amount that does NOT shrink with the solve tolerance: against np 1, at most
+# 5.5e-8 at np 2, 2.6e-7 at np 4 and 6.1e-7 at np 8 on a workstation, the same at
+# solve tolerances of 1e-7, 1e-8 and 1e-9 (vertex fits the most); an HPC cluster
+# saw 1.45e-6 at np 4. A reaction summed instead of overwritten at the partition
+# cuts (a shared vertex counted twice) moves "surface all" by 5 to 12 per cent at
+# np 2, 4 and 8. This comparison is the only topography check on most hosts: the
+# absolute anchor below is recorded for one mesh fingerprint and skips on the mesh
+# gmsh makes elsewhere (cells=1988).
+_SPHERICAL3D_TOPO_RTOL = 3.0e-6
 
 
 def _spherical3d_topography_diagnostics(cell_size=0.25):
@@ -575,7 +582,7 @@ def test_rotated_freeslip_spherical3d_topography_partition_independent():
     values, fingerprint = _spherical3d_topography_diagnostics()
     labels = ("surface all", "surface vertices", "surface midpoints",
               "CMB all", "CMB vertices", "CMB midpoints")
-    compare(values, _reference("spherical3d_topo", 6), rtols=(_SPHERICAL3D_TOPO_TOLERANCE,) * 6,
+    compare(values, _reference("spherical3d_topo", 6), rtols=(_SPHERICAL3D_TOPO_RTOL,) * 6,
             labels=labels, fingerprint=fingerprint,
             what="3D spherical rotated topography")
     # Zhong l=2 benchmark coefficients — physics numbers, and the reason an absolute
