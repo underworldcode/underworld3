@@ -1,5 +1,27 @@
 # CHANGES: Underworld3
 
+## 2026-12-30
+
+  - **The built-in tolerance and ``tolerance = 1e-4`` give the same relative
+    tolerances (#1461)**: every solver reports ``tolerance == 1e-4`` when it is
+    built, but the constructors wrote looser values than setting that number does.
+    The vector and multi-component solvers, vector projection among them, stopped
+    at 1e-3, and Stokes and Navier-Stokes ran their inner pressure and velocity
+    solves at 1e-4 and 1e-5 in place of 1e-5 and 3.3e-6. **Default answers change,
+    within the tolerance**: in serial 2-D tests an unsmoothed vector projection is
+    about 50 times closer to the converged one at the same cost, and a Stokes
+    pressure up to 15 times closer for up to about 90% more time, the most at
+    viscosity jumps of 1e4. Where the inner velocity solve reaches its iteration
+    limit (a stiff inclusion the mesh does not follow, with algebraic multigrid)
+    the default answer can be less accurate than before; set ``tolerance``
+    explicitly there. To get the old values back, set ``petsc_options`` after
+    construction (``ksp_rtol`` and ``snes_rtol``, or
+    ``fieldsplit_pressure_ksp_rtol`` and ``fieldsplit_velocity_ksp_rtol``).
+    Setting ``tolerance`` also sets an absolute limit, ``ksp_atol``, which is not
+    built in for the scalar, vector and multi-component solvers: it would stop
+    problems whose numbers are small. ``Stokes_Constrained``, the elasticity
+    solvers and the rotated free-slip route are unchanged.
+
 ## 2026-12-29
 
   - **Viscoelastic steps of the elasticity solvers no longer derive their forms

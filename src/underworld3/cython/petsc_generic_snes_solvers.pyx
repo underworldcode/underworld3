@@ -7766,7 +7766,10 @@ class SNES_Scalar(SolverBaseClass):
         for key, value in multigrid_options.gamg_bundle().settings.items():
             self._push_managed_option(key, value)
 
-        self.petsc_options["snes_rtol"] = 1.0e-4
+        # The relative tolerances the `tolerance` setter derives (#1461). Not its
+        # ksp_atol: as a built-in value that absolute limit stops or fails small problems.
+        self.petsc_options["snes_rtol"] = self._tolerance
+        self.petsc_options["ksp_rtol"] = self._tolerance * 1.0e-1
 
         if self.verbose == True:
             self.petsc_options["ksp_monitor"] = None
@@ -8665,7 +8668,6 @@ class SNES_Vector(SolverBaseClass):
 
         # Here we can set some defaults for this set of KSP / SNES solvers
         self.petsc_options["snes_type"] = "newtonls"
-        self.petsc_options["ksp_rtol"] = 1.0e-3
         self._push_managed_option("ksp_type", "gmres")
         # A vector unknown: one component per EMBEDDING dimension (cdim) at each
         # node, which GAMG has to be told. On a volume mesh cdim == dim; on a
@@ -8675,7 +8677,10 @@ class SNES_Vector(SolverBaseClass):
         for key, value in multigrid_options.gamg_bundle(
                 block_size=self._pc_block_size).settings.items():
             self._push_managed_option(key, value)
-        self.petsc_options["snes_rtol"] = 1.0e-3
+        # The relative tolerances the `tolerance` setter derives (#1461). Not its
+        # ksp_atol: as a built-in value that absolute limit stops or fails small problems.
+        self.petsc_options["snes_rtol"] = self._tolerance
+        self.petsc_options["ksp_rtol"] = self._tolerance * 1.0e-1
 
         if self.verbose == True:
             self.petsc_options["ksp_monitor"] = None
@@ -9735,7 +9740,6 @@ class SNES_MultiComponent(SolverBaseClass):
 
         # PETSc options — mirror SNES_Vector defaults
         self.petsc_options["snes_type"] = "newtonls"
-        self.petsc_options["ksp_rtol"] = 1.0e-3
         self._push_managed_option("ksp_type", "gmres")
         # Block size left at 1. The unknown here is a general multi-component
         # field whose components-per-node is not mesh.dim in general, and
@@ -9743,7 +9747,10 @@ class SNES_MultiComponent(SolverBaseClass):
         # revisiting per instantiation — see #579.
         for key, value in multigrid_options.gamg_bundle().settings.items():
             self._push_managed_option(key, value)
-        self.petsc_options["snes_rtol"] = 1.0e-3
+        # The relative tolerances the `tolerance` setter derives (#1461). Not its
+        # ksp_atol: as a built-in value that absolute limit stops or fails small problems.
+        self.petsc_options["snes_rtol"] = self._tolerance
+        self.petsc_options["ksp_rtol"] = self._tolerance * 1.0e-1
 
         if self.verbose == True:
             self.petsc_options["ksp_monitor"] = None
@@ -10700,7 +10707,10 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # preconditioned by construction; no need to set pc_side explicitly.)
         self.petsc_options[f"fieldsplit_{p_name}_ksp_type"] = "fgmres"
         self.petsc_options[f"fieldsplit_{p_name}_ksp_max_it"] = 200
-        self.petsc_options[f"fieldsplit_{p_name}_ksp_rtol"]  = self._tolerance
+        # The inner tolerances the `tolerance` setter derives (#1461). A class whose table
+        # does not name them (Stokes_Constrained) keeps the factors 1 and 0.1.
+        self.petsc_options[f"fieldsplit_{p_name}_ksp_rtol"] = self._tolerance * (
+            self._TOLERANCE_DERIVED_KEYS.get(f"fieldsplit_{p_name}_ksp_rtol", 1.0))
         self.petsc_options[f"fieldsplit_{p_name}_pc_type"] = "gasm"
         # self.petsc_options[f"fieldsplit_{p_name}_pc_gasm_type"] = "basic"
 
@@ -10725,7 +10735,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         # cellsize=1/32 where CG/FCG and standard GMRES both failed.
         self.petsc_options[f"fieldsplit_{v_name}_ksp_type"] = "fgmres"
         self.petsc_options[f"fieldsplit_{v_name}_ksp_max_it"] = 200
-        self.petsc_options[f"fieldsplit_{v_name}_ksp_rtol"]  = self._tolerance * 0.1
+        self.petsc_options[f"fieldsplit_{v_name}_ksp_rtol"] = self._tolerance * (
+            self._TOLERANCE_DERIVED_KEYS.get(f"fieldsplit_{v_name}_ksp_rtol", 0.1))
         # The velocity field carries mesh.dim components per node; say so, or
         # GAMG aggregates scalars. See multigrid_options._gamg_settings.
         self._pc_block_size = self.mesh.dim
