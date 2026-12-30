@@ -13,6 +13,8 @@ under a constant load the creep of a confined column follows a scalar
 recurrence to the relaxed limit :math:`\varepsilon = -q/K`.
 """
 
+import types
+
 import numpy as np
 import pytest
 import sympy
@@ -607,3 +609,121 @@ def test_a_value_out_of_range_that_never_met_the_setter_is_refused_by_the_solve(
         getattr(P, name).sym = value
     solver.solve(timestep=0.1)
     assert solver.snes.getConvergedReason() > 0
+
+
+# ----------------------------------------------------------------------
+# A step sets constants: the solver derives its forms once
+# ----------------------------------------------------------------------
+
+STEPPING_LAWS = ("MaxwellViscoelastic", "PowerLawViscoelastic")
+#: Lengths that change every step, in Maxwell times. With ``order = 2`` the ratio
+#: passes the BDF2 bound (1 + sqrt 2) once, so a backward-Euler step falls between.
+LENGTHS = (0.2, 0.3, 0.15, 0.9, 0.5, 0.05)
+
+
+def _sheared_box(mesh, law, form, order, units, rotated):
+    """A box sheared and pressed from above, not uniformly. Returns the solver, the
+    step of a length in Maxwell times, and the shear modulus as a named value (with
+    the function that sets it to a factor of its first)."""
+    q = uw.quantity
+    mu0, K, eta, tau0 = ((q(30, "GPa"), q(50, "GPa"), q(3.0e19, "Pa*s"), q(300, "MPa"))
+                         if units else (1.0, 5.0 / 3.0, 2.0, 1.0e-2))
+    solver = FORMS[form](mesh)
+    solver.constitutive_model = getattr(uw.constitutive_models.solid, law)
+    model = solver.constitutive_model
+    mu = uw.function.expression(r"\mu_{\rm named}", mu0, "a named modulus",
+                                _unique_name_generation=True)
+    model.Parameters.shear_modulus = mu
+    model.Parameters.bulk_modulus = K
+    model.Parameters.shear_viscosity = eta
+    if law == "PowerLawViscoelastic":
+        model.Parameters.reference_stress = tau0
+    model.order = order
+    solver.tolerance = 1.0e-10
+    X = mesh.X
+    solver.add_essential_bc((0.0, 0.0), "Bottom")
+    solver.add_essential_bc((0.02 * X[0], 0.01 * X[0] - 0.02 * X[1]), "Top")
+    if rotated:
+        for wall in ("Left", "Right"):
+            solver.add_rotated_freeslip_bc(0.0, wall)
+
+    def step(length):
+        solver.solve(timestep=q(1.0e9 * length, "s") if units else 2.0 * length)
+
+    def set_modulus(factor):
+        mu.sym = q(30 * factor, "GPa") if units else factor
+
+    return solver, step, set_modulus
+
+
+def _set_step_as_parameters(self, timestep, beta, alpha1, alpha2):
+    """The step's constants assigned as parameters, which has the solver derive its
+    forms again at every step."""
+    P = self.Parameters
+    P.time_step, P.rate_weight = timestep, beta
+    P.history_weight, P.history_weight_previous = alpha1, alpha2
+
+
+def _reference_quantities():
+    uw.reset_default_model()
+    uw.get_default_model().set_reference_quantities(
+        domain_size=uw.quantity(1, "km"), rock_rigidity=uw.quantity(10, "GPa"),
+        loading_time=uw.quantity(1.0e9, "s"))
+    uw.use_nondimensional_scaling(True)
+
+
+@pytest.mark.parametrize("units", [False, True], ids=["plain", "units"])
+@pytest.mark.parametrize("form", list(FORMS))
+@pytest.mark.parametrize("law", STEPPING_LAWS)
+def test_a_step_derives_no_forms_again(law, form, units, monkeypatch):
+    """The step length and the weights are constants of the compiled kernels, whether
+    or not the length changes. Set as parameters, they had the solver derive every
+    residual and Jacobian again at every step, to find the same kernels."""
+    if units:
+        _reference_quantities()
+    solver, step, _ = _sheared_box(_box(2), law, form, 2, units, rotated=False)
+    step(LENGTHS[0])
+    derived = []
+    derive = solver._setup_pointwise_functions
+    monkeypatch.setattr(solver, "_setup_pointwise_functions",
+                        lambda *a, **k: (derived.append(1), derive(*a, **k))[1])
+    for length in LENGTHS[:3]:
+        step(length)
+    solver.solve()                                   # between steps, the zero step
+    assert not derived, f"{len(derived)} derivations in three steps and a solve"
+    solver.constitutive_model.Parameters.bulk_modulus = (
+        uw.quantity(60, "GPa") if units else 2.0)    # the count does see one
+    step(LENGTHS[0])
+    assert derived
+
+
+@pytest.mark.parametrize("walls", ["standard", "rotated"])
+@pytest.mark.parametrize("units", [False, True], ids=["plain", "units"])
+@pytest.mark.parametrize("form", list(FORMS))
+@pytest.mark.parametrize("law", STEPPING_LAWS)
+def test_steps_of_changing_length_match_a_solver_that_derives_its_forms_every_step(
+        law, form, units, walls):
+    """BDF2 with a length that changes every step, and a named shear modulus tripled
+    half way: the displacement, the state and the Newton count of each step are those
+    of a solver whose constants are assigned as parameters, so that it derives its
+    forms again before every step."""
+    if units:
+        _reference_quantities()
+    mesh = _box(2)
+    runs = [_sheared_box(mesh, law, form, 2, units, walls == "rotated") for _ in range(2)]
+    reference = runs[1][0].constitutive_model
+    reference._set_step = types.MethodType(_set_step_as_parameters, reference)
+    for i, length in enumerate(LENGTHS):
+        for _solver, step, set_modulus in runs:
+            if i == 3:
+                set_modulus(3.0)
+            step(length)
+        (kept, *_), (derived, *_) = runs
+        for var, other in [(kept.u, derived.u)] + [
+                (kept.law_state[name], derived.law_state[name])
+                for name in ("viscous_strain", "viscous_strain_previous")]:
+            a, b = np.asarray(var.data), np.asarray(other.data)
+            assert np.abs(a - b).max() <= 1.0e-9 * max(np.abs(b).max(), 1.0e-12), (i, length)
+        count = ((lambda s: s._rotated_freeslip_info["nonlinear_iterations"])
+                 if walls == "rotated" else (lambda s: s.snes.getIterationNumber()))
+        assert count(kept) == count(derived), (i, length)
