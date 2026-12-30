@@ -41,16 +41,40 @@ def _owners_and_ghosts_agree(S):
     return uw.mpi.comm.allreduce(agree, op=MPI.LAND)
 
 
+def _owned_rows_hold(S, value_of_rank):
+    """Every row this rank owns holds ``value_of_rank(rank)`` (all components);
+    True or False on every rank alike (LAND). Owned rows only: a row this rank
+    holds as a ghost is a copy of another rank's node and, once the field is
+    synchronised, holds that owner's value (at np 8 every row rank 0 holds is
+    such a ghost). A rank that owns no row checks nothing, but some rank must."""
+    from mpi4py import MPI
+    owned = np.asarray(getattr(S, "_base_var", S)._owned_row_mask(), dtype=bool)  # collective
+    shown = np.asarray(S.array[...])                       # a read is collective too
+    rows = shown.reshape(shown.shape[0], -1)[owned]
+    ok = bool(np.allclose(rows, value_of_rank(uw.mpi.rank)))
+    checked = uw.mpi.comm.allreduce(int(rows.shape[0]), op=MPI.SUM)
+    assert checked > 0, "no rank owns a row: nothing was checked"
+    return uw.mpi.comm.allreduce(ok, op=MPI.LAND)
+
+
+def _first_rank_owning_a_row(S):
+    """The lowest rank that owns a row of ``S`` (collective). Rank 0 may own none:
+    on this 4x4 mesh at np 8 its rows are all ghosts, and a write there leaves no
+    trace once the owners' values are synchronised back."""
+    owned = int(np.count_nonzero(getattr(S, "_base_var", S)._owned_row_mask()))
+    return next(r for r, n in enumerate(uw.mpi.comm.allgather(owned)) if n > 0)
+
+
 def test_a_slice_write_on_one_rank_only(tensor):
     S = tensor
+    writer = _first_rank_owning_a_row(S)
     v = S.array[...]
-    if uw.mpi.rank == 0:
+    if uw.mpi.rank == writer:
         v[...] = 3.0
     S.mesh.update_lvec()
     assert _owners_and_ghosts_agree(S)
-    shown = np.asarray(S.array[...])                # a read is collective: every rank
-    if uw.mpi.rank == 0 and shown.size:
-        assert np.allclose(shown[:1], 3.0)
+    # the writer's write stands on the rows it owns, and nothing changed elsewhere
+    assert _owned_rows_hold(S, lambda rank: 3.0 if rank == writer else 1.0)
 
 
 def test_every_rank_writes_its_own_value_through_a_slice(tensor):
