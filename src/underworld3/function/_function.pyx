@@ -419,21 +419,27 @@ def _lambdify_and_evaluate(expr, coords, interpolated_results, coord_sys=None, m
     # The expression may contain UWCoordinate objects (from mesh.X or
     # mesh.CoordinateSystem.unit_e_0) alongside BaseScalar objects. Since
     # lambdify uses object identity to map arguments to generated code,
-    # we must ensure only ONE set of coordinate objects appears.
-    # Strategy: collect all coordinate-like symbols from the expression,
-    # group by index, and replace all variants with a single canonical
-    # sympy.Dummy symbol per coordinate. Use the same Dummy as the
-    # lambdify argument.
+    # we must ensure only ONE set of coordinate objects appears: every
+    # coordinate, of any system, is replaced by one sympy.Dummy per axis,
+    # which is also the lambdify argument. A coordinate left over prints as
+    # _uw_x/_uw_y/_uw_z (UWCoordinate._numpycode), which the generated
+    # function does not define.
+    #
+    # The coordinates are matched by type and axis on a walk of the tree,
+    # never by equality. Equality between coordinates is not transitive: the
+    # plain base scalars of two systems named N are equal, a UWCoordinate is
+    # equal only to its own system's, and all hash alike. Matching through a
+    # set of free symbols and a dict let the set keep the other system's
+    # scalar for the axis, and the UWCoordinate then matched nothing; which
+    # one the set kept depended on the hash seed, so at np > 1 one rank could
+    # raise while the others waited in a collective.
     from sympy.vector.scalar import BaseScalar
     coord_dummies = [sympy.Dummy(f"_coord_{i}") for i in range(dim)]
-    coord_subs = {}
-    for sym in subbedexpr.free_symbols:
-        if isinstance(sym, BaseScalar):
-            idx = sym._id[0]
-            if idx < dim:
-                coord_subs[sym] = coord_dummies[idx]
-    if coord_subs:
-        subbedexpr = subbedexpr.xreplace(coord_subs)
+
+    def _is_coordinate(node):
+        return isinstance(node, BaseScalar) and node._id[0] < dim
+
+    subbedexpr = subbedexpr.replace(_is_coordinate, lambda node: coord_dummies[node._id[0]])
     r = coord_dummies
 
     # 3. Handle vector/dyadic expressions

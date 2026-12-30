@@ -45,6 +45,32 @@
 
 ## 2026-12-27
 
+  - **A changed constitutive parameter reaches every product of it, with units
+    (#1463)**: with reference quantities, a number or a quantity times (or over)
+    a named quantity follows a reassignment since #1465, but only one name deep.
+    A constitutive parameter is itself a named expression holding the user's, so
+    after ``eta.sym = ...`` or ``G.sym = ...`` between two solves of one solver,
+    the products the solvers build from the parameter kept their old value:
+    - ``LinearElastic`` and ``ElastoPlastic``, displacement and mixed forms:
+      a changed shear modulus gave the **old modulus's answer** (15% off after
+      a threefold change for ``LinearElastic``, 2% for ``ElastoPlastic``); a
+      changed bulk modulus gave the right answer in 20 to 28 Newton steps
+      instead of 1 or 2;
+    - Stokes: a changed viscosity reached the residual but not the Jacobian or
+      the pressure preconditioner, so a linear problem took 50 to 60 Newton
+      steps or stopped at the iteration limit, on every solver route tested.
+
+    Models without reference quantities were not affected, nor were changes of a
+    body force or a viscoelastic time step. The whole chain of names is now
+    followed, to the quantity at its end; the workaround (assigning the
+    parameter again after changing its value) is no longer needed.
+
+    Also since #1465: once its named operand was given a plain number
+    (``L.sym = 5.0`` after building ``2*L``), reading such a product's
+    ``.value``, ``.units`` or ``.to()`` raised ``AttributeError``, as did a solve
+    that read it. It now reads as the plain product (``10.0``, no units), and as
+    a quantity again if the operand becomes one.
+
   - **``evaluate(..., evalf=True)`` flags only the points it could not locate
     (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
     warned that all its query points were "not located on this rank", and every
@@ -62,6 +88,16 @@
     collective, as the default mode already was, because it locates the points
     in the mesh. Calling it on one rank alone, which happened to work before,
     now hangs.
+
+  - **The facet restore's nearest-facet search is vectorised (#1460)**: it
+    looped over the points in Python, each against its own candidate facets.
+    It now takes a table of points at a time, in blocks of bounded size, and
+    gives the same answers bit for bit. For 24k points the restore went from
+    0.99 to 0.10 s on an annulus, 3.4 to 0.62 s on a spherical shell, and 3.3 to
+    0.55 s on a dented 3-D box; five swarm advection steps on that box went
+    from 22 to 2.9 s. Every mesh without an analytic restore uses it
+    (``SphericalShell``, meshes read from a file, deformed meshes), as does
+    swarm advection near a curved wall.
 
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from
