@@ -496,6 +496,11 @@ def BoxInternalBoundary(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
+    zintCoord = uw.scaling._length_in_model_units(zintCoord, "zintCoord")
+    minCoords = uw.scaling._point_in_model_units(minCoords, "minCoords")
+    maxCoords = uw.scaling._point_in_model_units(maxCoords, "maxCoords")
 
     class boundaries_2D(Enum):
         Bottom = 11
@@ -1144,6 +1149,8 @@ def BoxInternalPatch(
         patch_cellSize = uw.scaling._length_in_model_units(patch_cellSize, "patch_cellSize")
         if not 0 < patch_cellSize <= cellSize:
             raise ValueError("patch_cellSize must be in (0, cellSize].")
+    if grading_distance is not None:
+        grading_distance = uw.scaling._length_in_model_units(grading_distance, "grading_distance")
     if grading_distance is None and patch_cellSize is not None:
         grading_distance = 8.0 * patch_cellSize
 

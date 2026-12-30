@@ -141,6 +141,9 @@ def RegionalSphericalBox(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
 
     class boundaries(Enum):
         Lower = 1
@@ -550,17 +553,18 @@ def RegionalGeographicBox(
     lat_min = convert_angle_to_degrees(lat_range[0], "lat_min")
     lat_max = convert_angle_to_degrees(lat_range[1], "lat_max")
 
-    # Depths: require quantities when units active
-    depth_min_nd = require_units_if_active(
-        depth_range[0], "depth_min",
-        expected_dimensionality="[length]",
-        default_unit="km"
-    )
-    depth_max_nd = require_units_if_active(
-        depth_range[1], "depth_max",
-        expected_dimensionality="[length]",
-        default_unit="km"
-    )
+    # Depths: require quantities when units active; without them the box is
+    # in km, so a depth given with units is converted to km. A quantity that is
+    # not a length is refused in both modes (#1486: 1 s was taken as 1 km).
+    def _depth(value, name, label):
+        uw.scaling._refuse_a_quantity_that_is_not_a_length(value, label)
+        if not units_active and has_units(value):
+            return float(value.to("km").magnitude)
+        return require_units_if_active(
+            value, name, expected_dimensionality="[length]", default_unit="km")
+
+    depth_min_nd = _depth(depth_range[0], "depth_min", "depth_range[0]")
+    depth_max_nd = _depth(depth_range[1], "depth_max", "depth_range[1]")
 
     # Parse ellipsoid parameter
     if ellipsoid is True or ellipsoid == "WGS84":

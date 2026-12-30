@@ -135,6 +135,10 @@ def SphericalShell(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     class boundaries(Enum):
         Lower = 11
@@ -386,6 +390,9 @@ def SphericalManifold(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radius = uw.scaling._length_in_model_units(radius, "radius")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     class boundaries(Enum):
         Surface = 12  # the manifold itself (closed sphere has no boundary curve)
@@ -583,6 +590,11 @@ def SphericalShellInternalBoundary(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInternal = uw.scaling._length_in_model_units(radiusInternal, "radiusInternal")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     class boundaries(Enum):
         Centre = 1
@@ -898,6 +910,11 @@ def SegmentofSphere(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
+    centroid = uw.scaling._point_in_model_units(centroid, "centroid")
 
     class boundaries(Enum):
         Lower = 11
@@ -1188,6 +1205,9 @@ def CubedSphere(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
 
     class boundaries(Enum):
         Lower = 1

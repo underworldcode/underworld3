@@ -439,9 +439,10 @@ def non_dimensionalise(dimValue):
         raise ValueError("Dimension Error")
 
 
-def _length_in_model_units(value, name):
-    """A mesh constructor's length argument in model units, refused where it
-    carries units that are not a length (a radius of 1 s made a mesh)."""
+def _refuse_a_quantity_that_is_not_a_length(value, name):
+    """Raise where a mesh constructor's length argument carries units that are
+    not a length (a radius of 1 s made a mesh, hung the mesher, or failed with
+    an IndexError). A plain number passes."""
     from underworld3.function.expressions import UWexpression
     held = value._sym if isinstance(value, UWexpression) else value
     units = getattr(held, "units", None)
@@ -450,7 +451,19 @@ def _length_in_model_units(value, name):
         raise ValueError(
             f"{name} = {value}: a mesh's {name} must be a length "
             f"(this has units of {units}).")
+
+
+def _length_in_model_units(value, name):
+    """A mesh constructor's length argument in model units, refused where it
+    carries units that are not a length. Every constructor in uw.meshing passes
+    its lengths through here (#1486)."""
+    _refuse_a_quantity_that_is_not_a_length(value, name)
     return non_dimensionalise(value)
+
+
+def _point_in_model_units(point, name):
+    """A mesh constructor's point (a tuple of lengths) in model units."""
+    return tuple(_length_in_model_units(c, name) for c in point)
 
 
 def dimensionalise(value, units):

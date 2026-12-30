@@ -1,5 +1,26 @@
 # CHANGES: Underworld3
 
+## 2026-12-31
+
+  - **Every mesh constructor takes its lengths as quantities (#1486)**: with a
+    reference length of 1000 km, ``CubedSphere`` and ``SegmentedSphericalShell``
+    built a radius of 6370 km as 6.37e9 m, 1000 times too big, with no error;
+    with no reference quantities ``CubedSphere`` built it as 6370 m.
+    ``SphericalShell`` refused km. The spherical constructors, the segmented sphere and ball,
+    ``RegionalSphericalBox`` and ``BoxInternalBoundary`` now pass every radius,
+    cell size, corner and point through the helper the Annulus and box
+    constructors use, as does ``BoxInternalPatch``'s ``grading_distance``: a
+    length is converted to model units and a quantity that is not a length is
+    refused, naming the argument (it built a mesh, hung the mesher, or failed
+    with an ``IndexError``). ``RegionalGeographicBox``, which is in km without
+    reference quantities, converts a depth given with units to km there (a
+    depth in metres had its unit dropped) and refuses a depth that is not a
+    length (1 s was taken as 1 km). Not changed here: with no reference
+    quantities an Earth-sized ``SphericalShell``, ``SphericalManifold`` or
+    ``SphericalShellInternalBoundary`` is in metres, and the mesher leaves a
+    sphere's surfaces empty at radii of about 6e5 and above, so it does not
+    mesh; set reference quantities, or give the radii in model units.
+
 ## 2026-12-29
 
   - **``uw.scaling`` reads the current model's scales (#1474)**:

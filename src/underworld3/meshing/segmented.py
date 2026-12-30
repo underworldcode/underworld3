@@ -352,6 +352,10 @@ def SegmentedSphericalShell(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radiusOuter = uw.scaling._length_in_model_units(radiusOuter, "radiusOuter")
+    radiusInner = uw.scaling._length_in_model_units(radiusInner, "radiusInner")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     class boundaries(Enum):
         Lower = 20
@@ -818,6 +822,9 @@ def SegmentedSphericalBall(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    # lengths may be quantities: converted to model units, refused if not a length (#1486)
+    radius = uw.scaling._length_in_model_units(radius, "radius")
+    cellSize = uw.scaling._length_in_model_units(cellSize, "cellSize")
 
     class boundaries(Enum):
         Upper = 30
