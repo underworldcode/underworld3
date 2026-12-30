@@ -46,8 +46,12 @@ What you must change:
   gives plain degC numbers. An element of an array in other units is a plain
   number, as before. Arithmetic on a 0-d array with units gives a quantity: it
   used to give a bare number with the units dropped. `abs()` and `round()` of
-  such a quantity give a quantity in the same units (`round(q)` with no digits
-  gives an int). Two things change with it: `json.dumps` of the result raises
+  such a quantity give a quantity in the same units: `round(q(3.6, "m"))` is
+  4 m, as in pint, not a bare 4 (a quantity without units still gives an int).
+  A temperature given in degC or degF is rounded in that unit and kept in it:
+  `round(q(20.26, "degC"), 1)` is 20.3 degC (it gave 293.4 K, which is
+  20.25 degC). The result is still a point on that scale, so arithmetic with
+  it is refused as for the original. Two things change with it: `json.dumps` of the result raises
   `TypeError` (it gave the number; use `float()` or `.magnitude`), and
   `np.array([r1, r2])` of results is an object array of quantities (its sum is
   still right). For an array, the message suggests `A.to("K")`.

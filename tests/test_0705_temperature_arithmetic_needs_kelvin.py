@@ -565,13 +565,40 @@ def test_abs_of_a_degC_temperature_is_refused_like_its_negation():
 def test_round_of_a_quantity_keeps_its_units():
     r = round(q(3.333, "m"), 1)
     assert r.to("m").magnitude == pytest.approx(3.3) and str(r.units) == "meter"
-    assert round(q(3.6, "m")) == 4 and isinstance(round(q(3.6, "m")), int)
+    whole = round(q(3.6, "m"))                  # a quantity, as pint gives: not a bare 4
+    assert isinstance(whole, uw.function.quantities.UWQuantity), repr(whole)
+    assert whole.to("m").magnitude == 4 and str(whole.units) == "meter"
+    assert round(q(3.6, "km")).to("km").magnitude == 4
+    assert round(q(3.6)) == 4 and isinstance(round(q(3.6)), int)    # no units: a number
     n = np.round(q(3.333, "m"), 1)
     assert n.to("m").magnitude == pytest.approx(3.3)
     m = round(_metres(2.0) * 3.333, 2)
     assert float(np.asarray(m.to("m").magnitude)) == pytest.approx(6.67)
     assert float(np.asarray(np.round(_metres(2.0) * 3.333, 1).to("m").magnitude)) \
         == pytest.approx(6.7)
+
+
+@pytest.mark.parametrize("value, unit, ndigits, shown", [
+    (20.26, "degC", 1, 20.3),
+    (20.6, "degC", None, 21.0),
+    (68.34, "degF", 1, 68.3),
+    (68.4, "degF", 0, 68.0),
+    (-12.345, "degC", 2, -12.35),
+])
+def test_round_of_a_degC_or_degF_quantity_rounds_in_its_own_unit(value, unit, ndigits, shown):
+    """round() rounded the kelvin number and gave kelvin: round(q(20.26, "degC"), 1)
+    gave 293.4 K, which is 20.25 degC. It rounds the number in its own unit and
+    keeps that unit, and the result is still a point on that scale."""
+    for given in (q(value, unit), q(value, unit).to("K").to(unit)):
+        for r in (round(given, ndigits), given.round(0 if ndigits is None else ndigits),
+                  np.round(given, 0 if ndigits is None else ndigits)):
+            assert str(r.units) == str(q(1, unit).to(unit).units), repr(r)
+            assert float(r.to(unit).magnitude) == pytest.approx(shown, abs=1e-9), repr(r)
+            assert float(r.to("K").magnitude) == pytest.approx(
+                q(shown, unit).to("K").magnitude), repr(r)
+            with pytest.raises(ValueError, match=_REFUSED):
+                r * 2
+    assert round(q(293.41, "K"), 1).to("K").magnitude == pytest.approx(293.4)
 
 
 # --- the notice of an old degC file is collective ---------------------------------

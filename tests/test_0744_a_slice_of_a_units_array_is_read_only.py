@@ -171,8 +171,9 @@ def test_a_plain_array_or_a_reshape_of_a_held_slice_is_read_only(scaled_model):
     ("m/s", q(2, "m/s"), lambda v: v.__imul__(3), 6.0),
     ("m/s", q(2, "m/s"), lambda v: v.__setitem__(Ellipsis, q(100, "cm/s")), 1.0),
     ("m/s", q(2, "m/s"), lambda v: v.__iadd__(q(100, "cm/s")), 3.0),
+    ("K", q(20, "degC"), lambda v: v.__setitem__(Ellipsis, q(30, "degC")), 303.15),
 ], ids=["K-mul", "K-div", "K-add", "K-add-mK", "K-sub", "K-set-mK", "K-set-plain",
-        "K-fill", "K-out", "m/s-mul", "m/s-set-cm/s", "m/s-add-cm/s"])
+        "K-fill", "K-out", "m/s-mul", "m/s-set-cm/s", "m/s-add-cm/s", "K-given-degC"])
 def test_a_write_into_a_held_si_slice_lands(si_model, units, start, op, expected):
     """No conversion happened, so the slice is the stored numbers: a write into
     it lands (rank-local), with a quantity converted to the variable's units."""

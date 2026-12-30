@@ -842,22 +842,28 @@ class UWQuantity:
         return UWQuantity(abs(self._value))
 
     def __round__(self, ndigits=None):
-        """round(): with ``ndigits``, a quantity in the same units; without, the
-        nearest int, as for a number."""
-        if ndigits is None:
-            return round(float(self))
-        return self.round(ndigits)
+        """round(): a quantity in the same units, as pint gives, with or
+        without ``ndigits`` (a bare number only when there are no units). A
+        temperature on a degC/degF scale is rounded in that unit."""
+        if ndigits is None and self._pint_qty is None:
+            return round(self._value)
+        return self.round(0 if ndigits is None else ndigits)
 
     def round(self, decimals=0, out=None):
-        """np.round() of the value, in the same units (an offset unit kept)."""
+        """np.round() of the value, in the same units. A temperature given on a
+        degC/degF scale is stored in kelvin; it is rounded in its own unit and
+        given back in it, a point on that scale (round(q(20.26, "degC"), 1) is
+        20.3 degC, not 293.4 K)."""
         if out is not None:
             raise TypeError("UWQuantity.round() does not take out=")
-        value = np.round(self._value, decimals)
         if self._pint_qty is None:
-            return UWQuantity(value)
-        result = UWQuantity(value, self._pint_unit, _normalise_offset=False)
-        if hasattr(self, "_offset_unit"):
-            result._offset_unit = self._offset_unit
+            return UWQuantity(np.round(self._value, decimals))
+        offset = getattr(self, "_offset_unit", None)
+        shown = self._pint_qty.to(offset) if offset is not None else self._pint_qty
+        result = UWQuantity(np.round(shown.magnitude, decimals), shown.units,
+                            _normalise_offset=False)
+        if offset is not None:
+            result._offset_unit = offset
         return result
 
     # =========================================================================
