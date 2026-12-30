@@ -7,9 +7,13 @@ else exercises it. This test keeps it from rotting, on the rotated route (an
 annulus with rotated free slip on both walls, where the rigid-body near-null
 space is carried into the wall frame) and on the standard route (a no-slip
 Stokes box). Contract: the live coarse PC is the GAMG solve; the answer is the
-gathered LU's, solved in the same run, to 1e-8; and the velocity and Schur
-iterations stay within recorded bounds (the largest measured at np 2 and 4: the
-counts move with the partition).
+gathered LU's, solved in the same run, to 1e-8; and GAMG costs no more velocity
+or Schur iterations than that same-run gathered LU, give or take ITS_SLACK. The
+counts move with the partition (Schur 9 or 10 on the rotated route and 15 to 17 on
+the standard one, np 2 to 8 on a Linux workstation), so a fixed ceiling pinned at
+some rank counts failed at others; GAMG and the gathered LU took the same counts
+at np 2, 3, 4, 6 and 8 there. A coarse solve that weakened the multigrid shows as
+extra outer iterations against the exact coarse solve on the same partition.
 
 The recorded answer is a baseline, held to 1e-7. At solver tolerance 1e-6 the
 answer itself moves with the partition and the host: the standard box's gathered
@@ -37,20 +41,33 @@ pytestmark = [pytest.mark.mpi(min_size=2), pytest.mark.level_2, pytest.mark.tier
               pytest.mark.timeout(600)]
 
 # The gathered-LU answer at np 2 (redundant LU; on the rotated route the SVD
-# coarse solve gave it too), the most velocity / Schur iterations with GAMG on
-# the coarse level at np 2 and 4, and the mesh's fingerprint (owned cells,
-# volume). GAMG against the same run's gathered LU, and against the baseline:
+# coarse solve gave it too) and the mesh's fingerprint (owned cells, volume).
+# GAMG against the same run's gathered LU, and against the baseline:
 CASES = {
-    "rotated": {"vrms": 4.7900648436, "its": (4, 9), "fingerprint": (640, 2.3561872025)},
-    "standard": {"vrms": 1.597852740266e-01, "its": (4, 16), "fingerprint": (512, 1.0)},
+    "rotated": {"vrms": 4.7900648436, "fingerprint": (640, 2.3561872025)},
+    "standard": {"vrms": 1.597852740266e-01, "fingerprint": (512, 1.0)},
 }
 SAME_RUN_RTOL = 1.0e-8
+# (velocity, Schur) iterations GAMG may take beyond the same run's gathered LU: equal
+# at every rank count measured; one Schur iteration of room for another platform.
+ITS_SLACK = (0, 1)
 BASELINE_RTOL = 1.0e-7
 
 
 def _vrms(mesh, v):
     vol = float(uw.maths.Integral(mesh, sympy.Integer(1)).evaluate())
     return float(np.sqrt(uw.maths.Integral(mesh, v.sym.dot(v.sym)).evaluate() / vol))
+
+
+def _iterations(route, stokes):
+    """(velocity, Schur) iterations of the last solve; asserts it converged."""
+    if route == "rotated":
+        info = stokes._rotated_freeslip_info
+        assert info["converged"], info
+        return (info["vel_its_last"][-1], info["pres_its_last"][-1])
+    assert stokes.snes.getConvergedReason() > 0
+    vel_ksp, pres_ksp = stokes.snes.getKSP().getPC().getFieldSplitSubKSP()
+    return (vel_ksp.getIterationNumber(), pres_ksp.getIterationNumber())
 
 
 def _stokes(route, coarse_solve):
@@ -106,14 +123,8 @@ def test_gamg_on_the_coarse_level_when_asked_for(monkeypatch, route):
     assert coarse_pc.getType() == "python"
     assert isinstance(coarse_pc.getPythonContext(), custom_mg.GamgCoarseSolve)
     if route == "rotated":
-        info = stokes._rotated_freeslip_info
-        assert info["converged"] and info["coarse_solve"] == "gamg", info
-        its = (info["vel_its_last"][-1], info["pres_its_last"][-1])
-    else:
-        assert stokes.snes.getConvergedReason() > 0
-        vel_ksp, pres_ksp = stokes.snes.getKSP().getPC().getFieldSplitSubKSP()
-        its = (vel_ksp.getIterationNumber(), pres_ksp.getIterationNumber())
-    assert its[0] <= case["its"][0] and its[1] <= case["its"][1], its
+        assert stokes._rotated_freeslip_info["coarse_solve"] == "gamg"
+    its = _iterations(route, stokes)
     vrms = _vrms(mesh, v)
 
     # the gathered LU on the same mesh and partition, in this run
@@ -121,6 +132,12 @@ def test_gamg_on_the_coarse_level_when_asked_for(monkeypatch, route):
     assert mesh_fingerprint(lu_mesh) == mesh_fingerprint(mesh)
     lu_stokes.solve(zero_init_guess=True)
     vrms_lu = _vrms(lu_mesh, lu_v)
+    its_lu = _iterations(route, lu_stokes)
+    # GAMG on the coarse level costs no more outer iterations than the exact
+    # (gathered LU) coarse solve on the same mesh and partition, give or take
+    # ITS_SLACK.
+    for k, name in enumerate(("velocity", "Schur")):
+        assert its[k] <= its_lu[k] + ITS_SLACK[k], (name, its, its_lu)
     assert abs(vrms - vrms_lu) <= SAME_RUN_RTOL * vrms_lu, (vrms, vrms_lu)
 
     cells, volume = mesh_fingerprint(mesh)

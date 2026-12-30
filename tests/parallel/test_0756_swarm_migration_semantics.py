@@ -202,24 +202,31 @@ def test_starved_ranks_leave_proxy_untouched_and_do_not_crash():
         scal._update_proxy_if_stale()
         mat._update_proxy_if_stale()  # crashed with IndexError before BF-06
 
+    # The nodes each rank owns (collective, so outside the starved branch). A
+    # ghost node is a copy of a node another rank owns, and takes that owner's
+    # value (from a populated neighbour, say); at np 8 half of a starved rank's
+    # nodes can be ghosts, so only owned nodes are judged.
+    owned_s = np.asarray(getattr(scal._meshVar, "_base_var", scal._meshVar)._owned_row_mask(), dtype=bool)
+    owned_m = np.asarray(getattr(mat._meshLevelSetVars[0], "_base_var", mat._meshLevelSetVars[0])._owned_row_mask(), dtype=bool)
+    starved_owned = uw.mpi.comm.allreduce(
+        int(np.count_nonzero(owned_s)) if starved else 0, uw.MPI.SUM)
+    assert starved_owned > 0, "test premise: a starved rank owns at least one node"
+
     if starved:
         assert any("particle" in str(w.message).lower() for w in caught), (
             f"rank {uw.mpi.rank}: starved rank did not warn about skipping "
             "the proxy update"
         )
-        # owned nodes keep the sentinel (ghost nodes may take values from a
-        # populated neighbour, so require a majority rather than all).
-        frac = float(np.mean(np.isclose(np.asarray(scal._meshVar.data), SENTINEL)))
-        assert frac > 0.5, (
-            f"rank {uw.mpi.rank}: starved-rank proxy was overwritten "
-            f"(only {frac:.0%} of nodes kept the sentinel — silent zeros?)"
+        # every node this rank owns keeps the sentinel
+        kept = np.isclose(np.asarray(scal._meshVar.data)[owned_s], SENTINEL)
+        assert kept.all(), (
+            f"rank {uw.mpi.rank}: starved-rank proxy was overwritten on "
+            f"{np.count_nonzero(~kept)} of {kept.size} owned nodes (silent zeros?)"
         )
-        frac_m = float(
-            np.mean(np.isclose(np.asarray(mat._meshLevelSetVars[0].data), SENTINEL))
-        )
-        assert frac_m > 0.5, (
+        kept_m = np.isclose(np.asarray(mat._meshLevelSetVars[0].data)[owned_m], SENTINEL)
+        assert kept_m.all(), (
             f"rank {uw.mpi.rank}: starved-rank IndexSwarmVariable proxy was "
-            f"overwritten (only {frac_m:.0%} kept the sentinel)"
+            f"overwritten on {np.count_nonzero(~kept_m)} of {kept_m.size} owned nodes"
         )
     else:
         # the populated rank really did refresh

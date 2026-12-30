@@ -328,6 +328,39 @@ def _holds_cell_coordinates(dm):
     return cell_coordinates is not None and bool(cell_coordinates.handle)
 
 
+def _release_cached_geometry(dm):
+    """Free the geometry PETSc cached for ``dm``'s earlier coordinate fields.
+
+    PETSc's assembly caches each geometry (``DMSNESGetFEGeom``,
+    ``DMPlexGetFEGeom``) on the index set of points it integrates over, keyed
+    by the quadrature of the coordinate field. For the cells that index set is
+    a stratum of the depth label, and every clone of the DM shares the label's
+    strata. A move gives the DM a new coordinate field, so a new key, and
+    nothing removed the entries of earlier fields: one geometry per move stayed
+    for the life of the mesh, about 170 KB per move on a 2-D mesh of 2,592
+    cells. (A boundary integral intersects its label's stratum with the facets
+    at each assembly, so its geometry goes with that intersection.)
+
+    Every stratum of every label is given a copy of its own points, a new index
+    set with nothing composed on it; the old one goes, and the geometry with
+    it. The next assembly computes the geometry of the current field, as it
+    would have under its new key. ``celltype`` is left alone: PETSc compares
+    its state to decide when the cell types need recomputing, and assembly
+    does not cache geometry on it. Local, no communication.
+    """
+    for i in range(dm.getNumLabels()):
+        name = dm.getLabelName(i)
+        if name == "celltype":
+            continue
+        label = dm.getLabel(name)
+        values = label.getValueIS()
+        for value in values.getIndices():
+            points = label.getStratumIS(value)
+            label.setStratumIS(value, points.duplicate())
+            points.destroy()
+        values.destroy()
+
+
 def _vertex_section_dm(dm, name):
     """Clone of ``dm`` whose local section holds ``cdim`` values on each vertex.
 
@@ -3581,6 +3614,10 @@ class Mesh(Stateful, uw_object):
         # normals (see the boundary_normals setter and canonical_normal).
         self._geometry_version = getattr(self, "_geometry_version", -1) + 1
 
+        # The coordinate field is replaced below; the geometry cached for the
+        # old one would otherwise stay on the labels' strata for good.
+        _release_cached_geometry(self.dm)
+
         self.dm.clearDS()
         self.dm.createDS()
 
@@ -5790,7 +5827,9 @@ class Mesh(Stateful, uw_object):
         ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s. A solver's clone of
         the level does not inherit the field (``DMClone`` copies the coordinates,
         not the ``DMField`` over them): ``clone_dm_hierarchy`` creates the
-        clone's own, on every rank (#1271)."""
+        clone's own, on every rank (#1271). The geometry cached for the old
+        field goes first (:func:`_release_cached_geometry`)."""
+        _release_cached_geometry(level)
         if PETSc.Sys.getVersion() <= (3, 20, 5) and PETSc.Sys.getVersionInfo()["release"] == True:
             level.projectCoordinates(self.petsc_fe)
         elif hasattr(level, "createCoordinateSpace"):

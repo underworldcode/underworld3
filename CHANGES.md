@@ -10,8 +10,8 @@
     solves at 1e-4 and 1e-5 in place of 1e-5 and 3.3e-6. **Default answers change,
     within the tolerance**: an unsmoothed vector projection comes 17 to 50 times
     closer to the converged one at about the same cost. A Stokes pressure is
-    typically 7 to 20 times closer, for up to about 25% more time at viscosity jumps
-    of 100 or less and up to about twice the time at jumps of 1e4 (serial to 32
+    typically 7 to 20 times closer, for up to about 30% more time at viscosity jumps
+    of 100 or less and up to 2.2 times the time at jumps of 1e4 (serial to 32
     processes, 2-D and 3-D). At high contrast the default answer can be less accurate
     than before, where the inner velocity solve reaches its iteration limit or the
     solve now stops one Newton step sooner: a stiff inclusion the mesh does not
@@ -23,6 +23,29 @@
     built in for the scalar, vector and multi-component solvers: it would stop
     problems whose numbers are small. ``Stokes_Constrained``, the elasticity
     solvers and the rotated free-slip route are unchanged.
+  - **A refined ``BoxInternalBoundary`` solves Stokes with geometric multigrid
+    (#1490)**: the constructor made its wall and region labels on ``mesh.dm``
+    only, after the refinement hierarchy was built, so the coarse levels had no
+    walls and the first Stokes solve with geometric multigrid (the default once
+    the mesh has a hierarchy) failed with PETSc error 63, simplex,
+    quadrilateral and 3-D, serial and parallel. Every level is now labelled as
+    a fresh build of it would be. ``All_Boundaries`` on each level holds that
+    level's boundary facets only, as ``mesh.dm`` already did: on the issue's
+    mesh 64 facets, where refining the coarse label gave 96 points (the facets
+    and their new midpoint vertices). Geometric multigrid had
+    never worked on this mesh: before #1283 the constructor ignored
+    ``refinement`` and the solve fell back to GAMG.
+  - **A moving mesh no longer keeps the cell geometry of every position it has
+    had**: each ``mesh.deform`` followed by a solve left one cell geometry
+    (Jacobians, determinants and quadrature points of every cell) cached in
+    PETSc for good, so memory grew by a fixed amount per move: about 170 KB on a
+    2-D mesh of 2,592 cells, in proportion to the cells, so gigabytes over a long
+    moving-mesh run in 3-D. PETSc keeps that geometry on the depth label's stratum
+    of cells, keyed by the coordinate field, and every move makes a new field.
+    A move now releases the geometry of the field it replaces, on the mesh and on
+    every multigrid level (#1489). Answers and iteration counts are unchanged. Meshes
+    built without ``refinement`` have leaked since at least v3.2.0; refined
+    meshes since their finest level has followed a move (#1037).
 
 ## 2026-12-29
 

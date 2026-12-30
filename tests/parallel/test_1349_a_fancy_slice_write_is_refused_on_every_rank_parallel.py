@@ -38,9 +38,13 @@ def _value(T, x):
 
 
 def _rank_indices(T):
-    """Two local nodes, except on rank 0, where the index list is empty."""
-    n = np.asarray(T.data).shape[0]
-    return [] if uw.mpi.rank == 0 else [i for i in (0, 1) if i < n]
+    """Two local nodes this rank owns, except on rank 0, where the index list is
+    empty. Owned, not just the first two local rows: a ghost row is a copy of a
+    node another rank owns and, once the write is synchronised, holds that
+    owner's value, so a check on it judges the wrong rank (at np 4 index 1 was
+    such a ghost). Collective (the owned-row mask): call it on every rank."""
+    owned = np.flatnonzero(np.asarray(getattr(T, "_base_var", T)._owned_row_mask(), dtype=bool))
+    return [] if uw.mpi.rank == 0 else [int(i) for i in owned[:2]]
 
 
 def test_a_write_into_a_fancy_slice_is_refused_on_every_rank(field):
@@ -73,5 +77,8 @@ def test_a_fancy_write_through_the_variable_with_uneven_indices(field):
     T.array[idx] = _value(T, 9.0)
     T.array[idx] *= 2
     data = np.asarray(T.data).ravel()
+    from mpi4py import MPI
+    checked = uw.mpi.comm.allreduce(len(idx), op=MPI.SUM)
+    assert uw.mpi.size == 1 or checked > 0, "no rank wrote a node it owns: nothing checked"
     if idx:                     # (ghost copies of these nodes on other ranks follow them)
         assert data[idx] == pytest.approx(18.0)
