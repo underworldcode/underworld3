@@ -1,7 +1,46 @@
 # CHANGES: Underworld3
 
+## 2026-12-30
+
+  - **A refined ``BoxInternalBoundary`` solves Stokes with geometric multigrid
+    (#1490)**: the constructor made its wall and region labels on ``mesh.dm``
+    only, after the refinement hierarchy was built, so the coarse levels had no
+    walls and the first Stokes solve with geometric multigrid (the default once
+    the mesh has a hierarchy) failed with PETSc error 63, simplex,
+    quadrilateral and 3-D, serial and parallel. Every level is now labelled as
+    a fresh build of it would be. ``All_Boundaries`` on each level holds that
+    level's boundary facets only, as ``mesh.dm`` already did: on the issue's
+    mesh 64 facets, where refining the coarse label gave 96 points (the facets
+    and their new midpoint vertices). Geometric multigrid had
+    never worked on this mesh: before #1283 the constructor ignored
+    ``refinement`` and the solve fell back to GAMG.
+  - **A moving mesh no longer keeps the cell geometry of every position it has
+    had**: each ``mesh.deform`` followed by a solve left one cell geometry
+    (Jacobians, determinants and quadrature points of every cell) cached in
+    PETSc for good, so memory grew by a fixed amount per move: about 170 KB on a
+    2-D mesh of 2,592 cells, in proportion to the cells, so gigabytes over a long
+    moving-mesh run in 3-D. PETSc keeps that geometry on the depth label's stratum
+    of cells, keyed by the coordinate field, and every move makes a new field.
+    A move now releases the geometry of the field it replaces, on the mesh and on
+    every multigrid level (#1489). Answers and iteration counts are unchanged. Meshes
+    built without ``refinement`` have leaked since at least v3.2.0; refined
+    meshes since their finest level has followed a move (#1037).
+
 ## 2026-12-29
 
+  - **Viscoelastic steps of the elasticity solvers no longer derive their forms
+    again**: ``solver.solve(timestep=dt)`` with ``MaxwellViscoelastic`` or
+    ``PowerLawViscoelastic`` assigned the step length and the BDF weights as
+    parameters, so every step derived the residual and Jacobian forms again, to
+    find the same compiled kernels. They are now set as runtime constants, as the
+    elastoplastic law's already were. Answers are unchanged. On 944 triangles a
+    power-law step of the displacement form takes 0.49 s in place of 1.69 s, and a
+    Maxwell step 0.26 s in place of 0.35 s; the saving is a fixed cost per step, so
+    it matters less on larger meshes.
+    A named value switched from a number to a field between steps (``E.sym = 1 + x``)
+    is now refused with a request to rebuild, as in the other solvers; before, every
+    step derived the forms again, so it was accepted. Assigning the parameter again
+    (``Parameters.shear_modulus = E``) is enough.
   - **A checkpoint read onto a mesh numbered differently is refused (#1477)**:
     ``read_checkpoint`` put values on the wrong points, with no error (those of
     degree 2 or more, and discontinuous ones, DG1 included), when the reading

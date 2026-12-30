@@ -97,8 +97,7 @@ def _velocity_iterations(stokes):
 # by rank count; a solver built on the moved mesh takes 4 at each of them.
 # With the transfers rebuilt from the moved coordinates the steps take 6, 7
 # and 8 at 5 and 8 ranks.
-WALL_COUNTS = {2: [3, 3, 4, 4], 3: [4, 4, 4, 4], 4: [3, 3, 4, 4],
-               5: [4, 4, 4, 4], 8: [4, 4, 4, 4]}
+# On the Linux workstation: [3, 3, 4, 4] at np 2 and 4, [4, 4, 4, 4] at np 3, 5 and 8.
 
 
 def test_a_moving_wall_keeps_the_transfers_and_the_velocity_iterations():
@@ -113,11 +112,18 @@ def test_a_moving_wall_keeps_the_transfers_and_the_velocity_iterations():
         assert s.snes.getConvergedReason() > 0
         counts.append(_velocity_iterations(s))
     assert _largest_change(before, _transfers(s)) == 0
-    if uw.mpi.size in WALL_COUNTS:
-        assert counts == WALL_COUNTS[uw.mpi.size]
-        built_after = _wall_stokes(mesh)
-        built_after.solve()
-        assert _velocity_iterations(built_after) == 4
+    # The exact check above is the guard: a level read on its moved coordinates
+    # (transfers rebuilt) fails it at np 2 and 8, where the iteration counts did
+    # not rise. This one asks that the kept transfers solve the moved mesh as well
+    # as transfers built on it: no step takes more velocity iterations than a
+    # solver built on the moved mesh in this run (6, 7 and 8 against 4 at 5 and 8
+    # ranks when this was written). The exact counts (above) move by one with the
+    # platform, [4, 4, 4, 4] at np 2 on an HPC cluster, so they are compared with
+    # the same run's built solver, at every rank count.
+    built_after = _wall_stokes(mesh)
+    built_after.solve()
+    built_on_it = _velocity_iterations(built_after)
+    assert max(counts) <= built_on_it, (counts, built_on_it)
 
 
 def _fault_stokes(mesh):

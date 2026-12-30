@@ -14,17 +14,23 @@ import sympy
 
 import underworld3 as uw
 
+from committed_box import committed_box
+
 pytestmark = [pytest.mark.level_2, pytest.mark.tier_b, pytest.mark.mpi(min_size=2), pytest.mark.timeout(600)]
 
-# BASELINES: the serial values (see the ledger)
-XY_AT_A, XY_AT_B = -0.1190789, 0.0702257
+# BASELINES: the serial values on the committed mesh (np 1, a Linux workstation,
+# PETSc 3.25.3; the mesh made as in committed_box.py). They agree with the values
+# recorded on that workstation's own gmsh mesh before it was committed (-0.1190789,
+# 0.0702257) to 7e-6.
+XY_AT_A, XY_AT_B = -0.1190815, 0.0702191
 POINTS = np.array([[0.5, 0.2], [-0.3, -0.35]])
 
 
 def turned_over_maxwell_box(transport="forward", steps=10, dt=0.1):
     Lx, H = 1.0, 0.5
-    mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(-Lx, -H), maxCoords=(Lx, H),
-                                             cellSize=0.125, qdegree=3, regular=False)
+    # an irregular gmsh mesh (cellSize 0.125), committed: gmsh's unstructured mesh is
+    # not the same on every platform, and the serial baseline is the mesh's
+    mesh = committed_box("mesh_1062_box", (-Lx, -H), (Lx, H), qdegree=3)
     x, _y = mesh.X
     v = uw.discretisation.MeshVariable("U_to", mesh, 2, degree=2)
     p = uw.discretisation.MeshVariable("P_to", mesh, 1, degree=1)
