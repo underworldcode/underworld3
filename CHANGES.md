@@ -1,5 +1,48 @@
 # CHANGES: Underworld3
 
+## 2026-12-30
+
+  - **Integrals with units are in their units (#1466): every such result
+    changes.** With reference quantities, ``Integral``, ``BdIntegral`` and
+    ``CellWiseIntegral`` returned the model-frame number labelled with the
+    coordinate unit. Over a 500 km box with a 500 km reference length,
+    ``Integral(mesh, 1)`` gave 1 km^2 where 2.5e5 km^2 is right, and the top
+    edge 1 km where 500 km is right. What to know:
+    - Every integral whose integrand or coordinates carry units now returns a
+      different number: the old one times (reference length / coordinate
+      unit)^dim, where dim is the dimension of the measure (2 for an area, 1
+      for an edge). It was right only when the reference length was one
+      coordinate unit.
+    - A script that corrected for the reference length by hand, multiplying
+      by the length to the power dim, must drop that correction: it would now
+      be applied twice. Nothing in the library, its tests or the examples did
+      this; a ratio of two integrals with the same power of length (a mean,
+      a normalisation) is unchanged.
+    - ``CellWiseIntegral`` now returns an array with units, where it returned
+      bare model-frame numbers.
+    - A scaling that fails now raises, where the model-frame number was
+      handed back as if it were physical.
+    - Without units in the integrand or the coordinates, results are
+      unchanged, bit for bit.
+
+  - **A percent or ppm value is stored as its fraction**: with reference
+    quantities a field in percent holding 50 % stored 50, and
+    ``uw.non_dimensionalise(50 percent)`` gave 50, where 0.5 is what a
+    product needs (and what was stored without reference quantities). So 50 %
+    of a 300 K field evaluated to 15000 K, where 150 K is right, and an
+    integral of the percent field was 100 times too big (ppm, 1e6 times).
+    Both modes now store and non-dimensionalise the plain fraction (0.5 for
+    50 %, 2e-4 for 200 ppm), and the field's ``.array`` reads back in its
+    unit (50 percent); it raised ``AttributeError`` with reference quantities.
+    ``.data`` of such a field now holds the fraction in both modes.
+
+  - **Known: a coordinate inside an integrand under overdetermined reference
+    quantities (#1468)**: with four reference quantities that fix the length
+    twice (a density added to the usual three), the mesh's length can differ
+    from the model's, and ``Integral(mesh, x)`` is out by the ratio of the
+    two. Integrands of field values and constants are right. A test marks it
+    as expected to fail until #1468 is fixed.
+
 ## 2026-12-27
 
   - **``evaluate(..., evalf=True)`` flags only the points it could not locate

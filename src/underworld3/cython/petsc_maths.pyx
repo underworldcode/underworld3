@@ -76,7 +76,15 @@ def _integral_in_its_units(raw, fn, mesh, power, what):
     model unit, fixed when the mesh was made). The factor (length / coordinate
     unit)**power was left out, which is 1 only when the reference length is
     one coordinate unit (#1466). Without reference quantities the integrand's
-    values are SI numbers (#1325) and the mesh is in metres.
+    values are SI numbers (#1325) and the mesh is in metres. A dimensionless
+    integrand in percent or ppm is stored as its plain fraction (0.5 for 50
+    percent), so its scale is 1.
+
+    Not yet right under overdetermined reference quantities (#1468): there the
+    mesh's length can differ from the model's length scale, and a coordinate
+    inside the integrand (``Integral(mesh, x)``) is scaled by the model's
+    length, so the result is out by the ratio of the two. Integrands of field
+    values and constants are unaffected.
 
     No units in the integrand or the coordinates: the number, as before. A
     scaling that fails raises; the model-frame number was handed back as if it

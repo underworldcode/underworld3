@@ -560,6 +560,36 @@ def _si_array_in(values, var_units, var=None):
     return UnitAwareArray(values, units=si).to(var_units)
 
 
+def _plain_fraction_of(value):
+    """A dimensionless value written to a variable, as its plain fraction: 50
+    percent is 0.5; a value in plain dimensionless units is its number."""
+    import numpy as np
+    from ..scaling import units as ureg
+    pint_qty = getattr(value, "_pint_qty", None)
+    if pint_qty is None and hasattr(value, "units") and hasattr(value, "magnitude"):
+        try:
+            pint_qty = ureg.Quantity(np.asarray(value), str(value.units))
+        except Exception:
+            pint_qty = None          # sanctioned: not a pint unit; taken as its number
+    if pint_qty is not None:
+        return pint_qty.to(ureg.dimensionless).magnitude
+    if hasattr(value, "value"):
+        return value.value
+    if hasattr(value, "magnitude"):
+        return value.magnitude
+    return np.asarray(value)
+
+
+def _fraction_in(values, var_units):
+    """Stored plain fractions of a dimensionless variable (percent, ppm), as a
+    UnitAwareArray in its units: 0.5 reads as 50 percent. A plain dimensionless
+    variable reads its numbers as they are."""
+    from ..scaling import units as ureg
+    from ..utilities.unit_aware_array import UnitAwareArray
+    units = getattr(var_units, "units", var_units)
+    return UnitAwareArray(values, units=ureg.dimensionless).to(units)
+
+
 def _si_magnitude_of(value, var_units):
     """The SI magnitude of a quantity or unit-aware array assigned to a variable
     with units ``var_units`` in a model without reference quantities (1 km is
@@ -3319,6 +3349,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                         pint_qty = 1.0 * var_units
                         dimensionality = dict(pint_qty.dimensionality)
 
+                        if not dimensionality:
+                            # percent, ppm: stored as the plain fraction
+                            return _fraction_in(reshaped, var_units)
+
                         # Dimensionalize: ND → dimensional using model reference scales
                         # This returns a UnitAwareArray with SI base units
                         dimensional_values = uw.dimensionalise(reshaped, target_dimensionality=dimensionality)
@@ -3413,13 +3447,9 @@ class _BaseMeshVariable(Stateful, uw_object):
                                 input_is_dimensionless = True
 
                         if input_is_dimensionless:
-                            # Already non-dimensional - extract numeric value and use directly
-                            if hasattr(value, 'value'):
-                                value = value.value
-                            elif hasattr(value, 'magnitude'):
-                                value = value.magnitude
-                            else:
-                                value = np.asarray(value)
+                            # Already non-dimensional: its plain fraction, so 50
+                            # percent is stored as 0.5 (it was stored as 50)
+                            value = _plain_fraction_of(value)
                         else:
                             # REFACTORED (2025-11-27): Use Pint objects throughout, not strings.
                             # self.parent.units is already a Pint Unit object (converted at init).
@@ -3725,6 +3755,10 @@ class _BaseMeshVariable(Stateful, uw_object):
                         pint_qty = 1.0 * var_units
                         dimensionality = dict(pint_qty.dimensionality)
 
+                        if not dimensionality:
+                            # percent, ppm: stored as the plain fraction
+                            return _fraction_in(unpacked, var_units)
+
                         # Dimensionalize: ND → dimensional using model reference scales
                         # This returns a UnitAwareArray with SI base units
                         dimensional_values = uw.dimensionalise(unpacked, target_dimensionality=dimensionality)
@@ -3842,13 +3876,9 @@ class _BaseMeshVariable(Stateful, uw_object):
                                 input_is_dimensionless = True
 
                         if input_is_dimensionless:
-                            # Already non-dimensional - extract numeric value and use directly
-                            if hasattr(value, 'value'):
-                                value = value.value
-                            elif hasattr(value, 'magnitude'):
-                                value = value.magnitude
-                            else:
-                                value = np.asarray(value)
+                            # Already non-dimensional: its plain fraction, so 50
+                            # percent is stored as 0.5 (it was stored as 50)
+                            value = _plain_fraction_of(value)
                         else:
                             # REFACTORED (2025-11-27): Use Pint objects throughout, not strings.
                             target_units = self.parent.units  # Pint Unit object

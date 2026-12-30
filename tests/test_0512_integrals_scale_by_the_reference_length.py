@@ -161,3 +161,76 @@ def test_a_ratio_of_integrals_does_not_move(mode):
     if mode != "no-references":
         ratio = uw.maths.BdIntegral(mesh, T.sym[0], "Top").evaluate() / scale
         assert _in(ratio, "K") == pytest.approx(300.0, rel=1e-10)
+
+
+# --- a dimensionless unit with a factor (percent, ppm) ------------------------------
+# With reference quantities a percent field holding 50 % stored 50, its magnitude
+# in percent, where the plain fraction 0.5 is what a product needs (and what is
+# stored without reference quantities). So an integral of it over the box was
+# 100 times too big (1.25e7 km^2 for 1.25e5), ppm 1e6 times, and a percent field
+# inside a product (50 % of 300 K) evaluated to 15000 K. Reading its .array
+# raised AttributeError.
+
+def _fraction_fields(mesh):
+    pc = uw.discretisation.MeshVariable("pc", mesh, 1, degree=1, units="percent")
+    pc.array[...] = q(50, "percent")
+    pp = uw.discretisation.MeshVariable("pp", mesh, 1, degree=1, units="ppm")
+    pp.array[...] = q(200, "ppm")
+    return pc, pp
+
+
+@pytest.mark.parametrize("integrand, want, unit", [
+    ("pc", 0.5 * SIDE_KM ** 2, "km**2"),
+    ("pp", 2e-4 * SIDE_KM ** 2, "km**2"),
+    ("3*pc", 1.5 * SIDE_KM ** 2, "km**2"),
+    ("pc*pp", 0.5 * 2e-4 * SIDE_KM ** 2, "km**2"),
+    ("pc*T", 0.5 * 300 * SIDE_KM ** 2, "K*km**2"),
+])
+def test_an_integral_of_a_percent_or_ppm_field(mode, integrand, want, unit):
+    mesh, T = _box(2)
+    pc, pp = _fraction_fields(mesh)
+    fn = {"pc": pc.sym[0], "pp": pp.sym[0], "3*pc": 3 * pc.sym[0],
+          "pc*pp": pc.sym[0] * pp.sym[0], "pc*T": pc.sym[0] * T.sym[0]}[integrand]
+    got = uw.maths.Integral(mesh, fn).evaluate()
+    if hasattr(got, "to"):
+        assert _in(got, unit) == pytest.approx(want, rel=1e-10)
+    else:                                      # no units on it: SI, m^2
+        assert float(got) == pytest.approx(want * 1e6, rel=1e-10)
+
+
+def test_a_percent_field_is_stored_as_its_fraction_and_reads_in_percent(mode):
+    mesh, T = _box(2)
+    pc, pp = _fraction_fields(mesh)
+    assert np.allclose(np.asarray(pc.data), 0.5) and np.allclose(np.asarray(pp.data), 2e-4)
+    assert np.allclose(np.asarray(pc.array.to("percent")), 50.0)
+    assert np.allclose(np.asarray(pp.array.to("ppm")), 200.0)
+    at = uw.function.evaluate(pc.sym[0] * T.sym[0], mesh.X.coords[:1])     # 50 % of 300 K
+    at = np.asarray(at.to("K").magnitude if hasattr(at, "to") else at).ravel()
+    assert at[0] == pytest.approx(150.0, rel=1e-10)
+
+
+def test_a_percent_quantity_non_dimensionalises_to_its_fraction(mode):
+    assert float(uw.non_dimensionalise(q(50, "percent"))) == pytest.approx(0.5)
+    assert float(uw.non_dimensionalise(q(200, "ppm"))) == pytest.approx(2e-4)
+    assert float(uw.non_dimensionalise(q(0.25, "dimensionless"))) == pytest.approx(0.25)
+
+
+# --- a coordinate inside an integrand under contradictory references (#1468) -------
+# With four references (a density added to the three) the mesh's coordinates are
+# stored in a length that differs from the model's length scale, and a coordinate
+# inside an integrand is scaled by the model's: Integral(x) over the box is out
+# by the ratio of the two lengths. The fix belongs to #1468.
+
+@pytest.mark.xfail(strict=True, reason="#1468: overdetermined references give the mesh "
+                   "a length other than the model's; a coordinate in an integrand is "
+                   "scaled by the model's length")
+def test_a_coordinate_in_an_integrand_under_overdetermined_references():
+    uw.reset_default_model()
+    try:
+        uw.get_default_model().set_reference_quantities(
+            domain_depth=q(500, "km"), **_OTHERS, material_density=q(3300, "kg/m**3"))
+        mesh, _ = _box(2)
+        got = uw.maths.Integral(mesh, mesh.X[0]).evaluate()
+        assert _in(got, "km**3") == pytest.approx(0.5 * SIDE_KM ** 3, rel=1e-8)
+    finally:
+        uw.reset_default_model()
