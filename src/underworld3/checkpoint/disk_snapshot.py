@@ -541,6 +541,10 @@ def read_snapshot(model, path: str) -> None:
         f"{type(o).__name__}_{o.instance_number}": o
         for o in list(model._state_bearers)
     }
+    from underworld3.discretisation.discretisation_mesh_variables import (
+        _NumberingMismatch,
+    )
+
     with h5py.File(path, "r") as f:
         # The meshes, variables and history managers the file names are looked up
         # before any variable is read, and the verdict is agreed across the ranks:
@@ -584,14 +588,31 @@ def read_snapshot(model, path: str) -> None:
                 var_name = str(v_attrs["name"])
                 external_file = str(v_attrs["external_file"])
                 var = current_vars[var_name]       # present: checked above
-                with _short_io_path(
-                    os.path.join(bulk_dir, external_file)
-                ) as short_external_file:
-                    var.read_checkpoint(
-                        short_external_file,
-                        data_name=var_name,
-                        same_layout=True,
-                    )
+                try:
+                    with _short_io_path(
+                        os.path.join(bulk_dir, external_file)
+                    ) as short_external_file:
+                        var.read_checkpoint(
+                            short_external_file,
+                            data_name=var_name,
+                            same_layout=True,
+                        )
+                except _NumberingMismatch:
+                    # raised on every rank together; the direct read's own
+                    # remedy (same_layout=False on a rebuilt mesh) is not the
+                    # snapshot's (#1477)
+                    raise RuntimeError(
+                        f"load_state({path!r}): mesh '{mesh.name}' numbers its "
+                        f"points differently from the mesh that wrote the "
+                        f"snapshot (the same geometry built by another route: "
+                        f"another gmsh version, or the cells or their vertices "
+                        f"listed in another order), so its fields would land on "
+                        f"the wrong points. A snapshot restores onto meshes "
+                        f"built as the writing run built them; build them the "
+                        f"same way and load again, or carry each field over "
+                        f"with var.read_timestep({path!r}, name, 0) (the "
+                        f"coordinate remap). Fields of meshes read before this "
+                        f"one are already restored.") from None
 
         # Phase 3a: restore state-bearer dataclasses (all present: checked above).
         if _GROUP_PYTHON_STATE in f:

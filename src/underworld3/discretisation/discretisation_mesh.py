@@ -7035,13 +7035,30 @@ class Mesh(Stateful, uw_object):
         """The digest of this mesh's point numbering (#1477, see
         ``_point_numbering``): ``kind="own"`` in the numbering this mesh writes
         sections in, ``"file"`` in the numbering of the file its topology SF
-        maps from (None when it has none). Collective."""
+        maps from (None when it has none). Collective.
+
+        Kept per mesh, since a checkpoint pays it once per variable written or
+        read (about 3 s per variable on 4.6 million cells at np 16). The key is
+        PETSc's id of the DM (and of the topology SF, for ``"file"``): a
+        rebuilt, redistributed, refined or remeshed topology is a new DM, and
+        replacing ``mesh.dm`` gives a new id, so the digest is formed again;
+        moving the mesh changes only coordinates and keeps it. Every rank holds
+        the same keys, so the ranks hit or miss together."""
         from ._point_numbering import numbering_digest, own_point_numbers, file_point_numbers
-        if kind == "own":
-            return numbering_digest(self.dm, own_point_numbers(self.dm))
-        if self.sf is None:
+        sf = self.sf if kind == "file" else None
+        if kind == "file" and sf is None:
             return None
-        return numbering_digest(self.dm, file_point_numbers(self.dm, self.sf))
+        key = (kind, self.dm.getId(), sf.getId() if sf is not None else None)
+        cache = self.__dict__.setdefault("_numbering_digest_cache", {})
+        if key not in cache:
+            # only the current topology's digests are kept
+            for stale in [k for k in cache if k[1] != key[1]
+                          or (k[0] == kind and k[2] != key[2])]:
+                del cache[stale]
+            numbers = (own_point_numbers(self.dm) if kind == "own"
+                       else file_point_numbers(self.dm, sf))
+            cache[key] = numbering_digest(self.dm, numbers)
+        return cache[key]
 
     @timing.routine_timer_decorator
     def write_checkpoint(

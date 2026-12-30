@@ -48,15 +48,21 @@ def _write(out):
     uw.mpi.barrier()
 
 
-def _outcome(path, out, **kwargs):
+_REFUSALS = []
+
+
+def _outcome(path, out, var_file="ck.T.00000.h5", **kwargs):
     import underworld3 as uw
 
     m = uw.discretisation.Mesh(path)
     T2 = uw.discretisation.MeshVariable("T", m, 1, degree=2)
     try:
-        T2.read_checkpoint(os.path.join(out, "ck.T.00000.h5"), data_name="T", **kwargs)
+        T2.read_checkpoint(os.path.join(out, var_file), data_name="T", **kwargs)
     except RuntimeError as err:
+        _REFUSALS.append(str(err))
         return "refused, numbered" if "numbered" in str(err) else f"refused: {err}"
+    except UserWarning as err:
+        return f"warning raised: {'cannot be checked' in str(err)}"
     c = np.asarray(T2.coords)
     local = float(np.abs(np.asarray(T2.data[:, 0]) - _field(c)).max()) if len(c) else 0.0
     err = uw.mpi.comm.allreduce(local, op=uw.MPI.MAX)
@@ -73,9 +79,40 @@ def _read(out):
     if written_np == uw.mpi.size:
         results["rev, direct"] = _outcome(os.path.join(out, paths["rev"]), out,
                                           same_layout=True)
+    # every refusal names the mesh file saved with the checkpoint
+    results["refusals name ck.mesh.00000.h5"] = all("ck.mesh.00000.h5" in r for r in _REFUSALS)
     every_rank = uw.mpi.comm.gather(results, root=0)
     if uw.mpi.rank == 0:
         Path(out, "read.json").write_text(json.dumps(every_rank))
+
+
+def _legacy(out):
+    """A file without the numbering digest and without its mesh file (as written
+    before #1477), read with warnings as errors: the warning is given on one
+    rank, so it must be raised on every rank, or the others wait in the read."""
+    import warnings
+
+    import h5py
+    import underworld3 as uw
+
+    d = Path(out, "legacy")
+    if uw.mpi.rank == 0:
+        d.mkdir(exist_ok=True)
+        var_file = d / "ck.T.00000.h5"
+        var_file.write_bytes(Path(out, "ck.T.00000.h5").read_bytes())
+        with h5py.File(var_file, "r+") as h5:
+            groups = [h5]
+            h5.visititems(lambda n, o: groups.append(o) if isinstance(o, h5py.Group) else None)
+            for g in groups:
+                for key in [k for k in g.attrs if k.startswith("uw_numbering")]:
+                    del g.attrs[key]
+    uw.mpi.barrier()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        got = _outcome(os.path.join(out, "box.msh"), out, var_file="legacy/ck.T.00000.h5")
+    every_rank = uw.mpi.comm.gather(got, root=0)
+    if uw.mpi.rank == 0:
+        Path(out, "legacy.json").write_text(json.dumps(every_rank))
 
 
 def _run(ranks, phase, out):
@@ -115,7 +152,25 @@ def test_the_numbering_check_across_rank_counts(tmp_path, write_np, read_np):
     assert got["perm"] == got["rev"] == "refused, numbered", got
     if write_np == read_np:
         assert got["rev, direct"] == "refused, numbered", got
+    assert got["refusals name ck.mesh.00000.h5"], got
+
+
+@pytest.mark.tier_b
+@pytest.mark.skipif(not Path(sys.executable).with_name("mpirun").exists(),
+                    reason="needs mpirun beside the Python interpreter")
+def test_a_warning_made_an_error_is_raised_on_every_rank(tmp_path):
+    """The legacy-file warning, with warnings as errors, at np 2: given on rank 0
+    alone, it left rank 1 waiting in the read's next collective (a hang, which
+    the supervisor ends)."""
+    import underworld3 as uw
+
+    if uw.mpi.size != 1:
+        pytest.skip("Run in serial; it launches its own MPI writer and reader.")
+    _run(1, "write", tmp_path)
+    _run(2, "legacy", tmp_path)
+    every_rank = json.loads((tmp_path / "legacy.json").read_text())
+    assert every_rank == ["warning raised: True"] * 2, every_rank
 
 
 if __name__ == "__main__":
-    {"write": _write, "read": _read}[sys.argv[1]](sys.argv[2])
+    {"write": _write, "read": _read, "legacy": _legacy}[sys.argv[1]](sys.argv[2])

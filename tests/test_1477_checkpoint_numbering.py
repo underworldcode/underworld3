@@ -155,3 +155,98 @@ def test_the_writing_mesh_still_reads_its_own_file_directly(written):
     T3 = uw.discretisation.MeshVariable("T3", mesh, 1, degree=2)
     T3.read_checkpoint(written["var_file"], data_name="T", same_layout=True)
     assert np.array_equal(np.asarray(T3.data), np.asarray(T.data))
+
+
+def _counting_digests(monkeypatch):
+    """Count the digests formed (not the ones taken from the mesh's cache)."""
+    from underworld3.discretisation import _point_numbering
+
+    calls = []
+    real = _point_numbering.numbering_digest
+
+    def counted(dm, numbers):
+        calls.append(1)
+        return real(dm, numbers)
+
+    monkeypatch.setattr(_point_numbering, "numbering_digest", counted)
+    return calls
+
+
+def test_the_digest_is_kept_per_mesh_and_survives_a_move(written, monkeypatch):
+    """A checkpoint forms the digest once per variable written or read; the mesh
+    keeps it, and moving the mesh (coordinates only) keeps it too."""
+    calls = _counting_digests(monkeypatch)
+    m = uw.discretisation.Mesh(written["files"]["control"])
+    T2 = uw.discretisation.MeshVariable("T", m, 1, degree=2)
+    for _ in range(2):
+        T2.read_checkpoint(written["var_file"], data_name="T")
+    assert len(calls) == 1, calls
+    own = m._numbering_digest("own")
+    assert m._numbering_digest("own") == own and len(calls) == 2
+    m.deform(np.asarray(m.X.coords) * 1.01)
+    T2.read_checkpoint(written["var_file"], data_name="T")
+    assert m._numbering_digest("own") == own and len(calls) == 2, calls
+
+
+def test_a_changed_topology_forms_the_digest_again(written, monkeypatch):
+    """A new DM (rebuilt, redistributed, remeshed) is not served the old digest:
+    here the mesh's DM is replaced by a renumbered mesh's."""
+    from underworld3.discretisation._point_numbering import numbering_digest, own_point_numbers
+
+    m = uw.discretisation.Mesh(written["files"]["control"])
+    before = m._numbering_digest("own")
+    other = uw.discretisation.Mesh(written["files"]["perm"])
+    calls = _counting_digests(monkeypatch)
+    m.dm = other.dm
+    after = m._numbering_digest("own")
+    assert len(calls) == 1, calls
+    assert after == numbering_digest(other.dm, own_point_numbers(other.dm))
+    assert after != before
+
+
+def _has_serial_remesher():
+    from petsc4py import PETSc
+
+    return uw.mpi.size == 1 and PETSc.Sys.hasExternalPackage("mmg")
+
+
+@pytest.mark.skipif(not _has_serial_remesher(),
+                    reason="mesh.remesh() needs a PETSc built with mmg (not conda-forge's)")
+def test_a_remeshed_mesh_forms_the_digest_again(written, monkeypatch):
+    if written["dim"] != 2:
+        pytest.skip("the serial remesher is exercised in 2-D")
+    m = uw.discretisation.Mesh(written["files"]["control"])
+    before = m._numbering_digest("own")
+    cells = m.dm.getHeightStratum(0)[1]
+    h = 0.05 + 0.2 * np.asarray(m.X.coords)[:, 0]
+    m.remesh(uw.adaptivity.create_metric(m, h))
+    assert m.dm.getHeightStratum(0)[1] != cells, "test premise: the remesh changed the mesh"
+    calls = _counting_digests(monkeypatch)
+    assert m._numbering_digest("own") != before and len(calls) == 1
+
+
+def test_a_snapshot_onto_a_renumbered_mesh_is_refused_with_its_own_remedy(written, tmp_path):
+    """A disk snapshot reads each field directly. Its refusal names the
+    snapshot's remedies (build the meshes as the writing run did, or carry the
+    fields over with read_timestep), not the direct read's."""
+    dim = written["dim"]
+    uw.reset_default_model()
+    m = uw.discretisation.Mesh(written["files"]["control"])
+    m.name = "box"
+    T = uw.discretisation.MeshVariable("T", m, 1, degree=2)
+    T.data[:, 0] = _field(T.coords, dim)
+    path = str(tmp_path / "snap.h5")
+    uw.get_default_model().save_state(file=path)
+
+    # the same model (its state-bearers are the file's); the writing mesh is
+    # renamed, so the stored "box" goes to the renumbered one
+    m.name = "writer"
+    m2 = uw.discretisation.Mesh(written["files"]["rev"])
+    m2.name = "box"
+    T2 = uw.discretisation.MeshVariable("T", m2, 1, degree=2)
+    with pytest.raises(RuntimeError, match=r"(?s)load_state.*differently.*read_timestep") as refused:
+        uw.get_default_model().load_state(path)
+    assert "same_layout" not in str(refused.value)
+    # the remedy it names works
+    T2.read_timestep(path, "T", 0)
+    assert float(np.abs(np.asarray(T2.data[:, 0]) - _field(T2.coords, dim)).max()) < 1e-6

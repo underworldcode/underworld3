@@ -297,6 +297,13 @@ def _view_global(view, name):
     results = [getattr(component(entry), f"global_{name}")() for entry in entries]
     return results[0] if len(results) == 1 else tuple(results)
 
+class _NumberingMismatch(RuntimeError):
+    """A checkpoint refused because the reading mesh numbers its points
+    differently from the writing one (#1477). A RuntimeError, so callers that
+    catch that still do; a disk snapshot catches this one to name its own
+    remedy."""
+
+
 class _HeldSliceMixin:
     """A held basic slice of a tensor variable's ``.array`` (#1367): its
     writes store the touched elements through the variable. ``_root`` is the
@@ -2636,6 +2643,7 @@ class _BaseMeshVariable(Stateful, uw_object):
         # written at np 3 and read at np 1 is numbered for another layout. Only
         # the writing mesh's own layout is trusted then, as on a mismatch.
         unverified = point_map in (None, "gone", "no order")
+        saved_mesh = _saved_mesh_file_for(filename) or "<name>.mesh.<index>.h5"
         if not same_layout and (point_map == "mismatch" or unverified):
             if _written_here(self.mesh, filename):
                 same_layout = True
@@ -2665,8 +2673,8 @@ class _BaseMeshVariable(Stateful, uw_object):
                 raise RuntimeError(
                     f"read_checkpoint({filename!r}): {why}, so the point map may "
                     f"not apply and the read could give the wrong field. Rebuild "
-                    f"the mesh from the checkpoint written with this file "
-                    f"(uw.discretisation.Mesh('<name>.mesh.<index>.h5')) and read "
+                    f"the mesh from the mesh file saved with the checkpoint "
+                    f"(uw.discretisation.Mesh({saved_mesh!r})) and read "
                     f"into a variable on that; or, if the file holds fields/ "
                     f"(written with create_xdmf=True), read it with read_timestep "
                     f"(the coordinate remap); or pass same_layout=True if this "
@@ -2685,8 +2693,9 @@ class _BaseMeshVariable(Stateful, uw_object):
         # two meshes number their points alike, and the same point counts do
         # not make it so: the same geometry built by another route (another
         # gmsh version, the cells or their vertices in another order) numbers
-        # its edges and faces differently, and values of degree 2 or more landed
-        # on the wrong ones with no error (#1477). The file's digest of the
+        # its edges, faces and cells differently, and values of degree 2 or
+        # more, and discontinuous ones (DG1 too), landed on the wrong points
+        # with no error (#1477). Every field is checked, P1 included. The file's digest of the
         # writing mesh's numbering is compared with this mesh's, in the file's
         # point numbers (the direct read: in this mesh's own). A file written
         # before has none: the mesh file written with it stands in where it is
@@ -2694,12 +2703,11 @@ class _BaseMeshVariable(Stateful, uw_object):
         # warning, since most such files are read onto the mesh that wrote them.
         if file_digest is None and legacy_mesh_file is not None:
             file_digest = _saved_mesh_digest(legacy_mesh_file)
-        saved_mesh = _saved_mesh_file_for(filename) or "<name>.mesh.<index>.h5"
         if file_digest is not None:
             this_digest = self.mesh._numbering_digest("own" if same_layout else "file")
             if this_digest != file_digest:
                 if same_layout:
-                    raise RuntimeError(
+                    raise _NumberingMismatch(
                         f"read_checkpoint({filename!r}, same_layout=True): the "
                         f"points of mesh '{self.mesh.name}' are numbered "
                         f"differently from those of the mesh that wrote the file "
@@ -2709,7 +2717,7 @@ class _BaseMeshVariable(Stateful, uw_object):
                         f"from the mesh file saved with the checkpoint "
                         f"(uw.discretisation.Mesh({saved_mesh!r})) and read into a "
                         f"variable on that, with same_layout=False.")
-                raise RuntimeError(
+                raise _NumberingMismatch(
                     f"read_checkpoint({filename!r}): its points are numbered for "
                     f"another mesh than '{self.mesh.name}'. The point counts agree "
                     f"but the edges, faces or cells are numbered differently (the "
@@ -2721,17 +2729,26 @@ class _BaseMeshVariable(Stateful, uw_object):
                     f"variable on that; or, if the file holds fields/ (written "
                     f"with create_xdmf=True), read it with read_timestep (the "
                     f"coordinate remap).")
-        elif not _written_here(self.mesh, filename) and uw.mpi.rank == 0:
-            import warnings
-            warnings.warn(
-                f"read_checkpoint({filename!r}): the file was written before "
-                f"checkpoints recorded their mesh's numbering, and the mesh file "
-                f"written with it ({saved_mesh}) is not there in the same layout, "
-                f"so its numbering cannot be checked. If mesh '{self.mesh.name}' "
-                f"was built by another route than the mesh that wrote the file, "
-                f"values on edges and faces may land on the wrong ones; rebuilding "
-                f"the mesh from the mesh file saved with the checkpoint avoids "
-                f"that.", UserWarning, stacklevel=2)
+        elif not _written_here(self.mesh, filename):
+            # given on rank 0, raised on every rank together if a warnings
+            # filter makes it an error: rank 0 alone leaving the read left the
+            # others waiting in its next collective
+            problem, error = None, RuntimeError
+            if uw.mpi.rank == 0:
+                import warnings
+                try:
+                    warnings.warn(
+                        f"read_checkpoint({filename!r}): the file was written before "
+                        f"checkpoints recorded their mesh's numbering, and the mesh file "
+                        f"written with it ({saved_mesh}) is not there in the same layout, "
+                        f"so its numbering cannot be checked. If mesh '{self.mesh.name}' "
+                        f"was built by another route than the mesh that wrote the file, "
+                        f"values on edges and faces may land on the wrong ones; rebuilding "
+                        f"the mesh from the mesh file saved with the checkpoint avoids "
+                        f"that.", UserWarning, stacklevel=2)
+                except Exception as err:
+                    problem, error = str(err), type(err)
+            uw.mpi.collective_raise(problem, error=error)
 
         indexset, subdm = self.mesh.dm.createSubDM(self.field_id)
         sectiondm = self.mesh.dm.clone()

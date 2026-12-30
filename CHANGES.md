@@ -3,24 +3,28 @@
 ## 2026-12-29
 
   - **A checkpoint read onto a mesh numbered differently is refused (#1477)**:
-    ``read_checkpoint`` put values of degree 2 or more on the wrong edges and
-    faces, with no error, when the reading mesh had the same point counts as
-    the writing one but another numbering: the same geometry built by another
-    route (another gmsh version, the cells or their vertices listed in another
-    order). On a 3-D box with a P2 field ranging over 0 to 6, the largest error
-    was 1.5 with each cell's vertices permuted and 4.5 with the cells in reverse
-    order; 0.33 and 2.4 in 2-D. The check on the saved point order passed both,
-    since that order is the identity for any serial mesh. A serial file read on
-    two ranks, and the direct read (``same_layout=True``, which disk snapshots
-    use) on a renumbered mesh, gave wrong fields the same way.
+    ``read_checkpoint`` put values on the wrong points, with no error (those of
+    degree 2 or more, and discontinuous ones, DG1 included), when the reading
+    mesh had the same point counts as the writing one but another numbering: the
+    same geometry built by another route (another gmsh version, the cells or
+    their vertices listed in another order). On a 3-D box with a P2 field
+    ranging over 0 to 6, the largest error was 1.5 with each cell's vertices
+    permuted and 4.5 with the cells in reverse order; 0.33 and 2.4 in 2-D. The
+    check on the saved point order passed both, since that order is the identity
+    for any serial mesh. A serial file read on two ranks, and the direct read
+    (``same_layout=True``, which disk snapshots use) on a renumbered mesh, gave
+    wrong fields the same way.
 
     A checkpoint now records a digest of the writing mesh's numbering, and the
     read compares it with the reading mesh's; a mismatch is refused, on every
     rank, with the remedy (rebuild the mesh from the mesh file saved with the
-    checkpoint). A file written before has no digest: it is checked against the
-    mesh file saved beside it where there is one in the same layout, and read
-    with a warning otherwise. ``read_timestep``, which pairs values by
-    coordinates, was not affected.
+    checkpoint). Every field on such a mesh is refused, P1 included.
+    ``load_state`` from a disk snapshot is refused the same way, naming its own
+    remedy (build the meshes as the writing run did, or carry each field over
+    with ``read_timestep``, which reads a snapshot too). A file written before
+    has no digest: it is checked against the mesh file saved beside it where
+    there is one in the same layout, and read with a warning otherwise.
+    ``read_timestep``, which pairs values by coordinates, was not affected.
 
 ## 2026-12-27
 
