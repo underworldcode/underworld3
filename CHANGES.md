@@ -2,6 +2,18 @@
 
 ## 2026-12-30
 
+  - **A refined ``BoxInternalBoundary`` solves Stokes with geometric multigrid
+    (#1490)**: the constructor made its wall and region labels on ``mesh.dm``
+    only, after the refinement hierarchy was built, so the coarse levels had no
+    walls and the first Stokes solve with geometric multigrid (the default once
+    the mesh has a hierarchy) failed with PETSc error 63, simplex,
+    quadrilateral and 3-D, serial and parallel. Every level is now labelled as
+    a fresh build of it would be. ``All_Boundaries`` on each level holds that
+    level's boundary facets only, as ``mesh.dm`` already did: on the issue's
+    mesh 64 facets, where refining the coarse label gave 96 points (the facets
+    and their new midpoint vertices). Geometric multigrid had
+    never worked on this mesh: before #1283 the constructor ignored
+    ``refinement`` and the solve fell back to GAMG.
   - **A moving mesh no longer keeps the cell geometry of every position it has
     had**: each ``mesh.deform`` followed by a solve left one cell geometry
     (Jacobians, determinants and quadrature points of every cell) cached in
