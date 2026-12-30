@@ -117,9 +117,18 @@ def test_a_wall_deformed_on_some_ranks_drops_the_mode_on_every_rank():
                                        "lost its power at this rank count", out)
 
 
-# the rank counts at which the add-on partition was measured to move the level the
-# fault is cut on (a Linux workstation, 2026-11-06: not at np 2 or 6)
-MOVES_AT = (3, 4, 5, 8)
+# The case needs the add-on partition to move the level the fault is cut on;
+# whether it does depends on the partition, so on the rank count and the platform
+# (a Linux workstation, 2026-11-06: at np 3, 4, 5 and 8, not at 2 or 6; an HPC
+# cluster: not at np 4). The fault is tried at four positions about the centre,
+# the same segment turned by a quarter each time, and the first that moves the
+# level is used; if none does here, the case has no power and is skipped.
+FAULT = np.array([[0.62, 0.10], [0.85, 0.30]])
+
+
+def _turned(points, quarter):
+    c, s = np.cos(quarter * np.pi / 2), np.sin(quarter * np.pi / 2)
+    return points @ np.array([[c, s], [-s, c]])
 
 
 # the fault is left a traction-free crack on purpose: the test is about the
@@ -137,11 +146,16 @@ def test_an_add_fault_child_keeps_the_declaration_on_every_rank(monkeypatch):
     monkeypatch.setattr(addon_partition, "_moved_wrap", spy)
     base = uw.meshing.Annulus(radiusOuter=1.0, radiusInner=0.5, cellSize=0.1, refinement=1,
                               qdegree=2)
-    child = base.add_fault([("Flt", np.array([[0.62, 0.10], [0.85, 0.30]]))])
-    moved = bool(uw.mpi.comm.allreduce(len(calls), op=MPI.MAX))
-    if uw.mpi.size in MOVES_AT:
-        assert moved, ("the partition no longer moves this level at this rank count: the "
-                       "case has lost its power, not the library its fix")
+    moved = False
+    for quarter in range(4):
+        calls.clear()
+        child = base.add_fault([("Flt", _turned(FAULT, quarter))])
+        moved = bool(uw.mpi.comm.allreduce(len(calls), op=MPI.MAX))   # one answer on every rank
+        if moved:
+            break
+    if not moved:
+        pytest.skip(f"at np {uw.mpi.size} the add-on partition moves the faulted level for "
+                    "none of the four fault positions: the case has no power here")
     declared = uw.mpi.comm.allgather(None if child._nullspace_rotations is None
                                      else len(child._nullspace_rotations))
     v = uw.discretisation.MeshVariable("Vf", child, 2, degree=2)
