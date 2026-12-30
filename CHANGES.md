@@ -11,6 +11,10 @@
     power-law step of the displacement form takes 0.49 s in place of 1.69 s, and a
     Maxwell step 0.26 s in place of 0.35 s; the saving is a fixed cost per step, so
     it matters less on larger meshes.
+    A named value switched from a number to a field between steps (``E.sym = 1 + x``)
+    is now refused with a request to rebuild, as in the other solvers; before, every
+    step derived the forms again, so it was accepted. Assigning the parameter again
+    (``Parameters.shear_modulus = E``) is enough.
 
 ## 2026-12-27
 
