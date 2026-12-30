@@ -1,5 +1,19 @@
 # CHANGES: Underworld3
 
+## 2026-12-30
+
+  - **A moving mesh no longer keeps the cell geometry of every position it has
+    had**: each ``mesh.deform`` followed by a solve left one cell geometry
+    (Jacobians, determinants and quadrature points of every cell) cached in
+    PETSc for good, so memory grew by a fixed amount per move: about 170 KB on a
+    2-D mesh of 2,592 cells, in proportion to the cells, so gigabytes over a long
+    moving-mesh run in 3-D. PETSc keeps that geometry on the depth label's stratum
+    of cells, keyed by the coordinate field, and every move makes a new field.
+    A move now releases the geometry of the field it replaces, on the mesh and on
+    every multigrid level (#1489). Answers and iteration counts are unchanged. Meshes
+    built without ``refinement`` have leaked since at least v3.2.0; refined
+    meshes since their finest level has followed a move (#1037).
+
 ## 2026-12-29
 
   - **Viscoelastic steps of the elasticity solvers no longer derive their forms
