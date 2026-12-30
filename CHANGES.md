@@ -1,5 +1,21 @@
 # CHANGES: Underworld3
 
+## 2026-12-29
+
+  - **Viscoelastic steps of the elasticity solvers no longer derive their forms
+    again**: ``solver.solve(timestep=dt)`` with ``MaxwellViscoelastic`` or
+    ``PowerLawViscoelastic`` assigned the step length and the BDF weights as
+    parameters, so every step derived the residual and Jacobian forms again, to
+    find the same compiled kernels. They are now set as runtime constants, as the
+    elastoplastic law's already were. Answers are unchanged. On 944 triangles a
+    power-law step of the displacement form takes 0.49 s in place of 1.69 s, and a
+    Maxwell step 0.26 s in place of 0.35 s; the saving is a fixed cost per step, so
+    it matters less on larger meshes.
+    A named value switched from a number to a field between steps (``E.sym = 1 + x``)
+    is now refused with a request to rebuild, as in the other solvers; before, every
+    step derived the forms again, so it was accepted. Assigning the parameter again
+    (``Parameters.shear_modulus = E``) is enough.
+
 ## 2026-12-27
 
   - **A changed constitutive parameter reaches every product of it, with units
