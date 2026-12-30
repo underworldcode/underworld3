@@ -16,8 +16,12 @@
     - The comparison uses the residual the solve already measures for its
       convergence reference: the stationary ``||F(0)||``, the elastic solver's
       floored reference, and on the rotated route the load scale of #1458.
-    - Where that reference is zero (a homogeneous problem, where zero is itself
-      a solution), the old field is kept.
+    - Where that reference is exactly zero (a homogeneous problem, where zero
+      is itself a solution), the old field is kept. Only an exact zero is
+      protected: an ``||F(0)||`` of round-off size, or one that is floored (the
+      elastic solver's reference, as in a prestressed elastic body), is not, and
+      the solve can then leave a nonzero answer for zero. A problem with several
+      solutions needs ``zero_init_guess=False``.
     - The decision is the same on every rank.
     - It is skipped for solves whose reference is their own increment (a
       history held in ``DuDt``/``DFDt``, such as a viscoelastic Stokes flow), for

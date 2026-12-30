@@ -2371,9 +2371,11 @@ class SolverBaseClass(uw_object):
         ``||F(x0)|| > F_0 > 0``, with ``F_0`` the equation's own reference at rest:
         the stationary ``||F(0)||``, elasticity's floored one, the rotated route's
         load scale S (#1458). An ordinary warm start, a better guess than zero, keeps
-        its field; so does a solve whose ``F_0`` is zero, where zero is itself a root
-        and round-off in ``F(x0)`` is no reason to leave a converged answer (a
-        homogeneous nonlinear problem with a nonzero solution).
+        its field; so does a solve whose ``F_0`` is exactly zero, where zero is itself
+        a root and round-off in ``F(x0)`` is no reason to leave a converged answer (a
+        homogeneous nonlinear problem with a nonzero solution). Only an exact zero is
+        protected: an ``F_0`` of round-off size, or a floored one (elasticity's, as in
+        a prestressed elastic body), is not, and such a solve can switch to zero.
 
         Ordinary stepping can switch too, where the last step's field is a worse guess
         than zero (a strong viscosity anomaly that moves). A problem with several
