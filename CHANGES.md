@@ -19,9 +19,14 @@
       length, say), that dimension is scaled by its SI base unit, as in
       ``uw.non_dimensionalise``. Time was scaled by the module's default of one
       year, so ``uw.scaling.non_dimensionalise(uw.quantity(1, "s"))`` was
-      3.2e-8 with a length-only model, and is now 1.
+      3.2e-8 with a length-only model, and is now 1. With no reference
+      quantities at all the module default is kept, so time not given is 1 s
+      with some references and 1 year with none.
     - ``uw.scaling.get_coefficients()`` gives the model's scales while it has
       reference quantities, and refuses a write: it would have been ignored.
+      A table taken before the references were set refuses a write too while
+      they are active (the write was ignored, and came alive after a reset).
+      A held view reads the model's scales each time it is read.
     - Coefficients set by hand in a script with no reference quantities work
       as before, and come back after a model with references is reset.
 

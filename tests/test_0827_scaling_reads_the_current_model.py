@@ -115,6 +115,49 @@ def test_the_coefficients_read_the_models_scales_and_refuse_a_write():
         coefficients["[length]"] = 10 * u.km
 
 
+def test_a_table_held_from_before_the_references_refuses_a_write():
+    """A table taken from get_coefficients() before the references were set is
+    the module's own. A write to it while they are active was ignored with no
+    message, and came alive after reset_default_model(). It is refused, as a
+    write to a fresh table is."""
+    held = uw.scaling.get_coefficients()
+    held["[length]"] = 1000 * u.km
+    _references(500)
+    assert uw.scaling.non_dimensionalise(q(2000, "km")) == pytest.approx(4.0)
+    for write in (lambda: held.__setitem__("[length]", 7 * u.km),
+                  lambda: held.update({"[length]": 7 * u.km}),
+                  lambda: held.setdefault("[mass]", 7 * u.kg),
+                  lambda: held.pop("[length]"),
+                  lambda: held.__delitem__("[length]")):
+        with pytest.raises(ValueError, match="reference quantities"):
+            write()
+    with pytest.raises(ValueError, match="reference quantities"):
+        held["[length]"] *= 2
+    assert uw.scaling.non_dimensionalise(q(2000, "km")) == pytest.approx(4.0)
+    uw.reset_default_model()
+    uw.use_nondimensional_scaling(False)
+    # the value set by hand before the references, not a refused write
+    assert uw.scaling.non_dimensionalise(q(2000, "km")) == pytest.approx(2.0)
+    held["[length]"] = 7 * u.km                  # no references: a write works
+    assert uw.scaling.non_dimensionalise(q(7, "km")) == pytest.approx(1.0)
+
+
+def test_a_held_view_reads_the_models_scales_when_indexed():
+    """A view held while the references are re-set (allowed before a mesh)
+    gave the old scales; it reads the model's scales when indexed."""
+    _references(1000)
+    view = uw.scaling.get_coefficients()
+    assert view["[length]"].to("km").magnitude == pytest.approx(1000.0)
+    _references(3000)
+    assert view["[length]"].to("km").magnitude == pytest.approx(3000.0)
+    assert dict(view)["[length]"].to("km").magnitude == pytest.approx(3000.0)
+    assert view.get("[length]").to("km").magnitude == pytest.approx(3000.0)
+    assert uw.scaling.non_dimensionalise(q(3000, "km")) == pytest.approx(1.0)
+    private = dict(view)
+    private["[length]"] = 1 * u.km                # a private copy: changes nothing
+    assert view["[length]"].to("km").magnitude == pytest.approx(3000.0)
+
+
 # --- coefficients set by hand, with no model ---------------------------------
 
 def _by_hand(length_km=10):

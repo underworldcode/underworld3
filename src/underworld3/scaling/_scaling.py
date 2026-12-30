@@ -85,33 +85,128 @@ _FUNDAMENTAL = (("[length]", "length", "meter"), ("[time]", "time", "second"),
                 ("[substance]", "substance", "mole"))
 
 
+def _refuse_a_scales_write(*args, **kwargs):
+    raise ValueError(
+        "The scaling coefficients are set by the model's reference quantities. "
+        "Change them with model.set_reference_quantities(...), or call "
+        "uw.reset_default_model() first to set coefficients by hand for a "
+        "script with no reference quantities.")
+
+
 class _ModelScales(TransformedDict):
     """The current model's fundamental scales, read as scaling coefficients.
     They belong to the model's reference quantities, so a write is refused:
-    it would be ignored, and the two would disagree."""
+    it would be ignored, and the two would disagree. A held view reads them
+    when it is read: references re-set before the first mesh show in it, and
+    after a reset it reads what ``get_coefficients()`` would give."""
     __slots__ = ()
 
-    def _refuse(self, *args, **kwargs):
-        raise ValueError(
-            "The scaling coefficients are set by the model's reference quantities. "
-            "Change them with model.set_reference_quantities(...), or call "
-            "uw.reset_default_model() first to set coefficients by hand for a "
-            "script with no reference quantities.")
+    __setitem__ = __delitem__ = setdefault = pop = update = popitem = clear = \
+        staticmethod(_refuse_a_scales_write)
 
-    __setitem__ = __delitem__ = setdefault = pop = update = _refuse
+    def _refresh(self):
+        current = _model_scales_dict()
+        if current is None:
+            current = dict(_module_coefficients())
+        dict.clear(self)
+        dict.update(self, current)
+        return self
+
+    def __getitem__(self, k):
+        return TransformedDict.__getitem__(self._refresh(), k)
+
+    def get(self, k, default=None):
+        return TransformedDict.get(self._refresh(), k, default)
+
+    def __contains__(self, k):
+        return TransformedDict.__contains__(self._refresh(), k)
+
+    def __iter__(self):
+        return dict.__iter__(self._refresh())
+
+    def __len__(self):
+        return dict.__len__(self._refresh())
+
+    def keys(self):
+        return dict.keys(self._refresh())
+
+    def values(self):
+        return dict.values(self._refresh())
+
+    def items(self):
+        return dict.items(self._refresh())
+
+    def copy(self):
+        return dict(self.items())
+
+    def __repr__(self):
+        return dict.__repr__(self._refresh())
+
+
+class _ModuleCoefficients(TransformedDict):
+    """The module's own coefficients, which a script with no reference
+    quantities may set by hand. A table held from before the references were
+    set refuses a write while they are active, as the model's view does: the
+    write would be ignored, and would come alive after a reset."""
+    __slots__ = ()
+
+    def _check(self):
+        if _model_scales_dict() is not None:
+            _refuse_a_scales_write()
+
+    def __setitem__(self, k, v):
+        self._check()
+        return TransformedDict.__setitem__(self, k, v)
+
+    def __delitem__(self, k):
+        self._check()
+        return TransformedDict.__delitem__(self, k)
+
+    def setdefault(self, k, default=None):
+        self._check()
+        return TransformedDict.setdefault(self, k, default)
+
+    def pop(self, *args):
+        self._check()
+        return TransformedDict.pop(self, *args)
+
+    def update(self, *args, **kwargs):
+        self._check()
+        return TransformedDict.update(self, *args, **kwargs)
+
+    def popitem(self):
+        self._check()
+        return dict.popitem(self)
+
+    def clear(self):
+        self._check()
+        return dict.clear(self)
+
+
+def _model_scales_dict():
+    """The current model's fundamental scales as a plain dict, keyed as the
+    coefficients are, where it has reference quantities; else None. A
+    fundamental dimension the references leave out has the SI base unit, as in
+    the model (#1284)."""
+    model = uw.get_default_model()
+    scales = getattr(model, "_fundamental_scales", None)
+    if not scales or not model.has_units_active():
+        return None
+    return dict(TransformedDict(
+        {key: scales[name] if name in scales else 1.0 * u.parse_expression(unit)
+         for key, name, unit in _FUNDAMENTAL}))
 
 
 def _model_scales():
     """The current model's fundamental scales, where it has reference
     quantities: the scales its mesh coordinates and ``uw.non_dimensionalise``
-    use. A fundamental dimension the references leave out has the SI base
-    unit, as in the model (#1284). None when the model has no references."""
-    model = uw.get_default_model()
-    scales = getattr(model, "_fundamental_scales", None)
-    if not scales or not model.has_units_active():
+    use. None when the model has no references."""
+    current = _model_scales_dict()
+    if current is None:
         return None
-    return _ModelScales({key: scales[name] if name in scales else 1.0 * u.parse_expression(unit)
-                         for key, name, unit in _FUNDAMENTAL})
+    view = _ModelScales()
+    dict.update(view, current)
+    return view
 
 
 def get_coefficients():
@@ -134,12 +229,16 @@ def get_coefficients():
 def _module_coefficients():
     global COEFFICIENTS
     if COEFFICIENTS is None:
-        COEFFICIENTS = TransformedDict()
-        COEFFICIENTS["[length]"] = 1.0 * u.meter
-        COEFFICIENTS["[mass]"] = 1.0 * u.kilogram
-        COEFFICIENTS["[time]"] = 1.0 * u.year
-        COEFFICIENTS["[temperature]"] = 1.0 * u.degK
-        COEFFICIENTS["[substance]"] = 1.0 * u.mole
+        # filled past the write check: the defaults may be made while a
+        # model's references are active
+        COEFFICIENTS = _ModuleCoefficients()
+        dict.update(COEFFICIENTS, TransformedDict({
+            "[length]": 1.0 * u.meter,
+            "[mass]": 1.0 * u.kilogram,
+            "[time]": 1.0 * u.year,
+            "[temperature]": 1.0 * u.degK,
+            "[substance]": 1.0 * u.mole,
+        }))
     return COEFFICIENTS
 
 
