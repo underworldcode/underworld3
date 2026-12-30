@@ -8,13 +8,15 @@
     The vector and multi-component solvers, vector projection among them, stopped
     at 1e-3, and Stokes and Navier-Stokes ran their inner pressure and velocity
     solves at 1e-4 and 1e-5 in place of 1e-5 and 3.3e-6. **Default answers change,
-    within the tolerance**: in serial 2-D tests an unsmoothed vector projection is
-    about 50 times closer to the converged one at the same cost, and a Stokes
-    pressure up to 15 times closer for up to about 90% more time, the most at
-    viscosity jumps of 1e4. Where the inner velocity solve reaches its iteration
-    limit (a stiff inclusion the mesh does not follow, with algebraic multigrid)
-    the default answer can be less accurate than before; set ``tolerance``
-    explicitly there. To get the old values back, set ``petsc_options`` after
+    within the tolerance**: an unsmoothed vector projection comes 17 to 50 times
+    closer to the converged one at about the same cost. A Stokes pressure is
+    typically 7 to 20 times closer, for up to about 25% more time at viscosity jumps
+    of 100 or less and up to about twice the time at jumps of 1e4 (serial to 32
+    processes, 2-D and 3-D). At high contrast the default answer can be less accurate
+    than before, where the inner velocity solve reaches its iteration limit or the
+    solve now stops one Newton step sooner: a stiff inclusion the mesh does not
+    follow, or a jump of 1e6. Set a smaller ``tolerance``
+    there. To get the old values back, set ``petsc_options`` after
     construction (``ksp_rtol`` and ``snes_rtol``, or
     ``fieldsplit_pressure_ksp_rtol`` and ``fieldsplit_velocity_ksp_rtol``).
     Setting ``tolerance`` also sets an absolute limit, ``ksp_atol``, which is not

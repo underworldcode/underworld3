@@ -7907,6 +7907,11 @@ class SNES_Scalar(SolverBaseClass):
         - ``ksp_rtol``: Set to ``tolerance * 0.1``
         - ``ksp_atol``: Set to ``tolerance * 1e-6``
 
+        A new solver already has the two relative values for its built-in tolerance,
+        but no ``ksp_atol``. That limit is absolute, so a problem whose numbers are
+        small can stop early or fail once ``tolerance`` is set; put it back with
+        ``petsc_options["ksp_atol"] = 0.0``.
+
         Returns
         -------
         float
@@ -8734,6 +8739,11 @@ class SNES_Vector(SolverBaseClass):
         - ``snes_rtol``: Set to ``tolerance``
         - ``ksp_rtol``: Set to ``tolerance * 0.1``
         - ``ksp_atol``: Set to ``tolerance * 1e-6``
+
+        A new solver already has the two relative values for its built-in tolerance,
+        but no ``ksp_atol``. That limit is absolute, so a problem whose numbers are
+        small can stop early or fail once ``tolerance`` is set; put it back with
+        ``petsc_options["ksp_atol"] = 0.0``.
 
         Returns
         -------
@@ -9784,6 +9794,7 @@ class SNES_MultiComponent(SolverBaseClass):
 
     @property
     def tolerance(self):
+        """Solver tolerance: the keys and the ``ksp_atol`` note of :attr:`SNES_Vector.tolerance`."""
         return self._tolerance
 
     @tolerance.setter
@@ -11628,7 +11639,8 @@ class SNES_Stokes_SaddlePt(SolverBaseClass):
         - ``ksp_atol``  = ``tolerance * 1e-6``
 
         **DERIVED at set time** — written once when you assign ``tolerance``
-        (the class table ``_TOLERANCE_DERIVED_KEYS``), then yours to override:
+        (the class table ``_TOLERANCE_DERIVED_KEYS``), and for the built-in
+        tolerance when the solver is made; then yours to override:
 
         - ``fieldsplit_pressure_ksp_rtol`` = ``tolerance * 0.1``
         - ``fieldsplit_velocity_ksp_rtol`` = ``tolerance * 0.033``
