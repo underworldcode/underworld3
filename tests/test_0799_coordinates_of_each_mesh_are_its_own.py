@@ -14,6 +14,12 @@ Now each mesh has a coordinate system of its own, whose scalars still print as
 process and differentiate on both, in both orders, checking the values at
 points: a derivative that came back 0, or in the other mesh's coordinates,
 fails.
+
+A coordinate is a position, not data a mesh owns: evaluate and the generated
+code read another mesh's ``x`` as the same place. So a derivative takes the
+coordinate of the same axis of any mesh, or of a Cartesian ``CoordSys3D`` of the
+user's own, as the same variable. A mesh's normal (``mesh.Gamma``) is never a
+coordinate, and a rotated or shifted system is refused, naming it.
 """
 
 import numpy as np
@@ -127,14 +133,84 @@ def test_the_coordinates_of_two_meshes_are_distinct_but_print_alike():
         assert str(m.X[0] ** 2 + m.X[1]) == "N.x**2 + N.y"
         assert sympy.latex(m.N.x) == r"\mathrm{\xi_0}"
         assert [str(c) for c in m.Gamma] == [r"\Gamma.x", r"\Gamma.y"]
+    # a scalar sympy rebuilds from its arguments prints alike too
+    for m in (m1, m2):
+        rebuilt = m.N.x.func(*m.N.x.args)
+        other = m2 if m is m1 else m1
+        assert str(rebuilt) == "N.x" and rebuilt == m.N.x and rebuilt != other.N.x
+        g = m.Gamma[0]
+        assert str(g.func(*g.args)) == r"\Gamma.x"
     # each mesh's own coordinate and its plain scalar are still the same variable
     assert m2.X[0] == m2.N.x and hash(m2.X[0]) == hash(m2.N.x)
 
 
-def test_a_derivative_by_another_meshs_coordinate_is_zero():
-    """The isolation the coordinate design intends, before and after."""
+def test_another_meshs_coordinates_are_differentiated_by_axis():
+    """Replaces the isolation of the first version of this change: a source in
+    mesh 1's X solves and evaluates on mesh 2, so its derivative by mesh 2's X
+    must be the derivative of that same function."""
     m1, m2 = _box(), _box()
-    assert uw.function.derivative(m1.X[0] ** 2, m2.X[0]) == 0
+    X, Y = POINTS[2].T
+    x1, y1 = m1.X
+    x2, y2 = m2.X
+    cases = [
+        (x1**2, x2, 2 * X),
+        (x1**2 * y1, m2.N.y, X**2),
+        (x1 * x2 + y1, x2, 2 * X),                      # two meshes' coordinates mixed
+        (uw.expression("s_1483", x1**3), x2, 3 * X**2),  # through a name
+    ]
+    for expr, var, want in cases:
+        got = _values(uw.function.derivative(expr, var), m2)  # in mesh 2's coordinates only
+        np.testing.assert_allclose(got, want, rtol=1e-12, err_msg=f"d({expr})/d({var})")
+    # the operators the same way
+    grad = m2.vector.gradient(x1**2 * y2)
+    np.testing.assert_allclose(_values(grad[0], m2), 2 * X * Y, rtol=1e-12)
+    np.testing.assert_allclose(_values(grad[1], m2), X**2, rtol=1e-12)
+    # plain sympy.diff is sympy's own: another system's coordinates are constants
+    assert sympy.diff(m1.N.x**2, m2.N.x) == 0
+
+
+def test_a_cartesian_system_of_the_users_own_is_read_by_axis():
+    from sympy.vector import CoordSys3D
+
+    mesh = _box()
+    X, Y = POINTS[2].T
+    for N in (CoordSys3D("N"), CoordSys3D("MyGamma"), CoordSys3D("U").orient_new_axis(
+            "Z", 0, CoordSys3D("U").k)):
+        got = _values(uw.function.derivative(N.x**3 + N.y, mesh.X[0]), mesh)
+        np.testing.assert_allclose(got, 3 * X**2, rtol=1e-12, err_msg=str(N))
+        got = _values(mesh.vector.gradient(N.x * N.y)[1], mesh)
+        np.testing.assert_allclose(got, X, rtol=1e-12, err_msg=str(N))
+    # and its unit vectors
+    N = CoordSys3D("N")
+    div = mesh.vector.divergence(mesh.X[0] ** 2 * N.i + mesh.X[1] * N.j)
+    np.testing.assert_allclose(_values(div, mesh), 2 * X + 1, rtol=1e-12)
+
+
+def test_a_rotated_shifted_or_curvilinear_system_is_refused():
+    from sympy.vector import CoordSys3D
+
+    mesh = _box()
+    N = CoordSys3D("N")
+    for system in (N.orient_new_axis("Rot", sympy.Symbol("a"), N.k),
+                   N.locate_new("Shift", 2 * N.i),
+                   CoordSys3D("Sph", transformation="spherical")):
+        first = system.base_scalars()[0]
+        with pytest.raises(ValueError, match=str(system)):
+            uw.function.derivative(first**2, mesh.X[0])
+        with pytest.raises(ValueError, match=str(system)):
+            mesh.vector.gradient(first**2)
+
+
+def test_a_normal_is_never_a_coordinate():
+    """mesh.Gamma's scalars are base scalars too, of each mesh's normal system."""
+    m1, m2 = _box(), _box()
+    x2 = m2.X[0]
+    for G in (m2.Gamma, m1.Gamma):
+        assert uw.function.derivative(G[0] * x2**2, x2) == 2 * G[0] * m2.N.x
+        assert uw.function.derivative(G[0], x2) == 0
+        assert m2.vector.gradient(G[0] * x2) == sympy.Matrix([[G[0], 0]])
+    with pytest.raises(ValueError, match="normal"):
+        m2.vector.divergence(m1._Gamma.i)
 
 
 def test_moving_an_expression_to_another_mesh_by_subs():
@@ -164,6 +240,27 @@ def _poisson_error(cellSize):
     coords = u.coords
     exact = np.sin(np.pi * coords[:, 0]) * np.sin(np.pi * coords[:, 1])
     return np.linalg.norm(u.data[:, 0] - exact) / np.linalg.norm(exact)
+
+
+def test_a_source_in_another_meshs_coordinates_with_this_meshs_operators():
+    """u written in mesh 1's X; f = -div(grad(u)) by mesh 2's operators, solved on
+    mesh 2. The first version of this change gave f = 0 here (error 0.99)."""
+    m1 = _box(0.25)
+    mesh = _box(0.125)
+    x, y = m1.X
+    u_exact = sympy.sin(sympy.pi * x) * sympy.sin(sympy.pi * y)
+    u = uw.discretisation.MeshVariable("u_m1", mesh, 1, degree=2)
+    poisson = uw.systems.Poisson(mesh, u_Field=u)
+    poisson.constitutive_model = uw.constitutive_models.DiffusionModel
+    poisson.constitutive_model.Parameters.diffusivity = 1
+    poisson.f = -mesh.vector.divergence(mesh.vector.gradient(u_exact))
+    for wall in ("Top", "Bottom", "Left", "Right"):
+        poisson.add_dirichlet_bc(0.0, wall)
+    poisson.solve()
+    c = u.coords
+    exact = np.sin(np.pi * c[:, 0]) * np.sin(np.pi * c[:, 1])
+    err = np.linalg.norm(u.data[:, 0] - exact) / np.linalg.norm(exact)
+    assert err < 2e-3, err
 
 
 def test_a_convergence_loop_converges():

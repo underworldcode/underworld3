@@ -2,50 +2,46 @@
 
 ## 2026-12-30
 
-  - **The mesh's vector operators differentiate through named expressions
-    (#1484)**: ``mesh.vector.gradient``, ``divergence``, ``curl``, ``jacobian``
-    and ``strain_tensor`` treated every named expression as a constant,
-    silently. That included a user's ``uw.expression("f", x**2*y)`` (its
-    gradient was ``[0, 0]``) and the mesh's own ``r``, ``theta`` and ``phi``:
-    ``-mesh.vector.divergence(mesh.vector.gradient(r**4))`` was 0 on an
-    annulus, and a Poisson solve with it as the source was 38% off. The
-    operators now apply the chain rule through each named expression, one name
-    at a time, so names stay in the result as names (the gradient of ``f**2``
-    is ``2 f`` times the gradient of ``f``) and are unwrapped when compiled, as
-    before. Another mesh's coordinates are constants to them, as to
-    ``uw.function.derivative``.
+  - **Derivatives of coordinate expressions are right on every mesh, and through
+    named expressions (#1483, #1484)**: two silent zeros.
+    - Once a process had built a second mesh, ``uw.function.derivative`` by its
+      coordinates could return **0**. A convergence study that built its source
+      term this way solved -lap(u) = 0 on every mesh after the first (relative
+      error 1.0). Every mesh built its coordinate system as
+      ``CoordSys3D("N")``; the coordinates of two systems with one name are
+      equal to sympy, so its cache gave the second mesh the first mesh's
+      expressions (#1483).
+    - ``mesh.vector.gradient``, ``divergence``, ``curl``, ``jacobian`` and
+      ``strain_tensor`` treated every named expression as a constant: a user's
+      ``uw.expression("f", x**2*y)`` (gradient ``[0, 0]``) and the mesh's own
+      ``r``, ``theta`` and ``phi``. ``-mesh.vector.divergence(
+      mesh.vector.gradient(r**4))`` was 0 on an annulus, and a Poisson solve
+      with it as the source was 38% off (#1484).
 
-    ``sympy.diff(f, x)`` and ``f.diff(x)`` are unchanged and still 0 for a
-    named ``f``, as for any symbol (now documented): use
-    ``uw.function.derivative(f, x)``, which unwraps first, or the operators.
+    Each mesh now has a coordinate system, and a normal system, of its own; its
+    coordinates still print as ``N.x``, ``N.y``, ``N.z`` (``\Gamma.x`` ... for
+    the normal) in ``str``, LaTeX and the generated code, which is unchanged.
+    The operators
+    apply the chain rule through each named expression, one name at a time, so
+    names stay in the result as names (the gradient of ``f**2`` is ``2 f``
+    times the gradient of ``f``) and are unwrapped when compiled, as before.
 
-## 2026-12-29
+    A coordinate is a position: ``evaluate`` and the generated code read another
+    mesh's ``x`` as the same place, and so now do ``uw.function.derivative`` and
+    the operators. A source written in one mesh's ``X`` and differentiated by
+    another mesh's operators is right (it was right before, by accident of the
+    shared name). The same holds for a Cartesian ``CoordSys3D`` of the user's
+    own and its unit vectors. A mesh's normal (``mesh.Gamma``) is never taken
+    as a coordinate. A rotated, shifted or curvilinear ``CoordSys3D`` is
+    refused by the derivatives, naming it (evaluate and the generated code
+    still read it by axis, wrongly: a separate issue).
 
-  - **Each mesh's coordinates are its own (#1483)**: once a process had built a
-    second mesh, ``uw.function.derivative`` by that mesh's coordinates could
-    return **0** for a derivative that is not zero, silently. A convergence
-    study that built its source term this way solved -lap(u) = 0 on every mesh
-    after the first (relative error 1.0). ``sympy.diff`` of an unwrapped
-    expression, or of one written in ``mesh.N``, did the same, and so did
-    differentiating after moving an expression to another mesh with ``subs``.
-    One mesh was enough if anything else had built the expression in a
-    coordinate system named ``N``.
+    ``mesh.vector.gradient`` of a vector or a matrix raises ``TypeError`` (use
+    ``mesh.vector.jacobian``), as it did before the operators were rewritten.
 
-    Every mesh built its coordinate system as ``CoordSys3D("N")``, and the
-    coordinates of two systems with one name are equal to sympy, so its cache
-    gave the second mesh the first mesh's expressions. Each mesh now has a
-    coordinate system of its own. Its coordinates still print as ``N.x``,
-    ``N.y``, ``N.z`` (``\Gamma.x`` ... for the normal), in ``str``, LaTeX and
-    the generated code, which is unchanged. A derivative by another mesh's
-    coordinate is 0, as the coordinate design intends; an expression meant for
-    another mesh is moved with ``expr.subs({m1.X[i]: m2.X[i]})``.
-    ``mesh.N`` itself prints under its new name (``N_uw0``, ...).
-
-    A coordinate system of the user's own, ``CoordSys3D("N")``, is no longer
-    the mesh's. Expressions in it still evaluate and solve as before, by axis,
-    but ``sympy.diff`` by ``mesh.N.x`` gives 0 and vector products with the
-    mesh's unit vectors stay unevaluated (printing as ``Dot(N.i, N.i)``):
-    write such expressions in ``mesh.X`` or ``mesh.N``.
+    Plain ``sympy.diff`` and ``f.diff`` are sympy's own and unchanged: a named
+    expression, and another system's coordinates, are constants to them (now
+    documented). Use ``uw.function.derivative`` or the operators.
 
 ## 2026-12-27
 

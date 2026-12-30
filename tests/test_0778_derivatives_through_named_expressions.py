@@ -217,3 +217,17 @@ def test_r_theta_phi_on_a_spherical_shell(shell):
                    [-X * Z / R, -Y * Z / R, 2 * R + rho2 / R], mesh, P3, "curl(r (-y, x, 0))")
     _assert_values(mesh.vector.jacobian(sympy.Matrix([[r, th, ph]]))[1, 2], -rho / R2, mesh, P3,
                    "dtheta/dz by jacobian")
+
+
+def test_the_gradient_of_a_non_scalar_is_refused(box_fg):
+    """As before the operators were rewritten: a vector field's gradient is its
+    jacobian, not a flattened row."""
+    mesh, f, g = box_fg
+    v = uw.discretisation.MeshVariable("v_1484", mesh, 2, degree=1)
+    for field in (v.sym, sympy.Matrix([[f, g]]), uw.expression("m_1484", sympy.Matrix([[f, g]]))):
+        with pytest.raises(TypeError, match="scalar"):
+            mesh.vector.gradient(field)
+    # a 1x1 matrix is a scalar
+    X, Y = P2.T
+    _assert_values(mesh.vector.gradient(sympy.Matrix([[f]])), [2 * X * Y, X**2], mesh, P2,
+                   "gradient of a 1x1")

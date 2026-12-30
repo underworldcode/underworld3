@@ -148,8 +148,13 @@ class mesh_vector_calculus:
         sympy.Matrix
             Gradient vector as row matrix.
         """
-        if isinstance(scalar, sympy.Matrix) and scalar.shape == (1, 1):
+        if isinstance(scalar, sympy.MatrixBase) and scalar.shape == (1, 1):
             scalar = scalar[0, 0]
+        if isinstance(scalar, (sympy.MatrixBase, sympy.vector.Vector)) or (
+                hasattr(scalar, "_sym") and isinstance(scalar._sym, sympy.MatrixBase)):
+            raise TypeError(
+                "mesh.vector.gradient: the field must be a scalar; use "
+                "mesh.vector.jacobian for a vector or a matrix")
 
         return sympy.Matrix([[self._d(scalar, x) for x in self.mesh.N.base_scalars()[: self.dim]]])
 
@@ -198,7 +203,10 @@ class mesh_vector_calculus:
             Vector in the mesh's coordinate system basis.
         """
         if isinstance(matrix, sympy.vector.Vector):
-            return matrix  # No need to convert
+            # in this mesh's basis, another mesh's (or a user's Cartesian)
+            # unit vectors read by axis (#1483)
+            return sympy.vector.matrix_to_vector(
+                sympy.Matrix([self._components(matrix)]), self.mesh.N)
 
         # Note, the mesh vector basis is always 3D so out-of-plane
         # vectors are allowed.
@@ -238,13 +246,7 @@ class mesh_vector_calculus:
         if isinstance(vector, sympy.Matrix) and vector.shape == (1, 1):
             return vector
 
-        matrix = sympy.Matrix.zeros(1, self.dim)
-        base_vectors = self.mesh.N.base_vectors()
-
-        for i in range(self.dim):
-            matrix[0, i] = vector.dot(base_vectors[i])
-
-        return matrix
+        return sympy.Matrix([self._components(vector)[: self.dim]])
 
     def jacobian(self, matrix):
         r"""
@@ -286,7 +288,17 @@ class mesh_vector_calculus:
         """The three Cartesian components of a vector field (row or column
         matrix, or sympy vector), the missing ones 0."""
         if isinstance(matrix, sympy.vector.Vector):
-            return [matrix.dot(e) for e in self.mesh.N.base_vectors()]
+            from underworld3.function.expressions import coordinate_axis
+
+            components = [sympy.S.Zero] * 3
+            for base, coefficient in matrix.components.items():
+                axis = coordinate_axis(base)
+                if axis is None:
+                    raise ValueError(
+                        f"{base} is a unit vector of a mesh's normal system, not a "
+                        f"direction in space")
+                components[axis] += coefficient
+            return components
         if matrix.shape not in ((1, 2), (1, 3), (2, 1), (3, 1)):
             raise ValueError(f"Unable to treat a matrix of size {matrix.shape} as a vector")
         return list(matrix) + [sympy.S.Zero] * (3 - len(matrix))

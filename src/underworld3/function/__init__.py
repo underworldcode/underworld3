@@ -176,7 +176,12 @@ def derivative(expression, variable, evaluate=True):
 
     Args:
         expression: The expression to differentiate
-        variable: The variable to differentiate with respect to (UWCoordinate or BaseScalar)
+        variable: The variable to differentiate with respect to (UWCoordinate or BaseScalar).
+            By a coordinate, the same axis of any mesh's coordinates, or of a
+            Cartesian ``CoordSys3D`` of the user's own, is the same variable, as
+            evaluate and the generated code read it; normals (``mesh.Gamma``)
+            are not coordinates, and a rotated or curvilinear system is refused.
+            Plain ``sympy.diff`` takes other systems' coordinates as constants.
         evaluate (bool): If True, evaluate immediately. If False, return deferred derivative.
 
     Returns:
@@ -194,6 +199,14 @@ def derivative(expression, variable, evaluate=True):
             keep_constants=False,
             return_self=False,
         )
+        # By a coordinate: any mesh's coordinate of the same axis, or a user's
+        # Cartesian one, is the same variable, as evaluate and the generated
+        # code read it (#1483). Normals are not coordinates.
+        from .expressions import coordinate_axis, coordinates_by_axis
+
+        first = variable[0] if isinstance(variable, sympy.MatrixBase) else variable
+        if coordinate_axis(first) is not None:
+            subbed_expr = coordinates_by_axis(subbed_expr, first._id[1].base_scalars())
 
         derivative = diff_wrt_field(subbed_expr, variable)
 

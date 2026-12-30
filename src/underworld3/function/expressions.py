@@ -1509,9 +1509,11 @@ class UWexpression(MathematicalMixin, uw_object, Symbol):
     def diff(self, *args, **kwargs):
         """Differentiation as a ``Symbol``: by a coordinate this is 0, whatever
         the expression's value (sympy calls it inside its own product and chain
-        rules, so it cannot follow the value without counting terms twice). For
-        the derivative through the value use ``uw.function.derivative(f, x)``
-        or ``mesh.vector.gradient`` and the other mesh operators (#1484)."""
+        rules, so it cannot follow the value without counting terms twice).
+        Likewise plain ``sympy.diff`` takes another mesh's coordinates as
+        constants. For the derivative through the value, and by axis, use
+        ``uw.function.derivative(f, x)`` or ``mesh.vector.gradient`` and the
+        other mesh operators (#1483, #1484)."""
         return Symbol.diff(self, *args, **kwargs)
 
     # =========================================================================
@@ -2303,11 +2305,85 @@ UWQuantity.__truediv__ = _following_its_operands(_quotient)(UWQuantity.__truediv
 
 
 # ============================================================================
-# Differentiation by a coordinate through named expressions (#1484)
+# Differentiation by a coordinate: by axis, and through named expressions
+# (#1483, #1484)
 # ============================================================================
 
+def coordinate_axis(symbol):
+    """The axis (0, 1, 2) if ``symbol`` is a Cartesian position coordinate, else None.
+
+    A coordinate is a position, not data a mesh owns: evaluate and the
+    generated code read any mesh's ``x``, or that of a Cartesian ``CoordSys3D``
+    of the user's own, as the same place, so a derivative takes it by axis too.
+    A mesh's normal (``mesh.Gamma``, known by the marker the mesh puts on its
+    normal system, not by name) is not a coordinate. A rotated, shifted or
+    curvilinear system has no axis to share and is refused, naming it. This is
+    the one place that decides; evaluate and the code generator do not use it
+    yet."""
+    from sympy.vector.scalar import BaseScalar
+    from sympy.vector.vector import BaseVector
+
+    if not isinstance(symbol, (BaseScalar, BaseVector)):
+        return None
+    system = symbol._id[1]
+    role = getattr(system, "_uw_role", None)
+    if role == "normal":
+        return None
+    if role == "coordinates":
+        return int(symbol._id[0])
+    if _is_cartesian_frame(system):
+        return int(symbol._id[0])
+    raise ValueError(
+        f"{symbol} belongs to {system}, a rotated, shifted or curvilinear "
+        f"coordinate system: it cannot be read as a mesh coordinate. Write the "
+        f"expression in mesh.X.")
+
+
+def _is_cartesian_frame(system):
+    """A Cartesian system that is the root of its tree, or one with no shift and
+    no rotation relative to that root: its axes are the root's axes."""
+    if tuple(system.lame_coefficients()) != (1, 1, 1):
+        return False
+    root = system
+    while root._parent is not None:
+        root = root._parent
+    if root is system:
+        return True
+    if tuple(root.lame_coefficients()) != (1, 1, 1):
+        return False
+    shift = system.position_wrt(root)
+    return (sympy.simplify(system.rotation_matrix(root) - sympy.eye(3)) == sympy.zeros(3, 3)
+            and all(sympy.simplify(c) == 0 for c in shift.to_matrix(root)))
+
+
+def coordinates_by_axis(expr, target):
+    """``expr`` with every Cartesian coordinate replaced by ``target``'s of the
+    same axis (``target``: three base scalars). Normals and other symbols are
+    left alone."""
+    if isinstance(expr, sympy.MatrixBase):
+        return expr.applyfunc(lambda e: coordinates_by_axis(e, target))
+    expr = sympy.sympify(expr)
+    target = tuple(target)
+
+    def is_foreign_coordinate(node):
+        axis = coordinate_axis(node)
+        return axis is not None and node is not target[axis]
+
+    from sympy.vector.scalar import BaseScalar
+
+    return expr.replace(
+        lambda n: isinstance(n, BaseScalar) and is_foreign_coordinate(n),
+        lambda n: target[coordinate_axis(n)])
+
+
+def _plain_scalars_of(coordinate):
+    """The three plain base scalars of the system ``coordinate`` belongs to."""
+    return coordinate._id[1].base_scalars()
+
+
 def derivative_through_names(expr, coordinate):
-    r"""The derivative of ``expr`` by a coordinate, through its named expressions.
+    r"""The derivative of ``expr`` by a coordinate, by axis and through its
+    named expressions.
 
     A named expression is a sympy ``Symbol``, so sympy differentiates it as a
     constant. Here each named expression ``e`` in ``expr`` whose value depends
@@ -2322,13 +2398,16 @@ def derivative_through_names(expr, coordinate):
     the result as names (``f**2`` gives ``2*f*(df/dx)``), and are unwrapped,
     as everywhere else, when the expression is compiled or evaluated.
 
-    ``coordinate`` is a mesh coordinate (``mesh.X[i]`` or ``mesh.N.x``);
-    another mesh's coordinates are constants to it.
+    ``coordinate`` is a mesh coordinate (``mesh.X[i]`` or ``mesh.N.x``). The
+    coordinate of the same axis of another mesh, or of a Cartesian
+    ``CoordSys3D`` of the user's own, counts as the same variable (see
+    :func:`coordinate_axis`); the result is in ``coordinate``'s system.
     """
+    target = _plain_scalars_of(coordinate)
     known = {}
 
     def through(f):
-        f = sympy.sympify(f)
+        f = coordinates_by_axis(f, target)
         result = sympy.diff(f, coordinate)  # every name held fixed
         for name in sorted(f.atoms(UWexpression), key=lambda n: n.name):
             key = id(name)

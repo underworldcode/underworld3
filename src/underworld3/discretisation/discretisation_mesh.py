@@ -45,8 +45,11 @@ from sympy.vector import CoordSys3D
 _own_coordinate_systems = itertools.count()
 
 
-def _own_coordinate_system(shown_as):
-    """A ``CoordSys3D`` used by one mesh only, printing as ``CoordSys3D(shown_as)``."""
+def _own_coordinate_system(shown_as, role):
+    """A ``CoordSys3D`` used by one mesh only, printing as ``CoordSys3D(shown_as)``.
+
+    ``role`` is ``"coordinates"`` or ``"normal"``: a derivative takes the first
+    by axis, whichever mesh it belongs to, and never the second."""
     stem = shown_as.lstrip("\\")
     own = CoordSys3D(f"{stem}_uw{next(_own_coordinate_systems)}")
     plain = CoordSys3D(shown_as)
@@ -57,6 +60,11 @@ def _own_coordinate_system(shown_as):
         mine._latex_form = shown._latex_form
         if hasattr(shown, "name"):
             mine.name = shown.name
+    # a scalar or unit vector that sympy rebuilds from its arguments takes its
+    # printed name from the system's: print as the plain system too. Equality
+    # and hashing go by the system's arguments, which keep the name of its own.
+    own._name = plain._name
+    own._uw_role = role
     return own
 
 
@@ -2087,7 +2095,7 @@ class Mesh(Stateful, uw_object):
 
         from sympy.vector import CoordSys3D
 
-        self._N = _own_coordinate_system("N")
+        self._N = _own_coordinate_system("N", "coordinates")
 
         # Tidy some of this printing without changing the
         # underlying vector names (as these are part of the code generation system)
@@ -2099,7 +2107,7 @@ class Mesh(Stateful, uw_object):
         self._N.j._latex_form = r"\mathbf{\hat{\mathbf{e}}_1}"
         self._N.k._latex_form = r"\mathbf{\hat{\mathbf{e}}_2}"
 
-        self._Gamma = _own_coordinate_system(r"\Gamma")
+        self._Gamma = _own_coordinate_system(r"\Gamma", "normal")
 
         self._Gamma.x._latex_form = r"\Gamma_x"
         self._Gamma.y._latex_form = r"\Gamma_y"

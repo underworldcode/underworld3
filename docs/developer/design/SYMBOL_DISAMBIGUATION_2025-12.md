@@ -333,70 +333,44 @@ Modified `UWCoordinate.__eq__` and `__hash__` to use coordinate system identity,
 mesh1.N.x == mesh2.N.x  # Now False - different coordinate systems
 ```
 
-### Design Consideration: Isolation vs Portability
+### Ruling (2026-12, #1483 and #1484): distinct symbols, shared positions
 
-**⚠️ IMPORTANT:** This isolation has trade-offs that need consideration for future work.
+The `UWCoordinate` fix above was only half of the isolation: every mesh still
+built its system as `CoordSys3D("N")`, so the *plain* base scalars of two meshes
+(which `unwrap` produces) stayed equal and hashed alike, and sympy's cache gave
+one mesh another mesh's expressions. `uw.function.derivative` then returned 0 on
+the second mesh of a process.
 
-#### Current Behavior (Isolated)
-- ✅ Prevents cross-mesh pollution bugs
-- ✅ JIT compiler always gets correct mesh's coordinates
-- ❌ Expressions in `x, y, z` cannot be directly shared between meshes
+Each mesh now builds a coordinate system, and a normal system, of its own
+(`N_uw<k>`, `Gamma_uw<k>`), whose scalars still print as `N.x`, `N.y`, `N.z`
+(`\Gamma.x` ...). Symbols of different meshes are therefore never equal and
+never share a hash: that protects sympy's cache.
 
-#### Potential Use Case: Adaptive Meshing
+What a coordinate *means* is a different question, and the answer is: a
+position, not data a mesh owns. `evaluate` and the generated C already read
+another mesh's `x` as the same place, so an expression written in one mesh's
+`X` solves and evaluates on another. Derivatives follow the same rule:
 
-In adaptive meshing or mesh transfer scenarios, you might want:
+- `uw.function.derivative` and the mesh operators (`mesh.vector.gradient`,
+  `divergence`, `curl`, `jacobian`, `strain_tensor`) take the coordinate of the
+  same axis of any mesh, or of a Cartesian `CoordSys3D` of the user's own, as
+  the same variable, and another system's unit vectors by axis. The result is
+  in the differentiating mesh's coordinates.
+- A mesh's normal (`mesh.Gamma`) is never a coordinate. It is known by a marker
+  the mesh puts on its normal system, not by name.
+- A rotated, shifted or curvilinear system has no axis to share and is refused,
+  naming it. One helper decides (`underworld3.function.expressions.coordinate_axis`);
+  `evaluate` and the code generator do not use it yet, and still read such
+  systems by axis (a separate issue).
+- Plain `sympy.diff` is sympy's own: it takes another system's coordinates as
+  constants, as it takes a named expression (`uw.expression`) as a constant.
+  Use `uw.function.derivative` or the mesh operators.
 
-```python
-# Define a function on mesh1
-temperature_expr = sympy.sin(x) * sympy.cos(y)
+Mesh variables are not coordinates: `v1.sym` and `v2.sym` stay tied to their
+meshes' data, as described above.
 
-# Later, evaluate on mesh2 (refined/adapted mesh)
-# QUESTION: Should this work automatically?
-new_values = uw.function.evaluate(temperature_expr, mesh2.X.coords)
-```
-
-#### Questions for Future Design
-
-1. **Is isolation always desirable?**
-   - For mesh variables (`v.sym`): YES - must stay tied to their mesh's data
-   - For coordinate expressions (`sin(x)`): MAYBE NOT - pure math functions could be portable
-
-2. **Possible approaches for portable expressions:**
-   - Explicit conversion: `expr.subs({mesh1.N.x: mesh2.N.x, ...})`
-   - Canonical coordinate symbols: Global `x, y, z` that map to any mesh
-   - Evaluation-time binding: Coordinates resolved when evaluating, not when creating
-
-3. **When would portability be needed?**
-   - Adaptive mesh refinement (AMR)
-   - Mesh-to-mesh interpolation
-   - Defining boundary conditions that apply to multiple meshes
-   - Template expressions for material properties
-
-### Current Recommendation
-
-For now, the isolation is **correct and safe**. It prevents subtle bugs where expressions accidentally use wrong mesh data.
-
-If portability is needed, use explicit substitution:
-
-```python
-# Create expression with mesh1 coordinates
-expr = mesh1.N.x**2 + mesh1.N.y**2
-
-# To use on mesh2, substitute coordinates
-expr_for_mesh2 = expr.subs({
-    mesh1.N.x: mesh2.N.x,
-    mesh1.N.y: mesh2.N.y
-})
-```
-
-This makes the mesh transfer explicit and traceable, avoiding silent bugs.
-
-### Future Work
-
-If adaptive meshing becomes a priority, consider:
-1. A utility function `transfer_expression(expr, from_mesh, to_mesh)`
-2. Documentation on expression portability patterns
-3. Possibly "mesh-agnostic" coordinate symbols for pure mathematical expressions
+`expr.subs({mesh1.X[i]: mesh2.X[i]})` still moves an expression explicitly, but
+it is no longer needed for evaluate, solves or derivatives.
 
 ---
 
@@ -404,4 +378,4 @@ If adaptive meshing becomes a priority, consider:
 
 The `_uw_id` mechanism provides clean, maintainable symbol disambiguation using SymPy's native identity system. It eliminates the need for invisible whitespace hacks while ensuring correct behavior for multi-mesh simulations.
 
-The related `UWCoordinate` isolation fix ensures coordinates are also mesh-specific, preventing cache pollution bugs. While this creates some friction for expression portability between meshes, it's the safer default that prevents subtle bugs. Explicit substitution provides a clear path for mesh transfer when needed.
+Coordinates are mesh-specific as symbols, which prevents cache pollution, and shared as positions: evaluate, solves and derivatives read any mesh's Cartesian coordinates by axis (see the 2026-12 ruling above).
