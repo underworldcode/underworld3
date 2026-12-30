@@ -334,8 +334,8 @@ def _release_cached_geometry(dm):
     PETSc's assembly caches each geometry (``DMSNESGetFEGeom``,
     ``DMPlexGetFEGeom``) on the index set of points it integrates over, keyed
     by the quadrature of the coordinate field. For the cells that index set is
-    a stratum of the depth label, held by the label, which every clone of the
-    DM shares. A move gives the DM a new coordinate field, so a new key, and
+    a stratum of the depth label, and every clone of the DM shares the label's
+    strata. A move gives the DM a new coordinate field, so a new key, and
     nothing removed the entries of earlier fields: one geometry per move stayed
     for the life of the mesh, about 170 KB per move on a 2-D mesh of 2,592
     cells. (A boundary integral intersects its label's stratum with the facets
