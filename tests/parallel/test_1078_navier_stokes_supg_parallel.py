@@ -12,6 +12,8 @@ import sympy
 
 import underworld3 as uw
 
+from committed_box import committed_box
+
 pytestmark = [pytest.mark.level_1, pytest.mark.tier_a, pytest.mark.mpi]
 
 # Serial reference: res 1/4 refined once (1/8), geometric multigrid on the velocity
@@ -20,15 +22,19 @@ pytestmark = [pytest.mark.level_1, pytest.mark.tier_a, pytest.mark.mpi]
 # Linux CI), so the mesh carries a refinement hierarchy and the solve is tight.
 # Re-recorded for #694 along with test_1077's: h is now volume**(1/dim), and
 # the SUPG stabilisation that reads it moved with it. Local and CI agree on the
-# new value to 5e-10 relative.
-SERIAL_ERROR = 0.0013766643011347715
+# new value to 5e-10 relative. Re-recorded on the committed mesh (np 1, a Linux
+# workstation, PETSc 3.25.3): 4e-10 relative from the value before, which was that
+# workstation's own gmsh mesh; an HPC cluster's gmsh mesh gave 0.0013735.
+SERIAL_ERROR = 0.001376664300656176
 
 
 def _run(tolerance=1.0e-8):
     Re = 40.0
-    mesh = uw.meshing.UnstructuredSimplexBox(
-        minCoords=(-0.5, -0.5), maxCoords=(1.0, 0.5), cellSize=1.0 / 4, qdegree=3, regular=False,
-        refinement=1)
+    # an irregular gmsh mesh (cellSize 1/4), committed: gmsh's unstructured mesh is not
+    # the same on every platform, and the serial reference is the mesh's. Irregular on
+    # purpose: on a regular mesh the partition-dependent cell size of #687 agreed with
+    # the local one, so a regular mesh could not catch it.
+    mesh = committed_box("mesh_1078_box", (-0.5, -0.5), (1.0, 0.5), qdegree=3, refinement=1)
     x, y = mesh.X
     lam = Re / 2 - sympy.sqrt(Re ** 2 / 4 + 4 * sympy.pi ** 2)
     U_ex = sympy.Matrix([[1 - sympy.exp(lam * x) * sympy.cos(2 * sympy.pi * y),
