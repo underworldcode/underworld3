@@ -820,19 +820,6 @@ def _has_reference_scales(model) -> bool:
     return hasattr(model, "_fundamental_scales")
 
 
-def _plain_fraction(quantity):
-    """A dimensionless quantity as its plain fraction: 50 percent is 0.5, 200 ppm
-    is 2e-4, and 0.25 (dimensionless) is 0.25. A model stores and multiplies the
-    fraction, with or without reference quantities. A quantity with no units
-    gives its value."""
-    pint_qty = getattr(quantity, "_pint_qty", None)
-    if pint_qty is None:
-        return quantity.value
-    from .scaling import units as ureg
-    magnitude = pint_qty.to(ureg.dimensionless).magnitude
-    return float(magnitude) if np.ndim(magnitude) == 0 else np.asarray(magnitude)
-
-
 def _si_base_magnitude(value):
     """A quantity's value in SI base units, as a plain number or array: what a
     quantity stands for in a model with no reference quantities, whose numbers
@@ -913,10 +900,8 @@ def non_dimensionalise(expression, model=None) -> Any:
         dimensionality = expression.dimensionality
 
         if not dimensionality:
-            # Dimensionless: its plain fraction, so 50 percent is 0.5 and
-            # 200 ppm is 2e-4 (the magnitude in its own unit, 50, made a
-            # product with it, its integral and its storage 100 times too big)
-            return _plain_fraction(expression)
+            # Already dimensionless, just return the value
+            return expression.value
 
         # Get appropriate scale from model
         if not _has_reference_scales(model):
@@ -994,9 +979,6 @@ def non_dimensionalise(expression, model=None) -> Any:
         if hasattr(units_obj, 'dimensionality'):
             # Pint Unit object - check dimensionality directly
             if units_obj.dimensionality == ureg.dimensionless.dimensionality:
-                if units_obj != ureg.dimensionless:
-                    # percent, ppm: the plain fraction (see _plain_fraction)
-                    return np.asarray(expression.to(ureg.dimensionless))
                 return expression
 
         # Get scale for this dimensionality

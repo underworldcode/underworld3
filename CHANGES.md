@@ -25,16 +25,16 @@
     - Without units in the integrand or the coordinates, results are
       unchanged, bit for bit.
 
-  - **A percent or ppm value is stored as its fraction**: with reference
-    quantities a field in percent holding 50 % stored 50, and
-    ``uw.non_dimensionalise(50 percent)`` gave 50, where 0.5 is what a
-    product needs (and what was stored without reference quantities). So 50 %
-    of a 300 K field evaluated to 15000 K, where 150 K is right, and an
-    integral of the percent field was 100 times too big (ppm, 1e6 times).
-    Both modes now store and non-dimensionalise the plain fraction (0.5 for
-    50 %, 2e-4 for 200 ppm), and the field's ``.array`` reads back in its
-    unit (50 percent); it raised ``AttributeError`` with reference quantities.
-    ``.data`` of such a field now holds the fraction in both modes.
+  - **An integral of a percent or ppm value is refused with reference
+    quantities**: there a field in percent holding 50 % stores 50, where a
+    product needs the fraction 0.5, and the factor is lost from the units of a
+    product, so the integral was 100 times too big (ppm, 1e6 times).
+    ``Integral``, ``BdIntegral`` and ``CellWiseIntegral`` now refuse an
+    integrand that holds a variable or constant in percent, ppm or another
+    dimensionless unit with a factor (mm/m) while reference quantities are set,
+    naming it. Declare it ``dimensionless`` holding the fraction instead.
+    Without reference quantities the fraction is stored and such integrals
+    are right, as before. How these values are stored is a separate change.
 
   - **Known: a coordinate inside an integrand under overdetermined reference
     quantities (#1468)**: with four reference quantities that fix the length

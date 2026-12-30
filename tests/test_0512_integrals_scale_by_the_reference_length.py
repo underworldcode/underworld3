@@ -164,12 +164,16 @@ def test_a_ratio_of_integrals_does_not_move(mode):
 
 
 # --- a dimensionless unit with a factor (percent, ppm) ------------------------------
-# With reference quantities a percent field holding 50 % stored 50, its magnitude
-# in percent, where the plain fraction 0.5 is what a product needs (and what is
-# stored without reference quantities). So an integral of it over the box was
-# 100 times too big (1.25e7 km^2 for 1.25e5), ppm 1e6 times, and a percent field
-# inside a product (50 % of 300 K) evaluated to 15000 K. Reading its .array
-# raised AttributeError.
+# With reference quantities a percent field holding 50 % stores 50, its number in
+# percent, where the fraction 0.5 is what a product needs, and the factor is lost
+# from the units of a product. So an integral of it over the box was 100 times
+# too big (1.25e7 km^2 for 1.25e5), ppm 1e6 times. Storage is a change of its
+# own; until then the three integrals refuse such an integrand while reference
+# quantities are set. Without them the field stores the fraction (SI numbers,
+# #1325) and the integral is right.
+
+_FACTOR = "dimensionless unit with a factor"
+
 
 def _fraction_fields(mesh):
     pc = uw.discretisation.MeshVariable("pc", mesh, 1, degree=1, units="percent")
@@ -179,6 +183,16 @@ def _fraction_fields(mesh):
     return pc, pp
 
 
+def _integrands(mesh, T, pc, pp):
+    named = uw.expression(r"c_{pc}", q(50, "percent"), "a constant in percent")
+    held = uw.expression(r"h_{pc}", 2 * pc.sym[0], "an expression holding a percent field")
+    return {"pc": pc.sym[0], "pp": pp.sym[0], "3*pc": 3 * pc.sym[0],
+            "pc*pp": pc.sym[0] * pp.sym[0], "pc*T": pc.sym[0] * T.sym[0],
+            "named-constant*T": named * T.sym[0],
+            "held-expression": held,
+            "constant-mm/m": uw.expression(r"r_{mm}", q(1000, "mm/m"), "1") * T.sym[0]}
+
+
 @pytest.mark.parametrize("integrand, want, unit", [
     ("pc", 0.5 * SIDE_KM ** 2, "km**2"),
     ("pp", 2e-4 * SIDE_KM ** 2, "km**2"),
@@ -186,33 +200,57 @@ def _fraction_fields(mesh):
     ("pc*pp", 0.5 * 2e-4 * SIDE_KM ** 2, "km**2"),
     ("pc*T", 0.5 * 300 * SIDE_KM ** 2, "K*km**2"),
 ])
-def test_an_integral_of_a_percent_or_ppm_field(mode, integrand, want, unit):
+def test_an_integral_of_a_percent_or_ppm_field_without_references(integrand, want, unit):
+    uw.reset_default_model()
+    strict, scaling = uw.is_strict_units_active(), uw.is_nondimensional_scaling_active()
+    uw.use_strict_units(False)
+    uw.use_nondimensional_scaling(False)
+    import underworld3.scaling._scaling as _scaling
+    _scaling.COEFFICIENTS = None
+    try:
+        mesh, T = _box(2)
+        pc, pp = _fraction_fields(mesh)
+        got = uw.maths.Integral(mesh, _integrands(mesh, T, pc, pp)[integrand]).evaluate()
+        if hasattr(got, "to"):
+            assert _in(got, unit) == pytest.approx(want, rel=1e-10)
+        else:                                      # no units on it: SI, m^2
+            assert float(got) == pytest.approx(want * 1e6, rel=1e-10)
+    finally:
+        uw.use_strict_units(strict)
+        uw.reset_default_model()
+        uw.use_nondimensional_scaling(scaling)
+
+
+@pytest.mark.parametrize("integrand", ["pc", "pp", "3*pc", "pc*pp", "pc*T",
+                                       "named-constant*T", "held-expression",
+                                       "constant-mm/m"])
+@pytest.mark.parametrize("kind", ["Integral", "BdIntegral", "CellWiseIntegral"])
+def test_an_integrand_in_percent_is_refused_with_references(mode, integrand, kind):
+    if mode == "no-references":
+        pytest.skip("without reference quantities the fraction is stored: see above")
     mesh, T = _box(2)
     pc, pp = _fraction_fields(mesh)
-    fn = {"pc": pc.sym[0], "pp": pp.sym[0], "3*pc": 3 * pc.sym[0],
-          "pc*pp": pc.sym[0] * pp.sym[0], "pc*T": pc.sym[0] * T.sym[0]}[integrand]
-    got = uw.maths.Integral(mesh, fn).evaluate()
+    fn = _integrands(mesh, T, pc, pp)[integrand]
+    integral = {"Integral": lambda: uw.maths.Integral(mesh, fn),
+                "BdIntegral": lambda: uw.maths.BdIntegral(mesh, fn, "Top"),
+                "CellWiseIntegral": lambda: uw.maths.CellWiseIntegral(mesh, fn)}[kind]()
+    with pytest.raises(ValueError, match=_FACTOR) as refused:
+        integral.evaluate()
+    message = str(refused.value)
+    assert kind in message and "reference quantities" in message
+    assert ("percent" in message or "ppm" in message or "millimeter / meter" in message), message
+
+
+def test_a_plain_dimensionless_integrand_is_not_refused(mode):
+    mesh, T = _box(2)
+    f = uw.discretisation.MeshVariable("f", mesh, 1, degree=1, units="dimensionless")
+    f.array[...] = q(0.25, "dimensionless")
+    got = uw.maths.Integral(mesh, f.sym[0] * T.sym[0]).evaluate()
+    want = 0.25 * 300 * SIDE_KM ** 2
     if hasattr(got, "to"):
-        assert _in(got, unit) == pytest.approx(want, rel=1e-10)
-    else:                                      # no units on it: SI, m^2
+        assert _in(got, "K*km**2") == pytest.approx(want, rel=1e-10)
+    else:
         assert float(got) == pytest.approx(want * 1e6, rel=1e-10)
-
-
-def test_a_percent_field_is_stored_as_its_fraction_and_reads_in_percent(mode):
-    mesh, T = _box(2)
-    pc, pp = _fraction_fields(mesh)
-    assert np.allclose(np.asarray(pc.data), 0.5) and np.allclose(np.asarray(pp.data), 2e-4)
-    assert np.allclose(np.asarray(pc.array.to("percent")), 50.0)
-    assert np.allclose(np.asarray(pp.array.to("ppm")), 200.0)
-    at = uw.function.evaluate(pc.sym[0] * T.sym[0], mesh.X.coords[:1])     # 50 % of 300 K
-    at = np.asarray(at.to("K").magnitude if hasattr(at, "to") else at).ravel()
-    assert at[0] == pytest.approx(150.0, rel=1e-10)
-
-
-def test_a_percent_quantity_non_dimensionalises_to_its_fraction(mode):
-    assert float(uw.non_dimensionalise(q(50, "percent"))) == pytest.approx(0.5)
-    assert float(uw.non_dimensionalise(q(200, "ppm"))) == pytest.approx(2e-4)
-    assert float(uw.non_dimensionalise(q(0.25, "dimensionless"))) == pytest.approx(0.25)
 
 
 # --- a coordinate inside an integrand under contradictory references (#1468) -------

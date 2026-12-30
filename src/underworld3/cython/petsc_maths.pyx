@@ -64,6 +64,82 @@ def dm_force_coordinate_field(dm):
     CHKERRQ(UW_DMForceCoordinateField(c_dm.dm))
 
 
+def _dimensionless_factor(units):
+    """0.01 for percent, 1e-6 for ppm, 1e-3 for mm/m: the factor of a
+    dimensionless unit that has one. None for any other unit, or none."""
+    if units is None:
+        return None
+    from underworld3.scaling import units as ureg
+    try:
+        unit = ureg.parse_expression(units).units if isinstance(units, str) else units
+        unit = getattr(unit, "units", unit)
+        if dict(unit.dimensionality):
+            return None
+        factor = float(ureg.Quantity(1.0, unit).to(ureg.dimensionless).magnitude)
+    except Exception:          # sanctioned: not a unit pint reads, so no factor
+        return None
+    return None if factor == 1.0 else factor
+
+
+def _refuse_a_unit_with_a_factor(fn, what):
+    """Refuse an integrand that holds a variable or constant in percent, ppm or
+    another dimensionless unit with a factor, while reference quantities are set.
+
+    There such a value is stored as its number in that unit (50 for 50 percent),
+    where a product needs the fraction, and the factor is lost from the units of
+    a product, so the integral would be out by the factor (100 for percent). The
+    storage is a change of its own; until it is made the integral is refused
+    rather than returned wrong. Without reference quantities the value is stored
+    as the fraction (SI numbers, #1325) and the integral is right."""
+    import sympy
+    model = underworld3.get_default_model()
+    if not model.has_units_active():
+        return
+    from underworld3.units import _owning_meshvar
+    from underworld3.function.expressions import UWexpression
+    from underworld3.function.quantities import UWQuantity
+
+    found = []
+    stack, seen = [fn], set()
+    while stack:
+        item = stack.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, sympy.MatrixBase):
+            stack.extend(item)
+            continue
+        if isinstance(item, (UWexpression, UWQuantity)):
+            units = getattr(item, "units", None)
+            if _dimensionless_factor(units) is not None:
+                found.append((str(getattr(item, "name", None) or item), units))
+            inner = getattr(item, "sym", None) if isinstance(item, UWexpression) else None
+            if inner is not None and inner is not item:
+                stack.append(inner)
+            continue
+        if not isinstance(item, sympy.Basic):
+            continue
+        variable = _owning_meshvar(item)
+        if variable is not None:
+            units = getattr(variable, "units", None)
+            if _dimensionless_factor(units) is not None:
+                found.append((f"variable '{variable.name}'", units))
+            continue
+        stack.extend(item.args)
+    if not found:
+        return
+    listed = ", ".join(f"{name} in {units}" for name, units in found)
+    raise ValueError(
+        f"{what}: the integrand holds {listed}, a dimensionless unit with a "
+        f"factor. With reference quantities such a value is stored as its number "
+        f"in that unit (50 for 50 percent), where the fraction is needed, so the "
+        f"integral would be out by that factor; this is a known fault in how "
+        f"such values are stored, and the integral is refused rather than "
+        f"returned wrong. Declare the variable or constant 'dimensionless' "
+        f"holding the fraction (0.5 for 50 percent), or integrate in a model "
+        f"without reference quantities, where the fraction is stored.")
+
+
 def _integral_in_its_units(raw, fn, mesh, power, what):
     """The integral ``raw`` (PETSc's number, or one per cell, in the model's frame)
     in the units it is labelled with: the integrand's units times the coordinate
@@ -76,9 +152,10 @@ def _integral_in_its_units(raw, fn, mesh, power, what):
     model unit, fixed when the mesh was made). The factor (length / coordinate
     unit)**power was left out, which is 1 only when the reference length is
     one coordinate unit (#1466). Without reference quantities the integrand's
-    values are SI numbers (#1325) and the mesh is in metres. A dimensionless
-    integrand in percent or ppm is stored as its plain fraction (0.5 for 50
-    percent), so its scale is 1.
+    values are SI numbers (#1325) and the mesh is in metres. An integrand
+    holding a value in percent, ppm or another dimensionless unit with a factor
+    is refused while reference quantities are set
+    (``_refuse_a_unit_with_a_factor``).
 
     Not yet right under overdetermined reference quantities (#1468): there the
     mesh's length can differ from the model's length scale, and a coordinate
@@ -248,6 +325,7 @@ class Integral:
             have units, returns a UWQuantity with proper dimensional analysis
             (integrand_units * volume_units). Otherwise returns a plain float.
         """
+        _refuse_a_unit_with_a_factor(self.fn, "Integral")
         return _integral_in_its_units(
             self._integrate(verbose), self.fn, self.mesh, self.mesh.dim, "Integral")
 
@@ -317,6 +395,7 @@ class CellWiseIntegral:
         # Note that (at this time) PETSc does not support vector integrands, so
         # if we wish to do vector integrals we'll need to split out the components
         # and calculate them individually. Let's support only scalars for now.
+        _refuse_a_unit_with_a_factor(self.fn, "CellWiseIntegral")
         if isinstance(self.fn, sympy.vector.Vector):
             raise RuntimeError("Integral evaluation for Vector integrands not supported.")
         elif isinstance(self.fn, sympy.vector.Dyadic):
@@ -531,5 +610,6 @@ class BdIntegral:
             dimensional analysis (integrand_units * coord_units^(dim-1)).
             Otherwise returns a plain float.
         """
+        _refuse_a_unit_with_a_factor(self.fn, "BdIntegral")
         return _integral_in_its_units(
             self._integrate(verbose), self.fn, self.mesh, self.mesh.dim - 1, "BdIntegral")
