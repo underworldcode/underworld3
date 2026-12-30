@@ -79,8 +79,19 @@ def test_an_augmented_write_through_the_variable_empty_on_one_rank(temperature):
     sel = _empty_on_rank_0(T)
     T.array[sel] *= 2
     data = np.asarray(T.data).ravel()
-    if uw.mpi.rank != 0 and data.size:
-        assert data[:2] == pytest.approx(1.0)            # 1000 K, non-dimensional
+    # The doubled rows this rank owns are 1000 K. A doubled row this rank holds
+    # as a ghost is a copy of a node another rank owns and, once synchronised,
+    # holds that owner's value (0.5 if the owner is rank 0, which wrote nothing),
+    # so only owned rows are judged (at np 4 one rank's second local row was a ghost).
+    from mpi4py import MPI
+    owned = np.asarray(getattr(T, "_base_var", T)._owned_row_mask(), dtype=bool)          # collective
+    doubled = np.zeros(data.size, dtype=bool)
+    doubled[sel] = True
+    mine = owned & doubled
+    checked = uw.mpi.comm.allreduce(int(np.count_nonzero(mine)), op=MPI.SUM)
+    assert uw.mpi.size == 1 or checked > 0, "no doubled row is owned by its writer: nothing checked"
+    ok = bool(np.allclose(data[mine], 1.0))                       # 1000 K, non-dimensional
+    assert uw.mpi.comm.allreduce(ok, op=MPI.LAND), (uw.mpi.rank, data[mine])
     # every value is the old or the doubled one: a node rank 0 shares with a
     # rank that doubled it is doubled there too (ghost update)
     assert np.all(np.isclose(data, 0.5) | np.isclose(data, 1.0))
