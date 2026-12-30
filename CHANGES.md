@@ -1,5 +1,21 @@
 # CHANGES: Underworld3
 
+## 2026-12-29
+
+  - **Viscoelastic steps of the elasticity solvers no longer derive their forms
+    again**: ``solver.solve(timestep=dt)`` with ``MaxwellViscoelastic`` or
+    ``PowerLawViscoelastic`` assigned the step length and the BDF weights as
+    parameters, so every step derived the residual and Jacobian forms again, to
+    find the same compiled kernels. They are now set as runtime constants, as the
+    elastoplastic law's already were. Answers are unchanged. On 944 triangles a
+    power-law step of the displacement form takes 0.49 s in place of 1.69 s, and a
+    Maxwell step 0.26 s in place of 0.35 s; the saving is a fixed cost per step, so
+    it matters less on larger meshes.
+    A named value switched from a number to a field between steps (``E.sym = 1 + x``)
+    is now refused with a request to rebuild, as in the other solvers; before, every
+    step derived the forms again, so it was accepted. Assigning the parameter again
+    (``Parameters.shear_modulus = E``) is enough.
+
 ## 2026-12-27
 
   - **A warm start worse than zero starts from zero (#1450)**: with the default
@@ -38,6 +54,32 @@
       step, every step started from zero, in the same number of Newton steps.
     - The classic route needs no extra residual evaluation; the rotated route
       needs one.
+
+  - **A changed constitutive parameter reaches every product of it, with units
+    (#1463)**: with reference quantities, a number or a quantity times (or over)
+    a named quantity follows a reassignment since #1465, but only one name deep.
+    A constitutive parameter is itself a named expression holding the user's, so
+    after ``eta.sym = ...`` or ``G.sym = ...`` between two solves of one solver,
+    the products the solvers build from the parameter kept their old value:
+    - ``LinearElastic`` and ``ElastoPlastic``, displacement and mixed forms:
+      a changed shear modulus gave the **old modulus's answer** (15% off after
+      a threefold change for ``LinearElastic``, 2% for ``ElastoPlastic``); a
+      changed bulk modulus gave the right answer in 20 to 28 Newton steps
+      instead of 1 or 2;
+    - Stokes: a changed viscosity reached the residual but not the Jacobian or
+      the pressure preconditioner, so a linear problem took 50 to 60 Newton
+      steps or stopped at the iteration limit, on every solver route tested.
+
+    Models without reference quantities were not affected, nor were changes of a
+    body force or a viscoelastic time step. The whole chain of names is now
+    followed, to the quantity at its end; the workaround (assigning the
+    parameter again after changing its value) is no longer needed.
+
+    Also since #1465: once its named operand was given a plain number
+    (``L.sym = 5.0`` after building ``2*L``), reading such a product's
+    ``.value``, ``.units`` or ``.to()`` raised ``AttributeError``, as did a solve
+    that read it. It now reads as the plain product (``10.0``, no units), and as
+    a quantity again if the operand becomes one.
 
   - **``evaluate(..., evalf=True)`` flags only the points it could not locate
     (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
