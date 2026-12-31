@@ -1,5 +1,28 @@
 # CHANGES: Underworld3
 
+## 2027-01-01
+
+  - **Reference quantities that contradict each other are refused (#1468):
+    scripts that ran before can stop here.** With one reference quantity more
+    than the dimensions need (a density beside a depth, a viscosity and a
+    velocity, say), the scales were a least-squares compromise that matched
+    none of them: the mesh was stored in one length while the viscosity and
+    velocity kept their own values, and a Stokes solve failed with nothing to
+    say why. ``set_reference_quantities`` now takes the quantities in the order
+    given. A quantity whose dimensions the earlier ones already cover is an
+    extra one: it is accepted if it agrees with the value they imply, to a
+    relative tolerance of ``underworld3.model.REFERENCE_QUANTITY_RTOL`` (1e-6),
+    and refused otherwise. The message names it, gives the value the others
+    imply, and says to set it as an ordinary parameter. Temperature is a
+    dimension of its own, so a temperature beside the mechanical quantities is
+    not an extra, but two temperatures must agree. A quantity that sets no
+    scale (dimensionless, or with a dimension other than length, time, mass and
+    temperature, such as one in mol) is refused too. Nothing on the model
+    changes when a call is refused. Each call gives the whole set: a second
+    call replaces the first, and the stored metadata now does too (it kept the
+    first call's names). To fix a script that stops here, remove the extra
+    quantity from the call, or give it the value the message gives.
+
 ## 2026-12-30
 
   - **Integrals with units are in their units (#1466): every such result

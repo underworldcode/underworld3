@@ -253,22 +253,38 @@ def test_a_plain_dimensionless_integrand_is_not_refused(mode):
         assert float(got) == pytest.approx(want * 1e6, rel=1e-10)
 
 
-# --- a coordinate inside an integrand under contradictory references (#1468) -------
-# With four references (a density added to the three) the mesh's coordinates are
-# stored in a length that differs from the model's length scale, and a coordinate
-# inside an integrand is scaled by the model's: Integral(x) over the box is out
-# by the ratio of the two lengths. The fix belongs to #1468.
+# --- a coordinate inside an integrand with an extra reference quantity (#1468) ---
+# A density the depth, viscosity and velocity don't imply is refused since #1468
+# (it put the mesh on a length other than the model's: Integral(x) over the box
+# was out by the ratio of the two). One they do imply is accepted, and the
+# integral is right.
 
-@pytest.mark.xfail(strict=True, reason="#1468: overdetermined references give the mesh "
-                   "a length other than the model's; a coordinate in an integrand is "
-                   "scaled by the model's length")
-def test_a_coordinate_in_an_integrand_under_overdetermined_references():
+def _implied_density():
+    """eta / (L v): the density the depth, viscosity and velocity imply."""
+    L = q(500, "km").to("m").magnitude
+    v = _OTHERS["plate_velocity"].to("m/s").magnitude
+    return _OTHERS["material_viscosity"].to("Pa*s").magnitude / (L * v)
+
+
+def test_a_coordinate_in_an_integrand_with_a_density_the_others_imply():
     uw.reset_default_model()
     try:
         uw.get_default_model().set_reference_quantities(
-            domain_depth=q(500, "km"), **_OTHERS, material_density=q(3300, "kg/m**3"))
+            domain_depth=q(500, "km"), **_OTHERS,
+            material_density=q(_implied_density(), "kg/m**3"))
         mesh, _ = _box(2)
         got = uw.maths.Integral(mesh, mesh.X[0]).evaluate()
         assert _in(got, "km**3") == pytest.approx(0.5 * SIDE_KM ** 3, rel=1e-8)
+    finally:
+        uw.reset_default_model()
+
+
+def test_a_density_the_others_do_not_imply_is_refused():
+    uw.reset_default_model()
+    try:
+        with pytest.raises(ValueError, match="material_density.*contradicts"):
+            uw.get_default_model().set_reference_quantities(
+                domain_depth=q(500, "km"), **_OTHERS,
+                material_density=q(3300, "kg/m**3"))
     finally:
         uw.reset_default_model()

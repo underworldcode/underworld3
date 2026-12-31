@@ -82,6 +82,68 @@ _AUTO = _AutoSentinel()
 
 TRANSCRIPTS_DIR = "transcripts"
 
+# An extra reference quantity (one whose dimensions the quantities before it
+# already cover) is accepted when it agrees with the value they imply within
+# this relative tolerance, and refused otherwise (#1468).
+REFERENCE_QUANTITY_RTOL = 1e-6
+
+_REFERENCE_DIMENSIONS = ("[length]", "[time]", "[mass]", "[temperature]")
+
+
+def _refuse_contradictory_reference_quantities(quantities):
+    """Raise if the reference quantities contradict each other (#1468).
+
+    ``quantities`` maps names to Pint quantities, in the order the user gave
+    them. Each quantity is taken in turn: one whose dimensions are not covered
+    by the quantities before it sets a scale; one whose dimensions are covered
+    is an extra, and must agree, within ``REFERENCE_QUANTITY_RTOL``, with the
+    value those quantities imply. The extra is therefore the quantity given
+    last among those that over-determine a scale. A quantity that sets no scale
+    (dimensionless, or with a dimension other than length, time, mass and
+    temperature) is refused. Nothing is changed: the caller checks first.
+    """
+    import numpy as np
+
+    advice = ("Set it as an ordinary parameter (a uw.quantity or a model "
+              "parameter), not as a reference quantity.")
+    kept_rows, kept_logs, kept_names = [], [], []
+    for name, qty in quantities.items():
+        given = (f"{qty.magnitude:g} {qty.units}" if hasattr(qty, "units")
+                 else repr(qty))
+        dims = dict(getattr(qty, "dimensionality", {}) or {})
+        other = sorted(d for d, p in dims.items()
+                       if p != 0 and d not in _REFERENCE_DIMENSIONS)
+        row = [dims.get(d, 0) for d in _REFERENCE_DIMENSIONS]
+        if other or not any(row):
+            what = (f"has the dimension {', '.join(other)}" if other
+                    else "is dimensionless")
+            raise ValueError(
+                f"{name} = {given}: a reference quantity sets the scale of length, "
+                f"time, mass or temperature, and this one {what}, so it sets no "
+                f"scale. {advice}")
+        magnitude = float(qty.to_base_units().magnitude)
+        if np.linalg.matrix_rank(np.array(kept_rows + [row], dtype=float)) > len(kept_rows):
+            kept_rows.append(row)
+            kept_logs.append(np.log10(magnitude))
+            kept_names.append(name)
+            continue
+        # covered: the row is a combination of the kept rows, so the value the
+        # kept quantities imply is the same for any solution of their system
+        scales_log = np.linalg.lstsq(np.array(kept_rows, dtype=float),
+                                     np.array(kept_logs), rcond=None)[0]
+        implied_si = 10.0 ** float(np.dot(row, scales_log))
+        if abs(magnitude / implied_si - 1.0) <= REFERENCE_QUANTITY_RTOL:
+            continue
+        base = qty.to_base_units().units
+        implied = (implied_si * base).to(qty.units)
+        raise ValueError(
+            f"{name} = {given} contradicts the other reference quantities: "
+            f"{', '.join(kept_names)} already set the scale of its dimensions, and "
+            f"imply {name} = {implied.magnitude:.4g} {implied.units}. An extra "
+            f"reference quantity must agree with them (to a relative tolerance of "
+            f"{REFERENCE_QUANTITY_RTOL:g}); one that does not would put the mesh "
+            f"and the material properties on different scales. {advice}")
+
 
 def _transcript_disabled():
     """Whether the automatic transcript should stay off.
@@ -2202,6 +2264,17 @@ class Model(PintNativeModelMixin, BaseModel):
             If called after a mesh has been created (units are locked)
         ValueError
             If ``nondimensional_scaling=False``
+        ValueError
+            If the quantities contradict each other (#1468). They are taken in
+            the order given; a quantity whose dimensions the earlier ones
+            already cover (a density after a depth, a viscosity and a
+            velocity) must agree with the value they imply, to a relative
+            tolerance of ``REFERENCE_QUANTITY_RTOL`` (1e-6). The message names
+            it and gives the implied value; set it as an ordinary parameter
+            instead. A quantity that sets no scale (dimensionless, or with a
+            dimension other than length, time, mass and temperature) is
+            refused too. Nothing on the model changes when a call is refused.
+            Each call gives the whole set: a second call replaces the first.
 
         Notes
         -----
@@ -2219,9 +2292,6 @@ class Model(PintNativeModelMixin, BaseModel):
         if not nondimensional_scaling:
             import underworld3 as uw
             raise ValueError(uw._SCALING_OFF_WITH_REFERENCES)
-
-        # Store verbose flag for use in helper methods
-        self._verbose_units = verbose
 
         # Convert UWQuantity to Pint Quantity for consistency
         # IMPORTANT: Use the global uw.units registry to ensure all units are compatible
@@ -2265,6 +2335,13 @@ class Model(PintNativeModelMixin, BaseModel):
                 # Already a Pint Quantity or compatible
                 processed_quantities[name] = qty
 
+        # Refuse quantities that contradict each other before anything on the
+        # model changes (#1468)
+        _refuse_contradictory_reference_quantities(processed_quantities)
+
+        # Store verbose flag for use in helper methods
+        self._verbose_units = verbose
+
         # Store reference quantities (now all Pint Quantities with numeric magnitudes)
         self._reference_quantities = processed_quantities
 
@@ -2281,9 +2358,9 @@ class Model(PintNativeModelMixin, BaseModel):
         # Create Pint registry with model-specific _constants
         self._create_pint_registry()
 
-        # Store metadata for serialization (use processed_quantities with clean numeric magnitudes)
-        if "reference_quantities" not in self.metadata:
-            self.metadata["reference_quantities"] = {}
+        # Store metadata for serialization (use processed_quantities with clean numeric magnitudes).
+        # Each call gives the whole set, so a second call replaces the first's names.
+        self.metadata["reference_quantities"] = {}
 
         for name, qty in processed_quantities.items():
             self.metadata["reference_quantities"][name] = {

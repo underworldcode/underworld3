@@ -83,25 +83,33 @@ def test_length_scale_from_length_quantity():
     ), f"Length scale should be {expected_scale} m (from 50 km length)"
 
 
-def test_domain_depth_priority_over_length():
-    """Test that domain_depth has priority over length when both are present."""
+def test_domain_depth_and_a_length_that_disagrees_is_refused():
+    """Two lengths that disagree are refused (#1468): the mesh took
+    domain_depth and the other length was silently ignored. The one given
+    last is named, with the value the first implies."""
     uw.reset_default_model()
     model = uw.get_default_model()
 
-    # Set BOTH domain_depth and length
+    with pytest.raises(ValueError, match=r"^length = 50 kilometer contradicts.*100 kilometer"):
+        model.set_reference_quantities(
+            domain_depth=uw.quantity(100, "km"), length=uw.quantity(50, "km")
+        )
+
+
+def test_domain_depth_and_a_length_that_agrees_set_the_mesh_length():
+    """A second length that agrees with domain_depth is accepted."""
+    uw.reset_default_model()
+    model = uw.get_default_model()
+
     model.set_reference_quantities(
-        domain_depth=uw.quantity(100, "km"), length=uw.quantity(50, "km")  # Should be ignored
+        domain_depth=uw.quantity(100, "km"), length=uw.quantity(1e5, "m")
     )
 
     mesh = uw.meshing.UnstructuredSimplexBox(
         minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=0.5
     )
 
-    # Check that domain_depth was used (priority)
-    expected_scale = 100000.0  # from domain_depth, not length
-    assert mesh.length_scale == pytest.approx(
-        expected_scale, rel=1e-10
-    ), "domain_depth should have priority over length"
+    assert mesh.length_scale == pytest.approx(100000.0, rel=1e-10)
 
 
 def test_length_scale_immutability():
