@@ -44,6 +44,43 @@
 
 ## 2026-12-27
 
+  - **A warm start worse than zero starts from zero (#1450)**: with the default
+    ``zero_init_guess=None``, a solve warm-started from the last solution now
+    starts from zero when the residual there, ``||F(x0)||``, is larger than the
+    residual at zero, ``||F(0)||``. This is what happens after a large drop in
+    the load: the old field is further from the new answer than zero is.
+    Before this change, the warm start kept the old field. With the default
+    tolerances, the solve then stopped once the residual fell below the
+    relative tolerance of a residual that had been inflated by the stale field,
+    and the answer kept part of the old load. In a Stokes annulus with the load
+    dropped tenfold, the velocity error after one solve was 6e-4 against 7e-5
+    now. On the rotated free-slip route it was 2.6e-4 against 3e-5.
+    - The comparison uses the residual the solve already measures for its
+      convergence reference: the stationary ``||F(0)||``, the elastic solver's
+      floored reference, and on the rotated route the load scale of #1458.
+    - Where that reference is exactly zero (a homogeneous problem, where zero
+      is itself a solution), the old field is kept. Only an exact zero is
+      protected: an ``||F(0)||`` of round-off size, or one that is floored (the
+      elastic solver's reference, as in a prestressed elastic body), is not, and
+      the solve can then leave a nonzero answer for zero. A problem with several
+      solutions needs ``zero_init_guess=False``.
+    - The decision is the same on every rank.
+    - It is skipped for solves whose reference is their own increment (a
+      history held in ``DuDt``/``DFDt``, such as a viscoelastic Stokes flow), for
+      a weakly imposed datum, and for projections. A solid law that keeps its
+      history in its own state (Maxwell, power-law viscoelastic, elastoplastic on
+      the elasticity solvers) is stationary at each step, and its step can start
+      from zero after a drop or a reversal of the load.
+    - An explicit ``zero_init_guess=True`` or ``False`` is always honoured. A
+      problem with several solutions, whose answer must be followed from one
+      solve to the next, should pass ``zero_init_guess=False``.
+    - Ordinary time stepping keeps its field where the last answer is a better
+      guess than zero, and is then unchanged. It can switch where it is not: with
+      a strong viscosity anomaly (contrast e^12) moved a fifth of its width per
+      step, every step started from zero, in the same number of Newton steps.
+    - The classic route needs no extra residual evaluation; the rotated route
+      needs one.
+
   - **A changed constitutive parameter reaches every product of it, with units
     (#1463)**: with reference quantities, a number or a quantity times (or over)
     a named quantity follows a reassignment since #1465, but only one name deep.
