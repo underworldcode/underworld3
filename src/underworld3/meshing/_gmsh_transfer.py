@@ -113,17 +113,18 @@ def _extract(gmsh, coordinate_dim, label_mode):
     sorted_cells = cell_ids[order]
     for depth, value in gmsh.model.getPhysicalGroups():
         name = gmsh.model.getPhysicalName(depth, value)
-        if label_mode == "sets":
+        if label_mode in ("sets", "cell_sets"):
             name = "Cell Sets" if depth == dim else "Face Sets"
         if not name:
             raise ValueError(f"Unnamed Gmsh physical group {depth}, {value}")
         for entity in gmsh.model.getEntitiesForPhysicalGroup(depth, value):
             # PETSc's Gmsh reader marks vertices classified on the entity.
             # Boundary nodes classified on a different entity have their own tags.
-            if label_mode == "regions" and depth > 0:
+            if label_mode in ("regions", "sets") and depth > 0:
                 classified = api.getNodes(depth, entity, includeBoundary=False)[0]
                 if len(classified):
-                    groups.append((name, int(value), 0, _indices(used, classified)))
+                    vertex_label = "Vertex Sets" if label_mode == "sets" else name
+                    groups.append((vertex_label, int(value), 0, _indices(used, classified)))
             kinds, tags, nodes = api.getElements(depth, entity)
             for element, ids, points in zip(kinds, tags, nodes):
                 if depth == dim:

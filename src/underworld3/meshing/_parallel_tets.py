@@ -49,10 +49,8 @@ def extract_tets(gmsh, mode):
     for depth, tag in model.getPhysicalGroups():
         name = model.getPhysicalName(depth, tag)
         entities = model.getEntitiesForPhysicalGroup(depth, tag)
-        if depth == 3 and name != "Elements":
-            if mode == "sets" and name in ("Inner", "Outer"):
-                # Reconstructed from the box interface after distribution.
-                continue
+        layer = mode == "sets" and name in ("Inner", "Outer")
+        if depth == 3 and name != "Elements" and not layer:
             raise ValueError(f"Unexpected volume group {name}")
         # An embedded patch or shared interface is not an exterior face.
         # Preserve its actual triangles, including the open rim of a patch.
@@ -73,7 +71,9 @@ def extract_tets(gmsh, mode):
             if bit:
                 v = api.getNodes(depth, entity, includeBoundary=True)[0]
                 flags[ids[v[used[v]]]] |= bit
-            if mode == "regions":
+            # For the layered box retain each volume's specific tag. The
+            # overlapping Elements group covers both layers.
+            if mode == "regions" or (mode == "sets" and name != "Elements"):
                 v = api.getNodes(depth, entity, includeBoundary=False)[0]
                 classified[ids[v[used[v]]]] = tag
         groups.append((name, int(tag), int(depth), bit))
@@ -196,8 +196,20 @@ def _labels(dm, vertices, flags, classified, groups, mode, comm, interfaces):
         masks = np.bitwise_and.reduce(flags[vertices[corners]], axis=1)
     if comm.allreduce(int(np.count_nonzero(masks == 0))):
         raise ValueError("Unclassified physical boundary faces")
+    if mode == "sets":
+        tags = classified[vertices]
+        volumes = [v for _, v, depth, _ in groups if depth == 3]
+        dm.createLabel("Vertex Sets")
+        for name, value, _, _ in groups:
+            selected = np.isin(tags, volumes) if name == "Elements" else tags == value
+            points = np.asarray(first + np.flatnonzero(selected), dtype=I)
+            index = PETSc.IS().createGeneral(points, comm=PETSc.COMM_SELF)
+            dm.getLabel("Vertex Sets").setStratumIS(value, index)
+            index.destroy()
     for name, value, depth, bit in groups:
-        dm.createLabel(name)
+        # BoxInternalBoundary reconstructs the layer cells after refinement.
+        if mode == "sets" and depth == 3 and name != "Elements":
+            continue
         if depth == 3:
             points = np.arange(*dm.getHeightStratum(0), dtype=I)
         elif name in interfaces:
@@ -210,13 +222,15 @@ def _labels(dm, vertices, flags, classified, groups, mode, comm, interfaces):
             points = np.r_[
                 points, first + np.flatnonzero(classified[vertices] == value)
             ]
-        label = dm.getLabel(name)
         index = PETSc.IS().createGeneral(np.asarray(points, I), comm=PETSc.COMM_SELF)
-        label.setStratumIS(value, index)
         if mode == "sets":
             stack = "Cell Sets" if depth == 3 else "Face Sets"
             dm.createLabel(stack)
             dm.getLabel(stack).setStratumIS(value, index)
+        if mode != "sets" or depth != 3:
+            dm.createLabel(name)
+            label = dm.getLabel(name)
+            label.setStratumIS(value, index)
         index.destroy()
         if mode == "shell" and depth == 2:
             complete = ct.CDLL(PETSc.__file__).DMPlexLabelComplete

@@ -92,7 +92,7 @@ _CASES = [
         "TRIANGLE",
         "Lower Internal Centre Upper",
     ),
-    ("SphericalManifold", dict(cellSize=0.45, refinement=1), "TRIANGLE", "Surface"),
+    ("SphericalManifold", dict(cellSize=0.45, refinement=1), "TRIANGLE", ("Cell Sets",)),
     ("SegmentofSphere", dict(cellSize=0.3), "TETRAHEDRON", "Upper Lower"),
     ("CubedSphere", dict(numElements=3), "HEXAHEDRON", "Upper Lower"),
     ("CubedSphere", dict(numElements=3, simplex=True), "TETRAHEDRON", "Upper Lower"),
@@ -135,6 +135,11 @@ _CASES = [
 ]
 
 
+def _label_names(labels):
+    """Allow explicit tuples for PETSc names containing spaces."""
+    return labels.split() if isinstance(labels, str) else labels
+
+
 @pytest.mark.tier_b
 @pytest.mark.parametrize("name,options,cell_type,labels", _CASES)
 def test_default_memory_constructor(name, options, cell_type, labels, tmp_path, monkeypatch):
@@ -155,7 +160,7 @@ def test_default_memory_constructor(name, options, cell_type, labels, tmp_path, 
         ),
         op=MPI.LAND,
     )
-    for label in labels.split():
+    for label in _label_names(labels):
         assert comm.allreduce(dm.hasLabel(label), op=MPI.LAND), label
         values = dm.getLabel(label).getValueIS()
         count = (
@@ -201,18 +206,11 @@ def test_file_transfer_equivalence(
         )
 
     np.testing.assert_allclose(measures(memory.dm), measures(disk.dm), rtol=1.0e-8)
-    for label in labels.split():
-        # The manifold file reader may expose the surface only as a cell set.
+    for label in _label_names(labels):
         if name == "SphericalManifold":
             for dm in (memory.dm, disk.dm):
-                key = (
-                    "Surface"
-                    if dm.hasLabel("Surface") and dm.getStratumSize("Surface", 12)
-                    else "Cell Sets"
-                )
                 cells = range(*dm.getHeightStratum(0))
-                assert all(dm.getLabelValue(key, i) == 12 for i in cells)
-            continue
+                assert all(dm.getLabelValue(label, i) == 12 for i in cells)
         assert disk.dm.hasLabel(label), label
         for value in memory.dm.getLabel(label).getValueIS().getIndices():
             assert memory.dm.getStratumSize(label, value) == disk.dm.getStratumSize(

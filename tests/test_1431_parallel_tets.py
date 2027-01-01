@@ -85,7 +85,8 @@ def test_distributed_import(monkeypatch, method, shape):
         dim = 3 if name == "Elements" else 2
         tag = 99999 if dim == 3 else mesh.boundaries[name].value
         lo, hi = dm.getDepthStratum(dim)
-        index = dm.getStratumIS(name, tag)
+        label = "Cell Sets" if shape == "layers" and name == "Elements" else name
+        index = dm.getStratumIS(label, tag)
         ids = index.getIndices() if index else np.empty(0, PETSc.IntType)
         local = ids[(ids >= lo) & (ids < hi) & owned[ids]]
         coords = xyz[closure_points(dm, local, 0) - first] if len(local) else []

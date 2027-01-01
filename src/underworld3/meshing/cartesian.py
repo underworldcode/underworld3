@@ -1029,6 +1029,25 @@ def BoxInternalBoundary(
             _improve_tetrahedra(source, target, False, **quality_options)
             target = None
 
+    if parallel_partition is not None:
+        # PETSc propagates a parent cell tag to its interior edges and faces
+        # during refinement. Supply both layer tags on the base mesh.
+        from underworld3.utilities._plex_topology import closure_points
+        from petsc4py import PETSc
+
+        cells = np.arange(*source.getHeightStratum(0), dtype=PETSc.IntType)
+        z = source.getCoordinatesLocal().array.reshape(-1, 3)[:, 2]
+        inner = np.empty(len(cells), dtype=bool)
+        for start in range(0, len(cells), 65536):
+            block = slice(start, start+65536)
+            vertices = closure_points(source, cells[block], 0) - source.getDepthStratum(0)[0]
+            inner[block] = z[vertices].mean(axis=1) < zintCoord
+        for region, subset in ((regions_3D.Inner, inner), (regions_3D.Outer, ~inner)):
+            index = PETSc.IS().createGeneral(cells[subset], comm=PETSc.COMM_SELF)
+            source.getLabel("Cell Sets").setStratumIS(region.value, index)
+            index.destroy()
+        del cells, inner, z, subset
+
     new_mesh = Mesh(
         source,
         degree=degree,
@@ -1059,23 +1078,17 @@ def BoxInternalBoundary(
 
     dm = new_mesh.dm
     if parallel_partition is not None:
-        # Bulk classification of fitted layers, including refined cells.
-        from underworld3.utilities._plex_topology import closure_points
-        from petsc4py import PETSc
-
-        cells = np.arange(*dm.getHeightStratum(0), dtype=PETSc.IntType)
-        z = dm.getCoordinatesLocal().array.reshape(-1, 3)[:, 2]
-        inner = np.empty(len(cells), dtype=bool)
-        for start in range(0, len(cells), 65536):
-            block = slice(start, start+65536)
-            vertices = closure_points(dm, cells[block], 0) - dm.getDepthStratum(0)[0]
-            inner[block] = z[vertices].mean(axis=1) < zintCoord
-        for region, subset in ((regions_3D.Inner, inner), (regions_3D.Outer, ~inner)):
+        # Named regions contain only cells, even on a refined mesh.
+        first, end = dm.getHeightStratum(0)
+        for region in regions_3D:
             dm.createLabel(region.name)
-            index = PETSc.IS().createGeneral(cells[subset], comm=PETSc.COMM_SELF)
-            for label in (region.name, "Cell Sets"):
-                dm.getLabel(label).setStratumIS(region.value, index)
-            index.destroy()
+            members = dm.getStratumIS("Cell Sets", region.value)
+            if members:
+                points = members.getIndices()
+                cells = points[(points >= first) & (points < end)]
+                index = PETSc.IS().createGeneral(cells, comm=PETSc.COMM_SELF)
+                dm.getLabel(region.name).setStratumIS(region.value, index)
+                index.destroy()
         if gmsh_blocks == 8 or hxt_ranks is not None:
             _check_quality(new_mesh, block_minimum)
         return new_mesh

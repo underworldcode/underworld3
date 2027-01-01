@@ -90,6 +90,36 @@ def test_legacy_checkpoint_transfer(tmp_path, memory):
     np.testing.assert_allclose(restored.array[:, 0, :], _values(restored), atol=1.e-11, rtol=0)
 
 
+def _cube_with_diagonal(reflect):
+    """Six tetrahedra around either of two different cube diagonals."""
+    from itertools import product
+    from petsc4py import PETSc
+    from underworld3.meshing._gmsh_transfer import _plex
+
+    vertices = np.array(list(product((0, 1), repeat=3)), dtype=PETSc.RealType)
+    ring = (1, 3, 2, 6, 4, 5, 1)
+    cells = np.array([[0, a, b, 7] for a, b in zip(ring, ring[1:])], dtype=PETSc.IntType)
+    if reflect:
+        # Reflect in z and reverse the local orientation to keep positive volumes.
+        cells ^= 1
+        cells[:, [0, 1]] = cells[:, [1, 0]]
+    dm = _plex((3, vertices, cells, []), "regions")
+    return uw.discretisation.Mesh(dm, qdegree=3)
+
+
+def test_same_vertices_different_connectivity_is_refused(tmp_path):
+    directory = uw.mpi.comm.bcast(tmp_path if uw.mpi.rank == 0 else None)
+    source = _cube_with_diagonal(False)
+    field = uw.discretisation.MeshVariable("B", source, 1, degree=2)
+    field.array[:, 0, :] = _values(field)
+    source.write_timestep("ck", index=0, outputPath=str(directory), meshVars=[field],
+                          petsc_reload=True, create_xdmf=False)
+    target = _cube_with_diagonal(True)
+    restored = uw.discretisation.MeshVariable("B", target, 1, degree=2)
+    with pytest.raises(RuntimeError, match="Checkpoint connectivity differs"):
+        restored.read_checkpoint(str(directory / "ck.mesh.B.00000.h5"))
+
+
 if __name__ == "__main__":
     # Separate launches exercise all writer/reader MPI sizes, including 4 -> 1.
     import argparse

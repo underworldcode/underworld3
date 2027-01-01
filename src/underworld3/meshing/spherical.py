@@ -214,7 +214,7 @@ def SphericalShell(
             _shell, (radiusInner, radiusOuter), cellSize, boundaries, "shell", gmsh_threads, ranks=hxt_ranks
         )]
     else:
-        with _generation(uw_filename, in_memory, label_mode="shell", parallel_partition=parallel_partition) as generated:
+        with _generation(uw_filename, in_memory, parallel_partition=parallel_partition) as generated:
             if uw.mpi.rank == 0:
                 gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
                 gmsh.model.add("Sphere")
@@ -428,9 +428,9 @@ def SphericalManifold(
     -------
     Mesh
         A 2-manifold mesh with ``dim=2``, ``cdim=3``. The closed
-        sphere has no boundary curve; ``boundaries`` carries a single
-        ``Surface`` label covering the whole manifold for
-        convenience. The mesh registers spherical coordinate
+        sphere has no boundary curve. The DMPlex label ``Cell Sets``
+        covers every triangle with tag ``boundaries.Surface.value`` (12).
+        The mesh registers spherical coordinate
         accessors (``mesh.X.spherical.r``, ``.theta``, ``.phi``;
         symbolic ``mesh.r`` etc.) the same way :func:`SphericalShell`
         does.
@@ -509,7 +509,10 @@ def SphericalManifold(
         gmsh.option.setNumber("Mesh.CharacteristicLengthMax", cellSize)
         gmsh.model.mesh.generate(2)  # 2-D mesh in 3-D space
 
-    source = _generate_mesh(_build_geometry, uw_filename, in_memory, coordinate_dim=3)
+    # The file reader uses generic cell tags without marking vertices.
+    source = _generate_mesh(
+        _build_geometry, uw_filename, in_memory, coordinate_dim=3, label_mode="cell_sets"
+    )
 
     if in_memory:
         surface_dm = source
