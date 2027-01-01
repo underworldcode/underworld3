@@ -1,6 +1,111 @@
 # CHANGES: Underworld3
 
+## 2026-12-30
+
+  - **A refined ``BoxInternalBoundary`` solves Stokes with geometric multigrid
+    (#1490)**: the constructor made its wall and region labels on ``mesh.dm``
+    only, after the refinement hierarchy was built, so the coarse levels had no
+    walls and the first Stokes solve with geometric multigrid (the default once
+    the mesh has a hierarchy) failed with PETSc error 63, simplex,
+    quadrilateral and 3-D, serial and parallel. Every level is now labelled as
+    a fresh build of it would be. ``All_Boundaries`` on each level holds that
+    level's boundary facets only, as ``mesh.dm`` already did: on the issue's
+    mesh 64 facets, where refining the coarse label gave 96 points (the facets
+    and their new midpoint vertices). Geometric multigrid had
+    never worked on this mesh: before #1283 the constructor ignored
+    ``refinement`` and the solve fell back to GAMG.
+  - **A moving mesh no longer keeps the cell geometry of every position it has
+    had**: each ``mesh.deform`` followed by a solve left one cell geometry
+    (Jacobians, determinants and quadrature points of every cell) cached in
+    PETSc for good, so memory grew by a fixed amount per move: about 170 KB on a
+    2-D mesh of 2,592 cells, in proportion to the cells, so gigabytes over a long
+    moving-mesh run in 3-D. PETSc keeps that geometry on the depth label's stratum
+    of cells, keyed by the coordinate field, and every move makes a new field.
+    A move now releases the geometry of the field it replaces, on the mesh and on
+    every multigrid level (#1489). Answers and iteration counts are unchanged. Meshes
+    built without ``refinement`` have leaked since at least v3.2.0; refined
+    meshes since their finest level has followed a move (#1037).
+
+## 2026-12-29
+
+  - **Viscoelastic steps of the elasticity solvers no longer derive their forms
+    again**: ``solver.solve(timestep=dt)`` with ``MaxwellViscoelastic`` or
+    ``PowerLawViscoelastic`` assigned the step length and the BDF weights as
+    parameters, so every step derived the residual and Jacobian forms again, to
+    find the same compiled kernels. They are now set as runtime constants, as the
+    elastoplastic law's already were. Answers are unchanged. On 944 triangles a
+    power-law step of the displacement form takes 0.49 s in place of 1.69 s, and a
+    Maxwell step 0.26 s in place of 0.35 s; the saving is a fixed cost per step, so
+    it matters less on larger meshes.
+    A named value switched from a number to a field between steps (``E.sym = 1 + x``)
+    is now refused with a request to rebuild, as in the other solvers; before, every
+    step derived the forms again, so it was accepted. Assigning the parameter again
+    (``Parameters.shear_modulus = E``) is enough.
+
 ## 2026-12-27
+
+  - **A warm start worse than zero starts from zero (#1450)**: with the default
+    ``zero_init_guess=None``, a solve warm-started from the last solution now
+    starts from zero when the residual there, ``||F(x0)||``, is larger than the
+    residual at zero, ``||F(0)||``. This is what happens after a large drop in
+    the load: the old field is further from the new answer than zero is.
+    Before this change, the warm start kept the old field. With the default
+    tolerances, the solve then stopped once the residual fell below the
+    relative tolerance of a residual that had been inflated by the stale field,
+    and the answer kept part of the old load. In a Stokes annulus with the load
+    dropped tenfold, the velocity error after one solve was 6e-4 against 7e-5
+    now. On the rotated free-slip route it was 2.6e-4 against 3e-5.
+    - The comparison uses the residual the solve already measures for its
+      convergence reference: the stationary ``||F(0)||``, the elastic solver's
+      floored reference, and on the rotated route the load scale of #1458.
+    - Where that reference is exactly zero (a homogeneous problem, where zero
+      is itself a solution), the old field is kept. Only an exact zero is
+      protected: an ``||F(0)||`` of round-off size, or one that is floored (the
+      elastic solver's reference, as in a prestressed elastic body), is not, and
+      the solve can then leave a nonzero answer for zero. A problem with several
+      solutions needs ``zero_init_guess=False``.
+    - The decision is the same on every rank.
+    - It is skipped for solves whose reference is their own increment (a
+      history held in ``DuDt``/``DFDt``, such as a viscoelastic Stokes flow), for
+      a weakly imposed datum, and for projections. A solid law that keeps its
+      history in its own state (Maxwell, power-law viscoelastic, elastoplastic on
+      the elasticity solvers) is stationary at each step, and its step can start
+      from zero after a drop or a reversal of the load.
+    - An explicit ``zero_init_guess=True`` or ``False`` is always honoured. A
+      problem with several solutions, whose answer must be followed from one
+      solve to the next, should pass ``zero_init_guess=False``.
+    - Ordinary time stepping keeps its field where the last answer is a better
+      guess than zero, and is then unchanged. It can switch where it is not: with
+      a strong viscosity anomaly (contrast e^12) moved a fifth of its width per
+      step, every step started from zero, in the same number of Newton steps.
+    - The classic route needs no extra residual evaluation; the rotated route
+      needs one.
+
+  - **A changed constitutive parameter reaches every product of it, with units
+    (#1463)**: with reference quantities, a number or a quantity times (or over)
+    a named quantity follows a reassignment since #1465, but only one name deep.
+    A constitutive parameter is itself a named expression holding the user's, so
+    after ``eta.sym = ...`` or ``G.sym = ...`` between two solves of one solver,
+    the products the solvers build from the parameter kept their old value:
+    - ``LinearElastic`` and ``ElastoPlastic``, displacement and mixed forms:
+      a changed shear modulus gave the **old modulus's answer** (15% off after
+      a threefold change for ``LinearElastic``, 2% for ``ElastoPlastic``); a
+      changed bulk modulus gave the right answer in 20 to 28 Newton steps
+      instead of 1 or 2;
+    - Stokes: a changed viscosity reached the residual but not the Jacobian or
+      the pressure preconditioner, so a linear problem took 50 to 60 Newton
+      steps or stopped at the iteration limit, on every solver route tested.
+
+    Models without reference quantities were not affected, nor were changes of a
+    body force or a viscoelastic time step. The whole chain of names is now
+    followed, to the quantity at its end; the workaround (assigning the
+    parameter again after changing its value) is no longer needed.
+
+    Also since #1465: once its named operand was given a plain number
+    (``L.sym = 5.0`` after building ``2*L``), reading such a product's
+    ``.value``, ``.units`` or ``.to()`` raised ``AttributeError``, as did a solve
+    that read it. It now reads as the plain product (``10.0``, no units), and as
+    a quantity again if the operand becomes one.
 
   - **``evaluate(..., evalf=True)`` flags only the points it could not locate
     (#798)**: it flagged every point as extrapolated, so at np > 1 every rank
@@ -19,6 +124,16 @@
     collective, as the default mode already was, because it locates the points
     in the mesh. Calling it on one rank alone, which happened to work before,
     now hangs.
+
+  - **The facet restore's nearest-facet search is vectorised (#1460)**: it
+    looped over the points in Python, each against its own candidate facets.
+    It now takes a table of points at a time, in blocks of bounded size, and
+    gives the same answers bit for bit. For 24k points the restore went from
+    0.99 to 0.10 s on an annulus, 3.4 to 0.62 s on a spherical shell, and 3.3 to
+    0.55 s on a dented 3-D box; five swarm advection steps on that box went
+    from 22 to 2.9 s. Every mesh without an analytic restore uses it
+    (``SphericalShell``, meshes read from a file, deformed meshes), as does
+    swarm advection near a curved wall.
 
   - **The boundary restore works in model units with reference quantities
     (#1462)**: the general facet restore built its boundary facets from

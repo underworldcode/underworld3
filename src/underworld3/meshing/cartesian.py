@@ -1064,75 +1064,81 @@ def BoxInternalBoundary(
         units=units,
         verbose=verbose,
     )
-    uw.adaptivity._dm_unstack_bcs(new_mesh.dm, new_mesh.boundaries, "Face Sets")
+
+    # PETSc multigrid needs constrained rows on every level (#1490).
+    # Rebuild each level's walls from its own facets, including the fine clone.
+    new_mesh.regions = regions_2D if dim == 2 else regions_3D
+    for dm in _distinct_dms(list(new_mesh.dm_hierarchy) + [new_mesh.dm]):
+        uw.adaptivity._dm_unstack_bcs(dm, new_mesh.boundaries, "Face Sets")
+        if parallel_partition is None:
+            _label_regions_by_centroid(dm, new_mesh.regions, zintCoord)
+        else:
+            _label_regions_from_cell_sets(dm, new_mesh.regions)
 
     if target is not None:
         _improve_tetrahedra(new_mesh, target, smooth_refinement, **quality_options)
-
-    # Create region labels by classifying cells based on centroid position
-    # relative to the internal boundary coordinate
-    if dim == 2:
-        new_mesh.regions = regions_2D
-    else:
-        new_mesh.regions = regions_3D
-
-    dm = new_mesh.dm
-    if parallel_partition is not None:
-        # Named regions contain only cells, even on a refined mesh.
-        first, end = dm.getHeightStratum(0)
-        for region in regions_3D:
-            dm.createLabel(region.name)
-            members = dm.getStratumIS("Cell Sets", region.value)
-            if members:
-                points = members.getIndices()
-                cells = points[(points >= first) & (points < end)]
-                index = PETSc.IS().createGeneral(cells, comm=PETSc.COMM_SELF)
-                dm.getLabel(region.name).setStratumIS(region.value, index)
-                index.destroy()
-        if gmsh_blocks == 8 or hxt_ranks is not None:
-            _check_quality(new_mesh, block_minimum)
-        return new_mesh
-
-    depth_label = dm.getLabel("depth")
-    cell_is = depth_label.getStratumIS(dim)
-
-    if cell_is:
-        cells = cell_is.getIndices()
-        coord_sec = dm.getCoordinateSection()
-        coord_vec = dm.getCoordinatesLocal()
-        coord_arr = coord_vec.array
-
-        for region in new_mesh.regions:
-            dm.createLabel(region.name)
-
-        inner_label = dm.getLabel(new_mesh.regions.Inner.name)
-        outer_label = dm.getLabel(new_mesh.regions.Outer.name)
-
-        # z-coordinate index: 1 for 2D (y), 2 for 3D (z)
-        z_idx = dim - 1
-
-        for cell in cells:
-            # Compute centroid from cell vertex coordinates
-            closure = dm.getTransitiveClosure(cell)[0]
-            vert_coords = []
-            for pt in closure:
-                ndof = coord_sec.getDof(pt)
-                if ndof > 0:
-                    off = coord_sec.getOffset(pt)
-                    vert_coords.append(coord_arr[off + z_idx])
-
-            if vert_coords:
-                centroid_z = sum(vert_coords) / len(vert_coords)
-                if centroid_z < zintCoord:
-                    inner_label.setValue(cell, new_mesh.regions.Inner.value)
-                else:
-                    outer_label.setValue(cell, new_mesh.regions.Outer.value)
+    if gmsh_blocks == 8 or hxt_ranks is not None:
+        _check_quality(new_mesh, block_minimum)
 
     # Its face clamp puts a point exactly on the flat faces, so swarm advection
     # skips the facet test until the mesh moves (#1446).
     new_mesh._declare_analytic_closure_exact()
 
     return new_mesh
+
+
+def _distinct_dms(dms):
+    """``dms`` without repeats, by identity, in order (an unrefined mesh's
+    hierarchy is ``[mesh.dm]``)."""
+    seen, out = set(), []
+    for dm in dms:
+        if id(dm) not in seen:
+            seen.add(id(dm))
+            out.append(dm)
+    return out
+
+
+def _label_regions_from_cell_sets(dm, regions):
+    """Keep only cells from the inherited layer tags on this partition."""
+    from petsc4py import PETSc
+
+    first, end = dm.getHeightStratum(0)
+    for region in regions:
+        dm.createLabel(region.name)
+        members = dm.getStratumIS("Cell Sets", region.value)
+        if members:
+            points = members.getIndices()
+            cells = points[(points >= first) & (points < end)]
+            index = PETSc.IS().createGeneral(cells, comm=PETSc.COMM_SELF)
+            dm.getLabel(region.name).setStratumIS(region.value, index)
+            index.destroy()
+
+
+def _label_regions_by_centroid(dm, regions, zint):
+    """Label each cell of ``dm`` ``Inner`` (centroid below ``zint`` in the last
+    coordinate) or ``Outer``. Rank-local."""
+    dim = dm.getDimension()
+    for region in regions:
+        dm.createLabel(region.name)
+    cell_is = dm.getLabel("depth").getStratumIS(dim)
+    if not cell_is:
+        return
+    inner_label = dm.getLabel(regions.Inner.name)
+    outer_label = dm.getLabel(regions.Outer.name)
+    coord_sec = dm.getCoordinateSection()
+    coord_arr = dm.getCoordinatesLocal().array
+    z_idx = dim - 1      # y in 2-D, z in 3-D
+    # the closure's vertices only: a coarse level's coordinate section is not
+    # asked about other points
+    vS, vE = dm.getDepthStratum(0)
+    for cell in cell_is.getIndices():
+        vert_coords = [coord_arr[coord_sec.getOffset(pt) + z_idx]
+                       for pt in dm.getTransitiveClosure(cell)[0] if vS <= pt < vE]
+        if vert_coords:
+            if sum(vert_coords) / len(vert_coords) < zint:
+                inner_label.setValue(cell, regions.Inner.value)
+            else:
+                outer_label.setValue(cell, regions.Outer.value)
 
 
 @timing.routine_timer_decorator

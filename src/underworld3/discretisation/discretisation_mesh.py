@@ -328,6 +328,39 @@ def _holds_cell_coordinates(dm):
     return cell_coordinates is not None and bool(cell_coordinates.handle)
 
 
+def _release_cached_geometry(dm):
+    """Free the geometry PETSc cached for ``dm``'s earlier coordinate fields.
+
+    PETSc's assembly caches each geometry (``DMSNESGetFEGeom``,
+    ``DMPlexGetFEGeom``) on the index set of points it integrates over, keyed
+    by the quadrature of the coordinate field. For the cells that index set is
+    a stratum of the depth label, and every clone of the DM shares the label's
+    strata. A move gives the DM a new coordinate field, so a new key, and
+    nothing removed the entries of earlier fields: one geometry per move stayed
+    for the life of the mesh, about 170 KB per move on a 2-D mesh of 2,592
+    cells. (A boundary integral intersects its label's stratum with the facets
+    at each assembly, so its geometry goes with that intersection.)
+
+    Every stratum of every label is given a copy of its own points, a new index
+    set with nothing composed on it; the old one goes, and the geometry with
+    it. The next assembly computes the geometry of the current field, as it
+    would have under its new key. ``celltype`` is left alone: PETSc compares
+    its state to decide when the cell types need recomputing, and assembly
+    does not cache geometry on it. Local, no communication.
+    """
+    for i in range(dm.getNumLabels()):
+        name = dm.getLabelName(i)
+        if name == "celltype":
+            continue
+        label = dm.getLabel(name)
+        values = label.getValueIS()
+        for value in values.getIndices():
+            points = label.getStratumIS(value)
+            label.setStratumIS(value, points.duplicate())
+            points.destroy()
+        values.destroy()
+
+
 def _vertex_section_dm(dm, name):
     """Clone of ``dm`` whose local section holds ``cdim`` values on each vertex.
 
@@ -804,30 +837,50 @@ def _labels_holding_vertices(dm, vertices, names):
     return {name for name, held in zip(names, anywhere) if held}
 
 
-def _facets_that_can_hold_the_nearest_point(pts, fpts, centroids, tree):
-    """For each point, the facets (indices in ascending order) on which its nearest
-    point over all facets ``fpts`` can lie. ``tree`` holds the facet ``centroids``.
+def _facet_candidate_table(pts, fpts, centroids, tree):
+    """For each point, the facets on which its nearest point over all facets
+    ``fpts`` can lie, as tables of facet indices: a list of ``(where, table)``,
+    the points ``where`` and their (len(where), k) table, one per width k, so a
+    point that needs many facets does not widen every other point's row. Each row
+    is in ascending order, then padded with repeats of its first entry (a repeat
+    later in a row cannot change which facet is nearest, nor the first on a tie).
+    ``tree`` holds the facet ``centroids``.
 
     A facet's centroid lies on the facet, so the nearest point is no farther than
     the nearest centroid, at distance ``d1``. A facet holding a point that near has
     its centroid within ``d1 + reach``, where ``reach`` is the largest distance from
     a centroid to its facet's vertices. Exact: the nearest point taken over these
     facets, in ascending order, is the one taken over all of them, ties included."""
+    nf = len(fpts)
     reach = float(numpy.sqrt(((fpts - centroids[:, None, :]) ** 2).sum(axis=2).max()))
-    candidates = [None] * len(pts)
+    done = []                                   # (point indices, their table rows)
     todo = numpy.arange(len(pts))
-    k = min(16, len(fpts))
+    k = min(16, nf)
     while len(todo):
         d, idx = tree.query(pts[todo], k, sqr_dists=False)
         d = numpy.asarray(d, dtype=float).reshape(len(todo), k)
-        idx = numpy.asarray(idx).reshape(len(todo), k)
+        idx = numpy.asarray(idx, dtype=numpy.int64).reshape(len(todo), k)
         bound = d[:, :1] + reach
-        complete = (d[:, -1] > bound[:, 0]) | (k == len(fpts))
-        for row in numpy.flatnonzero(complete):
-            candidates[todo[row]] = numpy.sort(idx[row][d[row] <= bound[row, 0]])
+        complete = (d[:, -1] > bound[:, 0]) | (k == nf)
+        keep = d[complete] <= bound[complete]
+        table = numpy.sort(numpy.where(keep, idx[complete], nf), axis=1)
+        table = numpy.where(table == nf, table[:, :1], table)
+        if len(table):
+            done.append((todo[complete], table))
         todo = todo[~complete]
-        k = min(2 * k, len(fpts))
-    return candidates
+        k = min(2 * k, nf)
+    return done
+
+
+def _facets_that_can_hold_the_nearest_point(pts, fpts, centroids, tree):
+    """For each point, the facets (indices in ascending order) on which its nearest
+    point over all facets ``fpts`` can lie: the rows of :func:`_facet_candidate_table`
+    without their padding."""
+    out = [None] * len(pts)
+    for where, table in _facet_candidate_table(pts, fpts, centroids, tree):
+        for i, row in zip(where, table):
+            out[i] = numpy.unique(row)
+    return out
 
 
 def _corner_normals(fpts, normals, vertex_ids):
@@ -3592,6 +3645,10 @@ class Mesh(Stateful, uw_object):
         # normals (see the boundary_normals setter and canonical_normal).
         self._geometry_version = getattr(self, "_geometry_version", -1) + 1
 
+        # The coordinate field is replaced below; the geometry cached for the
+        # old one would otherwise stay on the labels' strata for good.
+        _release_cached_geometry(self.dm)
+
         self.dm.clearDS()
         self.dm.createDS()
 
@@ -4872,10 +4929,11 @@ class Mesh(Stateful, uw_object):
         closest = numpy.empty_like(pts)
         found = numpy.empty(len(pts), dtype=int)
         span = numpy.empty((len(pts), fpts.shape[1]), dtype=bool)
-        for i, candidates in enumerate(_facets_that_can_hold_the_nearest_point(
-                pts, fpts, centroids, tree)):
-            near, which, held = nearest_on(pts[i:i + 1], fpts[candidates], with_facet=True)
-            closest[i], found[i], span[i] = near[0], candidates[which[0]], held[0]
+        # every point against its own candidate facets, a table of points at once
+        for where, table in _facet_candidate_table(pts, fpts, centroids, tree):
+            near, which, held = nearest_on(pts[where], fpts, with_facet=True, index=table)
+            closest[where], span[where] = near, held
+            found[where] = table[numpy.arange(len(where)), which]
         # side test against the outward normal where the nearest point lies: the
         # facet's, or the corner's where facets meet
         closest, nvec = _outward_normals_at_nearest_points(
@@ -5800,7 +5858,9 @@ class Mesh(Stateful, uw_object):
         ``nuke_coords_and_rebuild`` rebuilds ``self.dm``'s. A solver's clone of
         the level does not inherit the field (``DMClone`` copies the coordinates,
         not the ``DMField`` over them): ``clone_dm_hierarchy`` creates the
-        clone's own, on every rank (#1271)."""
+        clone's own, on every rank (#1271). The geometry cached for the old
+        field goes first (:func:`_release_cached_geometry`)."""
+        _release_cached_geometry(level)
         if PETSc.Sys.getVersion() <= (3, 20, 5) and PETSc.Sys.getVersionInfo()["release"] == True:
             level.projectCoordinates(self.petsc_fe)
         elif hasattr(level, "createCoordinateSpace"):

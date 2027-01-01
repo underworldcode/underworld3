@@ -151,9 +151,13 @@ def test_faults_near_each_other_stay_one_block(near):
         f"coupled in the operator (#895 review, M1)")
     info = stokes._rotated_freeslip_info
     assert info["converged"]
+    # The block count above is the guard against cutting the pair: cut into two
+    # pieces on one rank it took 4 velocity iterations against 3 on a Linux
+    # workstation, but one block takes 4 on an HPC cluster (np 2), so the count
+    # cannot tell the two apart across platforms. It is kept only as a ceiling
+    # on a solve that has gone wrong in some other way.
     its = max(info["vel_its_last"])
-    # 3 at np 1 to 4 as one block; cut into two pieces on one rank it took 4
-    assert its <= 3, f"np {uw.mpi.size}: the velocity solve took {its} iterations"
+    assert its <= 6, f"np {uw.mpi.size}: the velocity solve took {its} iterations"
 
 
 @pytest.mark.tier_b
