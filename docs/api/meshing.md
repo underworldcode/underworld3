@@ -41,17 +41,35 @@ lengths consistent across both transfer paths.
 
 ### Checkpoint reads
 
-You can still save the final mesh and fields explicitly. After
-`write_timestep(..., petsc_reload=True)`, a full-dimensional in-memory mesh
-can read its own fields back with `read_checkpoint()` while its layout is
-unchanged. A fresh serial mesh can also read a field when the saved geometry,
-connectivity and field ordering match.
+Write the final mesh and fields with `write_timestep(..., petsc_reload=True)`.
+Keep the matching `<name>.mesh.<index>.h5` and field files together. The
+constructor still needs no temporary mesh files.
 
-For a fresh MPI mesh, a different rank count, or an older file without
-verifiable layout information, reconstruct the mesh from its saved mesh
-checkpoint first. Embedded manifolds also require a rebuilt mesh or an
-explicit `same_layout=True` read. Only use that override if the field order
-and parallel ownership are known to be identical.
+For tetrahedral Gmsh meshes, `read_checkpoint()` can switch between
+`in_memory=True` and `in_memory=False` and change MPI size. UW3 checks
+the saved fine mesh against the new mesh, matches vertices and connectivity,
+and distributes the field with PETSc. This also works after uniform
+refinement when both meshes have the same final geometry and connectivity.
+The point map is reused for subsequent fields. Missing or ambiguous vertex
+matches and incompatible field layouts are refused.
+
+If remeshing, smoothing or a change of generator produced a different mesh,
+reload the original with `uw.discretisation.Mesh(mesh_file)` before reading
+its fields. This also works for older UW3 versions. For other element types
+and embedded manifolds, use the saved mesh for a changed partition.
+Only use `same_layout=True` if the field ordering and ownership are identical.
+
+To run the box and shell restart tests across all nine MPI size pairs,
+use an empty output directory and run both phases in order.
+
+```sh
+test_file=tests/parallel/test_1472_checkpoint_transfer_parallel.py
+for phase in write read; do
+    for ranks in 1 2 4; do
+        mpiexec -n "$ranks" python "$test_file" "$phase" /tmp/uw3-checkpoints
+    done
+done
+```
 
 ### Distributed tetrahedral construction
 

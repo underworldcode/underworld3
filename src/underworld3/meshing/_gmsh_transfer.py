@@ -96,7 +96,7 @@ def _extract(gmsh, coordinate_dim, label_mode):
     if len(used) > np.iinfo(PETSc.IntType).max:
         raise OverflowError("Too many vertices for PETSc indices")
     cells = indices.reshape(-1, width).astype(PETSc.IntType)
-    # DMPlex expects the bottom face of a 3-D cell to point outwards.
+    # Match DMPlexInvertCell exactly. Other valid orientations renumber edges and faces.
     if kind == 4:
         for start in range(0, len(cells), 65536):
             block = cells[start : start + 65536]
@@ -104,7 +104,7 @@ def _extract(gmsh, coordinate_dim, label_mode):
             signed = np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a)
             if not np.all(signed > 0):
                 raise ValueError("Degenerate or inverted Gmsh tetrahedron")
-            block[:, [2, 3]] = block[:, [3, 2]]
+            block[:, [0, 1]] = block[:, [1, 0]]
     elif kind == 5:
         cells[:, [1, 3]] = cells[:, [3, 1]]
 
@@ -153,6 +153,7 @@ def _plex(arrays, label_mode):
     dm = PETSc.DMPlex().createFromCellList(
         dim, cells, xyz, interpolate=True, comm=PETSc.COMM_WORLD
     )
+    dm.setAttr("_uw_gmsh_tets", dim == 3 and width == 4)
     dm.setName("uw_mesh")
     dm.markBoundaryFaces("All_Boundaries", 1001)
     for name in names:

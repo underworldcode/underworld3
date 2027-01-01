@@ -418,6 +418,34 @@ def _closure_vertex_rows(dm, vertex_ids):
     }
 
 
+def _global_point_sf(dm):
+    """Map PETSc checkpoint point numbers to the current local chart."""
+    numbers = dm.createPointNumbering()
+    try:
+        ids = numbers.indices.copy()
+    finally:
+        numbers.destroy()
+    ghosts = ids < 0
+    ids[ghosts] = -(ids[ghosts] + 1)
+    counts = uw.mpi.comm.allgather(int(numpy.count_nonzero(~ghosts)))
+    offsets = numpy.cumsum([0, *counts], dtype=numpy.int64)
+    return _point_sf(dm, ids, offsets)
+
+
+def _point_sf(dm, ids, offsets):
+    """Represent global IDs as (root rank, rank-local index) for PetscSF."""
+    owner = numpy.searchsorted(offsets, ids, side="right") - 1
+    remote = numpy.column_stack((owner, ids - offsets[owner]))
+    sf = PETSc.SF().create(comm=dm.getComm())
+    sf.setGraph(
+        int(offsets[uw.mpi.rank + 1] - offsets[uw.mpi.rank]),
+        numpy.arange(*dm.getChart(), dtype=PETSc.IntType),
+        remote.astype(PETSc.IntType).ravel(),
+    )
+    sf.setUp()
+    return sf
+
+
 def _match_file_points(loaded, sf0, rebuilt, reference):
     """Map every point of ``rebuilt`` to its point in a mesh file (#690).
 
@@ -515,16 +543,7 @@ def _match_file_points(loaded, sf0, rebuilt, reference):
     if not comm.allreduce(ok, op=MPI.LAND):
         return None
 
-    owner = numpy.searchsorted(root_offsets, rebuilt_ids, side="right") - 1
-    remote = numpy.stack([owner, rebuilt_ids - root_offsets[owner]], axis=1)
-    sf = PETSc.SF().create(comm=rebuilt.getComm())
-    sf.setGraph(
-        nroots,
-        numpy.arange(rps, rpe, dtype=PETSc.IntType),
-        remote.astype(PETSc.IntType).ravel(),
-    )
-    sf.setUp()
-    return sf, all_saved[nearest]
+    return _point_sf(rebuilt, rebuilt_ids, root_offsets), all_saved[nearest]
 
 
 def _require_metric_remesher(what, cause=None):
@@ -1194,6 +1213,10 @@ class Mesh(Stateful, uw_object):
         # This will be done anyway - the mesh maybe in a
         # partially adapted state
 
+        if getattr(self, "_gmsh_tets", False) and (refinement or coarsening):
+            # The coarse migration graph has no entries for new fine points.
+            self.sf0 = _global_point_sf(self.dm)
+            self.sf1 = None
         if self.sf1 and self.sf0:
             self.sf = self.sf0.compose(self.sf1)
         else:
@@ -1494,7 +1517,8 @@ class Mesh(Stateful, uw_object):
 
             name = "plexmesh"
             self.dm = plex_or_meshfile
-            self.sf0 = None  # Should we build one ?
+            self._gmsh_tets = bool(self.dm.getAttr("_uw_gmsh_tets"))
+            self.sf0 = _global_point_sf(self.dm) if self._gmsh_tets else None
 
             # Don't set from options — don't want to redistribute the dm
             # or change any settings as this should be left to the user
@@ -1516,6 +1540,10 @@ class Mesh(Stateful, uw_object):
                     useRegions=useRegions,
                     useMultipleTags=useMultipleTags,
                 )
+
+                start, end = self.dm.getHeightStratum(0)
+                tetra = start < end and self.dm.getDimension() == 3 and self.dm.getConeSize(start) == 4
+                self._gmsh_tets = any(uw.mpi.comm.allgather(tetra))
 
             elif ext.lower() == ".h5":
                 if verbose and uw.mpi.rank == 0:
@@ -7021,7 +7049,7 @@ class Mesh(Stateful, uw_object):
 
         # A fresh serial in-memory mesh has no topology migration SF. Record
         # enough information to verify its field order before a direct read.
-        if uw.mpi.size == 1 and self.sf is None and self.dm.getCoordinateDim() == self.dim:
+        if uw.mpi.size == 1 and not self._sf_source_file and self.dm.getCoordinateDim() == self.dim:
             import h5py
             with h5py.File(written_key, "r+") as handle:
                 for var in variables:

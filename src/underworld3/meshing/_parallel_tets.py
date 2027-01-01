@@ -164,6 +164,7 @@ def _build(comm, cells, xyz, *, total_vertices=None):
     finally:
         if sf:
             call(lib.PetscSFDestroy, [P], ct.byref(sf))
+    dm.setAttr("_uw_gmsh_tets", True)
     dm.setName("uw_mesh")
     return dm
 
@@ -260,7 +261,7 @@ def parallel_plex(arrays, mode, method):
             bad += np.count_nonzero(
                 ~(np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a) > 0)
             )
-            block[:, [2, 3]] = block[:, [3, 2]]
+            block[:, [0, 1]] = block[:, [1, 0]]
         if comm.allreduce(int(bad)):
             raise ValueError("Invalid Gmsh tetrahedra")
     with PETSc.Log.Event("UW_ParallelBuild"):

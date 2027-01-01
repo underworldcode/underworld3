@@ -332,7 +332,7 @@ def _assemble(comm, transfer, parts, owned, ranges, meta, mode):
             bad += np.count_nonzero(
                 ~(np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a) > 0)
             )
-            chunk[:, [2, 3]] = chunk[:, [3, 2]]
+            chunk[:, [0, 1]] = chunk[:, [1, 0]]
         if comm.allreduce(int(bad)):
             raise ValueError("Invalid HXT tetrahedra")
         local = pt._morton(comm, cells, xyz, global_ids=gids, bounds=(lower, upper))
