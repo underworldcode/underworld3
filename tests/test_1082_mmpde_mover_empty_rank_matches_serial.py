@@ -53,18 +53,16 @@ CASES = {
 
 
 def _all_cells_on_rank_0(dmod):
-    """Install a shell partition with every cell on rank 0 on each DM the
-    mesh loader returns, before the Mesh constructor distributes it."""
+    """Install a shell partition after either in-memory or file import,
+    before Mesh distributes the DM. The HDF5 reader only sees file imports."""
     from petsc4py import PETSc
     import underworld3 as uw
 
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
 
-    def load(*args, **kwargs):
-        result = original(*args, **kwargs)
-        if not isinstance(result, tuple):
-            return result
-        sf0, dm = result
+    def load(mesh, *args, **kwargs):
+        result = original(mesh, *args, **kwargs)
+        dm = mesh.dm
         cs, ce = dm.getHeightStratum(0)
         sizes = np.zeros(uw.mpi.size, dtype=np.int32)
         sizes[0] = ce - cs if uw.mpi.rank == 0 else 0
@@ -72,9 +70,9 @@ def _all_cells_on_rank_0(dmod):
         partitioner.setType(PETSc.Partitioner.Type.SHELL)
         partitioner.setShellPartition(uw.mpi.size, sizes=sizes,
                                       points=np.arange(ce - cs, dtype=np.int32))
-        return sf0, dm
+        return result
 
-    dmod._from_plexh5 = load
+    dmod.Mesh._load_dm_from_file = load
     return original
 
 
@@ -91,9 +89,11 @@ def _move(case, out):
             minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), cellSize=1.0 if case == "mover" else 0.25)
     finally:
         if original is not None:
-            dmod._from_plexh5 = original
+            dmod.Mesh._load_dm_from_file = original
     cs, ce = mesh.dm.getHeightStratum(0)
     counts = uw.mpi.comm.allgather(ce - cs)
+    if gather:
+        assert counts[0] > 0 and not any(counts[1:]), counts
     before = np.asarray(mesh.X.coords).copy()
 
     x, y = mesh.X

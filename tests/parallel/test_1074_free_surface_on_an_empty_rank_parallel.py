@@ -37,11 +37,11 @@ SAME_AFTER_THE_STEP = 1.0e-4
 
 
 def _box(monkeypatch, empty_last):
-    read_plex = discretisation_mesh._from_plexh5
+    read_plex = discretisation_mesh.Mesh._load_dm_from_file
 
-    def read_and_leave_the_last_rank_empty(*args, **kwargs):
-        result = read_plex(*args, **kwargs)
-        dm = result[1] if isinstance(result, tuple) else result
+    def read_and_leave_the_last_rank_empty(mesh, *args, **kwargs):
+        result = read_plex(mesh, *args, **kwargs)
+        dm = mesh.dm
         c_start, c_end = dm.getHeightStratum(0)
         ranks = max(uw.mpi.size - 1, 1)
         assign = (np.arange(c_end - c_start) * ranks) // max(c_end - c_start, 1)
@@ -54,7 +54,7 @@ def _box(monkeypatch, empty_last):
         return result
 
     if empty_last and uw.mpi.size > 2:
-        monkeypatch.setattr(discretisation_mesh, "_from_plexh5", read_and_leave_the_last_rank_empty)
+        monkeypatch.setattr(discretisation_mesh.Mesh, "_load_dm_from_file", read_and_leave_the_last_rank_empty)
     mesh = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 0.5),
                                              cellSize=1.0 / 16, qdegree=3)
     monkeypatch.undo()

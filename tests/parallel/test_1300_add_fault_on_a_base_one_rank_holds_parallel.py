@@ -27,11 +27,11 @@ TRACE = np.array([[0.3, 0.45], [0.7, 0.55]])
 def _put_every_cell_on_rank_0(monkeypatch):
     from petsc4py import PETSc
     from underworld3.discretisation import discretisation_mesh as dmod
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
 
-    def loaded(*a, **k):
-        out = original(*a, **k)
-        dm = out[1] if isinstance(out, tuple) else out
+    def loaded(mesh, *a, **k):
+        out = original(mesh, *a, **k)
+        dm = mesh.dm
         cS, cE = dm.getHeightStratum(0)
         sizes = np.zeros(uw.mpi.size, dtype=np.int32)
         sizes[0] = cE - cS
@@ -41,7 +41,7 @@ def _put_every_cell_on_rank_0(monkeypatch):
                                points=np.arange(cE - cS, dtype=np.int32))
         return out
 
-    monkeypatch.setattr(dmod, "_from_plexh5", loaded)
+    monkeypatch.setattr(dmod.Mesh, "_load_dm_from_file", loaded)
 
 
 @pytest.fixture

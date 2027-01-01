@@ -451,6 +451,34 @@ def _closure_vertex_rows(dm, vertex_ids):
     }
 
 
+def _global_point_sf(dm):
+    """Map PETSc checkpoint point numbers to the current local chart."""
+    numbers = dm.createPointNumbering()
+    try:
+        ids = numbers.indices.copy()
+    finally:
+        numbers.destroy()
+    ghosts = ids < 0
+    ids[ghosts] = -(ids[ghosts] + 1)
+    counts = uw.mpi.comm.allgather(int(numpy.count_nonzero(~ghosts)))
+    offsets = numpy.cumsum([0, *counts], dtype=numpy.int64)
+    return _point_sf(dm, ids, offsets)
+
+
+def _point_sf(dm, ids, offsets):
+    """Represent global IDs as (root rank, rank-local index) for PetscSF."""
+    owner = numpy.searchsorted(offsets, ids, side="right") - 1
+    remote = numpy.column_stack((owner, ids - offsets[owner]))
+    sf = PETSc.SF().create(comm=dm.getComm())
+    sf.setGraph(
+        int(offsets[uw.mpi.rank + 1] - offsets[uw.mpi.rank]),
+        numpy.arange(*dm.getChart(), dtype=PETSc.IntType),
+        remote.astype(PETSc.IntType).ravel(),
+    )
+    sf.setUp()
+    return sf
+
+
 def _match_file_points(loaded, sf0, rebuilt, reference):
     """Map every point of ``rebuilt`` to its point in a mesh file (#690).
 
@@ -548,16 +576,7 @@ def _match_file_points(loaded, sf0, rebuilt, reference):
     if not comm.allreduce(ok, op=MPI.LAND):
         return None
 
-    owner = numpy.searchsorted(root_offsets, rebuilt_ids, side="right") - 1
-    remote = numpy.stack([owner, rebuilt_ids - root_offsets[owner]], axis=1)
-    sf = PETSc.SF().create(comm=rebuilt.getComm())
-    sf.setGraph(
-        nroots,
-        numpy.arange(rps, rpe, dtype=PETSc.IntType),
-        remote.astype(PETSc.IntType).ravel(),
-    )
-    sf.setUp()
-    return sf, all_saved[nearest]
+    return _point_sf(rebuilt, rebuilt_ids, root_offsets), all_saved[nearest]
 
 
 def _require_metric_remesher(what, cause=None):
@@ -1213,7 +1232,8 @@ class Mesh(Stateful, uw_object):
             pass  # hierarchy restored; otherwise reload the fine mesh flat below
 
         elif not refinement is None and refinement > 0:
-            self._build_refined_hierarchy(refinement, refinement_callback, boundaries)
+            with PETSc.Log.Event("UW_Hierarchy"):
+                self._build_refined_hierarchy(refinement, refinement_callback, boundaries)
 
         elif not coarsening is None and coarsening > 0:
             self._build_coarsened_hierarchy(coarsening)
@@ -1222,7 +1242,8 @@ class Mesh(Stateful, uw_object):
             # An extracted region can occupy one rank without needing a new
             # partition. Redistributing it breaks its rank-local parent maps.
             if not _preserve_partition and not self.dm.isDistributed():
-                self.sf1 = self.dm.distribute()
+                with PETSc.Log.Event("UW_Distribute"):
+                    self.sf1 = self.dm.distribute()
 
             # On manifold meshes (dim != cdim — e.g. SphericalManifold
             # and future bounded-surface patches) we want each rank to
@@ -1245,6 +1266,10 @@ class Mesh(Stateful, uw_object):
         # This will be done anyway - the mesh maybe in a
         # partially adapted state
 
+        if getattr(self, "_gmsh_tets", False) and (refinement or coarsening):
+            # The coarse migration graph has no entries for new fine points.
+            self.sf0 = _global_point_sf(self.dm)
+            self.sf1 = None
         if self.sf1 and self.sf0:
             self.sf = self.sf0.compose(self.sf1)
         else:
@@ -1545,7 +1570,8 @@ class Mesh(Stateful, uw_object):
 
             name = "plexmesh"
             self.dm = plex_or_meshfile
-            self.sf0 = None  # Should we build one ?
+            self._gmsh_tets = bool(self.dm.getAttr("_uw_gmsh_tets"))
+            self.sf0 = _global_point_sf(self.dm) if self._gmsh_tets else None
 
             # Don't set from options — don't want to redistribute the dm
             # or change any settings as this should be left to the user
@@ -1567,6 +1593,10 @@ class Mesh(Stateful, uw_object):
                     useRegions=useRegions,
                     useMultipleTags=useMultipleTags,
                 )
+
+                start, end = self.dm.getHeightStratum(0)
+                tetra = start < end and self.dm.getDimension() == 3 and self.dm.getConeSize(start) == 4
+                self._gmsh_tets = any(uw.mpi.comm.allgather(tetra))
 
             elif ext.lower() == ".h5":
                 if verbose and uw.mpi.rank == 0:
@@ -1878,7 +1908,8 @@ class Mesh(Stateful, uw_object):
         self.dm.setRefinementUniform()
 
         if not self.dm.isDistributed():
-            self.sf1 = self.dm.distribute()
+            with PETSc.Log.Event("UW_Distribute"):
+                self.sf1 = self.dm.distribute()
 
         # This is preferable to the refineHierarchy call
         # because we can repair the refined mesh at each
@@ -6997,6 +7028,30 @@ class Mesh(Stateful, uw_object):
             iset.destroy()
             subdm.destroy()
 
+    def _serial_field_layout(self, var):
+        """Identify ordered geometry, connectivity and field rows for serial reload."""
+        import hashlib
+        from underworld3.utilities._plex_topology import closure_dof_rows
+
+        dm = self.dm
+        digest = hashlib.sha256()
+        digest.update(str((dm.getDimension(), dm.getChart(), var.degree,
+                           var.num_components, var.continuous)).encode())
+        digest.update(dm.getCoordinatesLocal().array_r)
+        iset, subdm = dm.createSubDM(var.field_id)
+        try:
+            first, last = dm.getHeightStratum(0)
+            for start in range(first, last, 16384):
+                cells = numpy.arange(start, min(start + 16384, last))
+                for section in (dm.getCoordinateSection(), subdm.getSection()):
+                    rows = closure_dof_rows(dm, section, cells, 1)
+                    digest.update(str(rows.shape).encode())
+                    digest.update(rows)
+        finally:
+            subdm.destroy()
+            iset.destroy()
+        return digest.hexdigest()
+
     def _petsc_layout_token(self):
         """This rank's part of the mesh's parallel layout: the chart, the cell
         count and the point SF's graph. Adding a variable rebuilds the DM but
@@ -7051,6 +7106,15 @@ class Mesh(Stateful, uw_object):
                 viewer.destroy()
                 if old_dm_name is not None:
                     self.dm.setName(old_dm_name)
+
+        # A fresh serial in-memory mesh has no topology migration SF. Record
+        # enough information to verify its field order before a direct read.
+        if uw.mpi.size == 1 and not self._sf_source_file and self.dm.getCoordinateDim() == self.dim:
+            import h5py
+            with h5py.File(written_key, "r+") as handle:
+                for var in variables:
+                    group = handle[f"restart/petsc/topologies/uw_mesh/dms/{var.clean_name}"]
+                    group.attrs["uw_serial_layout"] = self._serial_field_layout(var)
 
     @timing.routine_timer_decorator
     def write_checkpoint(

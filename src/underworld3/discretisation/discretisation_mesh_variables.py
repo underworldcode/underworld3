@@ -520,7 +520,7 @@ def _point_map_verdict(saved_order, source_file):
                         "restart/petsc/topologies/uw_mesh/topology/order",
                         "uw_checkpoint/topologies/uw_mesh/topology/order"):
                 if key in source_h5:
-                    source_order = source_h5[key][()]
+                    source_order = source_h5[key]
                     break
             else:
                 # storage version 3 keeps no topology/order: every DM saved on
@@ -531,15 +531,68 @@ def _point_map_verdict(saved_order, source_file):
                     if group in source_h5:
                         for name in source_h5[group]:
                             if f"{group}/{name}/order" in source_h5:
-                                source_order = source_h5[f"{group}/{name}/order"][()]
+                                source_order = source_h5[f"{group}/{name}/order"]
                                 break
                     if source_order is not None:
                         break
                 if source_order is None:
                     return None
+            # Bound rank-zero memory independently of the global point count.
+            if saved_order.shape != source_order.shape:
+                return "mismatch"
+            block = 1 << 18
+            for start in range(0, len(saved_order), block):
+                rows = slice(start, start + block)
+                if not numpy.array_equal(saved_order[rows], source_order[rows]):
+                    return "mismatch"
+            return "match"
     except OSError:        # unreadable: unknown, decided on every rank after the bcast
         return None
-    return "match" if numpy.array_equal(saved_order, source_order) else "mismatch"
+
+
+def _checkpoint_mesh_path(filename, saved_order):
+    """Find the paired final mesh for timestep and legacy checkpoint names."""
+    import re
+
+    match = re.fullmatch(r"(.+)\.[^.]+\.(\d+)\.h5", os.fspath(filename))
+    if not match:
+        return None
+    stem, index = match.groups()
+    path = f"{stem.removesuffix('.mesh')}.mesh.{index}.h5"
+    if path == os.fspath(filename) or _point_map_verdict(saved_order, path) != "match":
+        return None
+    return path
+
+
+def _checkpoint_point_sf(mesh, path):
+    """Validate the constructor numbering against the saved fine topology."""
+    from .discretisation_mesh import _from_plexh5
+    from ._checkpoint_topology import _match_tetrahedra
+
+    # All fields of one timestep share this topology. Invalidate the mapping
+    # when the checkpoint, partition or coordinates change.
+    comm = uw.mpi.comm
+    stamp = comm.bcast(os.stat(path).st_mtime_ns if not comm.rank else None)
+    coords = mesh.dm.getCoordinatesLocal()
+    key = (path, stamp, mesh.dm.handle, coords.handle, coords.stateGet(), mesh._geometry_version)
+    previous = getattr(mesh, "_checkpoint_mapping", None)
+    if all(comm.allgather(previous is not None and previous[0] == key)):
+        return previous[1:]
+
+    source, loaded = _from_plexh5(path, return_sf=True)
+    try:
+        mapped, reversed_edges = _match_tetrahedra(loaded, source, mesh)
+    finally:
+        loaded.destroy()
+        source.destroy()
+    # Reuse the constructor graph when partitioning preserved the file IDs.
+    equal = all(numpy.array_equal(a, b)
+                for a, b in zip(mesh.sf.getGraph(), mapped.getGraph()))
+    if all(comm.allgather(equal)):
+        mapped.destroy()
+        mapped = mesh.sf
+    mesh._checkpoint_mapping = (key, mapped, reversed_edges)
+    return mapped, reversed_edges
 
 
 def _si_array_in(values, var_units, var=None):
@@ -2475,8 +2528,9 @@ class _BaseMeshVariable(Stateful, uw_object):
         layout. Both paths read the same stored values; no duplicate checkpoint
         vector is required.
 
-        This method does not use the coordinate/KDTree remapping provided by
-        ``read_timestep()``. New output should be written with
+        On a fresh tetrahedral constructor, the paired mesh checkpoint
+        identifies vertices and connectivity across partitions. PETSc restores
+        the original nodal values without interpolation. New output uses
         ``Mesh.write_timestep(..., petsc_reload=True)``; legacy
         ``Mesh.write_checkpoint()`` files are also supported by the default
         DMPlex path.
@@ -2488,14 +2542,9 @@ class _BaseMeshVariable(Stateful, uw_object):
         if self._lvec is None:
             self._set_vec(available=True)
 
-        # The default path maps the file's points onto this mesh's through the
-        # topology SF that loading the mesh's own file returned. A mesh built
-        # from a DMPlex object (SphericalManifold, a mesh handed a DM) has
-        # none, and the path failed inside sectionLoad (a TypeError on
-        # development; a segfault when found, #870). Refused here, with the two
-        # routes that do apply to it. (read_timestep, the coordinate remap, is
-        # not one on a manifold yet: it sizes coordinates by mesh.dim, #870.)
-        if not same_layout and self.mesh.sf is None:
+        # Embedded manifolds still need an explicit same-layout read (#870).
+        if (not same_layout and self.mesh.sf is None
+                and self.mesh.dm.getCoordinateDim() != self.mesh.dim):
             raise RuntimeError(
                 f"read_checkpoint({filename!r}): mesh '{self.mesh.name}' was built "
                 f"from a DMPlex object, not loaded from a mesh file, so it has no "
@@ -2506,6 +2555,11 @@ class _BaseMeshVariable(Stateful, uw_object):
                 f"a variable on that.")
         import h5py
 
+        reversed_edges = set()
+        topology_sf = self.mesh.sf
+        tetra = getattr(self.mesh, "_gmsh_tets", False)
+        mesh_path = None
+        serial_layout = None
         open_error = None
         if uw.mpi.rank == 0:
             try:
@@ -2541,12 +2595,21 @@ class _BaseMeshVariable(Stateful, uw_object):
                 # reload files written before 2026-09-18 keep their topologies
                 # there (review of #1310)
                 prefix = (f"{checkpoint_group.strip('/')}/" if checkpoint_group else "")
+                if uw.mpi.size == 1 and (self.mesh.sf is None or tetra):
+                    group = checkpoint_h5.get(f"{prefix}topologies/uw_mesh/dms/{data_name}")
+                    if group is not None:
+                        serial_layout = group.attrs.get("uw_serial_layout")
                 for key in (f"{prefix}topologies/uw_mesh/dms/uw_mesh/order",
                             "topologies/uw_mesh/dms/uw_mesh/order"):
                     if key in checkpoint_h5:
-                        saved_order = checkpoint_h5[key][()]
+                        saved_order = checkpoint_h5[key]
                         break
-            point_map = _point_map_verdict(saved_order, getattr(self.mesh, "_sf_source_file", None))
+                if tetra and not same_layout:
+                    mesh_path = _checkpoint_mesh_path(filename, saved_order)
+                    point_map = None
+                else:
+                    source = getattr(self.mesh, "_sf_source_file", None)
+                    point_map = _point_map_verdict(saved_order, source)
         else:
             checkpoint_group = None
             direct_vector_group = None
@@ -2554,6 +2617,13 @@ class _BaseMeshVariable(Stateful, uw_object):
         checkpoint_group = uw.mpi.comm.bcast(checkpoint_group, root=0)
         direct_vector_group = uw.mpi.comm.bcast(direct_vector_group, root=0)
         point_map = uw.mpi.comm.bcast(point_map, root=0)
+        if tetra and not same_layout:
+            mesh_path = uw.mpi.comm.bcast(mesh_path, root=0)
+            if mesh_path:
+                topology_sf, reverse = _checkpoint_point_sf(self.mesh, mesh_path)
+                if self.degree == 3 and self.continuous:
+                    reversed_edges = set(reverse)
+                point_map = "match"
 
         # The default path maps the file's points through the mesh's topology SF,
         # which maps from the file the mesh was loaded from. That holds only when
@@ -2569,15 +2639,23 @@ class _BaseMeshVariable(Stateful, uw_object):
         # written at np 3 and read at np 1 is numbered for another layout. Only
         # the writing mesh's own layout is trusted then, as on a mismatch.
         unverified = point_map in (None, "gone", "no order")
-        if not same_layout and (point_map == "mismatch" or unverified):
+        if not same_layout and (self.mesh.sf is None or point_map == "mismatch" or unverified):
             written = getattr(self.mesh, "_petsc_reload_written", None) or {}
             token = written.get(os.path.realpath(filename))
             mine = token is not None and token == self.mesh._petsc_layout_token()
-            # every rank's layout must be the one it wrote with
+            if serial_layout is not None and not mine:
+                mine = serial_layout == self.mesh._serial_field_layout(self)
+            # Every rank must agree before bypassing the topology map.
             from mpi4py import MPI as _MPI
             if uw.mpi.comm.allreduce(int(mine), op=_MPI.MIN):
                 same_layout = True
             else:
+                if self.mesh.sf is None:
+                    raise RuntimeError(
+                        f"read_checkpoint({filename!r}): no verified layout for this "
+                        "in-memory mesh. The point map may not apply. Rebuild the "
+                        "mesh from the checkpoint or pass same_layout=True only "
+                        "if the field ordering is known to be identical.")
                 source = getattr(self.mesh, "_sf_source_file", None)
                 why = {
                     "mismatch": ("its points are numbered for another topology "
@@ -2609,6 +2687,9 @@ class _BaseMeshVariable(Stateful, uw_object):
                     f"(written with create_xdmf=True), read it with read_timestep "
                     f"(the coordinate remap); or pass same_layout=True if this "
                     f"mesh, in this parallel layout, wrote the file.")
+        if same_layout and checkpoint_group is None and serial_layout is not None:
+            # Older files place the PETSc topology at the HDF5 root.
+            checkpoint_group = ""
         grouped_checkpoint = checkpoint_group is not None
         legacy_direct_vector = direct_vector_group is not None
 
@@ -2660,8 +2741,19 @@ class _BaseMeshVariable(Stateful, uw_object):
                     checkpoint_vec.destroy()
                 else:
                     global_sf, local_sf = self.mesh.dm.sectionLoad(
-                        viewer, sectiondm, self.mesh.sf
+                        viewer, sectiondm, topology_sf
                     )
+                    if tetra:
+                        source_section = sectiondm.getSection()
+                        target_section = subdm.getSection()
+                        same_dofs = all(
+                            source_section.getDof(p) == target_section.getDof(p)
+                            for p in range(*target_section.getChart())
+                        )
+                        if not all(uw.mpi.comm.allgather(same_dofs)):
+                            global_sf.destroy()
+                            local_sf.destroy()
+                            raise RuntimeError("Checkpoint field layout differs from the target field.")
                     loaded_gvec = sectiondm.createGlobalVec()
                     loaded_gvec.setName(data_name)
                     self.mesh.dm.globalVectorLoad(
@@ -2690,9 +2782,11 @@ class _BaseMeshVariable(Stateful, uw_object):
 
                         source_offset = source_section.getOffset(point)
                         target_offset = target_section.getOffset(point)
-                        target_array[target_offset : target_offset + target_dof] = (
-                            source_array[source_offset : source_offset + target_dof]
-                        )
+                        values = source_array[source_offset : source_offset + target_dof]
+                        if point in reversed_edges:
+                            # P3 has two nodes per edge. Reverse nodes, not components.
+                            values = values.reshape(2, self.num_components)[::-1].ravel()
+                        target_array[target_offset : target_offset + target_dof] = values
 
                     loaded_lvec.destroy()
                     loaded_gvec.destroy()

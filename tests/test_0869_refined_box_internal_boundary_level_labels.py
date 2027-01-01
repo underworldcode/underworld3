@@ -36,11 +36,16 @@ ZINT = 0.5
 
 
 def box(kind, refinement):
-    if kind == "3d":
+    if kind in ("3d", "3d-morton", "3d-file"):
+        options = {
+            "3d": {},
+            "3d-morton": {"parallel_partition": "morton"},
+            "3d-file": {"in_memory": False},
+        }[kind]
         return uw.meshing.BoxInternalBoundary(
             elementRes=(2, 2, 2), zelementRes=(1, 1), cellSize=1 / 2,
             minCoords=(0.0, 0.0, 0.0), maxCoords=(1.0, 1.0, 1.0), zintCoord=ZINT,
-            simplex=True, refinement=refinement)
+            simplex=True, refinement=refinement, **options)
     return uw.meshing.BoxInternalBoundary(
         elementRes=(4, 4), zelementRes=(2, 2), cellSize=1 / 4,
         minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0), zintCoord=ZINT,
@@ -161,14 +166,15 @@ def fmg_stokes(mesh):
             uw.mpi.comm.allreduce(float(np.abs(np.asarray(v.data)).max(initial=0.0)), op=MPI.MAX))
 
 
-@pytest.mark.parametrize("kind, refinement", [("simplex", 1), ("simplex", 2), ("quad", 1), ("3d", 1)])
+@pytest.mark.parametrize("kind, refinement", [("simplex", 1), ("simplex", 2), ("quad", 1),
+                                               ("3d", 1), ("3d-morton", 2), ("3d-file", 1)])
 def test_every_level_carries_the_labels(kind, refinement):
     mesh = box(kind, refinement)
     assert len(mesh.dm_hierarchy) == refinement + 1
     assert every_level_faults(mesh) == []
 
 
-@pytest.mark.parametrize("kind", ["simplex", "quad", "3d"])
+@pytest.mark.parametrize("kind", ["simplex", "quad", "3d", "3d-morton", "3d-file"])
 def test_a_refined_box_solves_stokes_with_geometric_multigrid(kind):
     reason, wall_v, v_max = fmg_stokes(box(kind, 1))
     assert reason > 0, f"Stokes did not converge (reason {reason})"

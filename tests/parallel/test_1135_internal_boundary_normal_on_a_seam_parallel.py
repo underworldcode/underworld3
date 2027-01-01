@@ -61,7 +61,7 @@ def _mesh():
                                               maxCoords=(1.0, 1.0, 1.0), zintCoord=0.5)
     finally:
         if original is not None:
-            dmod._from_plexh5 = original
+            dmod.Mesh._load_dm_from_file = original
     return mesh
 
 

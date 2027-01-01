@@ -15,12 +15,12 @@ import os
 import math
 
 import underworld3 as uw
-from underworld3.meshing._mesh_files import mesh_file_dir, write_gmsh
+from ._gmsh_transfer import _generation, _configure_box_volume, _configure_volume, _generate_mesh
+from underworld3.meshing._mesh_files import mesh_file_dir
 from underworld3.meshing._sphere_surface import _generate_volume_on_convex_spheres
 from underworld3.discretisation import Mesh
 from underworld3 import VarType
 from underworld3.coordinates import CoordinateSystemType
-from underworld3.discretisation import _from_gmsh as gmsh2dmplex
 import underworld3.timing as timing
 import underworld3.cython.petsc_discretisation
 
@@ -44,6 +44,13 @@ def RegionalSphericalBox(
     coarsening=None,
     gmsh_verbosity=0,
     verbose=False,
+    *,
+    in_memory=True,
+    gmsh_algorithm=None,
+    gmsh_threads=None,
+    smooth_refinement=False,
+    min_scaled_jacobian=None,
+    radial_grading=False,
 ):
     r"""
     Create a regional spherical box mesh (cubed-sphere section).
@@ -89,6 +96,24 @@ def RegionalSphericalBox(
         Gmsh output verbosity level.
     verbose : bool, default=False
         Print diagnostic information.
+
+    smooth_refinement : bool, default=False
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
+    radial_grading : bool, default=False
+        Bias spacing towards smaller radii before repair. Requires smoothing
+        and positive tetrahedral refinement.
+    in_memory : bool, default=True
+        Transfer first-order cells directly to PETSc without temporary mesh files.
+        A filename selects file-based transfer. Distribution precedes refinement.
+    gmsh_algorithm : int, optional
+        Override volume meshing with Delaunay (1), HXT (10), or parallel
+        Delaunay (11, Gmsh 5). Leave unset for the generator's usual choice.
+    gmsh_threads : int, optional
+        Number of Gmsh threads on the generating rank.
 
     Returns
     -------
@@ -141,6 +166,12 @@ def RegionalSphericalBox(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=simplex, radial_grading=radial_grading,
+    )
 
     class boundaries(Enum):
         Lower = 1
@@ -213,130 +244,116 @@ def RegionalSphericalBox(
     # r1 = radiusInner / np.sqrt(3)
     # r2 = radiusOuter / np.sqrt(3)
 
-    if filename is None:
+    in_memory = in_memory and filename is None
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         uw_filename = f"{mesh_file_dir()}/uw_cubed_spherical_shell_ro{radiusOuter}_ri{radiusInner}_elts{numElementsDepth}_plex{simplex}.msh"
     else:
         uw_filename = filename
 
-    if uw.mpi.rank == 0:
-        import gmsh
+    with _generation(uw_filename, in_memory, label_mode="shell" if simplex else "regions") as generated:
+        if uw.mpi.rank == 0:
+            import gmsh
 
-        gmsh.initialize()
-        gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
-        gmsh.option.setNumber("Mesh.Algorithm3D", 4)
-        gmsh.model.add("Cubed Sphere")
+            gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
+            # Advancing-front meshes can trap thin tetrahedra against constrained
+            # walls. Prefer Delaunay for quality requests. An explicit algorithm
+            # supplied to _configure_volume below still takes precedence.
+            gmsh.option.setNumber("Mesh.Algorithm3D", 1 if target is not None else 4)
+            gmsh.model.add("Cubed Sphere")
 
-        center_point = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=1)
+            center_point = gmsh.model.geo.addPoint(0.0, 0.0, 0.0, tag=1)
 
-        gmsh.model.geo.addPoint(p2[0], p2[1], p2[2], tag=2)
-        gmsh.model.geo.addPoint(p3[0], p3[1], p3[2], tag=3)
-        gmsh.model.geo.addPoint(p4[0], p4[1], p4[2], tag=4)
-        gmsh.model.geo.addPoint(p5[0], p5[1], p5[2], tag=5)
+            gmsh.model.geo.addPoint(p2[0], p2[1], p2[2], tag=2)
+            gmsh.model.geo.addPoint(p3[0], p3[1], p3[2], tag=3)
+            gmsh.model.geo.addPoint(p4[0], p4[1], p4[2], tag=4)
+            gmsh.model.geo.addPoint(p5[0], p5[1], p5[2], tag=5)
 
-        gmsh.model.geo.addCircleArc(3, 1, 2, tag=1)
-        gmsh.model.geo.addCircleArc(2, 1, 5, tag=2)
-        gmsh.model.geo.addCircleArc(5, 1, 4, tag=3)
-        gmsh.model.geo.addCircleArc(4, 1, 3, tag=4)
+            gmsh.model.geo.addCircleArc(3, 1, 2, tag=1)
+            gmsh.model.geo.addCircleArc(2, 1, 5, tag=2)
+            gmsh.model.geo.addCircleArc(5, 1, 4, tag=3)
+            gmsh.model.geo.addCircleArc(4, 1, 3, tag=4)
 
-        gmsh.model.geo.addCurveLoop([1, 2, 3, 4], tag=1)
-        gmsh.model.geo.addSurfaceFilling([1], tag=1, sphereCenterTag=1)
+            gmsh.model.geo.addCurveLoop([1, 2, 3, 4], tag=1)
+            gmsh.model.geo.addSurfaceFilling([1], tag=1, sphereCenterTag=1)
 
-        gmsh.model.geo.addPoint(p6[0], p6[1], p6[2], tag=6)
-        gmsh.model.geo.addPoint(p7[0], p7[1], p7[2], tag=7)
-        gmsh.model.geo.addPoint(p8[0], p8[1], p8[2], tag=8)
-        gmsh.model.geo.addPoint(p9[0], p9[1], p9[2], tag=9)
+            gmsh.model.geo.addPoint(p6[0], p6[1], p6[2], tag=6)
+            gmsh.model.geo.addPoint(p7[0], p7[1], p7[2], tag=7)
+            gmsh.model.geo.addPoint(p8[0], p8[1], p8[2], tag=8)
+            gmsh.model.geo.addPoint(p9[0], p9[1], p9[2], tag=9)
 
-        gmsh.model.geo.addCircleArc(7, 1, 6, tag=5)
-        gmsh.model.geo.addCircleArc(6, 1, 9, tag=6)
-        gmsh.model.geo.addCircleArc(9, 1, 8, tag=7)
-        gmsh.model.geo.addCircleArc(8, 1, 7, tag=8)
+            gmsh.model.geo.addCircleArc(7, 1, 6, tag=5)
+            gmsh.model.geo.addCircleArc(6, 1, 9, tag=6)
+            gmsh.model.geo.addCircleArc(9, 1, 8, tag=7)
+            gmsh.model.geo.addCircleArc(8, 1, 7, tag=8)
 
-        gmsh.model.geo.addCurveLoop([5, 6, 7, 8], tag=2)
-        gmsh.model.geo.addSurfaceFilling([2], tag=2, sphereCenterTag=1)
+            gmsh.model.geo.addCurveLoop([5, 6, 7, 8], tag=2)
+            gmsh.model.geo.addSurfaceFilling([2], tag=2, sphereCenterTag=1)
 
-        gmsh.model.geo.addLine(2, 6, tag=9)
-        gmsh.model.geo.addLine(3, 7, tag=10)
-        gmsh.model.geo.addLine(5, 9, tag=11)
-        gmsh.model.geo.addLine(4, 8, tag=12)
+            gmsh.model.geo.addLine(2, 6, tag=9)
+            gmsh.model.geo.addLine(3, 7, tag=10)
+            gmsh.model.geo.addLine(5, 9, tag=11)
+            gmsh.model.geo.addLine(4, 8, tag=12)
 
-        gmsh.model.geo.addCurveLoop([3, 12, -7, -11], tag=3)
-        gmsh.model.geo.addSurfaceFilling([3], tag=3)
+            gmsh.model.geo.addCurveLoop([3, 12, -7, -11], tag=3)
+            gmsh.model.geo.addSurfaceFilling([3], tag=3)
 
-        gmsh.model.geo.addCurveLoop([10, 5, -9, -1], tag=4)
-        gmsh.model.geo.addSurfaceFilling([4], tag=4)
+            gmsh.model.geo.addCurveLoop([10, 5, -9, -1], tag=4)
+            gmsh.model.geo.addSurfaceFilling([4], tag=4)
 
-        gmsh.model.geo.addCurveLoop([9, 6, -11, -2], tag=5)
-        gmsh.model.geo.addSurfaceFilling([5], tag=5)
+            gmsh.model.geo.addCurveLoop([9, 6, -11, -2], tag=5)
+            gmsh.model.geo.addSurfaceFilling([5], tag=5)
 
-        gmsh.model.geo.addCurveLoop([12, 8, -10, -4], tag=6)
-        gmsh.model.geo.addSurfaceFilling([6], tag=6)
+            gmsh.model.geo.addCurveLoop([12, 8, -10, -4], tag=6)
+            gmsh.model.geo.addSurfaceFilling([6], tag=6)
 
-        gmsh.model.geo.addSurfaceLoop([2, 4, 6, 3, 1, 5], tag=1)
-        gmsh.model.geo.addVolume([1], tag=1)
+            gmsh.model.geo.addSurfaceLoop([2, 4, 6, 3, 1, 5], tag=1)
+            gmsh.model.geo.addVolume([1], tag=1)
 
-        gmsh.model.geo.synchronize()
+            gmsh.model.geo.synchronize()
 
-        gmsh.model.addPhysicalGroup(2, [1], boundaries.Upper.value)
-        gmsh.model.setPhysicalName(2, boundaries.Upper.value, "Upper")
+            gmsh.model.addPhysicalGroup(2, [1], boundaries.Upper.value)
+            gmsh.model.setPhysicalName(2, boundaries.Upper.value, "Upper")
 
-        gmsh.model.addPhysicalGroup(2, [2], boundaries.Lower.value)
-        gmsh.model.setPhysicalName(2, boundaries.Lower.value, "Lower")
+            gmsh.model.addPhysicalGroup(2, [2], boundaries.Lower.value)
+            gmsh.model.setPhysicalName(2, boundaries.Lower.value, "Lower")
 
-        # Side faces: verified correct (surface 3=South, 4=North, 5=East, 6=West)
-        gmsh.model.addPhysicalGroup(2, [4], boundaries.North.value)
-        gmsh.model.setPhysicalName(2, boundaries.North.value, "North")
+            # Side faces: verified correct (surface 3=South, 4=North, 5=East, 6=West)
+            gmsh.model.addPhysicalGroup(2, [4], boundaries.North.value)
+            gmsh.model.setPhysicalName(2, boundaries.North.value, "North")
 
-        gmsh.model.addPhysicalGroup(2, [6], boundaries.West.value)
-        gmsh.model.setPhysicalName(2, boundaries.West.value, "West")
+            gmsh.model.addPhysicalGroup(2, [6], boundaries.West.value)
+            gmsh.model.setPhysicalName(2, boundaries.West.value, "West")
 
-        gmsh.model.addPhysicalGroup(2, [3], boundaries.South.value)
-        gmsh.model.setPhysicalName(2, boundaries.South.value, "South")
+            gmsh.model.addPhysicalGroup(2, [3], boundaries.South.value)
+            gmsh.model.setPhysicalName(2, boundaries.South.value, "South")
 
-        gmsh.model.addPhysicalGroup(2, [5], boundaries.East.value)
-        gmsh.model.setPhysicalName(2, boundaries.East.value, "East")
+            gmsh.model.addPhysicalGroup(2, [5], boundaries.East.value)
+            gmsh.model.setPhysicalName(2, boundaries.East.value, "East")
 
-        gmsh.model.addPhysicalGroup(3, [1, 2], 99999)
-        gmsh.model.setPhysicalName(3, 99999, "Elements")
+            gmsh.model.addPhysicalGroup(3, [1], 99999)
+            gmsh.model.setPhysicalName(3, 99999, "Elements")
 
-        ## We need to know which surface !!
-        # for _, line in gmsh.model.get_entities(1):
-        #     gmsh.model.mesh.setTransfiniteCurve(line, numNodes=numElements + 1)
-        #
-        #
-        #
-
-        gmsh.model.mesh.setTransfiniteCurve(1, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(2, numNodes=numElementsLat + 1)
-        gmsh.model.mesh.setTransfiniteCurve(3, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(4, numNodes=numElementsLat + 1)
-
-        gmsh.model.mesh.setTransfiniteCurve(5, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(6, numNodes=numElementsLat + 1)
-        gmsh.model.mesh.setTransfiniteCurve(7, numNodes=numElementsLon + 1)
-        gmsh.model.mesh.setTransfiniteCurve(8, numNodes=numElementsLat + 1)
-
-        gmsh.model.mesh.setTransfiniteCurve(9, numNodes=numElementsDepth + 1)
-        gmsh.model.mesh.setTransfiniteCurve(10, numNodes=numElementsDepth + 1)
-        gmsh.model.mesh.setTransfiniteCurve(11, numNodes=numElementsDepth + 1)
-        gmsh.model.mesh.setTransfiniteCurve(12, numNodes=numElementsDepth + 1)
-
-        for _, surface in gmsh.model.get_entities(2):
-            gmsh.model.mesh.setTransfiniteSurface(surface)
+            for curve in (1, 3, 5, 7):
+                gmsh.model.mesh.setTransfiniteCurve(curve, numElementsLon + 1)
+            for curve in (2, 4, 6, 8):
+                gmsh.model.mesh.setTransfiniteCurve(curve, numElementsLat + 1)
+            for curve in (9, 10, 11, 12):
+                gmsh.model.mesh.setTransfiniteCurve(curve, numElementsDepth + 1)
+            for _, surface in gmsh.model.get_entities(2):
+                gmsh.model.mesh.setTransfiniteSurface(surface)
+                if not simplex:
+                    gmsh.model.mesh.set_recombine(2, surface)
             if not simplex:
-                gmsh.model.mesh.set_recombine(2, surface)
+                for _, volume in gmsh.model.get_entities(3):
+                    gmsh.model.mesh.set_transfinite_volume(volume)
+                    gmsh.model.mesh.set_recombine(3, volume)
 
-        if not simplex:
-            for _, volume in gmsh.model.get_entities(3):
-                gmsh.model.mesh.set_transfinite_volume(volume)
-                # if not simplex:
-                gmsh.model.mesh.set_recombine(3, volume)
-
-        # Generate Mesh
-        _generate_volume_on_convex_spheres()
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+            _configure_volume(gmsh, gmsh_algorithm, gmsh_threads)
+            _generate_volume_on_convex_spheres()
 
     def spherical_mesh_refinement_callback(dm):
         r_o = radiusOuter
@@ -385,7 +402,7 @@ def RegionalSphericalBox(
 
 
     new_mesh = Mesh(
-        uw_filename,
+        generated[0],
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -401,6 +418,19 @@ def RegionalSphericalBox(
         return_coords_to_bounds=sphere_return_coords_to_bounds,
         verbose=verbose,
     )
+
+    if target is not None:
+        _improve_tetrahedra(
+            new_mesh, target, smooth_refinement,
+            radii={"Lower": radiusInner, "Upper": radiusOuter},
+            sides={
+                "North": np.cross(p2, p3),
+                "South": np.cross(p4, p5),
+                "East": np.cross(p2, p5),
+                "West": np.cross(p3, p4),
+            },
+            radial_grading=radial_grading,
+        )
 
     class boundary_normals(Enum):
         Lower = sympy.UnevaluatedExpr(new_mesh.CoordinateSystem.unit_e_0) * sympy.UnevaluatedExpr(
@@ -433,6 +463,16 @@ def RegionalGeographicBox(
     coarsening: Optional[int] = None,
     gmsh_verbosity: int = 0,
     verbose: bool = False,
+    *,
+    in_memory=True,
+    parallel_partition=None,
+    gmsh_algorithm=None,
+    gmsh_threads=None,
+    depth_blocks=1,
+    hxt_ranks=None,
+    gmsh_size_max=None,
+    smooth_refinement=False,
+    min_scaled_jacobian=None,
 ):
     """
     Create a regional geographic mesh with ellipsoidal geometry.
@@ -475,8 +515,34 @@ def RegionalGeographicBox(
     simplex : bool, optional
         If True, use tetrahedral elements. If False, use hexahedral elements.
         Default: True
+    smooth_refinement : bool, default=False
+        Smooth refined tetrahedra before repair. False disables both steps
+        unless a repair target is supplied.
+    min_scaled_jacobian : float, optional
+        Repair target in (0, 1). Omit to skip repair unless smoothing refined
+        tetrahedra (target 0.2) or using a quality-checked block generator.
+    gmsh_algorithm : int, optional
+        Tetrahedral algorithm (1, 10, or 11 on Gmsh 5).
+    gmsh_threads : int, optional
+        Number of Gmsh threads on the generating rank. Reserve separate cores.
+    hxt_ranks : int, optional
+        Distribute HXT over 8, 16, 32, 64 or 128 ranks. Leave depth_blocks at 1.
+        Integer depth intervals can differ by one layer.
+    depth_blocks : int, default=1
+        Keep one volume or split the depth grid into equal HXT intervals.
+        For example, 8 requires at least eight ranks, a depth count divisible
+        by eight, in-memory tetrahedra and Morton partitioning. Each generating
+        rank defaults to one thread in this mode.
+    gmsh_size_max : float, optional
+        Maximum requested mesh size in mesh coordinate units for split HXT
+        volumes. This controls interior density, leaving wall counts fixed.
+    parallel_partition : str, optional
+        Use "morton", "contiguous" or "parmetis" for distributed construction
+        of in-memory tetrahedra. None keeps the original transfer.
+    in_memory : bool, default=True
+        Transfer directly to PETSc. A filename selects file-based transfer.
     filename : str, optional
-        Path to save generated mesh file. If None, uses automatic naming.
+        Path to save the mesh. With ``in_memory=False``, omit for automatic naming.
         Default: None
     refinement : int, optional
         Number of uniform refinement steps to apply.
@@ -531,6 +597,12 @@ def RegionalGeographicBox(
     """
 
     uw.discretisation.Mesh._require_straight_sided_cells(degree)
+    from ._tetrahedral_quality import _improve_tetrahedra, _quality_target
+
+    target = _quality_target(
+        refinement, smooth_refinement, min_scaled_jacobian,
+        tetrahedral=simplex,
+    )
 
     from underworld3.coordinates import ELLIPSOIDS, geographic_to_cartesian
     from underworld3.units import (
@@ -612,8 +684,39 @@ def RegionalGeographicBox(
         depth_min = float(depth_min_nd)
         depth_max = float(depth_max_nd)
 
+    in_memory = in_memory and filename is None
+
     # Unpack element counts (angles already processed above)
     numLon, numLat, numDepth = numElements
+
+    if (
+        isinstance(depth_blocks, bool)
+        or not isinstance(depth_blocks, (int, np.integer))
+        or depth_blocks < 1
+    ):
+        raise ValueError("depth_blocks must be a positive integer")
+    if depth_blocks > 1:
+        if not simplex or not in_memory or parallel_partition != "morton":
+            raise ValueError("depth_blocks > 1 requires in-memory Morton tetrahedra")
+        if depth_blocks > uw.mpi.size or numDepth % depth_blocks:
+            raise ValueError("depth_blocks must divide the depth count and fit the MPI rank count")
+        if gmsh_algorithm not in (None, 10):
+            raise ValueError("depth_blocks > 1 requires HXT (gmsh_algorithm=10)")
+        gmsh_algorithm = 10
+        if gmsh_threads is None:
+            gmsh_threads = 1
+    if hxt_ranks is not None:
+        from ._hxt_blocks import _validate, _generate, _check_quality
+        from ._distributed_hxt import _geographic
+        block_minimum = _validate(depth_blocks,in_memory,parallel_partition,simplex,gmsh_algorithm,target,hxt_ranks)
+        if hxt_ranks <= 32 and numDepth < hxt_ranks:
+            raise ValueError("Need at least one depth layer per HXT rank")
+        target=block_minimum
+        if not refinement:
+            smooth_refinement=False
+    if gmsh_size_max is not None:
+        if (depth_blocks == 1 and hxt_ranks is None) or not np.isfinite(gmsh_size_max) or gmsh_size_max <= 0:
+            raise ValueError("gmsh_size_max requires split volumes and a finite positive size")
 
     # Validate inputs
     if not (-180 <= lon_min < lon_max <= 360):
@@ -635,7 +738,9 @@ def RegionalGeographicBox(
         West = 6  # lon = lon_min
 
     # Generate mesh filename if not provided
-    if filename is None:
+    if in_memory:
+        uw_filename = None
+    elif filename is None:
         if uw.mpi.rank == 0:
             os.makedirs(mesh_file_dir(), exist_ok=True)
         uw_filename = (
@@ -649,37 +754,41 @@ def RegionalGeographicBox(
     else:
         uw_filename = filename
 
-    # Generate mesh using gmsh (only on rank 0)
-    if uw.mpi.rank == 0:
+    # Corner points in geographic coordinates
+    geo_corners = [
+        (lon_min, lat_min, depth_min),  # SW surface
+        (lon_max, lat_min, depth_min),  # SE surface
+        (lon_max, lat_max, depth_min),  # NE surface
+        (lon_min, lat_max, depth_min),  # NW surface
+        (lon_min, lat_min, depth_max),  # SW bottom
+        (lon_max, lat_min, depth_max),  # SE bottom
+        (lon_max, lat_max, depth_max),  # NE bottom
+        (lon_min, lat_max, depth_max),  # NW bottom
+    ]
+
+    # Convert to Cartesian coordinates
+    cart_corners = []
+    for lon, lat, depth in geo_corners:
+        x, y, z = geographic_to_cartesian(lon, lat, depth, a, b)
+        cart_corners.append((x, y, z))
+
+    def _build_geometry(block=None, dim=3):
         import gmsh
 
-        gmsh.initialize()
         gmsh.option.setNumber("General.Verbosity", gmsh_verbosity)
         gmsh.model.add("Geographic Box")
 
-        # Create grid of points in geographic coordinates
-        # We create points at corners and let gmsh interpolate
-
-        # Corner points in geographic coordinates
-        geo_corners = [
-            (lon_min, lat_min, depth_min),  # SW surface
-            (lon_max, lat_min, depth_min),  # SE surface
-            (lon_max, lat_max, depth_min),  # NE surface
-            (lon_min, lat_max, depth_min),  # NW surface
-            (lon_min, lat_min, depth_max),  # SW bottom
-            (lon_max, lat_min, depth_max),  # SE bottom
-            (lon_max, lat_max, depth_max),  # NE bottom
-            (lon_min, lat_max, depth_max),  # NW bottom
-        ]
-
-        # Convert to Cartesian coordinates
-        cart_corners = []
-        for lon, lat, depth in geo_corners:
-            x, y, z = geographic_to_cartesian(lon, lat, depth, a, b)
-            cart_corners.append((x, y, z))
-
+        corners = cart_corners
+        layers = numDepth
+        if block is not None:
+            # Slice the original straight edges to keep the faceted exterior.
+            top, bottom = np.array(cart_corners).reshape(2, 4, 3)
+            layers = numDepth // depth_blocks
+            corners = np.vstack(
+                [top + (bottom - top) * (j / depth_blocks) for j in (block, block + 1)]
+            )
         # Add points to gmsh
-        for i, (x, y, z) in enumerate(cart_corners, start=1):
+        for i, (x, y, z) in enumerate(corners, start=1):
             gmsh.model.geo.addPoint(x, y, z, tag=i)
 
         # Create box topology using lines and surfaces
@@ -765,7 +874,7 @@ def RegionalGeographicBox(
 
         # Edges in depth direction
         for edge in [9, 10, 11, 12]:
-            gmsh.model.mesh.setTransfiniteCurve(edge, numNodes=numDepth + 1)
+            gmsh.model.mesh.setTransfiniteCurve(edge, numNodes=layers + 1)
 
         # Set transfinite surfaces
         for surface in range(1, 7):
@@ -782,9 +891,23 @@ def RegionalGeographicBox(
             pass
 
         # Generate mesh
-        gmsh.model.mesh.generate(3)
-        write_gmsh(uw_filename)
-        gmsh.finalize()
+        if simplex:
+            _configure_box_volume(gmsh, parallel_partition, gmsh_algorithm, gmsh_threads)
+        if gmsh_size_max is not None:
+            gmsh.option.setNumber("Mesh.MeshSizeMax", gmsh_size_max)
+        gmsh.model.mesh.generate(dim)
+
+    if hxt_ranks is not None:
+        source = _generate(_geographic,(np.asarray(cart_corners), numElements),gmsh_size_max or 1.e22,
+                           boundaries,"regions",gmsh_threads,ranks=hxt_ranks)
+    elif depth_blocks > 1:
+        from ._geo_depth import _assemble
+
+        source = _assemble(_build_geometry, depth_blocks, numElements, boundaries)
+    else:
+        source = _generate_mesh(
+            _build_geometry, uw_filename, in_memory, parallel_partition=parallel_partition
+        )
 
     def geographic_return_coords_to_bounds(coords):
         """Clamp Cartesian coordinates to the geographic domain bounds.
@@ -823,8 +946,16 @@ def RegionalGeographicBox(
         return coords
 
     # Load mesh on all ranks
+    if target is not None:
+        quality_options = dict(
+            slide_on=tuple(b.name for b in boundaries),
+        )
+        if parallel_partition is not None and not refinement and not smooth_refinement and not coarsening:
+            _improve_tetrahedra(source, target, False, **quality_options)
+            target = None
+
     new_mesh = Mesh(
-        uw_filename,
+        source,
         degree=degree,
         qdegree=qdegree,
         useMultipleTags=True,
@@ -838,6 +969,9 @@ def RegionalGeographicBox(
         return_coords_to_bounds=geographic_return_coords_to_bounds,
         verbose=verbose,
     )
+
+    if target is not None:
+        _improve_tetrahedra(new_mesh, target, smooth_refinement, **quality_options)
 
     # Store ellipsoid parameters in coordinate system
     new_mesh.CoordinateSystem.ellipsoid = ellipsoid_dict
@@ -863,4 +997,6 @@ def RegionalGeographicBox(
     # NOT mesh.Gamma_P1: it is deprecated too, and off-kernel it falls back to
     # a coordinate direction rather than a normal (#538).
 
+    if hxt_ranks is not None:
+        _check_quality(new_mesh,block_minimum)
     return new_mesh

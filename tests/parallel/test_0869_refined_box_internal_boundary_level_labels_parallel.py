@@ -20,12 +20,12 @@ levels = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(levels)
 
 
-@pytest.mark.parametrize("kind", ["simplex", "quad", "3d"])
+@pytest.mark.parametrize("kind", ["simplex", "quad", "3d", "3d-morton", "3d-file"])
 def test_every_level_carries_the_labels_on_every_rank(kind):
     assert levels.every_level_faults(levels.box(kind, 1)) == []
 
 
-@pytest.mark.parametrize("kind", ["simplex", "quad", "3d"])
+@pytest.mark.parametrize("kind", ["simplex", "quad", "3d", "3d-morton", "3d-file"])
 def test_geometric_multigrid_solves_on_every_rank(kind):
     reason, wall_v, v_max = levels.fmg_stokes(levels.box(kind, 1))
     assert reason > 0, f"Stokes did not converge (reason {reason})"

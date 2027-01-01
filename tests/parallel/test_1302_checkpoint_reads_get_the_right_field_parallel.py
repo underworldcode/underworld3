@@ -9,11 +9,12 @@ nodes for a field of size about 2). ``load_from_h5_plex_vector`` loaded the
 stored vector as it stood: wrong on a rebuilt mesh, and for a discontinuous
 field at every np.
 
-Now the file's saved point order is compared with the order in the mesh's
-source file:
+For a mesh loaded from disk the file's saved point order is compared with
+the order in the mesh's source file. Serial in-memory reads can also verify
+geometry and field rows against metadata written with the vector.
 - the writing mesh, in the layout it wrote with, reads the vector back directly;
 - a rebuilt mesh reads through the point map;
-- any other mesh is refused, on every rank;
+- a fresh parallel mesh without a verified point map is refused on every rank;
 - when the source file cannot be read (gone or moved), only the writing mesh's
   own layout is trusted, at any np; a file with no saved order is read as before.
 ``load_from_h5_plex_vector`` is ``read_checkpoint``. A missing variable file is
@@ -128,6 +129,37 @@ def test_a_discontinuous_field_reads_back(route):
     R = uw.discretisation.MeshVariable("R_dg", mesh, 1, degree=1, continuous=False)
     getattr(R, route)(os.path.join(out, "dg.mesh.D.00000.h5"), data_name="D")
     assert _max_deviation(R) < 1e-12
+
+
+@pytest.mark.parametrize("change", ["geometry", "degree"])
+def test_unverified_in_memory_layout_is_refused(written, change):
+    """Similar mesh sizes or matching variable names cannot prove field order."""
+    _, var_file, _ = written
+    other = _box()
+    if change == "geometry":
+        other.deform(np.asarray(other.X.coords) + np.array([0.125, 0.0]))
+    target = uw.discretisation.MeshVariable(
+        "R_unverified", other, 1, degree=1 if change == "degree" else 2
+    )
+    with pytest.raises(RuntimeError, match="point map may not apply"):
+        target.read_checkpoint(var_file, data_name="T")
+
+
+@pytest.mark.skipif(uw.mpi.size != 1, reason="Serial layout metadata")
+def test_missing_layout_requires_a_rebuilt_mesh(written):
+    """Earlier files without a layout signature still load via a topology map."""
+    import h5py
+
+    _, var_file, mesh_file = written
+    with h5py.File(var_file, "r+") as handle:
+        del handle["restart/petsc/topologies/uw_mesh/dms/T"].attrs["uw_serial_layout"]
+    fresh = uw.discretisation.MeshVariable("R_fresh", _box(), 1, degree=2)
+    with pytest.raises(RuntimeError, match="point map may not apply"):
+        fresh.read_checkpoint(var_file, data_name="T")
+    mesh = uw.discretisation.Mesh(mesh_file, qdegree=3)
+    restored = uw.discretisation.MeshVariable("R_restored", mesh, 1, degree=2)
+    restored.read_checkpoint(var_file, data_name="T")
+    assert _max_deviation(restored) < 1e-12
 
 
 def test_a_rebuilt_mesh_whose_mesh_file_has_moved_is_refused(written):

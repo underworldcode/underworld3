@@ -52,7 +52,7 @@ def _flip_creased_sphere_edges(centre=(0.0, 0.0, 0.0)):
             if dim == 1:
                 _, lines = gmsh.model.mesh.getElementsByType(1, curve)
                 fixed |= {frozenset(line) for line in lines.reshape(-1, 2)}
-        triangles = [list(t) for t in nodes.reshape(-1, 3)]
+        triangles = nodes.reshape(-1, 3).astype(np.int64, copy=True)
         while _flip_creased_edges_once(triangles, coords, centre, fixed):
             pass
         gmsh.model.mesh.removeElements(2, surface)
@@ -75,26 +75,41 @@ def _flip_creased_edges_once(triangles, coords, centre, fixed):
     """One sweep over the creased edges of a consistently oriented triangulation, flipping
     each, in place; returns the number of flips. A triangle changed in this sweep waits
     for the next one, so every flip sees its two triangles as they are."""
-    edges = {}
-    for i, triangle in enumerate(triangles):
-        for k in range(3):
-            edges.setdefault(frozenset((triangle[k], triangle[k - 2])), []).append(i)
-
-    changed = set()
-    for edge, pair in edges.items():
-        if len(pair) != 2 or edge in fixed or changed.intersection(pair):
-            continue
-        i, j = pair
-        # a -> b is the edge in triangle i's orientation, so triangle j runs b -> a -> d
-        k = next(k for k in range(3) if {triangles[i][k], triangles[i][k - 2]} == edge)
-        a, b, c = triangles[i][k], triangles[i][k - 2], triangles[i][k - 1]
-        d = (set(triangles[j]) - edge).pop()
-        normal = np.cross(coords[b] - coords[a], coords[c] - coords[a])
-        if normal @ (coords[a] + coords[b] + coords[c] - 3.0 * centre) < 0.0:
-            normal = -normal
-        rise = normal @ (coords[d] - coords[a])
-        if rise <= 1.0e-12 * np.linalg.norm(normal) * np.linalg.norm(coords[d] - coords[a]):
-            continue
-        triangles[i], triangles[j] = [a, d, c], [d, b, c]
-        changed.update(pair)
-    return len(changed) // 2
+    # Stable sorting groups copies of each undirected edge. Only pairs
+    # are eligible, so patch boundaries and non-manifold edges stay fixed.
+    tri = np.asarray(triangles)
+    u = tri.ravel()
+    v = np.roll(tri, -1, axis=1).ravel()
+    stride = len(coords)
+    keys = np.minimum(u, v) * stride + np.maximum(u, v)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    starts = np.flatnonzero(np.r_[True, sorted_keys[1:] != sorted_keys[:-1], True])
+    pairs = starts[:-1][np.diff(starts) == 2]
+    if fixed:
+        locked = [int(min(e)) * stride + int(max(e)) for e in fixed]
+        pairs = pairs[~np.isin(sorted_keys[pairs], locked)]
+    # Visit candidate flips in the original triangle/edge order. Restrict
+    # floating-point work arrays to one block even on multi-million-face walls.
+    pairs = pairs[np.argsort(order[pairs])]
+    changed = np.zeros(len(tri), dtype=bool)
+    for start in range(0, len(pairs), 65536):
+        pos = pairs[start:start + 65536]
+        left, right = order[pos], order[pos + 1]
+        i, j = left // 3, right // 3
+        a, b = u[left], v[left]
+        c = tri[i, (left + 2) % 3]
+        d = tri[j, (right + 2) % 3]
+        x, y, z = coords[a], coords[b], coords[c]
+        normal = np.cross(y - x, z - x)
+        far = coords[d] - x
+        rise = np.einsum("ij,ij->i", normal, far)
+        rise[np.einsum("ij,ij->i", normal, x + y + z - 3 * centre) < 0] *= -1
+        tol = 1.e-12 * np.linalg.norm(normal, axis=1) * np.linalg.norm(far, axis=1)
+        for h in np.flatnonzero(rise > tol):
+            if changed[i[h]] or changed[j[h]]:
+                continue
+            triangles[i[h]] = [a[h], d[h], c[h]]
+            triangles[j[h]] = [d[h], b[h], c[h]]
+            changed[i[h]] = changed[j[h]] = True
+    return int(changed.sum()) // 2

@@ -34,13 +34,11 @@ def _box(dim, cell_size, scatter):
     from petsc4py import PETSc
 
     dmod = uw.discretisation.discretisation_mesh
-    original = dmod._from_plexh5
+    original = dmod.Mesh._load_dm_from_file
 
-    def load(*args, **kwargs):
-        result = original(*args, **kwargs)
-        if not isinstance(result, tuple):
-            return result
-        sf0, dm = result
+    def load(mesh, *args, **kwargs):
+        result = original(mesh, *args, **kwargs)
+        dm = mesh.dm
         cs, ce = dm.getHeightStratum(0)
         owner = np.random.default_rng(scatter).integers(0, uw.mpi.size, ce - cs)
         partitioner = dm.getPartitioner()
@@ -48,15 +46,15 @@ def _box(dim, cell_size, scatter):
         partitioner.setShellPartition(
             uw.mpi.size, sizes=np.bincount(owner, minlength=uw.mpi.size).astype(np.int32),
             points=np.argsort(owner, kind="stable").astype(np.int32))
-        return sf0, dm
+        return result
 
     if scatter is not None and uw.mpi.size > 1:
-        dmod._from_plexh5 = load
+        dmod.Mesh._load_dm_from_file = load
     try:
         return uw.meshing.UnstructuredSimplexBox(minCoords=(0.0,) * dim,
                                                  maxCoords=(1.0,) * dim, cellSize=cell_size)
     finally:
-        dmod._from_plexh5 = original
+        dmod.Mesh._load_dm_from_file = original
 
 
 @pytest.mark.parametrize("scatter", [None, 1086, 1087])

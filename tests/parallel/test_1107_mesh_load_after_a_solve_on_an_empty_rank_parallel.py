@@ -33,9 +33,10 @@ needs_three = pytest.mark.skipif(uw.mpi.size < 3, reason="at np 2 the fixture's 
 
 
 def _libpetsc():
-    with open("/proc/self/maps") as maps:
-        path = next(line.split()[-1] for line in maps if "/libpetsc.so" in line)
-    return ctypes.CDLL(path)
+    # Resolve the PETSc symbols through the extension linked to this runtime.
+    # This also works on macOS, where /proc/self/maps does not exist.
+    from petsc4py import PETSc
+    return ctypes.CDLL(PETSc.__file__)
 
 
 def _next_tag():
@@ -82,7 +83,7 @@ def test_the_ranks_agree_on_the_next_tag_after_a_solve():
 def test_a_gmsh_mesh_loads_after_a_solve():
     _ve_stokes_on_a_mesh_with_an_empty_rank()
     box = uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
-                                            cellSize=1 / 8, qdegree=2)
+                                            cellSize=1 / 8, qdegree=2, in_memory=False)
     cells = uw.mpi.comm.allreduce(box.dm.getHeightStratum(0)[1] - box.dm.getHeightStratum(0)[0])
     assert cells > 0
 
@@ -113,8 +114,9 @@ def every_cell_on_rank_0(monkeypatch):
 
 
 def _gmsh_box():
+    # Exercise HDF5 label loading after a solve, including the shell partition.
     return uw.meshing.UnstructuredSimplexBox(minCoords=(0.0, 0.0), maxCoords=(1.0, 1.0),
-                                             cellSize=1 / 8, qdegree=3)
+                                             cellSize=1 / 8, qdegree=3, in_memory=False)
 
 
 def _ve_solve_on(mesh):
